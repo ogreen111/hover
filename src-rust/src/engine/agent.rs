@@ -941,19 +941,21 @@ impl Run<'_> {
             f.clocks.decision = elapsed(start);
             // Do not count waits or summaries as actions. Prevent the same input
             // being sent twice, even across cosmetic page changes or new model IDs.
-            let key = signature((
-                &f.window.pid,
-                &f.window.id,
-                &action.gesture,
-                &action.target.label,
-                &action.target.role,
-            ));
-            // Tab only moves focus. Any other repeat needs the user to have
-            // asked for it, and a risky control is never pressed twice.
+            // Tab changes focus, so its count must survive a change of target.
+            let key = if matches!(&action.gesture, Gesture::Shortcut { key } if key == "tab") {
+                signature(&action.gesture)
+            } else {
+                signature((
+                    &f.window.pid,
+                    &f.window.id,
+                    &action.gesture,
+                    &action.target.label,
+                    &action.target.role,
+                ))
+            };
             let allowed = match &action.gesture {
                 Gesture::Type { .. } => 1,
                 Gesture::Scroll { .. } => usize::MAX,
-                Gesture::Shortcut { key } if key == "tab" => 12,
                 _ if guard::danger(&action.target.label) => 1,
                 _ => repeats,
             };
