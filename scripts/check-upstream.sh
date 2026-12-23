@@ -16,7 +16,7 @@ if [[ ${1:-} == --verify-development ]]; then
 else
   git fetch --no-tags fork custom development upstream-test
   base=$(git rev-parse fork/custom)
-test "$(git rev-parse custom)" = "$base" || { echo 'Local custom differs from fork. Review first.'; exit 1; }
+  test "$(git rev-parse custom)" = "$base" || { echo 'Local custom differs from fork. Review first.'; exit 1; }
 fi
 echo "Release $tag $release against custom $base"
 if git merge-base --is-ancestor "$release" "$base" && [[ -z ${1:-} ]]; then
@@ -39,7 +39,8 @@ trap 'rm -rf "$work"' EXIT
 git archive "$candidate" | tar -xf - -C "$work"
 cd "$work"
 unset HOVER_WEATHER_PLACE HOVER_WEATHER_LAT HOVER_WEATHER_LON HOVER_READONLY_MCP_URL HOVER_READONLY_MCP_TOOLS
-export HOVER_DATA_DIR="$work/.test-profile"
+# The CLI fixtures provide their own temporary HOME and derive their data directory from it.
+unset HOVER_DATA_DIR HOVER_ENV_FILE
 npm ci --ignore-scripts --no-audit --no-fund
 npm run build
 npm test
