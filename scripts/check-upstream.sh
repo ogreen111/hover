@@ -27,7 +27,11 @@ fi
 tree=$(git merge-tree --write-tree "$base" "$release") || { echo "$tree"; exit 1; }
 candidate=$base
 if [[ $(git rev-parse "$base^{tree}") != "$tree" ]]; then
-  candidate=$(git commit-tree "$tree" -p "$base" -p "$release" -m "Test Hover $tag with custom integrations")
+  if [[ $(git show -s --format='%T %P' upstream-test) == "$tree $base $release" ]]; then
+    candidate=$(git rev-parse upstream-test)
+  else
+    candidate=$(git commit-tree "$tree" -p "$base" -p "$release" -m "Test Hover $tag with custom integrations")
+  fi
 fi
 if [[ ${1:-} != --verify-development ]]; then
   git merge-base --is-ancestor upstream-test "$candidate" || { echo 'Review existing test branch first.'; exit 1; }
