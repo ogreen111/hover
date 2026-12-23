@@ -300,7 +300,7 @@ fn replan(shown: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
 
 /// How often the user asked for the same input. "Press Tab three times" and
 /// "click Next until the end" are requests to repeat. Everything else is one.
-fn requested_repeats(goal: &str) -> usize {
+fn requested_repeats(goal: &str) -> (usize, usize) {
     static TIMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)^\s*(?:please\s+)?(?:click|press|tap)\s+(?:[\w-]+\s+){1,5}(?:(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten) (?:more )?times|(twice)|(every page|all (?:the )?pages|(?:to|till|until) the end|repeatedly))[.!?]?\s*$",
@@ -308,14 +308,17 @@ fn requested_repeats(goal: &str) -> usize {
         .unwrap()
     });
     let Some(found) = TIMES.captures(goal) else {
-        return 1;
+        return (1, 1);
     };
     if found.get(2).is_some() {
-        return 2;
+        return (2, 2);
     }
-    let Some(n) = found.get(1) else { return 10 };
+    let Some(n) = found.get(1) else {
+        return (1, 10);
+    };
     let n = n.as_str().to_lowercase();
-    n.parse::<usize>()
+    let count = n
+        .parse::<usize>()
         .ok()
         .or_else(|| {
             [
@@ -325,8 +328,8 @@ fn requested_repeats(goal: &str) -> usize {
             .position(|word| *word == n)
             .map(|at| at + 2)
         })
-        .unwrap_or(1)
-        .clamp(1, 10)
+        .unwrap_or(1);
+    (count, count.min(10))
 }
 
 /// A page can be named without typing its address: "search YouTube for the
@@ -424,7 +427,11 @@ impl Run<'_> {
         let engine = self.engine;
         let mut history = Vec::<String>::new();
         let mut actions = HashMap::<String, usize>::new();
-        let repeats = requested_repeats(goal);
+        let (minimum, repeats) = requested_repeats(goal);
+        ensure!(
+            minimum > 0 && minimum <= repeats,
+            "Request between one and ten repetitions."
+        );
         let mut replans = 0;
         let mut launches = HashSet::new();
         let mut expected = None;
@@ -645,6 +652,10 @@ impl Run<'_> {
                             json!({"answer":said,"steps":0})
                         });
                     }
+                    ensure!(
+                        minimum <= 1 || actions.values().any(|&n| n >= minimum),
+                        "The execution model stopped before completing the requested repetitions."
+                    );
                     if count < required_actions(goal, submissions)
                         && turn < 12
                         && !history.last().is_some_and(|s| s.starts_with("Incomplete:"))
@@ -1496,7 +1507,7 @@ mod tests {
             ("Search for click Next twice", 1),
             ("Open the Times website", 1),
         ] {
-            assert_eq!(requested_repeats(goal), n, "{goal}");
+            assert_eq!(requested_repeats(goal).1, n, "{goal}");
         }
     }
 

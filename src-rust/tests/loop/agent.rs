@@ -1992,6 +1992,21 @@ async fn a_tab_key_repeats_only_as_often_as_asked() {
     lab.rt.select_mode(Mode::Yolo, false).unwrap();
     lab.run("Press Tab three times").await.unwrap();
     assert_eq!(lab.clicks(), 3);
+    let lab = Scenario::steps(
+        TestWindow {
+            stale: true,
+            ..Default::default()
+        },
+        vec![hotkey("tab"), done()],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    assert!(lab
+        .run("Press Tab three times")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("requested repetitions"));
+    assert_eq!(lab.clicks(), 1);
     for (goal, count) in [("Press Tab", 1), ("Press Tab three times", 3)] {
         let lab = Scenario::steps(
             TestWindow {
