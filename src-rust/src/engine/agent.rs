@@ -303,7 +303,7 @@ fn replan(shown: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
 fn requested_repeats(goal: &str) -> usize {
     static TIMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)\b(?:(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten) (?:more )?times|(twice)|(until|every page|all (?:the )?pages|(?:to|till) the end|repeatedly))\b",
+            r"(?i)^\s*(?:please\s+)?(?:click|press|tap)\s+(?:[\w-]+\s+){1,5}(?:(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten) (?:more )?times|(twice)|(every page|all (?:the )?pages|(?:to|till|until) the end|repeatedly))[.!?]?\s*$",
         )
         .unwrap()
     });
@@ -335,24 +335,25 @@ fn names_site(goal: &str, nav: &Navigation) -> bool {
     let navigation::Destination::Url(url) = &nav.destination else {
         return false;
     };
-    let Some(host) = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_lowercase))
-    else {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
-    let host = host.trim_start_matches("www.");
-    let goal = goal.to_lowercase();
-    if goal
-        .split_whitespace()
-        .any(|w| w.trim_matches(|c: char| !c.is_alphanumeric()) == host)
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
     {
-        return true;
+        return false;
     }
-    // Only a two-part host names one site. "news.google.com" is not "news".
-    let mut parts = host.split('.');
-    matches!((parts.next(), parts.next(), parts.next()), (Some(name), Some(_), None)
-        if name.len() >= 4 && goal.split(|c: char| !c.is_alphanumeric()).any(|w| w == name))
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let goal = goal.to_lowercase();
+    goal.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        word == host || (word == "youtube" && host == "youtube.com")
+    })
 }
 
 /// Input that often has nothing to show: a copy, a save, a scroll at the end
@@ -950,6 +951,7 @@ impl Run<'_> {
             // Tab only moves focus. Any other repeat needs the user to have
             // asked for it, and a risky control is never pressed twice.
             let allowed = match &action.gesture {
+                Gesture::Type { .. } => 1,
                 Gesture::Scroll { .. } => usize::MAX,
                 Gesture::Shortcut { key } if key == "tab" => 12,
                 _ if guard::danger(&action.target.label) => 1,
@@ -1487,6 +1489,9 @@ mod tests {
             ("Click Next twice", 2),
             ("Click Next until the end", 10),
             ("Click Next", 1),
+            ("Type twice in the search box", 1),
+            ("Type three times", 1),
+            ("Search for click Next twice", 1),
             ("Open the Times website", 1),
         ] {
             assert_eq!(requested_repeats(goal), n, "{goal}");
@@ -1500,6 +1505,13 @@ mod tests {
             "Search YouTube for the song on this page",
             &url("https://www.youtube.com/results?search_query=a")
         ));
+        for host in ["youtube.org", "youtube.com.evil.example", "search.com"] {
+            assert!(!names_site(
+                "Search YouTube for this",
+                &url(&format!("https://{host}/"))
+            ));
+        }
+        assert!(!names_site("Open youtube.org", &url("https://youtube.com")));
         assert!(names_site(
             "In this tab go to gmail.com",
             &url("https://gmail.com")
