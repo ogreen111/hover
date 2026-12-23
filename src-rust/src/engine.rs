@@ -304,6 +304,8 @@ struct Pending {
 }
 #[derive(Clone, Copy)]
 enum DirectTool<'a> {
+    Forecast,
+    LocalRead,
     PhoneButton,
     Image {
         ratio: &'a str,
@@ -2028,6 +2030,22 @@ impl Runtime {
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         let typed = goal.trim();
+        // Bind integrations to the original request before model routing or replay.
+        let direct = if typed.starts_with("/mcp ") || typed == "/mcp" {
+            ensure!(
+                origin == Origin::Local && direct.is_none(),
+                "Type MCP reads locally"
+            );
+            Some(DirectTool::LocalRead)
+        } else if origin != Origin::Mcp
+            && matches!(direct, None | Some(DirectTool::Research { .. }))
+            && crate::weather::matches(typed)
+        {
+            Some(DirectTool::Forecast)
+        } else {
+            direct
+        };
+        let chat = chat.filter(|_| !matches!(direct, Some(DirectTool::LocalRead)));
         let resumed = chat
             .filter(|_| direct.is_none() && origin != Origin::Mcp)
             .and_then(|chat| chat.lock().unwrap().resume(typed));
@@ -2399,7 +2417,23 @@ impl Runtime {
                 if let Some(saved) = &selected_workflow {
                     job.log("workflow", &format!("Using saved workflow: {}", saved.name), "", None, None, None)?;
                 }
-                if let Some(DirectTool::PhoneButton) = direct {
+                if let Some(DirectTool::Forecast) = direct {
+                    self.lock.hands_off(ticket);
+                    p.require_network()?;
+                    job.via = "National Weather Service".into();
+                    let answer = crate::weather::forecast(typed).await
+                        .map_err(|_| anyhow::anyhow!("NWS forecast unavailable. Check the configured place and coordinates."))?;
+                    Ok(json!({"answer":answer,"speech_summary":answer}))
+                }else if let Some(DirectTool::LocalRead) = direct {
+                    self.lock.hands_off(ticket);
+                    p.require_network()?;
+                    job.via = "Local MCP".into();
+                    let (name, args) = typed.strip_prefix("/mcp ").and_then(|s| s.split_once(' '))
+                        .context("Use /mcp tool_name followed by a JSON object")?;
+                    let data = serde_json::from_str(args).context("Invalid MCP arguments")?;
+                    let answer = crate::local_mcp::call(name, data).await?;
+                    Ok(json!({"answer":k.redactor.display(&answer)}))
+                }else if let Some(DirectTool::PhoneButton) = direct {
                     // A literal label never goes through a planner, browser or tool router.
                     let step = Step { click: Some(ClickBinding::NamedButton), ..Step::new(goal) };
                     job.via = "Paired phone".into();
@@ -2542,7 +2576,7 @@ impl Runtime {
                 }
             }
         }
-        if origin == Origin::Local {
+        if origin == Origin::Local && !matches!(direct, Some(DirectTool::LocalRead)) {
             let text = match &mut output {
                 Ok(v) => {
                     if v.is_object() {

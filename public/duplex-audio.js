@@ -38,11 +38,15 @@ export class DirectAudio {
       if (!this.closed) this.peer.fail('Gemini audio channel closed')
     })
   }
-  hush() {
+  hush(now = performance.now()) {
+    this.lastPacket = now
     this.player.stop()
     this.quiet = 0
   }
-  push(data) {
+  push(data, now = performance.now()) {
+    // Socket streams may omit silence between replies.
+    if (this.quiet !== undefined && now - this.lastPacket >= HUSH_MS) this.quiet = undefined
+    this.lastPacket = now
     if (this.quiet === undefined) return this.player.push(data)
     const samples = new Int16Array(Uint8Array.from(atob(data), (c) => c.charCodeAt(0)).buffer)
     for (let i = 0; i < samples.length; i++) {

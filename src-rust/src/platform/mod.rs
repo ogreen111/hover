@@ -424,18 +424,22 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn browser_page_on(&self, _display: u32) -> Result<Option<BrowserPage>> {
         Ok(None)
     }
-    fn chrome_close_target(&self, _window: &WindowInfo, _title: &str) -> Result<ChromeClose> {
-        anyhow::bail!("Named Chrome tab controls require macOS")
+    fn chrome_close_target(
+        &self,
+        _window: &WindowInfo,
+        _title: Option<&str>,
+    ) -> Result<ChromeClose> {
+        anyhow::bail!("Chrome tab controls require macOS")
     }
     fn press_chrome_close(
         &self,
         _window: &WindowInfo,
-        _title: &str,
+        _title: Option<&str>,
         _expected: &ChromeClose,
         _lock: &Interlock,
         _ticket: u64,
     ) -> Result<()> {
-        anyhow::bail!("Named Chrome tab controls require macOS")
+        anyhow::bail!("Chrome tab controls require macOS")
     }
     fn browser_tab_ids(&self, window: &WindowInfo) -> Result<Vec<u64>> {
         let page = self

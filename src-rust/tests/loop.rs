@@ -213,10 +213,10 @@ impl DesktopDriver for TestWindow {
     fn chrome_close_target(
         &self,
         _: &WindowInfo,
-        title: &str,
+        title: Option<&str>,
     ) -> Result<reflexdesk::platform::ChromeClose> {
         ensure!(
-            self.chrome && title == "Example Domain" && !self.duplicate,
+            self.chrome && title == Some("Example Domain") && !self.duplicate,
             "Missing or duplicate title"
         );
         Ok(reflexdesk::platform::ChromeClose {
@@ -233,7 +233,7 @@ impl DesktopDriver for TestWindow {
     fn press_chrome_close(
         &self,
         w: &WindowInfo,
-        title: &str,
+        title: Option<&str>,
         expected: &reflexdesk::platform::ChromeClose,
         l: &Interlock,
         t: u64,

@@ -2417,14 +2417,17 @@ static NSArray *focusedBrowserTabs(int pid, uint32_t wid, BOOL input) {
     return nil;
 }
 
+static BOOL browserTabSelected(id tab);
+
 // Only inspect Chrome's native tab strip. Page buttons, keyboard focus and
 // tab positions are never used to select a tab for this operation.
 char *rd_chrome_close_target(int pid, uint32_t wid, const char *name, void **button) {
     @autoreleasepool {
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (![app.bundleIdentifier isEqual:@"com.google.Chrome"] || !name) return NULL;
-        NSString *title = [NSString stringWithUTF8String:name];
-        if (!title.length) return NULL;
+        if (![app.bundleIdentifier isEqual:@"com.google.Chrome"]) return NULL;
+        // A null name requests the unique selected tab, including duplicate titles.
+        NSString *title = name ? [NSString stringWithUTF8String:name] : nil;
+        if (name && !title.length) return NULL;
         NSArray *tabs = focusedBrowserTabs(pid, wid, YES);
         if (tabs.count < 2 || tabs.count > 256) return NULL;
         NSArray *ids = browserTabIDs(tabs, YES);
@@ -2433,6 +2436,13 @@ char *rd_chrome_close_target(int pid, uint32_t wid, const char *name, void **but
         for (NSUInteger i = 0; i < tabs.count; ++i) {
             AXUIElementRef tab = (__bridge AXUIElementRef)tabs[i];
             if (![attribute(tab, @"AXSubrole") isEqual:@"AXTabButton"]) return NULL;
+            if (!name) {
+                if (browserTabSelected(tabs[i])) {
+                    if (match != NSNotFound) return NULL;
+                    match = i;
+                }
+                continue;
+            }
             id label = attribute(tab, @"AXTitle");
             if (![label isKindOfClass:NSString.class] || ![label length]) return NULL;
             if ([title caseInsensitiveCompare:label] == NSOrderedSame) {

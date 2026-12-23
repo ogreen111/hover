@@ -19,6 +19,7 @@ pub(super) fn current_tab_request(goal: &str) -> bool {
 // a tab disappeared. Compare twice in the pinned window. Only report count.
 pub(super) fn one_tab_removed(
     before: &BTreeSet<u64>,
+    selected: u64,
     mut read: impl FnMut() -> Option<BTreeSet<u64>>,
 ) -> bool {
     for delay in [0, 60, 120, 240, 360] {
@@ -27,7 +28,11 @@ pub(super) fn one_tab_removed(
         if &now == before {
             continue;
         }
-        if now.is_empty() || now.len() + 1 != before.len() || !now.is_subset(before) {
+        if now.contains(&selected)
+            || now.is_empty()
+            || now.len() + 1 != before.len()
+            || !now.is_subset(before)
+        {
             return false;
         }
         std::thread::sleep(Duration::from_millis(60));
@@ -201,7 +206,8 @@ impl Run<'_> {
         let pinned = window.clone();
         let name = title.to_owned();
         let target =
-            tokio::task::spawn_blocking(move || dev.chrome_close_target(&pinned, &name)).await??;
+            tokio::task::spawn_blocking(move || dev.chrome_close_target(&pinned, Some(&name)))
+                .await??;
         let original: BTreeSet<_> = target.ids.iter().copied().collect();
         let mut remaining = original.clone();
         ensure!(
@@ -258,7 +264,7 @@ impl Run<'_> {
         let pinned = window.clone();
         let name = title.to_owned();
         tokio::task::spawn_blocking(move || {
-            dev.press_chrome_close(&pinned, &name, &target, &lock, ticket)
+            dev.press_chrome_close(&pinned, Some(&name), &target, &lock, ticket)
         })
         .await??;
 

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(super) struct ActionChecks {
     joined: bool,
-    tabs: Option<std::collections::BTreeSet<u64>>,
+    tabs: Option<crate::platform::ChromeClose>,
 }
 
 pub(super) fn window_pick(choice: &str) -> Pick {
@@ -918,11 +918,22 @@ impl Run<'_> {
                     "{TAB_NO_INPUT}"
                 );
                 let (dev, window) = (engine.device.clone(), f.window.clone());
-                let ids = tokio::task::spawn_blocking(move || {
-                    post_tabs::tab_snapshot(dev.as_ref(), &window)
-                })
-                .await?;
-                Some(ids.ok().filter(|s| s.len() > 1).context(TAB_NO_INPUT)?)
+                let target =
+                    tokio::task::spawn_blocking(move || dev.chrome_close_target(&window, None))
+                        .await?
+                        .ok()
+                        .context(TAB_NO_INPUT)?;
+                let ids: HashSet<_> = target.ids.iter().copied().collect();
+                ensure!(
+                    ids.len() > 1
+                        && ids.len() == target.ids.len()
+                        && !ids.contains(&0)
+                        && ids.contains(&target.tab)
+                        && target.rect.valid()
+                        && f.window.bounds.contains(target.rect.center()),
+                    "{TAB_NO_INPUT}"
+                );
+                Some(target)
             } else {
                 None
             };
@@ -996,11 +1007,12 @@ impl Run<'_> {
                     insertion.as_ref().map(|(text, _)| *text),
                 )
                 .await?;
-            if let Some(ids) = before_tabs {
+            if let Some(target) = before_tabs {
                 let (dev, window) = (engine.device.clone(), f.window.clone());
                 let (lock, ticket) = (engine.lock.clone(), self.ticket);
                 let confirmed = tokio::task::spawn_blocking(move || {
-                    chrome::one_tab_removed(&ids, || {
+                    let ids = target.ids.into_iter().collect();
+                    chrome::one_tab_removed(&ids, target.tab, || {
                         if !lock.live(ticket) {
                             return None;
                         }
@@ -1323,13 +1335,9 @@ impl Run<'_> {
         );
         let start = Instant::now();
         tokio::task::spawn_blocking(move || {
-            // Reject a changed tab strip while the approval card was open.
+            // Recheck selection and press only the reviewed tab's own AX button.
             if let Some(expected) = tabs {
-                ensure!(
-                    post_tabs::tab_snapshot(dev.as_ref(), &latest.window)
-                        .is_ok_and(|ids| ids == expected),
-                    "{TAB_NO_INPUT}"
-                );
+                return dev.press_chrome_close(&latest.window, None, &expected, &lock, t);
             }
             dev.dispatch(&latest.window, &a, &lock, t)
         })

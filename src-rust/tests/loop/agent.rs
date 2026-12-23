@@ -45,6 +45,7 @@ struct Device {
     /// Models a host with desktop control but no browser tab adapter.
     no_tab_adapter: bool,
     shortcut_tabs: Option<Mutex<VecDeque<Vec<u64>>>>,
+    selections: Mutex<VecDeque<u64>>,
     /// Models a page that updates by itself: every read has different text.
     live: bool,
     changing_content: bool,
@@ -76,6 +77,40 @@ impl DesktopDriver for Device {
         unreachable!()
     }
     fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+        Ok(())
+    }
+    fn chrome_close_target(
+        &self,
+        w: &WindowInfo,
+        title: Option<&str>,
+    ) -> Result<reflexdesk::platform::ChromeClose> {
+        assert_eq!(title, None);
+        let ids = self.browser_tab_ids(w)?;
+        let tab = self.selections.lock().unwrap().pop_front().unwrap_or(2);
+        Ok(reflexdesk::platform::ChromeClose {
+            tab,
+            ids,
+            rect: Rect {
+                x: 350.,
+                y: 15.,
+                w: 20.,
+                h: 20.,
+            },
+        })
+    }
+    fn press_chrome_close(
+        &self,
+        w: &WindowInfo,
+        title: Option<&str>,
+        expected: &reflexdesk::platform::ChromeClose,
+        lock: &Interlock,
+        t: u64,
+    ) -> Result<()> {
+        ensure!(
+            lock.live(t) && self.chrome_close_target(w, title)? == *expected,
+            "Hover sent no input"
+        );
+        self.window.writes.fetch_add(1, SeqCst);
         Ok(())
     }
     fn dispatch(&self, w: &WindowInfo, action: &Action, lock: &Interlock, t: u64) -> Result<()> {
@@ -3355,6 +3390,9 @@ async fn current_tab_closure_needs_more_than_a_planner_claim_or_changed_button()
         (vec![vec![1]], true, 0, false),
         (vec![vec![1, 2], vec![1, 2]], true, 1, false),
         (vec![vec![1, 2], vec![3]], true, 1, false),
+        // A different tab disappeared twice while the reviewed tab survived.
+        (vec![vec![1, 2], vec![2], vec![2]], true, 1, false),
+        (vec![vec![1, 3]], true, 0, false),
         (vec![vec![1, 2], vec![1], vec![1, 2]], true, 1, false),
         (vec![vec![1, 2, 3], vec![1]], true, 1, false),
         (
@@ -3413,7 +3451,7 @@ async fn current_tab_closure_needs_more_than_a_planner_claim_or_changed_button()
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn tab_closure_rechecks_identity_and_refuses_unrelated_gestures() {
+async fn current_tab_closure_rechecks_identity_and_refuses_unrelated_gestures() {
     for (proposal, tabs) in [
         (hotkey("close_tab"), vec![vec![1, 2], vec![2, 3]]),
         (hotkey("close_tab"), vec![vec![1, 2], vec![1]]),
@@ -3440,14 +3478,17 @@ async fn tab_closure_rechecks_identity_and_refuses_unrelated_gestures() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn tab_closure_safety_card_pins_the_reviewed_strip() {
-    for (approve, ids, expected) in [
-        (false, vec![1, 2], 0),
-        (true, vec![1, 3], 0),
-        (true, vec![1, 2], 1),
+async fn current_tab_closure_safety_card_pins_the_reviewed_strip() {
+    for (approve, ids, selected, expected) in [
+        (false, vec![1, 2], 2, 0),
+        (true, vec![1, 3], 2, 0),
+        // Identical frame and strip, different selected tab during review.
+        (true, vec![1, 2], 1, 0),
+        (true, vec![1, 2], 2, 1),
     ] {
         let lab = Scenario::new(
             Device {
+                selections: Mutex::new([2, selected].into()),
                 shortcut_tabs: Some(Mutex::new(vec![vec![1, 2], ids, vec![1], vec![1]].into())),
                 ..Default::default()
             },

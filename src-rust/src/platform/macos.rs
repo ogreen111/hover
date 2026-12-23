@@ -896,13 +896,13 @@ impl DesktopDriver for Native {
         );
         Ok(page)
     }
-    fn chrome_close_target(&self, window: &WindowInfo, title: &str) -> Result<ChromeClose> {
-        let name = CString::new(title)?;
+    fn chrome_close_target(&self, window: &WindowInfo, title: Option<&str>) -> Result<ChromeClose> {
+        let name = title.map(CString::new).transpose()?;
         let raw = unsafe {
             rd_chrome_close_target(
                 window.pid as i32,
                 window.id as u32,
-                name.as_ptr(),
+                name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 std::ptr::null_mut(),
             )
         };
@@ -913,22 +913,32 @@ impl DesktopDriver for Native {
     fn press_chrome_close(
         &self,
         window: &WindowInfo,
-        title: &str,
+        title: Option<&str>,
         expected: &ChromeClose,
         lock: &Interlock,
         ticket: u64,
     ) -> Result<()> {
-        let name = CString::new(title)?;
+        let name = title.map(CString::new).transpose()?;
         let pid = window.pid as i32;
         let mut button = std::ptr::null_mut();
         let latest: Option<ChromeClose> = decode(unsafe {
-            rd_chrome_close_target(pid, window.id as u32, name.as_ptr(), &mut button)
+            rd_chrome_close_target(
+                pid,
+                window.id as u32,
+                name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                &mut button,
+            )
         });
         let (x, y) = expected.rect.center();
         let checks = (|| -> Result<()> {
             ensure!(
                 latest.as_ref() == Some(expected) && !button.is_null(),
-                "Chrome tabs changed before closing. No input sent."
+                "{}",
+                if title.is_none() {
+                    crate::engine::TAB_NO_INPUT
+                } else {
+                    "Chrome tabs changed before closing. No input sent."
+                }
             );
             check_hit(window, x, y)?;
             ensure!(lock.live(ticket), "Stopped before closing the tab");
