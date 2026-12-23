@@ -36,10 +36,10 @@ static LOOPBACK: LazyLock<Client> = LazyLock::new(|| {
 /// it without sending a request or key. The answer is kept for a few seconds.
 pub(crate) fn listening(base: &str) -> bool {
     static SEEN: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Mutex::default);
-    let Some(port) = reqwest::Url::parse(base)
-        .ok()
-        .and_then(|u| u.port_or_known_default())
-    else {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
         return false;
     };
     if let Some((at, up)) = SEEN.lock().unwrap().get(base) {
@@ -47,12 +47,15 @@ pub(crate) fn listening(base: &str) -> bool {
             return *up;
         }
     }
-    let up = [
-        std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-    ]
-    .iter()
-    .any(|a| std::net::TcpStream::connect_timeout(a, Duration::from_millis(200)).is_ok());
+    let v4 = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    let probe = |a| std::net::TcpStream::connect_timeout(a, Duration::from_millis(200)).is_ok();
+    let up = match url.host_str() {
+        Some("127.0.0.1") => probe(&v4),
+        Some("[::1]") => probe(&v6),
+        Some("localhost") => probe(&v4) || probe(&v6),
+        _ => false,
+    };
     let mut seen = SEEN.lock().unwrap();
     if seen.len() > 32 {
         seen.clear();
@@ -610,6 +613,9 @@ mod tests {
             socket.local_addr().unwrap().port()
         );
         assert!(listening(&open));
+        assert!(listening(&open.replace("localhost", "127.0.0.1")));
+        assert!(!listening(&open.replace("localhost", "[::1]")));
+        assert!(!listening(&open.replace("localhost", "example.org")));
         assert!(!listening("http://127.0.0.1:1/v1"));
     }
     #[test]
