@@ -389,3 +389,69 @@ async fn setup_checks_use_only_saved_settings_and_never_credit_a_text_fallback()
         assert!(!dir.path().join("settings.json").exists());
     }
 }
+
+#[tokio::test]
+async fn ollama_checks_ignore_an_unsaved_remote_address_but_save_still_validates_it() {
+    let host = Fixture::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let original = host.settings(Protocol::Chat, "local");
+    let rt = Runtime::new(
+        dir.path().into(),
+        Arc::new(Native),
+        keys(),
+        original.clone(),
+        Arc::new(Network),
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    let panel = Connections::new(false);
+    let mut draft = host.settings(Protocol::Ollama, "local");
+    draft.local_url = host.base.replace("localhost", "127.0.0.1");
+    let call =
+        |op, p: &Prefs| panel.handle(&rt, op, json!({"expected":signature(&original), "draft":p}));
+    for remote in ["https://127.0.0.1:11434", "http://127.0.0.1:11434"] {
+        draft.compatible_url = remote.into();
+        let before = host.count();
+        let unnamed = Prefs {
+            local_model: String::new(),
+            ..draft.clone()
+        };
+        assert_eq!(
+            call("list_models", &unnamed).await.unwrap()["provider"],
+            "local"
+        );
+        assert!(call("test_provider", &unnamed).await.is_err());
+        assert_eq!(call("test_provider", &draft).await.unwrap()["ok"], true);
+        assert_eq!(call("auth_status", &draft).await.unwrap()["offline"], true);
+        let err = call("prefs", &draft).await.unwrap_err().to_string();
+        assert!(err.contains("Undo Compatible API edits"), "{err}");
+        assert_eq!(rt.preferences(), original);
+        let active_remote = Prefs {
+            vessel: Vessel::Compatible,
+            local_only: false,
+            ..draft.clone()
+        };
+        let err = call("test_provider", &active_remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Remote") || err.contains("HTTPS"), "{err}");
+        let wrong = Prefs {
+            local_url: "https://example.com".into(),
+            ..draft.clone()
+        };
+        assert!(call("test_provider", &wrong).await.is_err());
+        assert_eq!(host.count(), before + 2);
+    }
+    let requests = host.log.requests.lock().unwrap().clone();
+    let (pairs, remainder) = requests.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for pair in pairs {
+        assert_eq!(pair[0], ("/api/tags".into(), false, false, false));
+        assert_eq!(pair[1], ("/api/chat".into(), false, false, false));
+    }
+    draft.compatible_url = original.compatible_url.clone();
+    call("prefs", &draft).await.unwrap();
+    assert_eq!(rt.preferences(), draft);
+    assert_eq!(host.count(), 4);
+}

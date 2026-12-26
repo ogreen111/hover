@@ -25,6 +25,16 @@ const builtInFish = [
 ]
 const fishId = (id) => /^[0-9a-f]{32}$/i.test(id || '')
 export const fishService = (service) => service === 'fish' || service === 'fish_realtime'
+
+// Suggests a ready cloud voice service when the user is on Text only and has a
+// saved voice key. Never switches automatically; the UI offers an explicit click.
+export function configuredVoice(prefs = {}, keys = {}) {
+  if (prefs.local_only || prefs.voice !== 'text') return ''
+  if (keys.fish && prefs.agent_id) return 'fish'
+  if (keys.fish) return 'fish_realtime'
+  if (keys.google) return 'gemini'
+  return ''
+}
 const presetField = (service) =>
   fishService(service)
     ? 'fish_voice'
@@ -325,7 +335,7 @@ export function voiceControls({ floating, send, read, readSpectra, state, save, 
       b.disabled = !!active || (!!state().prefs.local_only && key !== 'text')
     }
     $('#voice-chooser .hint').textContent = state().prefs.local_only
-      ? 'Device only keeps cloud voice off. You can change this in Providers.'
+      ? 'Device only keeps cloud voice off. You can change this in Connections.'
       : active
         ? 'Choosing a Fish voice reconnects this call and saves your default.'
         : 'Your execution model stays the same. Start a call with the mic.'

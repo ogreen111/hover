@@ -4,29 +4,53 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TargetDisplay {
+pub enum TargetDisplay {
     Widget,
     Main,
     Secondary,
     Other,
+    Left,
+    Right,
+    Middle,
+    Top,
+    Bottom,
+    Index(usize),
     Exact(u32),
 }
 
 fn qualifier(input: &str) -> Option<(TargetDisplay, std::ops::Range<usize>)> {
-    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:(?:on|to|onto|from) )?(?<which>your|hover'?s|(?:the |my )?(?:main|primary|other|secondary|side|second)) (?:screen|display|monitor)\b").unwrap()
+    static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:on|to|onto|from) )?(?:the )?(?:screen|display|monitor) (?<num>[1-9])\b",
+        )
+        .unwrap()
     });
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:(?:on|to|onto|from) )?(?<which>your|hover'?s|(?:the |my )?(?:main|primary|other|secondary|side|first|second|third|fourth|left(?:most)?|right(?:most)?|middle|center|centre|top|upper|bottom|lower)) (?:screen|display|monitor)\b").unwrap()
+    });
+    if let Some(captures) = NUMBERED.captures(input) {
+        let idx = captures.name("num")?.as_str().parse::<usize>().ok()?;
+        return Some((TargetDisplay::Index(idx), captures.get(0)?.range()));
+    }
     let captures = WORDS.captures(input)?;
-    let target = match captures
+    let normalized = captures
         .name("which")?
         .as_str()
         .to_ascii_lowercase()
-        .replace("my ", "the ")
-        .as_str()
-    {
+        .replace("my ", "the ");
+    let clean = normalized.strip_prefix("the ").unwrap_or(&normalized);
+    let target = match clean {
         "your" | "hovers" | "hover's" => TargetDisplay::Widget,
-        "main" | "the main" | "primary" | "the primary" => TargetDisplay::Main,
-        "secondary" | "the secondary" | "second" | "the second" => TargetDisplay::Secondary,
+        "main" | "primary" => TargetDisplay::Main,
+        "first" => TargetDisplay::Index(1),
+        "secondary" | "second" => TargetDisplay::Secondary,
+        "third" => TargetDisplay::Index(3),
+        "fourth" => TargetDisplay::Index(4),
+        "left" | "leftmost" => TargetDisplay::Left,
+        "right" | "rightmost" => TargetDisplay::Right,
+        "middle" | "center" | "centre" => TargetDisplay::Middle,
+        "top" | "upper" => TargetDisplay::Top,
+        "bottom" | "lower" => TargetDisplay::Bottom,
         _ => TargetDisplay::Other,
     };
     Some((target, captures.get(0)?.range()))
@@ -174,15 +198,67 @@ pub(super) fn open_target(input: &str) -> Result<Option<(TargetDisplay, navigati
     }
 }
 
-pub(super) fn select(displays: &[Display], target: TargetDisplay) -> Result<&Display> {
+pub fn select(displays: &[Display], target: TargetDisplay) -> Result<&Display> {
     select_relative(displays, target, None)
 }
 
-pub(super) fn select_relative(
+/// Deterministic display ordering: primary display is Display 1, followed by
+/// secondary displays sorted left-to-right, then top-to-bottom, then by ID.
+pub fn ordered_displays(displays: &[Display]) -> Vec<&Display> {
+    let mut list: Vec<&Display> = displays.iter().collect();
+    list.sort_by(|a, b| {
+        b.primary
+            .cmp(&a.primary)
+            .then_with(|| a.bounds.x.total_cmp(&b.bounds.x))
+            .then_with(|| a.bounds.y.total_cmp(&b.bounds.y))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    list
+}
+
+/// Short human-readable spatial label for a display (safe local metadata only).
+pub fn display_label(displays: &[Display], display_id: u32) -> String {
+    let ordered = ordered_displays(displays);
+    let Some(pos) = ordered.iter().position(|d| d.id == display_id) else {
+        return "Display".into();
+    };
+    let d = ordered[pos];
+    let mut tags = Vec::new();
+    if d.primary {
+        tags.push("Main");
+    }
+    if displays.len() >= 2 && displays.iter().all(|s| s.bounds.valid()) {
+        if select(displays, TargetDisplay::Left)
+            .ok()
+            .is_some_and(|s| s.id == d.id)
+        {
+            tags.push("Left");
+        } else if select(displays, TargetDisplay::Right)
+            .ok()
+            .is_some_and(|s| s.id == d.id)
+        {
+            tags.push("Right");
+        } else if select(displays, TargetDisplay::Middle)
+            .ok()
+            .is_some_and(|s| s.id == d.id)
+        {
+            tags.push("Middle");
+        }
+    }
+    if tags.is_empty() {
+        format!("Display {}", pos + 1)
+    } else {
+        format!("Display {} ({})", pos + 1, tags.join(" · "))
+    }
+}
+
+pub fn select_relative(
     displays: &[Display],
     target: TargetDisplay,
     reference: Option<u32>,
 ) -> Result<&Display> {
+    const ALIGN_TOLERANCE: f64 = 64.0;
+    let has_geometry = !displays.is_empty() && displays.iter().all(|d| d.bounds.valid());
     match target {
         TargetDisplay::Exact(id) => displays
             .iter()
@@ -203,14 +279,15 @@ pub(super) fn select_relative(
                 .context("The secondary display is unavailable")?;
             ensure!(
                 secondary.next().is_none(),
-                "Choose which secondary display to use"
+                "Choose which secondary display to use (for example, left, right, or display 2)"
             );
             Ok(display)
         }
         TargetDisplay::Other => {
             ensure!(
                 displays.len() == 2,
-                "The other screen requires exactly two active displays"
+                "The other screen requires exactly two active displays. With {} active displays, specify left, right, main, or a display number.",
+                displays.len()
             );
             let reference = match reference {
                 Some(id) if displays.iter().any(|d| d.id == id) => id,
@@ -221,6 +298,148 @@ pub(super) fn select_relative(
                 .iter()
                 .find(|d| d.id != reference)
                 .context("The other display is unavailable")
+        }
+        TargetDisplay::Left => {
+            ensure!(
+                displays.len() >= 2 && has_geometry,
+                "The left display could not be determined from the active display layout"
+            );
+            let min_x = displays
+                .iter()
+                .map(|d| d.bounds.x)
+                .fold(f64::INFINITY, f64::min);
+            let max_x = displays
+                .iter()
+                .map(|d| d.bounds.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            ensure!(
+                (max_x - min_x) > ALIGN_TOLERANCE,
+                "The displays are stacked vertically. Specify top, bottom, or a display number."
+            );
+            let leftmost: Vec<_> = displays
+                .iter()
+                .filter(|d| (d.bounds.x - min_x).abs() <= ALIGN_TOLERANCE)
+                .collect();
+            ensure!(
+                leftmost.len() == 1,
+                "Multiple displays share the left side. Specify top, bottom, or a display number."
+            );
+            Ok(leftmost[0])
+        }
+        TargetDisplay::Right => {
+            ensure!(
+                displays.len() >= 2 && has_geometry,
+                "The right display could not be determined from the active display layout"
+            );
+            let min_x = displays
+                .iter()
+                .map(|d| d.bounds.x)
+                .fold(f64::INFINITY, f64::min);
+            let max_right = displays
+                .iter()
+                .map(|d| d.bounds.x + d.bounds.w)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let max_x = displays
+                .iter()
+                .map(|d| d.bounds.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            ensure!(
+                (max_x - min_x) > ALIGN_TOLERANCE,
+                "The displays are stacked vertically. Specify top, bottom, or a display number."
+            );
+            let rightmost: Vec<_> = displays
+                .iter()
+                .filter(|d| ((d.bounds.x + d.bounds.w) - max_right).abs() <= ALIGN_TOLERANCE)
+                .collect();
+            ensure!(
+                rightmost.len() == 1,
+                "Multiple displays share the right side. Specify top, bottom, or a display number."
+            );
+            Ok(rightmost[0])
+        }
+        TargetDisplay::Middle => {
+            ensure!(
+                displays.len() >= 3 && displays.len() % 2 == 1 && has_geometry,
+                "The middle display requires an odd number of horizontally arranged displays"
+            );
+            let mut by_x: Vec<&Display> = displays.iter().collect();
+            by_x.sort_by(|a, b| a.bounds.center().0.total_cmp(&b.bounds.center().0));
+            let mid = by_x.len() / 2;
+            ensure!(
+                (by_x[mid].bounds.center().0 - by_x[mid - 1].bounds.center().0).abs()
+                    > ALIGN_TOLERANCE
+                    && (by_x[mid + 1].bounds.center().0 - by_x[mid].bounds.center().0).abs()
+                        > ALIGN_TOLERANCE,
+                "No single display sits in the middle. Specify a display number."
+            );
+            Ok(by_x[mid])
+        }
+        TargetDisplay::Top => {
+            ensure!(
+                displays.len() >= 2 && has_geometry,
+                "The top display could not be determined from the active display layout"
+            );
+            let min_y = displays
+                .iter()
+                .map(|d| d.bounds.y)
+                .fold(f64::INFINITY, f64::min);
+            let max_y = displays
+                .iter()
+                .map(|d| d.bounds.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            ensure!(
+                (max_y - min_y) > ALIGN_TOLERANCE,
+                "The displays are arranged side by side. Specify left, right, or a display number."
+            );
+            let topmost: Vec<_> = displays
+                .iter()
+                .filter(|d| (d.bounds.y - min_y).abs() <= ALIGN_TOLERANCE)
+                .collect();
+            ensure!(
+                topmost.len() == 1,
+                "Multiple displays share the top row. Specify left, right, or a display number."
+            );
+            Ok(topmost[0])
+        }
+        TargetDisplay::Bottom => {
+            ensure!(
+                displays.len() >= 2 && has_geometry,
+                "The bottom display could not be determined from the active display layout"
+            );
+            let min_y = displays
+                .iter()
+                .map(|d| d.bounds.y)
+                .fold(f64::INFINITY, f64::min);
+            let max_bottom = displays
+                .iter()
+                .map(|d| d.bounds.y + d.bounds.h)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let max_y = displays
+                .iter()
+                .map(|d| d.bounds.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            ensure!(
+                (max_y - min_y) > ALIGN_TOLERANCE,
+                "The displays are arranged side by side. Specify left, right, or a display number."
+            );
+            let bottommost: Vec<_> = displays
+                .iter()
+                .filter(|d| ((d.bounds.y + d.bounds.h) - max_bottom).abs() <= ALIGN_TOLERANCE)
+                .collect();
+            ensure!(
+                bottommost.len() == 1,
+                "Multiple displays share the bottom row. Specify left, right, or a display number."
+            );
+            Ok(bottommost[0])
+        }
+        TargetDisplay::Index(index) => {
+            let ordered = ordered_displays(displays);
+            ensure!(
+                index >= 1 && index <= ordered.len(),
+                "Display {index} is unavailable. Active displays: 1 to {}.",
+                ordered.len()
+            );
+            Ok(ordered[index - 1])
         }
     }
 }
@@ -481,6 +700,12 @@ mod tests {
                 name: "External".into(),
                 primary: true,
                 widget: false,
+                bounds: Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: 1920.,
+                    h: 1080.,
+                },
                 windows: vec![],
             },
             Display {
@@ -488,6 +713,12 @@ mod tests {
                 name: "Built-in".into(),
                 primary: false,
                 widget: true,
+                bounds: Rect {
+                    x: 1920.,
+                    y: 0.,
+                    w: 1512.,
+                    h: 982.,
+                },
                 windows: vec![],
             },
         ];

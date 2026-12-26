@@ -332,7 +332,9 @@ static void checkScanLimits(void) {
     assert([many[@"many_controls"] boolValue] && ![many[@"partial"] boolValue]);
     assert([many[@"targets"] count] == 240 && [many[@"spans"] count] == 60);
     for (int i = 0; i < 900; i++) [items addObject:@{@"AXRole": @"AXStaticText", @"AXTitle": @"Text"}];
-    assert([scanned(items)[@"partial"] boolValue]); // Text was dropped.
+    assert(![scanned(items)[@"partial"] boolValue]); // Dense pages up to 2400 spans stay complete.
+    for (int i = 0; i < 1600; i++) [items addObject:@{@"AXRole": @"AXStaticText", @"AXTitle": @"Text"}];
+    assert([scanned(items)[@"partial"] boolValue]); // Text was dropped past the 2400-span cap.
     NSDictionary *few = scanned(@[@{@"AXRole": @"AXButton", @"AXTitle": @"Go"}]);
     assert(![few[@"many_controls"] boolValue] && ![few[@"partial"] boolValue]);
     accessibilityGranted = false;

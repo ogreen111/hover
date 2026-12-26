@@ -56,6 +56,19 @@ pub fn preview(request: &str, context: Context) -> Preview {
             );
         }
     }
+    #[cfg(target_os = "macos")]
+    if page::request(request).is_some() {
+        return Preview {
+            reads_screen: true,
+            ..fixed("shortcut", "page scroll")
+        };
+    }
+    if cfg!(target_os = "macos") && agent::new_textedit(request).is_some() {
+        return Preview {
+            reads_screen: true,
+            ..fixed("shortcut", "TextEdit document")
+        };
+    }
     if chrome::named_tab(request).is_some() {
         return Preview {
             reads_screen: true,
@@ -76,6 +89,12 @@ pub fn preview(request: &str, context: Context) -> Preview {
     }
     if let Some(prompt) = codex_thread::prompt(goal) {
         return fixed("codex.thread", prompt);
+    }
+    if let Some(label) = explicit::parse_point(goal) {
+        return Preview {
+            reads_screen: true,
+            ..fixed("guide.point", label)
+        };
     }
     let delegated = discovery::grok_prompt(goal, context.voice);
     if discovery::x_task(goal) && (delegated.is_none() || discovery::ranks_posts(goal)) {
@@ -117,6 +136,12 @@ pub fn preview(request: &str, context: Context) -> Preview {
     }
     if displays::is_window_procedure(goal) {
         return fixed("window.procedure", crate::controls::command(goal));
+    }
+    if let Some(cmd) = tabs::parse(goal) {
+        return Preview {
+            reads_screen: true,
+            ..fixed(cmd.route_name(), "")
+        };
     }
     if crate::controls::direct_shortcut(goal).is_some() {
         return fixed("shortcut", crate::controls::command(goal));

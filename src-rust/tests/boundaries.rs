@@ -1805,3 +1805,41 @@ fn capped_controls_do_not_relax_model_or_connected_client_reviews() {
     let supplied: Frame = serde_json::from_value(serialized).unwrap();
     assert!(!supplied.controls_capped);
 }
+
+#[test]
+fn notepad_editor_keeps_review_and_field_privacy() {
+    let mut f = frame("Text editor");
+    f.window.app = "Notepad.exe".into();
+    f.targets[0].editable = true;
+    f.targets[0].role = "notepad-editor".into();
+    let mut step = Step::new("Type 2");
+    step.text = Some("2".into());
+    let action = Action::resolve(&f, &step, &pick()).unwrap();
+    assert!(matches!(
+        action.gesture,
+        Gesture::Type { submit: false, .. }
+    ));
+    assert!(matches!(
+        judge(&f, &step, &pick(), Mode::Drive, Origin::Local, false),
+        Verdict::Confirm(_)
+    ));
+    let mut word = f.targets[0].clone();
+    word.editable = false;
+    word.role = "ocr".into();
+    word.label = "fixture draft".into();
+    reflexdesk::platform::add_word(&mut f, word);
+    assert!(f.spans.is_empty());
+    let redactor = Redactor::new(vec!["sensitivevalue42".into()]);
+    f.field_values.push("fixture draft".into());
+    redactor.inspect_fields(&mut f);
+    assert!(!f.field_digest.is_empty() && f.field_values.is_empty());
+    assert!(!f.summary().to_string().contains("fixture draft"));
+    f.field_values.push("sensitivevalue42".into());
+    f.jpeg = "fixture".into();
+    redactor.inspect_fields(&mut f);
+    assert!(f.restricted && f.jpeg.is_empty());
+    assert!(matches!(
+        judge(&f, &step, &pick(), Mode::Drive, Origin::Local, false),
+        Verdict::Block(_)
+    ));
+}

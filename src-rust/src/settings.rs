@@ -96,6 +96,7 @@ pub async fn request(req: RequestBuilder, provider: &str) -> Result<Value> {
         let why = match code {
             400 if wrong_key => "Google did not accept this API key. Update it in Connections",
             401 if provider == "Anthropic API" => "Update the Anthropic API key in Connections, or choose Claude subscription to use your CLI sign-in",
+            401 if provider == "OpenAI API" => "Update the OpenAI API key in Connections, or choose Codex (ChatGPT) to use your CLI sign-in",
             401 | 403 => "Check your credentials or access",
             402 => "Check available credit",
             429 => "Rate limited, try again later",
@@ -454,7 +455,7 @@ impl Prefs {
     pub fn require_network(&self) -> Result<()> {
         ensure!(
             !self.local_only,
-            "Device only is on. Turn it off in Providers to contact a cloud service."
+            "Device only is on. Turn it off in Connections to contact a cloud service."
         );
         Ok(())
     }
@@ -963,10 +964,22 @@ impl Keys {
             })
     }
     pub fn need(&self, n: &str) -> Result<&str> {
+        let label = match n {
+            "google" => "a Google AI",
+            "fish" => "a Fish Audio",
+            "firecrawl" => "a Firecrawl",
+            "anthropic" => "an Anthropic",
+            "openai" => "an OpenAI",
+            "compatible" => "a Compatible API",
+            "local" => "a local server",
+            "openrouter" => "an OpenRouter",
+            "claude" => "a Claude OAuth",
+            _ => n,
+        };
         self.values
             .get(n)
             .map(|s| s.as_str())
-            .ok_or_else(|| anyhow!("Connect {n} in Connections"))
+            .ok_or_else(|| anyhow!("Add {label} key in Connections"))
     }
     pub fn save(n: &str, s: &str, p: &Prefs) -> Result<Self> {
         ensure!(
@@ -1040,6 +1053,10 @@ pub fn save_prefs(dir: &Path, p: &Prefs, keys: &Keys) -> Result<()> {
     crate::guard::set_incognito_shield(p.incognito_shield);
     Ok(())
 }
+/// Shown neutrally while Hover waits for the OS credential store at launch.
+pub const KEYCHAIN_WAIT: &str =
+    "Waiting for system credential store access. Check for a macOS Keychain prompt behind other windows.";
+
 pub fn load_prefs_and_keys(dir: &Path, use_vault: bool) -> (Prefs, Keys) {
     if let Some(p) = saved_prefs(dir) {
         crate::guard::set_incognito_shield(p.incognito_shield);
@@ -1050,6 +1067,45 @@ pub fn load_prefs_and_keys(dir: &Path, use_vault: bool) -> (Prefs, Keys) {
     let prefs = load_prefs(dir, &keys);
     crate::guard::set_incognito_shield(prefs.incognito_shield);
     (prefs, keys)
+}
+
+/// Load preferences and saved keys without blocking UI startup indefinitely if
+/// the OS credential store raises a hidden authorization prompt. When `budget`
+/// elapses, returns an empty `Keys` placeholder and the channel carrying the
+/// eventual vault result; callers must block provider/voice calls until done.
+pub fn load_prefs_and_keys_within(
+    dir: PathBuf,
+    use_vault: bool,
+    budget: Duration,
+) -> (
+    Prefs,
+    Keys,
+    Option<std::sync::mpsc::Receiver<(Prefs, Keys)>>,
+) {
+    if !use_vault {
+        let (prefs, keys) = load_prefs_and_keys(&dir, false);
+        return (prefs, keys, None);
+    }
+    let fallback_dir = dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let loaded = load_prefs_and_keys(&dir, true);
+        let _ = tx.send(loaded);
+    });
+    match rx.recv_timeout(budget) {
+        Ok((prefs, keys)) => (prefs, keys, None),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let empty = Keys::default();
+            let prefs =
+                saved_prefs(&fallback_dir).unwrap_or_else(|| load_prefs(&fallback_dir, &empty));
+            crate::guard::set_incognito_shield(prefs.incognito_shield);
+            (prefs, empty, Some(rx))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let (prefs, keys) = load_prefs_and_keys(&fallback_dir, false);
+            (prefs, keys, None)
+        }
+    }
 }
 pub fn load_prefs(dir: &Path, keys: &Keys) -> Prefs {
     saved_prefs(dir).unwrap_or_else(|| {
@@ -1461,5 +1517,47 @@ mod tests {
             },
         );
         assert_eq!(fish_prefs.voice, Speech::FishRealtime);
+    }
+
+    #[tokio::test]
+    async fn openai_and_anthropic_401_distinguish_subscription_and_api_key() {
+        use axum::{http::StatusCode, routing::get, Router};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let app = Router::new().route("/401", get(|| async { StatusCode::UNAUTHORIZED }));
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let openai = request(http().get(format!("{url}/401")), "OpenAI API")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            openai.contains("OpenAI API key") && openai.contains("Codex"),
+            "{openai}"
+        );
+        let anthropic = request(http().get(format!("{url}/401")), "Anthropic API")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            anthropic.contains("Anthropic API key") && anthropic.contains("Claude subscription"),
+            "{anthropic}"
+        );
+        assert!(
+            !KEYCHAIN_WAIT.to_ascii_lowercase().contains("always allow"),
+            "Keychain prompt guidance must remain neutral"
+        );
+        let offline = Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            reflex: false,
+            voice: Speech::Text,
+            ..Default::default()
+        };
+        let err = offline.require_network().unwrap_err().to_string();
+        assert!(
+            err.contains("Connections") && !err.contains("Providers"),
+            "{err}"
+        );
+        server.abort();
     }
 }

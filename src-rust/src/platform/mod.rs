@@ -198,7 +198,7 @@ pub fn capabilities() -> Capabilities {
             takeover_monitor: true,
             screen_capture: true,
             tab_batches: false,
-            displays: false,
+            displays: true,
             window_actions: false,
             system_commands: false,
             grok_composer: false,
@@ -292,13 +292,78 @@ impl BrowserPage {
     }
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct Display {
     pub id: u32,
     pub name: String,
     pub primary: bool,
     pub widget: bool,
+    pub bounds: Rect,
     pub windows: Vec<WindowInfo>,
+}
+
+/// One native browser tab in left-to-right visual order.
+/// Titles stay local and never enter model prompts unless the active window is explicitly read.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct TabInfo {
+    pub id: u64,
+    pub title: String,
+    pub selected: bool,
+    pub rect: Rect,
+    pub has_close: bool,
+}
+
+/// Complete ordered snapshot of one pinned browser window's native tab strip.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct TabStrip {
+    pub window: WindowInfo,
+    pub tabs: Vec<TabInfo>,
+}
+
+impl TabStrip {
+    pub fn ids(&self) -> Vec<u64> {
+        self.tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    pub fn valid(&self) -> bool {
+        if self.tabs.is_empty() || self.tabs.len() > 256 {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut selected = 0usize;
+        for tab in &self.tabs {
+            if tab.id == 0 || !seen.insert(tab.id) {
+                return false;
+            }
+            if tab.selected {
+                selected += 1;
+            }
+        }
+        selected == 1
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        self.valid()
+            .then(|| self.tabs.iter().position(|tab| tab.selected))
+            .flatten()
+    }
+
+    pub fn selected_id(&self) -> Option<u64> {
+        self.selected_index().map(|idx| self.tabs[idx].id)
+    }
+
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.valid()
+            .then(|| self.tabs.iter().position(|tab| tab.id == id))
+            .flatten()
+    }
+
+    pub fn same_window(&self, other: &WindowInfo) -> bool {
+        self.window.pid == other.pid && self.window.id == other.id
+    }
 }
 
 /// Two observations of one window. Titles and bounds change while a page
@@ -388,6 +453,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    fn textedit_stopped(&self) -> bool {
+        false
+    }
     fn displays(&self, _list_windows: bool) -> Result<Vec<Display>> {
         anyhow::bail!("Display targeting is available on macOS")
     }
@@ -410,6 +478,57 @@ pub trait DesktopDriver: Send + Sync + 'static {
     ) -> Result<()>;
     fn focus(&self, _: &WindowInfo) -> Result<()> {
         Ok(())
+    }
+    /// Bring an explicitly permitted, non-private window to the front and verify focus.
+    /// Returns `Ok(false)` when unsupported or activation could not be confirmed.
+    fn activate_window(&self, _window: &WindowInfo) -> Result<bool> {
+        Ok(false)
+    }
+    /// Complete ordered native tab strip (including unique selected tab) for `window`.
+    /// Returns `Ok(None)` when the driver has no native tab-strip adapter.
+    fn browser_tab_strip(&self, _window: &WindowInfo) -> Result<Option<TabStrip>> {
+        Ok(None)
+    }
+    /// Non-closing selection of the exact tab `tab` in `window`.
+    fn select_browser_tab(
+        &self,
+        _window: &WindowInfo,
+        _tab: u64,
+        _lock: &Interlock,
+        _ticket: u64,
+    ) -> Result<()> {
+        anyhow::bail!("Selecting a browser tab is unavailable")
+    }
+    /// Reorder the identified tab to `to_index` inside `window`.
+    fn move_browser_tab(
+        &self,
+        _window: &WindowInfo,
+        _tab: u64,
+        _to_index: usize,
+        _lock: &Interlock,
+        _ticket: u64,
+    ) -> Result<()> {
+        anyhow::bail!("Moving a browser tab is unavailable")
+    }
+    /// Detach the identified active tab into a new browser window.
+    fn detach_browser_tab(
+        &self,
+        _window: &WindowInfo,
+        _tab: u64,
+        _lock: &Interlock,
+        _ticket: u64,
+    ) -> Result<()> {
+        anyhow::bail!("Moving a browser tab to a new window is unavailable")
+    }
+    /// Close one exact identified tab, preferring its native Close control when available.
+    fn close_identified_browser_tab(
+        &self,
+        window: &WindowInfo,
+        tab: u64,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        self.close_browser_tab(window, tab, lock, ticket)
     }
     fn open_url(&self, _url: &str) -> Result<()> {
         anyhow::bail!("Opening URLs is unavailable on this driver")
@@ -635,7 +754,7 @@ pub fn annotate(frame: &mut Frame) {
             let label = frame.spans[idx].text.as_str();
             if seen.insert(label) {
                 if !joined.is_empty() {
-                    joined.push(' ');
+                    joined.push_str(" · ");
                 }
                 joined.push_str(label);
                 taken += 1;

@@ -1093,6 +1093,8 @@ pub enum AgentMove {
     Scroll {
         direction: String,
         #[serde(default)]
+        amount: Option<String>,
+        #[serde(default)]
         reason: String,
     },
     Hotkey {
@@ -1133,9 +1135,9 @@ Decide the SINGLE best next action to accomplish the user's goal. Return ONLY on
    {{"action":"click","target":"el_014","goal":"Click <label>","double":false,"reason":"short status"}}
 4. Type text into a visible editable control. Typing focuses the field automatically. Never click a visible field first just to focus it. Use submit:false for document edits. Set submit:true only when Enter is intended, e.g. in a search box:
    {{"action":"type","target":"el_005","goal":"Type into search box","text":"...","submit":true,"reason":"short status"}}
-5. Scroll the active window:
-   {{"action":"scroll","direction":"down","reason":"short status"}}
-6. Press a keyboard shortcut (find, select_all, copy, paste, undo, save, address_bar, new_tab, close_tab, reload, back, forward, tab, escape, enter, backspace, space, up, down, left, right):
+5. Scroll the active window (optional amount: "small", "normal", "large"):
+   {{"action":"scroll","direction":"down","amount":"normal","reason":"short status"}}
+6. Press a keyboard shortcut (find, select_all, copy, paste, undo, save, address_bar, new_tab, close_tab, next_tab, previous_tab, move_tab_left, move_tab_right, reload, back, forward, tab, escape, enter, backspace, space, up, down, left, right):
    {{"action":"hotkey","key":"address_bar","reason":"short status"}}
 7. Wait briefly for a page or app to finish loading:
    {{"action":"wait","ms":900,"reason":"Waiting for page to load"}}

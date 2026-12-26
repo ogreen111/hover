@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { accessPrompt, desktopAccess, desktopHint } from '../public/access.js'
+import { accessPrompt, desktopAccess, desktopHint, safetyStopMessage } from '../public/access.js'
 
 const state = (permissions, screen = true) => ({
   permissions,
@@ -93,4 +93,60 @@ test('Desktop help explains blocked verification without asking to repeat an act
   assert.equal(desktopHint(after + ' private detail'), '')
   assert.match(desktopHint('Input monitor unavailable'), /Desktop setup/)
   assert.match(desktopHint('The model flagged untrusted instructions. No input sent for this step.'), /specific phrase/)
+})
+
+test('Safety stop hints match local diagnostic suffixes while rejecting arbitrary text', () => {
+  const readBlock =
+    'Screen reading stopped before model access. A local check flagged possible untrusted instructions.'
+  const readControl =
+    'A control label or its context suggested skipping a safety check. The model was not asked. Check visible permission controls.'
+  const readBrowser =
+    'Screen reading stopped before model access because of a recent Browser Guard alert.'
+  assert.match(desktopHint(readBlock), /Open Activity/)
+  assert.match(
+    desktopHint(readBlock + ' Checked Google Chrome (Screen text, skipping a safety check).'),
+    /Open Activity/,
+  )
+  assert.match(
+    desktopHint(readControl + ' Checked Visual Studio Code (Control label or context, skipping a safety check).'),
+    /assistant sidebar/,
+  )
+  assert.match(desktopHint(readBrowser + ' Checked Google Chrome.'), /Browser Guard/)
+  assert.match(desktopHint(readBlock + ' (Screen text, instruction override).'), /Open Activity/)
+  assert.equal(safetyStopMessage(readBlock + ' (Screen text, instruction override).'), true)
+  assert.equal(desktopHint(readBlock + ' (Arbitrary source, anything).'), '')
+  assert.equal(desktopHint(readBlock + ' <script>alert(1)</script>'), '')
+  assert.equal(desktopHint(readBlock + ' arbitrary untrusted suffix'), '')
+  assert.equal(safetyStopMessage(readBlock), true)
+  assert.equal(
+    safetyStopMessage(readBlock + ' Checked Calculator (Screen text, instruction override).'),
+    true,
+  )
+  assert.equal(safetyStopMessage(readBlock + ' untrusted detail'), false)
+  assert.match(desktopHint('Voice setup timed out'), /Test mic/)
+})
+
+test('macOS source runs still require restarting for Screen Recording and stale TCC offers restart', () => {
+  const macSource = {
+    permissions: { accessibility: true, monitor: true, capture: false },
+    prefs: { screen: true },
+    can_reveal: false,
+    supports: { platform: 'macos' },
+  }
+  const capturePrompt = accessPrompt(macSource, 'Check Screen Recording in Desktop setup.')
+  assert.match(capturePrompt.hint, /quit and reopen/)
+
+  const stale = accessPrompt(
+    {
+      permissions: { accessibility: true, monitor_allowed: true, monitor: false },
+      prefs: { screen: true },
+      can_reveal: true,
+      supports: { platform: 'macos' },
+    },
+    'Input monitor unavailable',
+  )
+  assert.equal(stale.label, 'Reconnecting input')
+  assert.equal(stale.restart, true)
+  assert.match(stale.hint, /Restart Hover/)
+  assert.match(stale.hint, /Input Monitoring/)
 })

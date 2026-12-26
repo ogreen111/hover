@@ -1,6 +1,7 @@
 import test from 'node:test'
 import { Player } from '../public/playout.js'
 import { voiceLine, reviseSpeech, finishSpeech } from '../public/voice-receipts.js'
+import { configuredVoice } from '../public/voice-controls.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -138,6 +139,24 @@ test('Transcript text, failed calls and previews cannot impersonate a confirmed 
   assert.equal(voiceLine({ ...stored, receipt: 'returned' }).tone, 'note')
   assert.equal(voiceLine(stored).text, 'Saved to Memory')
   assert.equal(voiceLine(stored).tone, 'success')
+  const heard = voiceLine({
+    type: 'tool',
+    name: 'run_desktop_task',
+    ok: false,
+    receipt: 'desktop_unclear',
+    summary: 'greet screen',
+  })
+  assert.equal(heard.heard, 'greet screen')
+  assert.equal(heard.tone, 'stopped')
+  assert.equal(
+    voiceLine({ type: 'tool', name: 'unknown_tool', ok: true, receipt: 'returned', summary: 'ignored' }).heard,
+    undefined,
+  )
+  assert.equal(configuredVoice({ voice: 'text', local_only: false }, { google: true }), 'gemini')
+  assert.equal(configuredVoice({ voice: 'text', local_only: false }, { fish: true }), 'fish_realtime')
+  assert.equal(configuredVoice({ voice: 'text', local_only: false, agent_id: 'a1' }, { fish: true }), 'fish')
+  assert.equal(configuredVoice({ voice: 'text', local_only: true }, { google: true, fish: true }), '')
+  assert.equal(configuredVoice({ voice: 'gemini', local_only: false }, { google: true }), '')
 })
 
 test('A cut-in marks only the pending reply and its scheduled transcript cannot appear as a restart', () => {

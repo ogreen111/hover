@@ -14,8 +14,19 @@ use ::windows::{
             Direct3D11::*,
             Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
             Dxgi::*,
+            Gdi::{
+                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+            },
         },
-        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
+        System::{
+            Com::*,
+            LibraryLoader::GetModuleHandleW,
+            Ole::{
+                SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+                SafeArrayUnaccessData,
+            },
+            Threading::*,
+        },
         UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
@@ -309,6 +320,63 @@ fn first_look(id: u32) -> bool {
     }
     new
 }
+// Query only a foreground Notepad document. Missing properties are a refusal.
+// Never use the document value as the target label or as model context.
+unsafe fn notepad_value(
+    win: &WindowInfo,
+    e: &IUIAutomationElement,
+) -> Option<::windows::core::BSTR> {
+    if !win.app.eq_ignore_ascii_case("notepad.exe")
+        || e.CurrentControlType().ok()? != UIA_DocumentControlTypeId
+        || e.CurrentIsPassword().ok()?.as_bool()
+        || !e.CurrentIsEnabled().ok()?.as_bool()
+        || e.CurrentIsOffscreen().ok()?.as_bool()
+    {
+        return None;
+    }
+    let field = e
+        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        .ok()?;
+    if !rules::notepad_editor(
+        &win.app,
+        win.pid,
+        e.CurrentProcessId().ok()?,
+        &e.CurrentClassName().ok()?.to_string(),
+        field.CurrentIsReadOnly().ok().map(|v| v.as_bool()),
+    ) {
+        return None;
+    }
+    field.CurrentValue().ok()
+}
+
+// Check whether a non-Notepad UIA Document element is a writable, focusable
+// editor belonging to the foreground window's process (e.g. web composers or
+// rich-text editors). Typing into it always goes through Safety review.
+unsafe fn writable_document_editor(win: &WindowInfo, e: &IUIAutomationElement) -> bool {
+    let Ok(kind) = e.CurrentControlType() else {
+        return false;
+    };
+    if kind != UIA_DocumentControlTypeId
+        || e.CurrentIsPassword().ok().is_none_or(|b| b.as_bool())
+        || !e.CurrentIsEnabled().ok().is_some_and(|b| b.as_bool())
+        || e.CurrentIsOffscreen().ok().is_none_or(|b| b.as_bool())
+    {
+        return false;
+    }
+    let Ok(owner) = e.CurrentProcessId() else {
+        return false;
+    };
+    let focusable = e
+        .CurrentIsKeyboardFocusable()
+        .ok()
+        .is_some_and(|b| b.as_bool());
+    let read_only = e
+        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        .ok()
+        .and_then(|field| field.CurrentIsReadOnly().ok().map(|v| v.as_bool()));
+    rules::writable_document(win.pid, owner, read_only, focusable)
+}
+
 unsafe fn scan_once(win: &WindowInfo) -> Result<Frame> {
     let _init = Apartment::open()?;
     let now = Instant::now();
@@ -384,6 +452,31 @@ unsafe fn scan_once(win: &WindowInfo) -> Result<Frame> {
                 }
             }
         }
+        let mut notepad_doc = false;
+        let mut writable_doc = false;
+        if kind == UIA_DocumentControlTypeId
+            && b.valid()
+            && win.bounds.contains(b.center())
+            && !offscreen[i]
+        {
+            if let Some(value) = notepad_value(win, e) {
+                notepad_doc = true;
+                // Only keep a bounded local value for redaction and change detection.
+                f.field_values
+                    .push(String::from_utf16_lossy(&value[..value.len().min(1600)]));
+            } else if writable_document_editor(win, e) {
+                writable_doc = true;
+                if let Ok(field) =
+                    e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                {
+                    if let Ok(value) = field.CurrentValue() {
+                        f.field_values
+                            .push(String::from_utf16_lossy(&value[..value.len().min(1600)]));
+                    }
+                }
+            }
+        }
+        let edit = edit || notepad_doc || writable_doc;
         let interactive = edit
             || [
                 UIA_ButtonControlTypeId,
@@ -404,10 +497,16 @@ unsafe fn scan_once(win: &WindowInfo) -> Result<Frame> {
             && e.CachedIsEnabled().is_ok_and(|b| b.as_bool())
             && !offscreen[i]
         {
-            let role = if edit {
+            let role = if notepad_doc {
+                "notepad-editor"
+            } else if writable_doc {
+                "document-editor"
+            } else if edit {
                 "textbox"
             } else if kind == UIA_HyperlinkControlTypeId {
                 "link"
+            } else if kind == UIA_TabItemControlTypeId {
+                "tab"
             } else {
                 "button"
             };
@@ -430,7 +529,10 @@ unsafe fn scan_once(win: &WindowInfo) -> Result<Frame> {
         }
     }
     if partial {
-        f.source.push_str(" (partial)")
+        // Every UIA element above was already checked for passwords and overflow
+        // elements were checked for untrusted instructions.
+        f.controls_capped = true;
+        f.source.push_str(" (partial) (many controls)");
     }
     f.clocks.ax_scan = elapsed(now);
     Ok(f)
@@ -959,28 +1061,379 @@ impl DesktopDriver for Native {
         f.index()?;
         Ok(f)
     }
+    fn observe_front_window(&self) -> Option<(u32, u64)> {
+        unsafe { foreground() }.ok().map(|w| (w.pid, w.id))
+    }
+    fn displays(&self, list_windows: bool) -> Result<Vec<Display>> {
+        unsafe extern "system" fn collect_monitor(
+            hmon: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> ::windows::core::BOOL {
+            let out = &mut *(data.0 as *mut Vec<Display>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(
+                hmon,
+                (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>(),
+            )
+            .as_bool()
+            {
+                let end = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let name = String::from_utf16_lossy(&info.szDevice[..end]);
+                let id = (out.len() + 1) as u32;
+                out.push(Display {
+                    id,
+                    name: if name.is_empty() {
+                        format!("Display {id}")
+                    } else {
+                        name
+                    },
+                    primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                    widget: false,
+                    bounds: rect(info.monitorInfo.rcMonitor),
+                    windows: Vec::new(),
+                });
+            }
+            ::windows::core::BOOL(1)
+        }
+        unsafe extern "system" fn collect_window(w: HWND, data: LPARAM) -> ::windows::core::BOOL {
+            let out = &mut *(data.0 as *mut Vec<WindowInfo>);
+            let id = pid(w);
+            if id != 0 && id != GetCurrentProcessId() && IsWindowVisible(w).as_bool() {
+                if let Some(r) = frame_rect(w).map(rect) {
+                    let style = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+                    let choice = rules::choose(
+                        &rules::Surface {
+                            own: false,
+                            visible: true,
+                            minimized: IsIconic(w).as_bool(),
+                            cloaked: cloaked(w),
+                            click_through: click_through(w),
+                            helper: style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0,
+                            topmost: style & WS_EX_TOPMOST.0 != 0,
+                            class: &class_name(w),
+                            width: r.w,
+                            height: r.h,
+                        },
+                        false,
+                    );
+                    if choice == rules::Choice::Take {
+                        let mut buf = [0u16; 1024];
+                        let count = GetWindowTextW(w, &mut buf);
+                        out.push(WindowInfo {
+                            id: w.0 as u64,
+                            pid: id,
+                            title: String::from_utf16_lossy(&buf[..count as usize]),
+                            app: owner(w),
+                            bounds: r,
+                        });
+                    }
+                }
+            }
+            ::windows::core::BOOL(1)
+        }
+        let mut screens = Vec::<Display>::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect_monitor),
+                LPARAM(&mut screens as *mut Vec<Display> as isize),
+            );
+        }
+        if list_windows && !screens.is_empty() {
+            let mut windows = Vec::<WindowInfo>::new();
+            unsafe {
+                let _ = EnumWindows(
+                    Some(collect_window),
+                    LPARAM(&mut windows as *mut Vec<WindowInfo> as isize),
+                );
+            }
+            let rects: Vec<(u32, Rect)> = screens.iter().map(|s| (s.id, s.bounds)).collect();
+            for win in windows {
+                if let Some(disp_id) = rules::display_for_rect(win.bounds, &rects) {
+                    if let Some(screen) = screens.iter_mut().find(|s| s.id == disp_id) {
+                        screen.windows.push(win);
+                    }
+                }
+            }
+        }
+        Ok(screens)
+    }
+    fn activate_window(&self, w: &WindowInfo) -> Result<bool> {
+        let target = hwnd(w);
+        unsafe {
+            if !IsWindowVisible(target).as_bool() || pid(target) != w.pid {
+                return Ok(false);
+            }
+            if IsIconic(target).as_bool() {
+                let _ = ShowWindow(target, SW_RESTORE);
+            }
+            if GetForegroundWindow() == target {
+                return Ok(true);
+            }
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+            let settled = rules::poll(FOCUS_SETTLE, Duration::from_millis(15), || {
+                (GetForegroundWindow() == target).then_some(())
+            });
+            Ok(settled.is_some())
+        }
+    }
+    fn browser_tab_strip(&self, win: &WindowInfo) -> Result<Option<TabStrip>> {
+        if !crate::navigation::is_browser(&win.app) || private_window(win) {
+            return Ok(None);
+        }
+        unsafe {
+            let _init = Apartment::open()?;
+            let api: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let root = api.ElementFromHandle(hwnd(win))?;
+            let walker = api.ControlViewWalker()?;
+            let start = Instant::now();
+            let mut queue = std::collections::VecDeque::from([root]);
+            let mut visited = 0usize;
+            let mut tab_items = Vec::new();
+            while let Some(el) = queue.pop_front() {
+                visited += 1;
+                if visited > 480 || start.elapsed() > Duration::from_millis(280) {
+                    break;
+                }
+                let Ok(kind) = el.CurrentControlType() else {
+                    continue;
+                };
+                if kind == UIA_DocumentControlTypeId {
+                    continue;
+                }
+                if kind == UIA_TabControlTypeId {
+                    let mut child = walker.GetFirstChildElement(&el);
+                    while let Ok(item) = child {
+                        child = walker.GetNextSiblingElement(&item);
+                        if item.CurrentControlType().ok() == Some(UIA_TabItemControlTypeId) {
+                            tab_items.push(item);
+                        }
+                    }
+                    if !tab_items.is_empty() {
+                        break;
+                    }
+                }
+                let mut next = walker.GetFirstChildElement(&el);
+                while let Ok(child) = next {
+                    next = walker.GetNextSiblingElement(&child);
+                    queue.push_back(child);
+                }
+            }
+            if tab_items.is_empty() || tab_items.len() > 256 {
+                return Ok(None);
+            }
+            let mut tabs = Vec::with_capacity(tab_items.len());
+            for item in tab_items {
+                let id = uia_runtime_id(&item).unwrap_or(0);
+                let title = item
+                    .CurrentName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let selected = item
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                    .and_then(|p| p.CurrentIsSelected())
+                    .is_ok_and(|b| b.as_bool());
+                let bounds = item
+                    .CurrentBoundingRectangle()
+                    .map(rect)
+                    .unwrap_or_default();
+                let has_close = find_uia_close_button(&walker, &item).is_some();
+                tabs.push(TabInfo {
+                    id,
+                    title,
+                    selected,
+                    rect: bounds,
+                    has_close,
+                });
+            }
+            Ok(Some(TabStrip {
+                window: win.clone(),
+                tabs,
+            }))
+        }
+    }
+    fn select_browser_tab(
+        &self,
+        win: &WindowInfo,
+        tab: u64,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        ensure!(lock.live(ticket), "Stopped before switching tabs");
+        unsafe {
+            ensure!(
+                GetForegroundWindow() == hwnd(win) && pid(hwnd(win)) == win.pid,
+                "Browser window is not in front"
+            );
+            let _init = Apartment::open()?;
+            let api: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let item = find_uia_tab(&api, win, tab).context("Target tab not found")?;
+            let pattern = item
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                .context("Tab cannot be selected via UI Automation")?;
+            ensure!(lock.live(ticket), "Stopped before switching tabs");
+            pattern.Select()?;
+            Ok(())
+        }
+    }
+    fn move_browser_tab(
+        &self,
+        win: &WindowInfo,
+        tab: u64,
+        to_index: usize,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        let strip = self
+            .browser_tab_strip(win)?
+            .context("Could not read Windows browser tab strip")?;
+        let from_index = strip
+            .index_of(tab)
+            .context("Target tab not found in tab strip")?;
+        let (forward, steps) = rules::tab_move_steps(from_index, to_index, strip.tabs.len())
+            .context("Tab is already at the requested position")?;
+        if strip.selected_id() != Some(tab) {
+            self.select_browser_tab(win, tab, lock, ticket)?;
+            thread::sleep(Duration::from_millis(40));
+        }
+        let vk = if forward { VK_NEXT } else { VK_PRIOR };
+        for _ in 0..steps {
+            ensure!(
+                lock.live(ticket)
+                    && RUNNING.load(Ordering::Acquire)
+                    && unsafe { GetForegroundWindow() } == hwnd(win),
+                "Stopped or focus changed while moving tab"
+            );
+            send(&[
+                key(VK_CONTROL, 0, false),
+                key(VK_SHIFT, 0, false),
+                key(vk, 0, false),
+                key(vk, 0, true),
+                key(VK_SHIFT, 0, true),
+                key(VK_CONTROL, 0, true),
+            ])?;
+            thread::sleep(Duration::from_millis(35));
+        }
+        Ok(())
+    }
+    fn close_identified_browser_tab(
+        &self,
+        win: &WindowInfo,
+        tab: u64,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        ensure!(lock.live(ticket), "Stopped before closing tab");
+        unsafe {
+            ensure!(
+                GetForegroundWindow() == hwnd(win) && pid(hwnd(win)) == win.pid,
+                "Browser window is not in front"
+            );
+            let _init = Apartment::open()?;
+            let api: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let walker = api.ControlViewWalker()?;
+            let item = find_uia_tab(&api, win, tab).context("Target tab not found")?;
+            if let Some(close_btn) = find_uia_close_button(&walker, &item) {
+                if let Ok(invoke) =
+                    close_btn.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    ensure!(lock.live(ticket), "Stopped before closing tab");
+                    invoke.Invoke()?;
+                    return Ok(());
+                }
+            }
+            let pattern = item
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                .context("Tab cannot be selected for close")?;
+            pattern.Select()?;
+            let selected = rules::poll(
+                Duration::from_millis(240),
+                Duration::from_millis(15),
+                || {
+                    pattern
+                        .CurrentIsSelected()
+                        .ok()
+                        .filter(|b| b.as_bool())
+                        .map(|_| ())
+                },
+            );
+            ensure!(
+                selected.is_some(),
+                "Could not verify tab selection before close"
+            );
+            ensure!(
+                lock.live(ticket) && GetForegroundWindow() == hwnd(win),
+                "Stopped or focus changed before closing tab"
+            );
+            send(&[
+                key(VK_CONTROL, 0, false),
+                key(VK_W, 0, false),
+                key(VK_W, 0, true),
+                key(VK_CONTROL, 0, true),
+            ])?;
+            Ok(())
+        }
+    }
     fn focus(&self, w: &WindowInfo) -> Result<()> {
         let target = hwnd(w);
         let step = Duration::from_millis(15);
+        let own_pid = unsafe { GetCurrentProcessId() };
         // No window has focus for a moment while Windows changes from one to
         // another, such as when Hover's own review card closes.
         rules::poll(FOCUS_SETTLE, step, || {
-            (!unsafe { GetForegroundWindow() }.is_invalid()).then_some(())
+            let fg = unsafe { GetForegroundWindow() };
+            (!fg.is_invalid()).then_some(())
         });
         ensure!(
             same_window(&unsafe { front_window(Some(target))? }, w),
             "Window changed"
         );
+        if unsafe { IsIconic(target) }.as_bool() {
+            let _ = unsafe { ShowWindow(target, SW_RESTORE) };
+        }
         if unsafe { GetForegroundWindow() } != target {
-            ensure!(
-                unsafe { SetForegroundWindow(target) }.as_bool(),
-                "Return to the selected window"
-            );
-            // Windows answers before the change is finished.
-            let settled = rules::poll(FOCUS_SETTLE, step, || {
-                (unsafe { GetForegroundWindow() } == target).then_some(())
-            });
-            ensure!(settled.is_some(), "Return to the selected window");
+            for attempt in 0..3 {
+                let fg = unsafe { GetForegroundWindow() };
+                let fg_is_target = fg == target;
+                let fg_is_null = fg.is_invalid();
+                let fg_is_own = !fg_is_null && unsafe { pid(fg) } == own_pid;
+                if fg_is_target {
+                    return Ok(());
+                }
+                if attempt > 0
+                    && !rules::retry_focus_on_foreground(fg_is_target, fg_is_own, fg_is_null)
+                {
+                    bail!("Return to the selected window");
+                }
+                unsafe {
+                    let _ = AllowSetForegroundWindow(w.pid);
+                    let _ = BringWindowToTop(target);
+                    let _ = SetForegroundWindow(target);
+                }
+                // Windows answers before the change is finished.
+                let settled = rules::poll(Duration::from_millis(170), step, || {
+                    (unsafe { GetForegroundWindow() } == target).then_some(())
+                });
+                if settled.is_some() {
+                    return Ok(());
+                }
+            }
+            bail!("Return to the selected window");
         }
         Ok(())
     }
@@ -1003,10 +1456,15 @@ impl DesktopDriver for Native {
     }
     fn launch_info_auto(&self) -> Result<LaunchInfo> {
         let win = unsafe { foreground()? };
-        if unsafe { GetForegroundWindow() } != hwnd(&win) {
+        let target = hwnd(&win);
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_is_target = fg == target;
+        let fg_is_own = !fg.is_invalid() && unsafe { pid(fg) } == unsafe { GetCurrentProcessId() };
+        let minimized = unsafe { IsIconic(target) }.as_bool();
+        if !rules::launch_candidate_visible(fg_is_target, fg_is_own, minimized) {
             return Ok(LaunchInfo::default());
         }
-        let read = crate::navigation::is_browser(&win.app);
+        let read = fg_is_target && crate::navigation::is_browser(&win.app);
         let document = if read && !private_window(&win) {
             unsafe { browser_document(&win) }.unwrap_or_default()
         } else {
@@ -1017,15 +1475,22 @@ impl DesktopDriver for Native {
             pid: win.pid,
             title: if read { win.title } else { String::new() },
             document,
-            window: 0,
+            window: rules::launch_window_id(win.id),
         })
     }
     fn launch_info(&self, expected_browser: Option<u32>) -> Result<LaunchInfo> {
         let win = unsafe { foreground()? };
-        if unsafe { GetForegroundWindow() } != hwnd(&win) {
+        let target = hwnd(&win);
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_is_target = fg == target;
+        let fg_is_own = !fg.is_invalid() && unsafe { pid(fg) } == unsafe { GetCurrentProcessId() };
+        let minimized = unsafe { IsIconic(target) }.as_bool();
+        if !rules::launch_candidate_visible(fg_is_target, fg_is_own, minimized) {
             return Ok(LaunchInfo::default());
         }
-        let read = expected_browser == Some(win.pid) && crate::navigation::is_browser(&win.app);
+        let read = fg_is_target
+            && expected_browser == Some(win.pid)
+            && crate::navigation::is_browser(&win.app);
         let document = if read && !private_window(&win) {
             unsafe { browser_document(&win) }.unwrap_or_default()
         } else {
@@ -1036,7 +1501,7 @@ impl DesktopDriver for Native {
             pid: win.pid,
             title: if read { win.title } else { String::new() },
             document,
-            window: 0,
+            window: rules::launch_window_id(win.id),
         })
     }
     fn open_app(&self, app: &str) -> Result<()> {
@@ -1093,7 +1558,9 @@ impl DesktopDriver for Native {
             Ok(())
         };
         check()?;
-        hit(a.target.rect, Some(&a.target.label))?;
+        if rules::needs_pointer(&a.gesture) {
+            hit(a.target.rect, Some(&a.target.label))?;
+        }
         let (x, y) = a.target.rect.center();
         let (button_down, button_up) =
             rules::primary_button(unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0);
@@ -1117,18 +1584,76 @@ impl DesktopDriver for Native {
             Gesture::Enter => send(&[key(VK_RETURN, 0, false), key(VK_RETURN, 0, true)])?,
             Gesture::Scroll { lines } => send(&[
                 mouse(MOUSEEVENTF_MOVE, x, y, 0),
-                mouse(MOUSEEVENTF_WHEEL, x, y, lines * 120),
+                mouse(MOUSEEVENTF_WHEEL, x, y, rules::scroll_wheel_delta(*lines)),
             ])?,
             Gesture::Type { text, submit } => {
                 click()?;
                 thread::sleep(Duration::from_millis(45));
                 check()?;
                 let _com = unsafe { Apartment::open()? };
-                let validate_field = || -> Result<()> {
+                let mut initial_notepad: Option<Vec<u16>> = None;
+                let mut locked_offset: Option<usize> = None;
+                let mut validate_field = |sent: usize| -> Result<()> {
                     unsafe {
                         let api: IUIAutomation =
                             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
                         let focused = api.GetFocusedElement()?;
+                        if a.target.role == "notepad-editor" {
+                            let value =
+                                notepad_value(w, &focused).context("Notepad editor unavailable")?;
+                            ensure!(
+                                rules::same_control(
+                                    &a.target.label,
+                                    a.target.rect,
+                                    &short(&focused.CurrentName()?.to_string(), 420),
+                                    rect(focused.CurrentBoundingRectangle()?)
+                                ),
+                                "Notepad editor or contents changed"
+                            );
+                            if sent == 0 && initial_notepad.is_none() {
+                                initial_notepad = Some(value.to_vec());
+                            }
+                            let initial = initial_notepad.as_deref().unwrap_or(&[]);
+                            let matched = rules::matches_typed_delta(
+                                initial,
+                                &value,
+                                text,
+                                sent,
+                                locked_offset,
+                            )
+                            .context("Notepad editor or contents changed")?;
+                            if let rules::DeltaMatch::At(offset) = matched {
+                                locked_offset = Some(offset);
+                            }
+                            return Ok(());
+                        }
+                        if a.target.role == "document-editor" {
+                            let kind = focused.CurrentControlType()?;
+                            let ok_kind = [
+                                UIA_DocumentControlTypeId,
+                                UIA_EditControlTypeId,
+                                UIA_ComboBoxControlTypeId,
+                            ]
+                            .contains(&kind);
+                            let read_only = focused
+                                .GetCurrentPatternAs::<IUIAutomationValuePattern>(
+                                    UIA_ValuePatternId,
+                                )
+                                .ok()
+                                .and_then(|field| {
+                                    field.CurrentIsReadOnly().ok().map(|v| v.as_bool())
+                                });
+                            ensure!(
+                                ok_kind
+                                    && u32::try_from(focused.CurrentProcessId()?) == Ok(w.pid)
+                                    && !focused.CurrentIsPassword()?.as_bool()
+                                    && focused.CurrentIsEnabled()?.as_bool()
+                                    && read_only != Some(true)
+                                    && rect(focused.CurrentBoundingRectangle()?).contains((x, y)),
+                                "Typing destination changed"
+                            );
+                            return Ok(());
+                        }
                         ensure!(
                             [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId]
                                 .contains(&focused.CurrentControlType()?)
@@ -1146,21 +1671,40 @@ impl DesktopDriver for Native {
                     Duration::from_millis(40),
                     || match check() {
                         Err(e) => Some(Err(e)),
-                        Ok(()) => validate_field().ok().map(Ok),
+                        Ok(()) => validate_field(0).ok().map(Ok),
                     },
                 );
-                ready.unwrap_or_else(&validate_field)?;
+                ready.unwrap_or_else(|| validate_field(0))?;
                 for (i, c) in text.encode_utf16().enumerate() {
                     check()?;
                     if i > 0 && i % 16 == 0 {
-                        validate_field()?;
+                        // SendInput is asynchronous; allow the target UI thread
+                        // a short bounded settle window to drain queued WM_CHARs.
+                        let settled = rules::poll(
+                            Duration::from_millis(150),
+                            Duration::from_millis(15),
+                            || match check() {
+                                Err(e) => Some(Err(e)),
+                                Ok(()) => validate_field(i).ok().map(Ok),
+                            },
+                        );
+                        settled.unwrap_or_else(|| validate_field(i))?;
+                        check()?;
                     }
                     send(&[key(VIRTUAL_KEY(0), c, false), key(VIRTUAL_KEY(0), c, true)])?;
                 }
                 if *submit {
-                    thread::sleep(Duration::from_millis(35));
+                    let expected_len = text.encode_utf16().count();
+                    let settled = rules::poll(
+                        Duration::from_millis(150),
+                        Duration::from_millis(15),
+                        || match check() {
+                            Err(e) => Some(Err(e)),
+                            Ok(()) => validate_field(expected_len).ok().map(Ok),
+                        },
+                    );
+                    settled.unwrap_or_else(|| validate_field(expected_len))?;
                     check()?;
-                    validate_field()?;
                     send(&[key(VK_RETURN, 0, false), key(VK_RETURN, 0, true)])?;
                 }
             }
@@ -1191,28 +1735,32 @@ impl DesktopDriver for Native {
                 }
             }
             Gesture::Shortcut { key: name } => {
-                let (k, ctrl, alt) = match name.as_str() {
-                    "copy" => (VK_C, true, false),
-                    "paste" => (VK_V, true, false),
-                    "select_all" => (VK_A, true, false),
-                    "save" => (VK_S, true, false),
-                    "undo" => (VK_Z, true, false),
-                    "find" => (VK_F, true, false),
-                    "address_bar" => (VK_L, true, false),
-                    "new_tab" => (VK_T, true, false),
-                    "close_tab" => (VK_W, true, false),
-                    "reload" => (VK_R, true, false),
-                    "back" => (VK_LEFT, false, true),
-                    "forward" => (VK_RIGHT, false, true),
-                    "tab" => (VK_TAB, false, false),
-                    "escape" => (VK_ESCAPE, false, false),
-                    "enter" => (VK_RETURN, false, false),
-                    "backspace" => (VK_BACK, false, false),
-                    "space" => (VK_SPACE, false, false),
-                    "up" => (VK_UP, false, false),
-                    "down" => (VK_DOWN, false, false),
-                    "left" => (VK_LEFT, false, false),
-                    "right" => (VK_RIGHT, false, false),
+                let (k, ctrl, alt, shift) = match name.as_str() {
+                    "copy" => (VK_C, true, false, false),
+                    "paste" => (VK_V, true, false, false),
+                    "select_all" => (VK_A, true, false, false),
+                    "save" => (VK_S, true, false, false),
+                    "undo" => (VK_Z, true, false, false),
+                    "find" => (VK_F, true, false, false),
+                    "address_bar" => (VK_L, true, false, false),
+                    "new_tab" => (VK_T, true, false, false),
+                    "close_tab" => (VK_W, true, false, false),
+                    "next_tab" => (VK_TAB, true, false, false),
+                    "previous_tab" => (VK_TAB, true, false, true),
+                    "move_tab_left" => (VK_PRIOR, true, false, true),
+                    "move_tab_right" => (VK_NEXT, true, false, true),
+                    "reload" => (VK_R, true, false, false),
+                    "back" => (VK_LEFT, false, true, false),
+                    "forward" => (VK_RIGHT, false, true, false),
+                    "tab" => (VK_TAB, false, false, false),
+                    "escape" => (VK_ESCAPE, false, false, false),
+                    "enter" => (VK_RETURN, false, false, false),
+                    "backspace" => (VK_BACK, false, false, false),
+                    "space" => (VK_SPACE, false, false, false),
+                    "up" => (VK_UP, false, false, false),
+                    "down" => (VK_DOWN, false, false, false),
+                    "left" => (VK_LEFT, false, false, false),
+                    "right" => (VK_RIGHT, false, false, false),
                     _ => bail!("Unknown shortcut"),
                 };
                 let mut keys = vec![];
@@ -1222,7 +1770,13 @@ impl DesktopDriver for Native {
                 if alt {
                     keys.push(key(VK_MENU, 0, false))
                 }
+                if shift {
+                    keys.push(key(VK_SHIFT, 0, false))
+                }
                 keys.extend([key(k, 0, false), key(k, 0, true)]);
+                if shift {
+                    keys.push(key(VK_SHIFT, 0, true))
+                }
                 if alt {
                     keys.push(key(VK_MENU, 0, true))
                 }
@@ -1235,4 +1789,100 @@ impl DesktopDriver for Native {
         }
         Ok(())
     }
+}
+
+unsafe fn uia_runtime_id(el: &IUIAutomationElement) -> Option<u64> {
+    let psa = el.GetRuntimeId().ok()?;
+    if psa.is_null() {
+        return None;
+    }
+    let result = (|| {
+        let lo = SafeArrayGetLBound(psa, 1).ok()?;
+        let hi = SafeArrayGetUBound(psa, 1).ok()?;
+        if hi < lo || (hi - lo) > 64 {
+            return None;
+        }
+        let len = (hi - lo + 1) as usize;
+        let mut ptr = std::ptr::null_mut();
+        SafeArrayAccessData(psa, &mut ptr).ok()?;
+        let slice = std::slice::from_raw_parts(ptr as *const i32, len);
+        let id = rules::runtime_id_hash(slice);
+        let _ = SafeArrayUnaccessData(psa);
+        (id != 0).then_some(id)
+    })();
+    let _ = SafeArrayDestroy(psa);
+    result
+}
+
+unsafe fn find_uia_close_button(
+    walker: &IUIAutomationTreeWalker,
+    tab: &IUIAutomationElement,
+) -> Option<IUIAutomationElement> {
+    let mut child = walker.GetFirstChildElement(tab);
+    let mut found = None;
+    while let Ok(el) = child {
+        child = walker.GetNextSiblingElement(&el);
+        if el.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId) {
+            continue;
+        }
+        if !el.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) {
+            continue;
+        }
+        let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+        if matches!(name.trim(), "Close" | "Close Tab" | "Close tab") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(el);
+        }
+    }
+    found
+}
+
+unsafe fn find_uia_tab(
+    api: &IUIAutomation,
+    win: &WindowInfo,
+    tab_id: u64,
+) -> Option<IUIAutomationElement> {
+    let root = api.ElementFromHandle(hwnd(win)).ok()?;
+    let walker = api.ControlViewWalker().ok()?;
+    let start = Instant::now();
+    let mut queue = std::collections::VecDeque::from([root]);
+    let mut visited = 0usize;
+    while let Some(el) = queue.pop_front() {
+        visited += 1;
+        if visited > 480 || start.elapsed() > Duration::from_millis(280) {
+            break;
+        }
+        let Ok(kind) = el.CurrentControlType() else {
+            continue;
+        };
+        if kind == UIA_DocumentControlTypeId {
+            continue;
+        }
+        if kind == UIA_TabControlTypeId {
+            let mut child = walker.GetFirstChildElement(&el);
+            let mut matched = None;
+            while let Ok(item) = child {
+                child = walker.GetNextSiblingElement(&item);
+                if item.CurrentControlType().ok() == Some(UIA_TabItemControlTypeId)
+                    && uia_runtime_id(&item) == Some(tab_id)
+                {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(item);
+                }
+            }
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        let mut next = walker.GetFirstChildElement(&el);
+        while let Ok(child) = next {
+            next = walker.GetNextSiblingElement(&child);
+            queue.push_back(child);
+        }
+    }
+    None
 }

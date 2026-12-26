@@ -117,28 +117,56 @@ pub enum DirectShortcut {
 pub fn direct_shortcut(input: &str) -> Option<DirectShortcut> {
     let q = crate::utterance::tail(command(input)).to_ascii_lowercase();
     match q.as_str() {
-        "scroll down" | "page down" | "scroll down a bit" | "scroll down a little" => {
+        "scroll down slightly" | "scroll down a notch" | "scroll down a tiny bit" => {
             Some(DirectShortcut::Scroll {
-                lines: -6,
-                label: "Scrolled down",
+                lines: -2,
+                label: "Scrolled down slightly",
             })
         }
-        "scroll down more" | "scroll down a lot" | "scroll further down" => {
+        "scroll up slightly" | "scroll up a notch" | "scroll up a tiny bit" => {
             Some(DirectShortcut::Scroll {
-                lines: -12,
-                label: "Scrolled further down",
+                lines: 2,
+                label: "Scrolled up slightly",
             })
         }
-        "scroll up" | "page up" | "scroll up a bit" | "scroll up a little" => {
-            Some(DirectShortcut::Scroll {
-                lines: 6,
-                label: "Scrolled up",
-            })
-        }
-        "scroll up more" | "scroll up a lot" => Some(DirectShortcut::Scroll {
-            lines: 12,
-            label: "Scrolled further up",
+        "scroll down"
+        | "scroll down a bit"
+        | "scroll down a little"
+        | "scroll down a little bit"
+        | "scroll down a bit more"
+        | "scroll down a little more"
+        | "scroll down again" => Some(DirectShortcut::Scroll {
+            lines: -6,
+            label: "Scrolled down",
         }),
+        "page down"
+        | "scroll down a page"
+        | "scroll down one page"
+        | "scroll down more"
+        | "scroll down a lot"
+        | "scroll further down"
+        | "scroll down further" => Some(DirectShortcut::Scroll {
+            lines: -12,
+            label: "Scrolled further down",
+        }),
+        "scroll up"
+        | "scroll up a bit"
+        | "scroll up a little"
+        | "scroll back up"
+        | "scroll up a little bit"
+        | "scroll up a bit more"
+        | "scroll up a little more"
+        | "scroll up again" => Some(DirectShortcut::Scroll {
+            lines: 6,
+            label: "Scrolled up",
+        }),
+        "page up" | "scroll up a page" | "scroll up one page" | "scroll up more"
+        | "scroll up a lot" | "scroll further up" | "scroll up further" => {
+            Some(DirectShortcut::Scroll {
+                lines: 12,
+                label: "Scrolled further up",
+            })
+        }
         "refresh" | "reload" | "refresh page" | "reload page" | "refresh this page"
         | "reload this page" | "refresh the page" | "reload the page" | "refresh this tab"
         | "refresh the tab" => Some(DirectShortcut::Key {
@@ -165,6 +193,37 @@ pub fn direct_shortcut(input: &str) -> Option<DirectShortcut> {
             label: "Opened a new tab",
             browser_only: true,
         }),
+        "next tab"
+        | "go to next tab"
+        | "go to the next tab"
+        | "switch to next tab"
+        | "switch to the next tab" => Some(DirectShortcut::Key {
+            key: "next_tab",
+            label: "Switched to the next tab",
+            browser_only: true,
+        }),
+        "previous tab"
+        | "prev tab"
+        | "go to previous tab"
+        | "go to the previous tab"
+        | "switch to previous tab"
+        | "switch to the previous tab" => Some(DirectShortcut::Key {
+            key: "previous_tab",
+            label: "Switched to the previous tab",
+            browser_only: true,
+        }),
+        "move tab left" | "move this tab left" | "move the tab left" => Some(DirectShortcut::Key {
+            key: "move_tab_left",
+            label: "Moved the tab left",
+            browser_only: true,
+        }),
+        "move tab right" | "move this tab right" | "move the tab right" => {
+            Some(DirectShortcut::Key {
+                key: "move_tab_right",
+                label: "Moved the tab right",
+                browser_only: true,
+            })
+        }
         "press escape" | "hit escape" => Some(DirectShortcut::Key {
             key: "escape",
             label: "Pressed Escape",
@@ -549,6 +608,27 @@ mod procedure_tests {
             Some("dark mode off")
         );
         assert!(direct_shortcut("delete all files").is_none());
+        for (request, expected) in [
+            ("Could you scroll up a notch?", 2),
+            ("Scroll down a tiny bit please", -2),
+            ("scroll down a little more", -6),
+            ("scroll back up", 6),
+            ("scroll up further", 12),
+            ("page down", -12),
+            ("page up", 12),
+        ] {
+            assert!(
+                matches!(direct_shortcut(request), Some(DirectShortcut::Scroll { lines, .. }) if lines == expected),
+                "{request}"
+            );
+        }
+        for request in [
+            "don't scroll down slightly",
+            "scroll up and click Send",
+            "scroll up until I say stop",
+        ] {
+            assert!(direct_shortcut(request).is_none(), "{request}");
+        }
         for cmd in [
             "I said don't unmute",
             "how do I turn the volume up on my phone",

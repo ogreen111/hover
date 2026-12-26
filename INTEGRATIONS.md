@@ -80,7 +80,9 @@ Use a preset or enter the API base and model. **List models** reads the server's
 | Anthropic Messages | `/messages` | `/models` | Base64 image source |
 | Ollama native | `/api/chat` | `/api/tags` | Image array |
 
-Try `http://127.0.0.1:11434` for native Ollama or `http://127.0.0.1:1234/v1` for an LM Studio chat endpoint. The model must already be installed. Use a vision-capable model before enabling images. For a remote server use HTTPS. Save a key after selecting the intended API base, or bind `COMPATIBLE_API_KEY` with `COMPATIBLE_BASE_URL`. Changing the server or API path does not transfer its saved key.
+Try `http://127.0.0.1:11434` for native Ollama or `http://127.0.0.1:1234/v1` for an LM Studio chat endpoint. The model must already be installed. For reliable desktop planning, choose an instruction-following model with at least 7B parameters that supports structured JSON output (and vision if **Include window images** is enabled). Very small models such as `qwen3:0.6b` are useful for connection smoke tests but struggle with multi-step clicks. For a remote server use HTTPS. Save a key after selecting the intended API base, or bind `COMPATIBLE_API_KEY` with `COMPATIBLE_BASE_URL`. Changing the server or API path does not transfer its saved key.
+
+**Switching from Compatible API to Ollama**. Select **Local model** and the **Ollama** preset. Use **List models** even if the model ID is empty. Select an installed model and press **Test** to check for a text reply. Check image support separately. Local tests ignore unfinished Compatible API changes. Saving checks both addresses. To discard only the remote draft, choose **Undo Compatible API edits**. This leaves your local selection and stored keys alone.
 
 For a local CLI proxy, select **Local model > CLI proxy** in **Connections > Execution**. The preset fills `http://127.0.0.1:8317/v1` and Chat Completions. Choose the model your proxy serves and save. Hover does not install the proxy or import any CLI sign-in. A proxy running locally may send requests to a remote service.
 

@@ -1041,7 +1041,7 @@ const run = async (engine) => {
         await page.evaluate(() => {
           lab.beforeChecks = structuredClone(lab.state)
           lab.state.supports = { platform: 'macos', desktop_control: true }
-          lab.state.app_version = '0.9.10'
+          lab.state.app_version = '0.9.12'
           lab.state.prefs.screen = true
           lab.state.prefs.pixels = true
           lab.state.permissions.monitor_allowed = true
@@ -1500,6 +1500,33 @@ const run = async (engine) => {
         await action('probe')
         await page.waitForSelector('#probe-result[data-tone=good]')
         await snap('providers-local')
+        const keyCountBeforeReset = (await calls('key')).length
+        assert.equal(await page.isVisible('#compatible-edits'), false)
+        await page.selectOption('#planner', 'compatible')
+        await page.fill('#compatible_url', 'https://127.0.0.1:11434')
+        await page.fill('#compatible_model', 'unfinished')
+        await page.selectOption('#compatible_protocol', 'responses')
+        await page.selectOption('#planner', 'local')
+        await page.waitForSelector('#compatible-edits')
+        await action('models')
+        await page.waitForSelector('#discovered-models')
+        await action('probe')
+        await page.waitForSelector('#probe-result[data-tone=good]')
+        const localCheck = (await calls('test_provider')).at(-1).data.draft
+        assert.equal(localCheck.vessel, 'local')
+        assert.equal(localCheck.compatible_url, 'https://127.0.0.1:11434')
+        await snap('ollama-recovery')
+        await action('reset-compatible')
+        assert.equal(await page.isVisible('#compatible-edits'), false)
+        assert.equal(await page.inputValue('#compatible_url'), 'https://example.org/v1')
+        assert.equal(await page.inputValue('#compatible_model'), 'test')
+        assert.equal(await page.inputValue('#compatible_protocol'), 'chat')
+        assert.equal(await page.inputValue('#local_url'), 'http://127.0.0.1:11434')
+        assert.equal(await page.inputValue('#local_protocol'), 'ollama')
+        assert.equal(await page.inputValue('#local_model'), 'local/second')
+        assert.equal((await calls('prefs')).length, saveCount)
+        assert.equal((await calls('key')).length, keyCountBeforeReset)
+
         await page.fill('#local_model', 'pause-test')
         await action('probe')
         await page.waitForFunction(() => !!lab.finish)
@@ -2801,6 +2828,16 @@ const run = async (engine) => {
         await snap('scroll-review')
         await page.keyboard.press('Escape')
         assert.deepEqual((await calls('review')).at(-1).data, { nonce: 'scroll', allow: false })
+        await page.evaluate(() => lab.fire('review', {
+          ...lab.card, nonce: 'read-scroll', label: 'Scroll down and read both views', context: 'Google Chrome',
+          details: 'Scroll 525 px down and read both views\nGoogle Chrome',
+          reason: 'Hover read only part of this window. Check the action.', probability: 0,
+        }))
+        assert.match(await page.innerText('#action-title'), /read both views/)
+        assert(await page.locator('#action-title').evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+        await snap('scroll-read')
+        await page.keyboard.press('Escape')
+        assert.deepEqual((await calls('review')).at(-1).data, { nonce: 'read-scroll', allow: false })
         checks.push(name + ' confirm trusted pointer and keyboard input, cancel and nonce')
       } else {
         await page.evaluate(() => lab.fire('focus_target', lab.step))

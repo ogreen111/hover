@@ -114,3 +114,13 @@ test('A missing saved mic is never silently replaced in the device test', async 
     assert.equal(result.permission, name === 'NotAllowedError')
   }
 })
+
+test('A very quiet microphone signal suggests Direct input instead of claiming total silence', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const { stream, context } = localInput(0.002)
+  const events = []
+  const check = new MicCheck((e) => events.push(e), async () => stream, () => context)
+  await check.start('')
+  t.mock.timers.tick(8000)
+  assert.match(events.at(-1).message, /Very quiet input.*Direct input/)
+})

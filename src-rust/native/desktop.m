@@ -21,10 +21,39 @@ static void onMain(void (^action)(void)){
 static __weak NSWindow *hoverWidget;
 static _Atomic NSInteger overlayWindowNumber = 0;
 static _Atomic pid_t lastExternalApp = 0;
+// Only configure Hover's controls. The cursor overlay has separate focus rules.
+static void configureWidget(NSWindow *window) {
+    window.hidesOnDeactivate = NO;
+    window.level = MAX(window.level, NSFloatingWindowLevel);
+    window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                NSWindowCollectionBehaviorIgnoresCycle;
+}
+bool rd_widget_can_hide(void *handle) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    __block bool result = false;
+    onMain(^{
+        result = NSApp.active && window.keyWindow && window.visible && window.onActiveSpace &&
+                 !window.miniaturized && (window.occlusionState & NSWindowOcclusionStateVisible);
+    });
+    return result;
+}
+void rd_reveal_widget(void *handle, bool focus) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    onMain(^{
+        configureWidget(window);
+        if (focus) {
+            [NSApp activate];
+            [window makeKeyAndOrderFront:nil];
+        }
+        [window orderFrontRegardless];
+    });
+}
 void rd_track_widget(void *handle) {
     NSWindow *window = (__bridge NSWindow *)handle;
     onMain(^{
         hoverWidget = window;
+        configureWidget(window);
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
@@ -101,11 +130,21 @@ void rd_widget_layout(void *handle, double width, double height, bool anchor, bo
         }
         BOOL usePin = NO;
         if (pinned) {
-            for (NSScreen *candidate in NSScreen.screens) {
-                if (NSPointInRect(NSMakePoint(savedX,savedY-1),candidate.frame)) {
-                    screen=candidate;
-                    usePin=YES;
-                    break;
+            NSPoint pinPoint = NSMakePoint(savedX, savedY - 1);
+            if (anchor) {
+                // On explicit summon, reuse the saved pin only if it sits on
+                // the cursor's current display; otherwise anchor where the user is.
+                if (NSPointInRect(pinPoint, screen.visibleFrame)) {
+                    usePin = YES;
+                }
+            } else {
+                for (NSScreen *candidate in NSScreen.screens) {
+                    if (NSPointInRect(pinPoint, candidate.visibleFrame) ||
+                        NSPointInRect(pinPoint, candidate.frame)) {
+                        screen = candidate;
+                        usePin = YES;
+                        break;
+                    }
                 }
             }
         }
@@ -309,25 +348,58 @@ static NSDictionary *underTransient(NSDictionary *first, NSArray *windows, CGRec
     }
     return first;
 }
+static NSDictionary *resolveTopCandidate(NSDictionary *d, NSArray *windows, CGDirectDisplayID display, const RDDisplaySnapshot *snap) {
+    NSDictionary *w = windowInfo(d);
+    if (!w || (display && displayForRectCached(windowRect(d), snap) != display)) return nil;
+    if (!mayBeTransient(d, windows)) return w;
+    // Only browsers. A sheet or popover in another app is its own target.
+    pid_t pid = [w[@"pid"] intValue];
+    CGRect focused = CGRectZero;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!isBrowserBundle(app.bundleIdentifier) || !focusedFrame(pid, &focused)) return w;
+    NSDictionary *owner = underTransient(d, windows, focused);
+    if (display && displayForRectCached(windowRect(owner), snap) != display) return w;
+    return windowInfo(owner);
+}
 static NSDictionary *displayTop(CGDirectDisplayID display) {
     RDDisplaySnapshot snap = display ? captureDisplays() : (RDDisplaySnapshot){0};
     NSArray *windows = visibleWindows();
     for (NSDictionary *d in windows) {
-        NSDictionary *w = windowInfo(d);
-        if (!w || (display && displayForRectCached(windowRect(d), &snap) != display)) continue;
-        if (!mayBeTransient(d, windows)) return w;
-        // Only browsers. A sheet or popover in another app is its own target.
-        pid_t pid = [w[@"pid"] intValue];
-        CGRect focused = CGRectZero;
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (!isBrowserBundle(app.bundleIdentifier) || !focusedFrame(pid, &focused)) return w;
-        NSDictionary *owner = underTransient(d, windows, focused);
-        if (display && displayForRectCached(windowRect(owner), &snap) != display) return w;
-        return windowInfo(owner);
+        NSDictionary *w = resolveTopCandidate(d, windows, display, &snap);
+        if (w) return w;
     }
     return nil;
 }
-static NSDictionary *top(void) { return displayTop(0); }
+static CGDirectDisplayID screenID(NSScreen *screen);
+static CGDirectDisplayID widgetDisplayID(void) {
+    __block CGDirectDisplayID result = 0;
+    onMain(^{
+        if (hoverWidget && hoverWidget.screen) result = screenID(hoverWidget.screen);
+    });
+    return result;
+}
+// When Hover itself holds focus (for example while the user types a command),
+// bind active-window observation to the external app the user was just using
+// instead of an unrelated background window higher in cross-display Z-order.
+static NSDictionary *top(void) {
+    pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    pid_t target = active == getpid() ? atomic_load(&lastExternalApp) : active;
+    if (target > 0 && target != getpid()) {
+        NSArray *windows = visibleWindows();
+        RDDisplaySnapshot snap = {0};
+        for (NSDictionary *d in windows) {
+            if ([d[(id)kCGWindowOwnerPID] intValue] != target) continue;
+            NSDictionary *w = resolveTopCandidate(d, windows, 0, &snap);
+            if (w) return w;
+        }
+    }
+    CGDirectDisplayID wd = widgetDisplayID();
+    if (wd) {
+        NSDictionary *w = displayTop(wd);
+        if (w) return w;
+    }
+    return displayTop(0);
+}
 
 // Hover takes keyboard focus while the user types. Bind page actions to the
 // app they were actually using and ignore unrelated windows above it.
@@ -473,7 +545,23 @@ void rd_source_display_picker(const char *nonce, uint32_t reference, RDDisplayPi
         }
         displayPicker.nonce = token;
         displayPicker.callback = callback;
-        for (NSScreen *screen in NSScreen.screens) {
+        NSArray<NSScreen *> *sorted = [NSScreen.screens sortedArrayUsingComparator:^NSComparisonResult(NSScreen *a, NSScreen *b) {
+            CGDirectDisplayID da = screenID(a), db = screenID(b);
+            BOOL pa = da == CGMainDisplayID(), pb = db == CGMainDisplayID();
+            if (pa != pb) return pa ? NSOrderedAscending : NSOrderedDescending;
+            CGRect ra = CGDisplayBounds(da), rb = CGDisplayBounds(db);
+            if (ra.origin.x != rb.origin.x) return ra.origin.x < rb.origin.x ? NSOrderedAscending : NSOrderedDescending;
+            if (ra.origin.y != rb.origin.y) return ra.origin.y < rb.origin.y ? NSOrderedAscending : NSOrderedDescending;
+            return da < db ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        CGFloat minX = CGFLOAT_MAX, maxRight = -CGFLOAT_MAX;
+        for (NSScreen *s in sorted) {
+            CGRect b = CGDisplayBounds(screenID(s));
+            if (b.origin.x < minX) minX = b.origin.x;
+            if (CGRectGetMaxX(b) > maxRight) maxRight = CGRectGetMaxX(b);
+        }
+        for (NSUInteger idx = 0; idx < sorted.count; idx++) {
+            NSScreen *screen = sorted[idx];
             CGDirectDisplayID display = screenID(screen);
             if (!display) continue;
             NSColor *accent = display == reference ? NSColor.systemOrangeColor : NSColor.systemBlueColor;
@@ -486,21 +574,31 @@ void rd_source_display_picker(const char *nonce, uint32_t reference, RDDisplayPi
             [displayPicker.panels addObject:outline];
             [outline orderFrontRegardless];
 
-            NSPanel *chip = pickerPanel(NSMakeRect(NSMidX(frame) - 124., NSMaxY(frame) - 53., 248., 50.), YES);
+            NSPanel *chip = pickerPanel(NSMakeRect(NSMidX(frame) - 134., NSMaxY(frame) - 53., 268., 50.), YES);
             chip.contentView.wantsLayer = YES;
             chip.contentView.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
             chip.contentView.layer.borderColor = accent.CGColor;
             chip.contentView.layer.borderWidth = 2.;
             chip.contentView.layer.cornerRadius = 12.;
-            NSString *name = display == reference ? @"Hover last looked here"
-                : (display == CGMainDisplayID() ? @"Main display" : @"Secondary display");
+            CGRect b = CGDisplayBounds(display);
+            NSMutableArray<NSString *> *tags = [NSMutableArray new];
+            if (display == CGMainDisplayID()) [tags addObject:@"Main"];
+            if (sorted.count >= 2 && (maxRight - minX) > 64.) {
+                if (fabs(b.origin.x - minX) <= 64.) [tags addObject:@"Left"];
+                else if (fabs(CGRectGetMaxX(b) - maxRight) <= 64.) [tags addObject:@"Right"];
+                else if (sorted.count == 3) [tags addObject:@"Middle"];
+            }
+            NSString *tagText = tags.count ? [NSString stringWithFormat:@" (%@)", [tags componentsJoinedByString:@" · "]] : @"";
+            NSString *name = display == reference
+                ? [NSString stringWithFormat:@"Display %lu%@ · Last looked", (unsigned long)(idx + 1), tagText]
+                : [NSString stringWithFormat:@"Display %lu%@", (unsigned long)(idx + 1), tagText];
             NSTextField *label = [NSTextField labelWithString:name];
-            label.frame = NSMakeRect(11., 31., 226., 15.);
+            label.frame = NSMakeRect(11., 31., 246., 15.);
             label.alignment = NSTextAlignmentCenter;
             label.font = [NSFont systemFontOfSize:11. weight:NSFontWeightMedium];
             [chip.contentView addSubview:label];
             NSButton *choose = [NSButton buttonWithTitle:@"Use this display" target:displayPicker action:@selector(choose:)];
-            choose.frame = NSMakeRect(12., 5., 224., 24.);
+            choose.frame = NSMakeRect(12., 5., 244., 24.);
             choose.bezelStyle = NSBezelStyleRounded;
             choose.tag = display;
             choose.accessibilityLabel = [NSString stringWithFormat:@"Use this display: %@", name];
@@ -522,6 +620,7 @@ char *rd_displays(bool listWindows) {
                 [result addObject:@{@"id":@(sid), @"name":screen.localizedName ?: @"Display",
                     @"primary":sid == CGMainDisplayID() ? @YES : @NO,
                     @"widget":sid == widget ? @YES : @NO,
+                    @"bounds":box(CGDisplayBounds(sid)),
                     @"windows":[NSMutableArray new]}];
             }
         });
@@ -1004,6 +1103,28 @@ static NSArray *browserTabs(AXUIElementRef group, NSArray *children) {
 
 // AX elements retain their identity across observations, including reordering.
 // These tokens are local to this process and never identify a tab by its title.
+static void pruneStaleTabTokens(CFMutableDictionaryRef tokens, NSArray *keepTabs) {
+    CFIndex count = CFDictionaryGetCount(tokens);
+    if (count < 4096) return;
+    const void **keys = malloc(sizeof(void *) * (size_t)count);
+    if (!keys) return;
+    CFDictionaryGetKeysAndValues(tokens, keys, NULL);
+    NSSet *keep = [NSSet setWithArray:keepTabs ?: @[]];
+    NSMutableArray *drop = [NSMutableArray new];
+    for (CFIndex i = 0; i < count; i++) {
+        AXUIElementRef el = (AXUIElementRef)keys[i];
+        id obj = (__bridge id)el;
+        if ([keep containsObject:obj]) continue;
+        pid_t owner = 0;
+        if (AXUIElementGetPid(el, &owner) != kAXErrorSuccess || owner <= 0 || kill(owner, 0) != 0 ||
+            !attribute(el, @"AXRole")) {
+            [drop addObject:obj];
+        }
+    }
+    free(keys);
+    for (id obj in drop) CFDictionaryRemoveValue(tokens, (__bridge CFTypeRef)obj);
+}
+
 static NSArray<NSNumber *> *browserTabIDs(NSArray *tabs, BOOL registerTabs) {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static CFMutableDictionaryRef tokens;
@@ -1011,6 +1132,9 @@ static NSArray<NSNumber *> *browserTabIDs(NSArray *tabs, BOOL registerTabs) {
     NSMutableArray<NSNumber *> *result = [NSMutableArray arrayWithCapacity:tabs.count];
     os_unfair_lock_lock(&lock);
     if (!tokens) tokens = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (registerTabs && CFDictionaryGetCount(tokens) >= 4096) {
+        pruneStaleTabTokens(tokens, tabs);
+    }
     for (id tab in tabs) {
         if (CFGetTypeID((__bridge CFTypeRef)tab) != AXUIElementGetTypeID()) break;
         NSNumber *token = (__bridge NSNumber *)CFDictionaryGetValue(tokens, (__bridge CFTypeRef)tab);
@@ -1053,11 +1177,34 @@ static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
     return match;
 }
 
+// Find the single visible browser window on a requested display when another
+// app (such as Terminal) sits side-by-side higher in Z-order. Never guess if
+// multiple browser windows exist on that display.
+static NSDictionary *uniqueDisplayBrowser(uint32_t display) {
+    RDDisplaySnapshot screens = captureDisplays();
+    NSDictionary *found = nil;
+    for (NSDictionary *entry in visibleWindows()) {
+        if (displayForRectCached(windowRect(entry), &screens) != display) continue;
+        NSDictionary *info = windowInfo(entry);
+        if (!info) continue;
+        pid_t pid = [info[@"pid"] intValue];
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!isBrowserBundle(app.bundleIdentifier)) continue;
+        if (found) return nil;
+        found = info;
+    }
+    return found;
+}
+
 // Chrome's suggestions and other transient browser panels can be listed
 // before the selected document's window. Match only normal browser windows.
 static id displayBrowserWindow(AXUIElementRef app, pid_t pid, uint32_t display,
                                NSDictionary **matched) {
-    if ([displayTop(display)[@"pid"] intValue] != pid) return nil;
+    NSDictionary *topOnDisplay = displayTop(display);
+    if ([topOnDisplay[@"pid"] intValue] != pid) {
+        NSDictionary *onlyBrowser = uniqueDisplayBrowser(display);
+        if (!onlyBrowser || [onlyBrowser[@"pid"] intValue] != pid) return nil;
+    }
     RDDisplaySnapshot screens = captureDisplays();
     for (NSDictionary *entry in visibleWindows()) {
         if ([entry[(id)kCGWindowOwnerPID] intValue] != pid ||
@@ -1078,8 +1225,13 @@ char *rd_browser_page(bool readLinks, uint32_t display) {
         if (!AXIsProcessTrusted() || (display && !CGDisplayIsActive(display))) return NULL;
         NSDictionary *front = display ? displayTop(display) : browserFront();
         pid_t pid = [front[@"pid"] intValue];
-        pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
         NSRunningApplication *browser = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (display && !isBrowserBundle(browser.bundleIdentifier)) {
+            front = uniqueDisplayBrowser(display);
+            pid = [front[@"pid"] intValue];
+            browser = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        }
+        pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
         if ((!display && active != pid && active != getpid()) || !isBrowserBundle(browser.bundleIdentifier)) return NULL;
         AXUIElementRef app = axApplication(pid, .10);
         prepareTree(app, pid);
@@ -1421,6 +1573,13 @@ int rd_window_private(int pid, double x, double y, double w, double h) {
         return result;
     }
 }
+bool rd_textedit_stopped(void) {
+    @autoreleasepool {
+        NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.TextEdit"];
+        return apps && apps.count == 0;
+    }
+}
+
 char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
@@ -1505,6 +1664,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         BOOL secure = NO;
         BOOL changed = NO;
         BOOL dropped = NO;
+        BOOL blankTextEdit = NO;
         CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         while (stack.count > 0 && ++count <= 4000 && CFAbsoluteTimeGetCurrent() - start < .7) {
             id obj = stack.lastObject;
@@ -1526,6 +1686,13 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             CGRect r = boundsOf(v[5], v[6]);
             BOOL visible = CGRectIntersectsRect(bounds, r);
             NSString *valText = validText(v[4]);
+            // Missing or whitespace-only values are not evidence of an empty document.
+            if (visible && [role isEqual:@"AXTextArea"] && [v[4] isKindOfClass:NSString.class] &&
+                [v[4] length] == 0 &&
+                [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier
+                    isEqual:@"com.apple.TextEdit"]) {
+                blankTextEdit = !browserAddress(attribute((__bridge AXUIElementRef)win, @"AXDocument")).length;
+            }
             // Values are inspected locally for secrets and never enter the model index.
             if (editable && visible && valText.length) {
                 [values addObject:valText];
@@ -1585,7 +1752,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                     @"rect" : box(r),
                     @"editable" : @(editable)
                 }];
-            } else if (label.length && spans.count < 800) {
+            } else if (label.length && spans.count < 2400) {
                 [spans addObject:@{@"text" : label, @"rect" : box(r)}];
             }
             if ([v[8] isKindOfClass:NSArray.class] && ![skipChildren containsObject:role]) {
@@ -1611,10 +1778,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                         @"post_engagement":postEngagement},
             @"spans" : spans,
             @"values" : values,
+            @"blank_textedit" : @(blankTextEdit),
             @"secure" : @(secure),
             @"changed" : @(changed),
             // Part of the window was never read.
-            @"partial" : (stack.count || dropped || spans.count >= 800) ? @YES : @NO,
+            @"partial" : (stack.count || dropped || spans.count >= 2400) ? @YES : @NO,
             // Everything was read. Controls past the limit are kept as text.
             @"many_controls" : targets.count >= 240 ? @YES : @NO
         });
@@ -2019,8 +2187,73 @@ void rd_request(int kind) {
         });
     }
 }
+static void raiseWindowById(int pid, unsigned int wid) {
+    if (!AXIsProcessTrusted() || pid <= 0 || wid == 0)
+        return;
+    CGRect targetBounds = CGRectZero;
+    BOOL foundBounds = NO;
+    for (NSDictionary *entry in visibleWindows()) {
+        if ([entry[(id)kCGWindowOwnerPID] intValue] == pid &&
+            [entry[(id)kCGWindowNumber] unsignedIntValue] == wid) {
+            targetBounds = windowRect(entry);
+            foundBounds = YES;
+            break;
+        }
+    }
+    if (!foundBounds)
+        return;
+    AXUIElementRef app = axApplication(pid, 0.12);
+    if (!app)
+        return;
+    CFTypeRef listed = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &listed) == kAXErrorSuccess && listed) {
+        NSArray *windows = CFBridgingRelease(listed);
+        for (id win in windows) {
+            CGRect frame = axBounds((__bridge AXUIElementRef)win);
+            if (nearlySameFrame(frame, targetBounds)) {
+                AXUIElementSetAttributeValue((__bridge AXUIElementRef)win, kAXMainAttribute, kCFBooleanTrue);
+                AXUIElementPerformAction((__bridge AXUIElementRef)win, kAXRaiseAction);
+                break;
+            }
+        }
+    }
+    CFRelease(app);
+}
+static BOOL windowVisible(int pid, unsigned int wid) {
+    for (NSDictionary *entry in visibleWindows()) {
+        if ([entry[(id)kCGWindowOwnerPID] intValue] == pid &&
+            [entry[(id)kCGWindowNumber] unsignedIntValue] == wid)
+            return YES;
+    }
+    return NO;
+}
 bool rd_focus(int pid, unsigned int wid) {
     @autoreleasepool {
+        if (!windowVisible(pid, wid))
+            return false;
+        // A closing confirmation card may still be finishing orderOut on the main
+        // thread when focus restoration begins. Wait briefly for a clean handoff.
+        for (int wait = 0; wait < 15; wait++) {
+            NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+            if (!front) {
+                usleep(8000);
+                continue;
+            }
+            if (front.processIdentifier == pid) {
+                if ([top()[@"id"] unsignedIntValue] == wid)
+                    return true;
+                raiseWindowById(pid, wid);
+                usleep(12000);
+                if ([top()[@"id"] unsignedIntValue] == wid)
+                    return true;
+                return false;
+            }
+            if (front.processIdentifier != getpid())
+                return false;
+            if ([top()[@"id"] unsignedIntValue] == wid)
+                break;
+            usleep(8000);
+        }
         if ([top()[@"id"] unsignedIntValue] != wid)
             return false;
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -2032,15 +2265,22 @@ bool rd_focus(int pid, unsigned int wid) {
         if (!target)
             return false;
         // macOS may decline an activation that the active app did not offer.
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < 3; attempt++) {
             onMain(^{
                 [NSApp yieldActivationToApplication:target];
                 [target activateWithOptions:0];
             });
-            for (int i = 0; i < 125; i++) {
+            if (attempt >= 1)
+                raiseWindowById(pid, wid);
+            for (int i = 0; i < 100; i++) {
                 pid_t now = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-                if (now == pid)
-                    return true;
+                if (now == pid) {
+                    if ([top()[@"id"] unsignedIntValue] != wid) {
+                        raiseWindowById(pid, wid);
+                        usleep(10000);
+                    }
+                    return [top()[@"id"] unsignedIntValue] == wid;
+                }
                 if (now != getpid())
                     return false;
                 usleep(4000);
@@ -2306,8 +2546,9 @@ static bool post(CGEventRef e) {
 }
 bool rd_mouse(int kind, double x, double y, int count) {
     CGEventType events[] = {kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventLeftMouseDragged};
-    if (kind == 3) {
-        CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, count);
+    if (kind == 3 || kind == 4) {
+        CGScrollEventUnit unit = kind == 4 ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine;
+        CGEventRef e = CGEventCreateScrollWheelEvent(NULL, unit, 1, count);
         if (e)
             CGEventSetLocation(e, CGPointMake(x, y));
         return post(e);
@@ -2317,7 +2558,8 @@ bool rd_mouse(int kind, double x, double y, int count) {
         CGEventSetIntegerValueField(e, kCGMouseEventClickState, count);
     return post(e);
 }
-bool rd_key(int code, bool command, const uint16_t *value, int length) {
+// mods bitmask: 1=Command, 2=Control, 4=Option, 8=Shift.
+bool rd_key_mods(int code, uint32_t mods, const uint16_t *value, int length) {
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, code, true);
     CGEventRef up = CGEventCreateKeyboardEvent(NULL, code, false);
     if (!down || !up) {
@@ -2327,7 +2569,12 @@ bool rd_key(int code, bool command, const uint16_t *value, int length) {
             CFRelease(up);
         return false;
     }
-    CGEventSetFlags(down, command ? kCGEventFlagMaskCommand : 0);
+    CGEventFlags flags = 0;
+    if (mods & 1) flags |= kCGEventFlagMaskCommand;
+    if (mods & 2) flags |= kCGEventFlagMaskControl;
+    if (mods & 4) flags |= kCGEventFlagMaskAlternate;
+    if (mods & 8) flags |= kCGEventFlagMaskShift;
+    CGEventSetFlags(down, flags);
     CGEventSetFlags(up, 0);
     if (length > 0) {
         CGEventKeyboardSetUnicodeString(down, length, value);
@@ -2336,6 +2583,9 @@ bool rd_key(int code, bool command, const uint16_t *value, int length) {
     post(down);
     post(up);
     return true;
+}
+bool rd_key(int code, bool command, const uint16_t *value, int length) {
+    return rd_key_mods(code, command ? 1u : 0u, value, length);
 }
 
 static BOOL focusedBrowserMatchesWindow(int pid, uint32_t wid, id focused) {
@@ -2375,6 +2625,11 @@ static NSArray *focusedBrowserTabs(int pid, uint32_t wid, BOOL input) {
     if (input && ([attribute(focused, @"AXModal") isEqual:@YES] || [attribute(focused, @"AXSheets") count]))
         return nil;
 
+    if (!focusedBrowserMatchesWindow(pid, wid, window)) return nil;
+    NSRunningApplication *browser = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!isBrowserBundle(browser.bundleIdentifier)) return nil;
+    if (atomic_load(&incognitoShieldOn) && browserWindowIsPrivate(focused)) return nil;
+
     os_unfair_lock_lock(&stripLock);
     id group = pid == boundPID && wid == boundID && [window isEqual:boundWindow] ? boundGroup : nil;
     os_unfair_lock_unlock(&stripLock);
@@ -2382,11 +2637,6 @@ static NSArray *focusedBrowserTabs(int pid, uint32_t wid, BOOL input) {
         NSArray *tabs = browserTabs((__bridge AXUIElementRef)group, nil);
         if (tabs.count) return tabs;
     }
-
-    if (!focusedBrowserMatchesWindow(pid, wid, window)) return nil;
-    NSRunningApplication *browser = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if (!isBrowserBundle(browser.bundleIdentifier)) return nil;
-    if (atomic_load(&incognitoShieldOn) && browserWindowIsPrivate(focused)) return nil;
 
     NSMutableArray *queue = [NSMutableArray arrayWithObject:window];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
@@ -2483,6 +2733,274 @@ bool rd_finish_chrome_close(void *button, int pid, bool press) {
     }
 }
 
+// Bring one verified, non-private external window forward (even across
+// displays or while another app like Terminal is frontmost in Voice mode).
+bool rd_activate_window(int pid, uint32_t wid) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted() || pid <= 0 || !wid || pid == getpid()) return false;
+        NSDictionary *targetInfo = nil;
+        for (NSDictionary *entry in visibleWindows()) {
+            if ([entry[(id)kCGWindowNumber] unsignedIntValue] == wid &&
+                [entry[(id)kCGWindowOwnerPID] intValue] == pid) {
+                targetInfo = windowInfo(entry);
+                break;
+            }
+        }
+        if (!targetInfo) return false;
+        NSRunningApplication *target = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!target) return false;
+        AXUIElementRef app = axApplication(pid, .15);
+        id axWin = standardWindowForBounds(app, targetInfo);
+        if (!axWin) { CFRelease(app); return false; }
+        AXUIElementRef window = (__bridge AXUIElementRef)axWin;
+        if (isBrowserBundle(target.bundleIdentifier) && atomic_load(&incognitoShieldOn) &&
+            browserWindowIsPrivate(window)) {
+            CFRelease(app);
+            return false;
+        }
+        pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        if (active == getpid()) {
+            onMain(^{
+                [NSApp yieldActivationToApplication:target];
+                [target activateWithOptions:0];
+            });
+        } else if (active != pid) {
+            NSURL *bundle = target.bundleURL;
+            BOOL usedLaunchServices = NO;
+            if (bundle && target.bundleIdentifier.length &&
+                [NSRunningApplication runningApplicationsWithBundleIdentifier:target.bundleIdentifier].count == 1) {
+                NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+                config.activates = YES;
+                config.addsToRecentItems = NO;
+                config.promptsUserIfNeeded = NO;
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                __block BOOL ok = NO;
+                [NSWorkspace.sharedWorkspace openApplicationAtURL:bundle configuration:config
+                    completionHandler:^(NSRunningApplication *appOut, NSError *err) {
+                        ok = !err && appOut.processIdentifier == pid;
+                        dispatch_semaphore_signal(done);
+                    }];
+                usedLaunchServices = !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) && ok;
+            }
+            if (!usedLaunchServices) {
+                [target activateWithOptions:0];
+            }
+        }
+        allowSlowAction(window);
+        AXUIElementPerformAction(window, kAXRaiseAction);
+        AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
+        BOOL verified = NO;
+        for (int i = 0; i < 25; i++) {
+            pid_t nowPid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+            if (nowPid == pid) {
+                NSDictionary *front = top();
+                id focused = attribute(app, @"AXFocusedWindow");
+                if ([front[@"pid"] intValue] == pid &&
+                    ([front[@"id"] unsignedIntValue] == wid || [focused isEqual:axWin])) {
+                    verified = YES;
+                    break;
+                }
+                AXUIElementPerformAction(window, kAXRaiseAction);
+                AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
+            }
+            usleep(16000);
+        }
+        CFRelease(app);
+        return verified;
+    }
+}
+
+static id findTabCloseButton(AXUIElementRef tab) {
+    NSArray *children = attribute(tab, @"AXChildren");
+    if (![children isKindOfClass:NSArray.class]) return nil;
+    id close = nil;
+    for (id child in children) {
+        if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) continue;
+        AXUIElementRef item = (__bridge AXUIElementRef)child;
+        if (![attribute(item, @"AXRole") isEqual:@"AXButton"]) continue;
+        NSString *t = validText(attribute(item, @"AXTitle"));
+        NSString *d = validText(attribute(item, @"AXDescription"));
+        if (!([t isEqual:@"Close"] || [t isEqual:@"Close Tab"] ||
+              [d isEqual:@"Close"] || [d isEqual:@"Close Tab"])) continue;
+        if (![attribute(item, @"AXEnabled") isEqual:@YES]) continue;
+        if (close) return nil;
+        close = child;
+    }
+    return close;
+}
+
+static BOOL browserTabSelected(id tab);
+
+// Complete ordered tab strip snapshot (local-only titles, unique IDs, selected flag, rects).
+char *rd_browser_tab_strip_info(int pid, uint32_t wid) {
+    @autoreleasepool {
+        NSArray *tabs = focusedBrowserTabs(pid, wid, NO);
+        if (!tabs.count || tabs.count > 256) return NULL;
+        NSArray<NSNumber *> *ids = browserTabIDs(tabs, YES);
+        if (ids.count != tabs.count) return NULL;
+        NSDictionary *winInfo = nil;
+        for (NSDictionary *entry in visibleWindows()) {
+            if ([entry[(id)kCGWindowNumber] unsignedIntValue] == wid &&
+                [entry[(id)kCGWindowOwnerPID] intValue] == pid) {
+                winInfo = windowInfo(entry);
+                break;
+            }
+        }
+        if (!winInfo) return NULL;
+        NSMutableArray *items = [NSMutableArray arrayWithCapacity:tabs.count];
+        for (NSUInteger i = 0; i < tabs.count; i++) {
+            id obj = tabs[i];
+            AXUIElementRef tab = (__bridge AXUIElementRef)obj;
+            NSString *title = validText(attribute(tab, @"AXTitle"));
+            if (!title.length) title = validText(attribute(tab, @"AXDescription"));
+            CGRect r = axBounds(tab);
+            BOOL hasClose = findTabCloseButton(tab) != nil;
+            [items addObject:@{
+                @"id": ids[i],
+                @"title": title ?: @"",
+                @"selected": @(browserTabSelected(obj)),
+                @"rect": box(r),
+                @"has_close": @(hasClose),
+            }];
+        }
+        return encoded(@{@"window": winInfo, @"tabs": items});
+    }
+}
+
+// Dedicated non-closing tab selection via AXPress on the exact tab element.
+bool rd_select_browser_tab(int pid, uint32_t wid, uint64_t tabID) {
+    @autoreleasepool {
+        if (!tabID || !atomic_load(&listening)) return false;
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return false;
+        NSArray *tabs = focusedBrowserTabs(pid, wid, YES);
+        if (tabs.count < 2) return false;
+        NSArray<NSNumber *> *ids = browserTabIDs(tabs, NO);
+        NSUInteger idx = [ids indexOfObject:@(tabID)];
+        if (idx == NSNotFound ||
+            [ids indexOfObject:@(tabID) inRange:NSMakeRange(idx + 1, ids.count - idx - 1)] != NSNotFound)
+            return false;
+        AXUIElementRef tab = (__bridge AXUIElementRef)tabs[idx];
+        allowSlowAction(tab);
+        return AXUIElementPerformAction(tab, kAXPressAction) == kAXErrorSuccess;
+    }
+}
+
+// Returns 1 if the tab's native Close button was pressed, 0 if no visible
+// Close button exists on that tab (caller may fall back to verified select+Cmd+W),
+// and -1 on hard error.
+int rd_close_browser_tab_button(int pid, uint32_t wid, uint64_t tabID) {
+    @autoreleasepool {
+        if (!tabID || !atomic_load(&listening)) return -1;
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return -1;
+        NSArray *tabs = focusedBrowserTabs(pid, wid, YES);
+        if (tabs.count < 2) return -1;
+        NSArray<NSNumber *> *ids = browserTabIDs(tabs, NO);
+        NSUInteger idx = [ids indexOfObject:@(tabID)];
+        if (idx == NSNotFound ||
+            [ids indexOfObject:@(tabID) inRange:NSMakeRange(idx + 1, ids.count - idx - 1)] != NSNotFound)
+            return -1;
+        AXUIElementRef tab = (__bridge AXUIElementRef)tabs[idx];
+        id close = findTabCloseButton(tab);
+        if (!close) return 0;
+        CGRect rect = axBounds((__bridge AXUIElementRef)close);
+        if (CGRectIsEmpty(rect)) return 0;
+        if (rd_hit(pid, wid, CGRectGetMidX(rect), CGRectGetMidY(rect)) != 0) return -1;
+        allowSlowAction((__bridge AXUIElementRef)close);
+        return AXUIElementPerformAction((__bridge AXUIElementRef)close, kAXPressAction) == kAXErrorSuccess ? 1 : -1;
+    }
+}
+
+// Centerline-locked horizontal drag to reorder a tab without detaching it.
+bool rd_move_browser_tab(int pid, uint32_t wid, uint64_t tabID, uint32_t toIndex) {
+    @autoreleasepool {
+        if (!tabID || !atomic_load(&listening)) return false;
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return false;
+        NSArray *tabs = focusedBrowserTabs(pid, wid, YES);
+        if (tabs.count < 2 || toIndex >= tabs.count) return false;
+        NSArray<NSNumber *> *ids = browserTabIDs(tabs, NO);
+        NSUInteger fromIndex = [ids indexOfObject:@(tabID)];
+        if (fromIndex == NSNotFound || fromIndex == toIndex ||
+            [ids indexOfObject:@(tabID) inRange:NSMakeRange(fromIndex + 1, ids.count - fromIndex - 1)] != NSNotFound)
+            return false;
+        CGRect srcRect = axBounds((__bridge AXUIElementRef)tabs[fromIndex]);
+        CGRect dstRect = axBounds((__bridge AXUIElementRef)tabs[toIndex]);
+        if (CGRectIsEmpty(srcRect) || CGRectIsEmpty(dstRect)) return false;
+        double sy = CGRectGetMidY(srcRect);
+        if (fabs(CGRectGetMidY(dstRect) - sy) > MAX(srcRect.size.height, 24.0)) return false;
+        double sx = CGRectGetMidX(srcRect);
+        double dx = (toIndex > fromIndex)
+            ? (CGRectGetMaxX(dstRect) - MIN(8.0, dstRect.size.width * 0.2))
+            : (CGRectGetMinX(dstRect) + MIN(8.0, dstRect.size.width * 0.2));
+        if (rd_hit(pid, wid, sx, sy) != 0 || rd_hit(pid, wid, dx, sy) != 0) return false;
+
+        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(sx, sy), kCGMouseButtonLeft);
+        if (!post(move)) return false;
+        usleep(25000);
+        if (!atomic_load(&listening) || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return false;
+        if (!rd_mouse(0, sx, sy, 1)) return false;
+        usleep(45000);
+        const int steps = 18;
+        double lastX = sx;
+        BOOL interrupted = NO;
+        for (int i = 1; i <= steps; i++) {
+            if (!atomic_load(&listening) || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+                interrupted = YES;
+                break;
+            }
+            double f = (double)i / (double)steps;
+            double nx = sx + (dx - sx) * f;
+            if (!rd_mouse(2, nx, sy, 1)) {
+                interrupted = YES;
+                break;
+            }
+            lastX = nx;
+            usleep(10000);
+        }
+        usleep(45000);
+        rd_mouse(1, lastX, sy, 1);
+        return !interrupted;
+    }
+}
+
+// Detach the verified active tab using the browser's native menu item.
+bool rd_detach_browser_tab(int pid, uint32_t wid, uint64_t tabID) {
+    @autoreleasepool {
+        if (!tabID || !atomic_load(&listening)) return false;
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return false;
+        NSArray *tabs = focusedBrowserTabs(pid, wid, YES);
+        if (tabs.count < 2) return false;
+        NSArray<NSNumber *> *ids = browserTabIDs(tabs, NO);
+        NSUInteger idx = [ids indexOfObject:@(tabID)];
+        if (idx == NSNotFound || !browserTabSelected(tabs[idx])) return false;
+
+        AXUIElementRef app = axApplication(pid, .2);
+        id menuBar = attribute(app, @"AXMenuBar");
+        CFRelease(app);
+        if (!menuBar) return false;
+        NSArray *menus = attribute((__bridge AXUIElementRef)menuBar, @"AXChildren");
+        if (![menus isKindOfClass:NSArray.class]) return false;
+        for (id barItem in menus) {
+            NSString *barTitle = validText(attribute((__bridge AXUIElementRef)barItem, @"AXTitle"));
+            if (!([barTitle isEqual:@"Tab"] || [barTitle isEqual:@"Window"])) continue;
+            NSArray *submenus = attribute((__bridge AXUIElementRef)barItem, @"AXChildren");
+            for (id submenu in submenus) {
+                NSArray *items = attribute((__bridge AXUIElementRef)submenu, @"AXChildren");
+                if (![items isKindOfClass:NSArray.class]) continue;
+                for (id item in items) {
+                    AXUIElementRef el = (__bridge AXUIElementRef)item;
+                    NSString *title = validText(attribute(el, @"AXTitle"));
+                    if ([title isEqual:@"Move Tab to New Window"] &&
+                        [attribute(el, @"AXEnabled") isEqual:@YES]) {
+                        allowSlowAction(el);
+                        return AXUIElementPerformAction(el, kAXPressAction) == kAXErrorSuccess;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}
+
 char *rd_browser_tab_strip(int pid, uint32_t wid) {
     @autoreleasepool {
         NSArray *tabs = focusedBrowserTabs(pid, wid, NO);
@@ -2513,11 +3031,8 @@ bool rd_select_browser_tab_for_close(int pid, uint32_t wid, uint64_t tabID) {
         id tab = browserTabForClose(pid, wid, tabID);
         if (!tab) return false;
         pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-        if (active == getpid()) {
-            NSRunningApplication *browser = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            if (![browser activateWithOptions:0]) return false;
-            for (unsigned i = 0; i < 24 && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == getpid(); i++)
-                usleep(12000);
+        if (active != pid) {
+            if (!rd_activate_window(pid, wid)) return false;
             tab = browserTabForClose(pid, wid, tabID);
             if (!tab) return false;
         }

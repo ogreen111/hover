@@ -26,55 +26,53 @@ Hover runs on your computer, floats above your apps, lets you bring your own AI 
 - **Linux** is a **preview**. On Hyprland, start with `HOVER_HYPRLAND_CONTROL=1 npm run dev` to opt into desktop control. Only fixture tests are available so far. See [docs/LINUX.md](docs/LINUX.md).
 - **Hover itself is 100% free and MIT licensed.** Third-party APIs and voice services (Google AI Studio, Fish Audio, Firecrawl, OpenAI, Anthropic) have their own pricing and terms. You can run Hover offline for text tasks using **Local (Ollama or LM Studio)** with **Device only** enabled.
 
-## Install Hover
+## Path A: Downloaded app (recommended for most users)
 
-[Choose the Mac or Windows download](README.md#1-install-hover). The installer includes the app. Skip the developer tools below and go to [connect a model](#step-3-connect-one-execution-model). Check [signing status](https://github.com/promptadvisers/hover/releases/latest) before installing. Use the source route if your system blocks the download.
+1. **[Download Hover](README.md#1-install-hover):** Mac users grab `Hover-macOS.dmg` (Apple silicon and Intel, signed and notarized) and drag Hover to **Applications**. Windows users grab the experimental x64 or ARM64 installer (unsigned; check [signing status](https://github.com/promptadvisers/hover/releases/latest)).
+2. **Launch Hover** from Applications (Mac) or Start (Windows). If Hover shows **Waiting for keychain**, check behind other windows for a macOS Keychain prompt.
+3. Skip straight to **[Connect one execution model](#step-1-connect-one-execution-model)** below.
 
-## Build from source (optional, 5 to 10 minutes)
+## Path B: Build from source (developers only, 5 to 10 minutes)
 
-### Step 1: Check prerequisites
-
-- **Node.js 24+** and **Rust 1.95+** (via `rustup`)
-- **macOS:** Xcode Command Line Tools (`xcode-select --install`)
-- **Windows:** MSVC Build Tools, Windows SDK, and WebView2
-- **Disk space:** About 4 GB for the first Rust build
-
-### Step 2: Install dependencies and launch Hover
-
-Open Terminal in this folder and run:
+Prerequisites: **Node.js 24+**, **Rust 1.95+** (`rustup`), Xcode Command Line Tools on Mac (`xcode-select --install`) or MSVC Build Tools + Windows SDK + WebView2 on Windows, and ~4 GB free disk space.
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
 npm run dev
 ```
 
-Want to check which tools, keys, and local servers Hover can see before launching? Run:
+Optional developer diagnostics and sandbox profile:
 
 ```sh
 cargo run --manifest-path src-rust/Cargo.toml --bin reflexdesk -- doctor
-```
-
-Want to test Hover in a completely isolated sandbox profile without touching your `~/.env` or macOS Keychain?
-
-```sh
 HOVER_DATA_DIR=/tmp/hover-try npm run dev
 ```
 
-### Step 3: Connect one execution model
+When running via `npm run dev` on macOS, grant Accessibility, Input Monitoring, and Screen Recording to the **terminal app** that launched Hover, then quit and reopen the terminal. Building a signed local bundle (`python3 scripts/macos-signing.py init` then `scripts/build-macos-app.sh`) gives `Hover.app` its own identity across rebuilds.
+
+## Step 1: Connect one execution model
 
 Open **Console > Connections > Execution** and pick one route:
 
-1. **Use an existing subscription:** Select **Codex CLI** (ChatGPT sign-in) or **Claude Code** (Claude sign-in). Hover invokes each vendor's official CLI with tools and file access turned off and never reads their credential files.
-2. **Use an API key:** Paste keys in **Console > Connections** (saved to macOS Keychain or Windows Credential Manager) or copy `.env.example` to `~/.env` and add `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`.
-3. **Run completely local:** Start Ollama (`http://127.0.0.1:11434`) or LM Studio (`http://127.0.0.1:1234/v1`), select your local model, and toggle **Device only** on.
-4. **Connect Google Antigravity (`agy`) via MCP:** Run `agy login`, start Hover's **Local bridge** under **Connections > Integrations**, copy the **Antigravity CLI command**, and restart `agy`. See [INTEGRATIONS.md](INTEGRATIONS.md#connect-the-antigravity-cli).
+1. **Existing subscription (easiest if already installed):** Select **Codex CLI** (ChatGPT sign-in) or **Claude Code** (Claude sign-in). Hover runs each vendor's official CLI with tools and file access turned off and never reads their credential files.
+2. **API key:** Add `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY` in **Console > Connections > API keys** (stored in macOS Keychain or Windows Credential Manager) or `~/.env`. Note that API keys are billed separately from ChatGPT/Claude subscriptions.
+3. **Local model (Ollama or LM Studio):** Start Ollama (`http://127.0.0.1:11434`) or LM Studio (`http://127.0.0.1:1234/v1`), pick **Local model**, click the **Ollama** or **LM Studio** preset, click **List models**, select an installed 7B+ instruction model (the default `qwen3:0.6b` is only a tiny smoke-test model), click **Test**, and click **Save settings**. Toggle **Device only** on to keep all requests offline.
+4. **Google Antigravity (`agy`) via MCP:** Run `agy login`, start Hover's **Local bridge** under **Connections > Integrations**, copy the **Antigravity CLI command**, and restart `agy`. See [INTEGRATIONS.md](INTEGRATIONS.md#connect-the-antigravity-cli).
 
-### Step 4: Grant macOS permissions and run your first command
+## Step 2: Grant macOS permissions and run Check Hover
 
-1. Press **Option + Space** on macOS (or **Ctrl + Alt + Space** on Windows or Linux with X11). On Wayland, [bind a compositor shortcut](docs/LINUX.md#wayland-shortcuts). If Raycast or Alfred owns Option + Space, launch with `HOVER_SHORTCUT="Ctrl+Shift+H" npm run dev`.
-2. Type **Open Notes** and press Return.
-3. For clicking and typing inside apps on macOS, open **Desktop setup** from the mode menu and enable **Accessibility** and **Input Monitoring** (plus **Screen Recording** for screenshots and **Microphone** for voice).
-4. When running via `npm run dev`, macOS attaches permissions to the terminal app that launched Hover. Building a signed local bundle (`python3 scripts/macos-signing.py init` then `scripts/build-macos-app.sh`) gives Hover.app its own stable identity across rebuilds.
+1. Open **Console > Connections > Desktop access** (or **Desktop setup** from the floating bar).
+2. On macOS, enable **Accessibility** and **Input Monitoring** for desktop control. Enable **Screen Recording** for screenshots (you must quit and reopen Hover after toggling Screen Recording on) and **Microphone** for voice.
+3. **Upgraded from an older Hover version?** If Accessibility or Input Monitoring is already checked yet Hover stays on **Reconnecting input**, click **Show Hover in Finder**, remove the stale Hover entry from System Settings, add the current copy, and quit and reopen Hover (or run `tccutil reset Accessibility app.reflexdesk.desktop` and `tccutil reset ListenEvent app.reflexdesk.desktop` in Terminal).
+4. Click **Check Hover** in **Connections** and run **Test text** (plus **Test mic** and **Test image** if you plan to use voice or screenshots).
+
+## Step 3: Run your first 3 test commands
+
+Press **Option + Space** on Mac (or **Ctrl + Alt + Space** on Windows/X11) to open the floating bar. If another launcher owns Option + Space, Hover falls back to **Option + Shift + Space** or click Hover's menu bar icon and choose **Show controls** (or **Reset bar position** if it opened on another display).
+
+1. **Test 1 (Launch):** Type `Open Notes` (or `Open Calculator`) and press Return.
+2. **Test 2 (Screen read):** Enable **Read the active window** (`Share text`), bring a regular window forward, and type `Read screen`.
+3. **Test 3 (Desktop action):** Bring a scrollable page forward in Chrome and type `Scroll down`. Keep Hover in **Safety** mode until you trust your setup.
 
 ## Let Hover read a window
 

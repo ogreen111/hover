@@ -76,6 +76,9 @@ const stopMessages = {
 
 export const voiceToolName = (name) => Object.hasOwn(names, name) ? names[name] : 'Tool'
 
+const toolSummary = (value) =>
+  typeof value === 'string' && value.trim() && value.length <= 120 ? value.trim() : ''
+
 export function voiceLine(event) {
   if (event.type === 'text' && typeof event.text === 'string' && event.text) {
     const segment =
@@ -90,6 +93,7 @@ export function voiceLine(event) {
   if (!['tool', 'tool_cancelled'].includes(event.type)) return null
   const item = { role: 'tool', final: true }
   const label = voiceToolName(event.name)
+  const heard = Object.hasOwn(names, event.name) ? toolSummary(event.summary) : ''
   if (event.type === 'tool_cancelled' || event.ok !== true) {
     const cancelled = event.type === 'tool_cancelled'
     const access =
@@ -107,6 +111,7 @@ export function voiceLine(event) {
       tone: cancelled ? 'note' : 'stopped',
       glyph: cancelled ? 'stop-circle' : 'warning-circle',
       text: access || reason || label + (cancelled ? ' cancelled' : ' stopped'),
+      ...(heard ? { heard } : {}),
       ...(access ? { access: true } : {}),
     }
   }
@@ -122,6 +127,7 @@ export function voiceLine(event) {
       ((code === 'research' && event.name === 'research_with_firecrawl') ||
         (code === 'indexed' && event.name === 'run_desktop_task')),
     text: known ? outcomes[code] : 'Tool returned a result',
+    ...(heard ? { heard } : {}),
   }
 }
 

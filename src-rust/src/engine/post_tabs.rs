@@ -582,17 +582,21 @@ pub(super) fn one_new_tab(
     false
 }
 
-pub(super) fn tab_snapshot(
-    device: &dyn DesktopDriver,
-    window: &WindowInfo,
-) -> Result<BTreeSet<u64>> {
+pub(super) fn tab_ids_ordered(device: &dyn DesktopDriver, window: &WindowInfo) -> Result<Vec<u64>> {
     let ids = device.browser_tab_ids(window)?;
     let tabs: BTreeSet<_> = ids.iter().copied().collect();
     ensure!(
         !ids.is_empty() && tabs.len() == ids.len() && !tabs.contains(&0),
         "Hover couldn’t verify the browser tab identities"
     );
-    Ok(tabs)
+    Ok(ids)
+}
+
+pub(super) fn tab_snapshot(
+    device: &dyn DesktopDriver,
+    window: &WindowInfo,
+) -> Result<BTreeSet<u64>> {
+    Ok(tab_ids_ordered(device, window)?.into_iter().collect())
 }
 
 impl Run<'_> {
@@ -1016,7 +1020,7 @@ impl Run<'_> {
         let dev = engine.device.clone();
         let pinned = window.clone();
         let mut current =
-            tokio::task::spawn_blocking(move || tab_snapshot(dev.as_ref(), &pinned)).await??;
+            tokio::task::spawn_blocking(move || tab_ids_ordered(dev.as_ref(), &pinned)).await??;
         let mut closed = 0;
         let mut missing = 0;
         for tab in tabs.into_iter().rev() {
@@ -1027,6 +1031,7 @@ impl Run<'_> {
                     current.len() > 1,
                     "Closing this tab would close the browser window"
                 );
+                let before_close = current.clone();
                 let dev = engine.device.clone();
                 let pinned = window.clone();
                 let lock = engine.lock.clone();
@@ -1036,7 +1041,7 @@ impl Run<'_> {
                 })
                 .await?
                 .map_err(|err| anyhow::anyhow!("Closed {closed} tabs. {err}"))?;
-                current.remove(&tab);
+                current.retain(|&id| id != tab);
                 let start = Instant::now();
                 let mut verified = false;
                 for at in [0, 8, 20, 45, 90, 170, 360, 650, 1000] {
@@ -1046,16 +1051,14 @@ impl Run<'_> {
                     let dev = engine.device.clone();
                     let pinned = window.clone();
                     let now =
-                        tokio::task::spawn_blocking(move || tab_snapshot(dev.as_ref(), &pinned))
+                        tokio::task::spawn_blocking(move || tab_ids_ordered(dev.as_ref(), &pinned))
                             .await??;
                     if now == current {
                         verified = true;
                         break;
                     }
                     ensure!(
-                        now.len() == current.len() + 1
-                            && now.contains(&tab)
-                            && current.is_subset(&now),
+                        now == before_close,
                         "Closed {closed} tabs. The browser tab strip changed during verification."
                     );
                 }

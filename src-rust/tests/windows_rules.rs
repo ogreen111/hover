@@ -3,6 +3,7 @@
 use reflexdesk::model;
 
 #[path = "../src/platform/windows/rules.rs"]
+#[allow(dead_code)]
 mod rules;
 
 use model::Rect;
@@ -235,4 +236,135 @@ fn a_recognized_app_is_found_by_its_start_menu_name() {
     assert!(found("cursor.exe").is_none());
     assert_eq!(programs("teams.exe"), ["ms-teams.exe", "teams.exe"]);
     assert_eq!(programs("slack.exe"), ["slack.exe"]);
+}
+
+#[test]
+fn only_a_writable_notepad_document_in_the_same_process_qualifies() {
+    let class = "RichEditD2DPT";
+    let allowed = notepad_editor;
+    assert!(allowed("Notepad.exe", 27, 27, class, Some(false)));
+    for app in ["chrome.exe", "msedge.exe", "word.exe", "Notepad.exe.fake"] {
+        assert!(!allowed(app, 27, 27, class, Some(false)));
+    }
+    for flag in [None, Some(true)] {
+        assert!(!allowed("Notepad.exe", 27, 27, class, flag));
+    }
+    assert!(!allowed("Notepad.exe", 27, 28, class, Some(false)));
+    assert!(!allowed("Notepad.exe", 0, 0, class, Some(false)));
+    assert!(!allowed("Notepad.exe", 27, 27, "Edit", Some(false)));
+}
+
+#[test]
+fn a_notepad_document_must_start_blank_and_still_match_what_was_typed() {
+    let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    assert!(matches_typed_prefix(&[], "hello", 0));
+    assert!(!matches_typed_prefix(&units(" "), "hello", 0));
+    assert!(!matches_typed_prefix(&units("draft"), "hello", 0));
+    assert!(matches_typed_prefix(&units("hel"), "hello", 3));
+    assert!(!matches_typed_prefix(&units("hey"), "hello", 3));
+    assert!(!matches_typed_prefix(&units("he"), "hello", 3));
+    assert!(matches_typed_prefix(&units("👋"), "👋 hi", 2));
+}
+
+#[test]
+fn notepad_delta_supports_blank_and_non_blank_edits_and_rejects_drift() {
+    let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    // Blank start behaves like prefix matching.
+    assert_eq!(
+        matches_typed_delta(&[], &[], "hello", 0, None),
+        Some(DeltaMatch::Unchanged)
+    );
+    assert_eq!(
+        matches_typed_delta(&[], &units("hel"), "hello", 3, None),
+        Some(DeltaMatch::At(0))
+    );
+    assert_eq!(
+        matches_typed_delta(&[], &units("hey"), "hello", 3, Some(0)),
+        None
+    );
+
+    // Non-blank append at end (including CRLF existing lines and emoji).
+    let existing = units("Line 1\r\n");
+    assert_eq!(
+        matches_typed_delta(&existing, &existing, "world 👋", 0, None),
+        Some(DeltaMatch::Unchanged)
+    );
+    let after = units("Line 1\r\nworld ");
+    let locked = matches_typed_delta(&existing, &after, "world 👋", 6, None);
+    assert_eq!(locked, Some(DeltaMatch::At(existing.len())));
+    let after_emoji = units("Line 1\r\nworld 👋");
+    assert_eq!(
+        matches_typed_delta(&existing, &after_emoji, "world 👋", 8, Some(existing.len())),
+        Some(DeltaMatch::At(existing.len()))
+    );
+
+    // Mid-document insertion locks its caret offset and rejects external edits.
+    let doc = units("Hello world");
+    let inserted = units("Hello brave world");
+    assert_eq!(
+        matches_typed_delta(&doc, &inserted, "brave ", 6, None),
+        Some(DeltaMatch::At(6))
+    );
+    // Once locked at offset 6, a shift to offset 0 must fail.
+    let shifted = units("brave Hello world");
+    assert_eq!(
+        matches_typed_delta(&doc, &shifted, "brave ", 6, Some(6)),
+        None
+    );
+    // An external modification to existing text fails even with matching length.
+    let corrupted = units("Jello brave world");
+    assert_eq!(
+        matches_typed_delta(&doc, &corrupted, "brave ", 6, Some(6)),
+        None
+    );
+}
+
+#[test]
+fn writable_document_requires_same_process_writable_and_focusable() {
+    assert!(writable_document(42, 42, Some(false), true));
+    assert!(!writable_document(42, 42, Some(true), true));
+    assert!(!writable_document(42, 42, None, true));
+    assert!(!writable_document(42, 42, Some(false), false));
+    assert!(!writable_document(42, 43, Some(false), true));
+    assert!(!writable_document(0, 0, Some(false), true));
+}
+
+#[test]
+fn focus_retry_and_launch_visibility_respect_foreground_ownership() {
+    assert!(retry_focus_on_foreground(false, true, false));
+    assert!(retry_focus_on_foreground(false, false, true));
+    assert!(!retry_focus_on_foreground(true, false, false));
+    // A different external user app took focus: stop immediately.
+    assert!(!retry_focus_on_foreground(false, false, false));
+
+    assert!(launch_candidate_visible(true, false, false));
+    assert!(launch_candidate_visible(false, true, false));
+    assert!(!launch_candidate_visible(false, true, true));
+    assert!(!launch_candidate_visible(false, false, false));
+    assert_eq!(launch_window_id(0x0012_3456), 0x0012_3456);
+    assert_eq!(launch_window_id(u64::MAX), 0);
+}
+
+#[test]
+fn keyboard_gestures_skip_pointer_hit_and_scroll_deltas_are_calibrated() {
+    use model::Gesture;
+    assert!(!needs_pointer(&Gesture::Enter));
+    assert!(!needs_pointer(&Gesture::Shortcut {
+        key: "reload".into()
+    }));
+    assert!(needs_pointer(&Gesture::Click));
+    assert!(needs_pointer(&Gesture::Double));
+    assert!(needs_pointer(&Gesture::Scroll { lines: -6 }));
+    assert!(needs_pointer(&Gesture::Type {
+        text: "hi".into(),
+        submit: false
+    }));
+
+    assert_eq!(scroll_wheel_delta(0), 0);
+    assert_eq!(scroll_wheel_delta(-2), -120);
+    assert_eq!(scroll_wheel_delta(2), 120);
+    assert_eq!(scroll_wheel_delta(-6), -360);
+    assert_eq!(scroll_wheel_delta(6), 360);
+    assert_eq!(scroll_wheel_delta(-12), -720);
+    assert_eq!(scroll_wheel_delta(12), 720);
 }

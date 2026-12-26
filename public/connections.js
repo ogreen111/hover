@@ -38,8 +38,9 @@ ${sw('incognito_shield', 'Incognito shield', 'Avoid reading anything in Incognit
 ${sw('pixels', 'Include window images', 'Allow snapshots of the active window for tasks and screen questions. Hide private content first.')}
 ${sw('thumbnails', 'Save local previews', 'Keep small screenshots in your activity log. Exports include these images.')}
 </div>
-<div class="group"><h2>System permissions</h2><p class="hint">Desktop control uses Accessibility and Input Monitoring. Hover notices most changes by itself. Images and voice are optional.</p>
-<div class="provider-line" id="repair-access" hidden><span><strong>Already enabled?</strong><small>Remove the old Hover entry, then add this copy.</small></span><button type="button" class="soft" data-action="reveal-app">Show Hover in Finder</button></div>
+<div class="group"><h2>System permissions</h2><p class="hint" id="permissions-intro">Desktop control uses Accessibility and Input Monitoring. Hover notices most changes by itself. Images and voice are optional.</p>
+<div class="provider-line" id="repair-access" hidden><span><strong>Already enabled after an update?</strong><small>Remove the old Hover entry in System Settings, add this copy, then quit and reopen Hover. Or reset in Terminal: <code>tccutil reset Accessibility app.reflexdesk.desktop</code></small></span><div class="button-row"><button type="button" class="soft" data-action="reveal-app">Show Hover in Finder</button><button type="button" class="soft" data-action="quit">Quit Hover</button></div></div>
+<div class="provider-line" id="repair-source" hidden><span><strong>Running from source?</strong><small>Grant Accessibility, Input Monitoring, and Screen Recording to your terminal app, then quit and reopen it.</small></span></div>
 ${Object.entries(permissionNames)
   .map(
     ([kind, title]) =>
@@ -67,6 +68,7 @@ function form() {
        </aside>
        <div class="voice-fields">
        <div class="field-grid"><label>Service${select('voice', voices, 'Voice service')}</label><label>Microphone${select('mic', { '': 'System default' }, 'Microphone')}</label></div>
+       <div class="planner-info" id="voice-key-row" hidden><p class="hint" id="voice-key-hint"></p><button class="quiet" type="button" data-panel="keys" data-jump>API keys ${icon('arrow-right')}</button></div>
         <div class="mic-check" id="mic-check">
           <div class="button-row">
             <button type="button" id="check-input" class="soft" aria-describedby="check-hint">Test mic</button>
@@ -260,6 +262,23 @@ export function connections({ send, save, refresh, current, notify, protect }) {
         ? 'For Duplex, hold until the action starts. Muting blocks new actions. Google bills connected time, even on mute.'
         : 'Press Space to interrupt a reply. Your mic pauses during playback to prevent echo.'
     $('#text-hint').hidden = voice !== 'text'
+    const voiceRow = $('#voice-key-row')
+    const keys = current()?.keys || {}
+    if (voice === 'text') {
+      voiceRow.hidden = true
+    } else if (['fish', 'fish_realtime'].includes(voice)) {
+      voiceRow.hidden = false
+      $('#voice-key-hint').textContent = keys.fish
+        ? 'Fish Audio key · Available'
+        : 'Add a Fish Audio API key before starting a call or setting up a private agent.'
+    } else if (googleVoice(voice)) {
+      voiceRow.hidden = false
+      $('#voice-key-hint').textContent = keys.google
+        ? 'Google AI key · Available'
+        : 'Add a Google AI API key before starting a Gemini voice call.'
+    } else {
+      voiceRow.hidden = true
+    }
     $('#mic').disabled = voice === 'text'
     $('#mic-options').hidden = voice === 'text'
     $('#mic-check').hidden = voice === 'text'
@@ -301,19 +320,43 @@ export function connections({ send, save, refresh, current, notify, protect }) {
       $('#key-local').textContent = s.local_key_tested
         ? 'Tested this session for ' + s.prefs.local_url
         : (source[s.sources?.local] || 'Key available') + ' · Test it before use'
-    for (const name in permissionNames)
-      $('#permission-' + name).textContent = s.permissions[name]
-        ? 'Available'
-        : name === 'monitor' && s.permissions.monitor_allowed
-          ? 'Reconnecting'
-          : name === 'capture' && s.can_reveal
-            ? 'Off. After you turn it on, quit and reopen Hover.'
-            : 'Off'
-    $('#capture-restart').hidden = !askedCapture || !s.can_reveal || !!s.permissions.capture
+    const isWindows = s.supports?.platform === 'windows'
+    const isMac = s.supports?.platform === 'macos' || !!s.can_reveal
+    $('#permissions-intro').textContent = isWindows
+      ? 'Desktop control is experimental on Windows. Accessibility and input hooks do not require separate Windows toggles. Microphone access is managed in Windows privacy settings.'
+      : 'Desktop control uses Accessibility and Input Monitoring. Hover notices most changes by itself. Images and voice are optional.'
+    for (const name in permissionNames) {
+      const btn = root.querySelector(`[data-permission="${name}"]`)
+      if (isWindows && ['accessibility', 'monitor'].includes(name)) {
+        $('#permission-' + name).textContent =
+          name === 'monitor' && !s.permissions.monitor
+            ? 'Input listener offline. Restart Hover.'
+            : 'Managed by Windows'
+        if (btn) btn.hidden = true
+      } else if (isWindows && name === 'microphone') {
+        $('#permission-microphone').textContent = 'Managed in Windows microphone privacy settings'
+        if (btn) btn.hidden = false
+      } else {
+        if (btn) btn.hidden = false
+        $('#permission-' + name).textContent = s.permissions[name]
+          ? 'Available'
+          : name === 'monitor' && s.permissions.monitor_allowed
+            ? 'Reconnecting. Quit and reopen Hover, or remove and re-add Hover in Input Monitoring.'
+            : name === 'capture' && isMac
+              ? 'Off. After you turn it on, quit and reopen Hover.'
+              : 'Off'
+      }
+    }
+    $('#capture-restart').hidden = !(askedCapture || s.prefs.pixels) || !isMac || !!s.permissions.capture
     appearance(s)
+    // Show stale-TCC recovery whenever Accessibility OR the live input listener is off,
+    // including when macOS reports monitor_allowed=true for a stale grant.
     $('#repair-access').hidden =
-      !s.can_reveal ||
-      (s.permissions.accessibility && (s.permissions.monitor || s.permissions.monitor_allowed))
+      !s.can_reveal || (s.permissions.accessibility && s.permissions.monitor)
+    $('#repair-source').hidden =
+      !!s.can_reveal ||
+      s.supports?.platform !== 'macos' ||
+      (s.permissions.accessibility && s.permissions.monitor)
     if (!force && dirty) {
       if (version && s.settings_id !== version) {
         // Take over what changed elsewhere, such as the mode or a newly connected
@@ -574,6 +617,16 @@ export function connections({ send, save, refresh, current, notify, protect }) {
     if (!login && !permission && !action) return
     e.preventDefault()
     protect(el, async () => {
+      if (action === 'reset-compatible') {
+        const saved = current().prefs
+        for (const key of Object.keys(saved)) {
+          if (key.startsWith('compatible_')) fill(key, saved[key])
+        }
+        if (edited().length) changed()
+        else render(current(), true)
+        $('#local_url').focus()
+        return
+      }
       if (action === 'discard') {
         render(current(), true)
         provider.update(true)

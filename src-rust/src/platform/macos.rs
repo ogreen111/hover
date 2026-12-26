@@ -21,10 +21,17 @@ extern "C" {
     ) -> *mut c_char;
     fn rd_finish_chrome_close(button: *mut std::ffi::c_void, pid: i32, press: bool) -> bool;
     fn rd_browser_tab_strip(pid: i32, wid: u32) -> *mut c_char;
+    fn rd_browser_tab_strip_info(pid: i32, wid: u32) -> *mut c_char;
+    fn rd_activate_window(pid: i32, wid: u32) -> bool;
+    fn rd_select_browser_tab(pid: i32, wid: u32, tab: u64) -> bool;
+    fn rd_close_browser_tab_button(pid: i32, wid: u32, tab: u64) -> i32;
+    fn rd_move_browser_tab(pid: i32, wid: u32, tab: u64, to_index: u32) -> bool;
+    fn rd_detach_browser_tab(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_restore_browser_source(pid: i32, wid: u32, document: *const c_char) -> bool;
     fn rd_open_browser_tab(pid: i32, wid: u32, url: *const c_char) -> bool;
     fn rd_select_browser_tab_for_close(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_verify_selected_browser_tab(pid: i32, wid: u32, tab: u64) -> bool;
+    fn rd_textedit_stopped() -> bool;
     fn rd_top() -> *mut c_char;
     fn rd_top_on(display: u32) -> *mut c_char;
     fn rd_displays(list_windows: bool) -> *mut c_char;
@@ -58,6 +65,7 @@ extern "C" {
     ) -> *mut c_char;
     fn rd_mouse(kind: i32, x: f64, y: f64, count: i32) -> bool;
     fn rd_key(code: i32, command: bool, value: *const u16, length: i32) -> bool;
+    fn rd_key_mods(code: i32, mods: u32, value: *const u16, length: i32) -> bool;
     fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> bool;
     fn rd_open_app(app: *const c_char) -> bool;
     fn rd_hide_app(app: *const c_char) -> bool;
@@ -106,6 +114,7 @@ struct Tree {
     document: Option<Rect>,
     x_page: XPage,
     values: Vec<String>,
+    blank_textedit: bool,
     targets: Vec<Target>,
     spans: Vec<Span>,
     secure: bool,
@@ -232,6 +241,32 @@ fn needs_pointer(gesture: &Gesture) -> bool {
     !matches!(gesture, Gesture::Enter | Gesture::Shortcut { .. })
 }
 
+/// Convert Hover's 3-tier logical scroll units (small=2, normal=6, large=12)
+/// into viewport-scaled pixel travel so macOS Retina displays move meaningfully
+/// instead of a ~60px raw line wheel tick.
+fn calibrated_scroll_pixels(lines: i32, viewport_h: f64) -> i32 {
+    if lines == 0 {
+        return 0;
+    }
+    let sign = lines.signum();
+    let h = if viewport_h.is_finite() && viewport_h >= 120. {
+        viewport_h
+    } else {
+        800.
+    };
+    let mag = lines.unsigned_abs();
+    let px = if mag <= 2 {
+        (h * 0.14).round().clamp(80., 160.) as i32
+    } else if mag <= 6 {
+        (h * 0.45).round().clamp(280., 480.) as i32
+    } else if mag <= 12 {
+        (h * 0.80).round().clamp(520., 960.) as i32
+    } else {
+        ((mag as f64) * 70.).round().clamp(520., 30_000.) as i32
+    };
+    sign * px
+}
+
 #[derive(Default)]
 pub struct Native;
 impl Native {
@@ -350,6 +385,7 @@ impl Native {
         frame.targets = ax.targets;
         frame.spans = ax.spans;
         frame.field_values = ax.values;
+        frame.blank_textedit = ax.blank_textedit;
         if private_frame(&frame) {
             self.release_capture();
             bail!("Incognito or private window excluded");
@@ -392,6 +428,7 @@ impl Native {
                 frame.targets = retry.targets;
                 frame.spans = retry.spans;
                 frame.field_values = retry.values;
+                frame.blank_textedit = retry.blank_textedit;
             }
         }
         frame.controls_capped = mark == Tree::CAPPED;
@@ -450,20 +487,7 @@ fn shield_verdict(answer: i32) -> Result<()> {
 /// the first and mail or chat pages update the second during a scan. A number
 /// anywhere else can name a different document, such as "report (2)".
 fn steady_title(title: &str) -> String {
-    fn after_count(s: &str) -> Option<&str> {
-        let tail = s.strip_prefix('(')?;
-        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-        (1..=6).contains(&digits).then_some(())?;
-        tail[digits..].strip_prefix(") ")
-    }
-    let text = title.trim().trim_start_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(c, '\u{2800}'..='\u{28ff}' | '\u{2720}'..='\u{274b}' | '\u{25a0}'..='\u{25ff}' | '·' | '•' | '*')
-    });
-    if let Some(rest) = text.strip_prefix("Inbox ").and_then(after_count) {
-        return format!("Inbox {}", rest.trim_start());
-    }
-    after_count(text).unwrap_or(text).trim().into()
+    crate::model::steady_title(title)
 }
 /// The same window showing the same page. Only a counter or an activity symbol
 /// in its title may differ.
@@ -779,6 +803,9 @@ impl DesktopDriver for Native {
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, Some(display))
     }
+    fn textedit_stopped(&self) -> bool {
+        unsafe { rd_textedit_stopped() }
+    }
     fn displays(&self, list_windows: bool) -> Result<Vec<Display>> {
         decode(unsafe { rd_displays(list_windows) }).context("Could not read the display layout")
     }
@@ -833,6 +860,75 @@ impl DesktopDriver for Native {
             "Focus changed, run the step again"
         );
         Ok(())
+    }
+    fn activate_window(&self, win: &WindowInfo) -> Result<bool> {
+        Ok(unsafe { rd_activate_window(win.pid as i32, win.id as u32) })
+    }
+    fn browser_tab_strip(&self, window: &WindowInfo) -> Result<Option<TabStrip>> {
+        let strip: Option<TabStrip> =
+            decode(unsafe { rd_browser_tab_strip_info(window.pid as i32, window.id as u32) });
+        let Some(strip) = strip else {
+            bail!("Hover couldn’t read the browser’s tab strip. Bring the browser window to the front and try again.");
+        };
+        Ok(Some(strip))
+    }
+    fn select_browser_tab(
+        &self,
+        window: &WindowInfo,
+        tab: u64,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        ensure!(lock.live(ticket), "Stopped before switching tabs");
+        ensure!(
+            unsafe { rd_select_browser_tab(window.pid as i32, window.id as u32, tab) },
+            "Could not select the target tab in the browser window"
+        );
+        Ok(())
+    }
+    fn move_browser_tab(
+        &self,
+        window: &WindowInfo,
+        tab: u64,
+        to_index: usize,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        ensure!(lock.live(ticket), "Stopped before moving the tab");
+        let idx = u32::try_from(to_index).context("Invalid tab position")?;
+        ensure!(
+            unsafe { rd_move_browser_tab(window.pid as i32, window.id as u32, tab, idx) },
+            "Could not move the tab in the browser window"
+        );
+        Ok(())
+    }
+    fn detach_browser_tab(
+        &self,
+        window: &WindowInfo,
+        tab: u64,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        ensure!(lock.live(ticket), "Stopped before detaching the tab");
+        ensure!(
+            unsafe { rd_detach_browser_tab(window.pid as i32, window.id as u32, tab) },
+            "Could not move the tab to a new browser window"
+        );
+        Ok(())
+    }
+    fn close_identified_browser_tab(
+        &self,
+        window: &WindowInfo,
+        tab: u64,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        ensure!(lock.live(ticket), "Stopped before closing the tab");
+        match unsafe { rd_close_browser_tab_button(window.pid as i32, window.id as u32, tab) } {
+            1 => Ok(()),
+            0 => self.close_browser_tab(window, tab, lock, ticket),
+            _ => bail!("Could not close the identified tab in the browser window"),
+        }
     }
     fn open_url(&self, url: &str) -> Result<()> {
         let parsed = reqwest::Url::parse(url).context("Invalid URL")?;
@@ -1284,7 +1380,17 @@ impl DesktopDriver for Native {
                 thread::sleep(Duration::from_millis(20));
                 click(2)?;
             }
-            Gesture::Scroll { lines } => mouse(3, x, y, *lines)?,
+            Gesture::Scroll { lines } => {
+                let pixels = calibrated_scroll_pixels(*lines, action.target.rect.h);
+                mouse(4, x, y, pixels)?
+            }
+            Gesture::ScrollPixels { pixels, .. } => {
+                ensure!(
+                    (1..=30_000).contains(&pixels.unsigned_abs()),
+                    "Invalid page scroll"
+                );
+                mouse(4, x, y, *pixels)?;
+            }
             Gesture::Drag { to } => {
                 let (a, b) = to.center();
                 ensure!(
@@ -1309,31 +1415,40 @@ impl DesktopDriver for Native {
             }
             Gesture::Enter => key(36, false, &[])?,
             Gesture::Shortcut { key: k } => {
-                let (code, cmd) = match k.as_str() {
-                    "find" => (3, true),
-                    "select_all" => (0, true),
-                    "copy" => (8, true),
-                    "paste" => (9, true),
-                    "undo" => (6, true),
-                    "save" => (1, true),
-                    "address_bar" => (37, true),
-                    "new_tab" => (17, true),
-                    "close_tab" => (13, true),
-                    "reload" => (15, true),
-                    "back" => (33, true),
-                    "forward" => (30, true),
-                    "tab" => (48, false),
-                    "escape" => (53, false),
-                    "enter" => (36, false),
-                    "backspace" => (51, false),
-                    "space" => (49, false),
-                    "up" => (126, false),
-                    "down" => (125, false),
-                    "left" => (123, false),
-                    "right" => (124, false),
+                // mods bitmask: 1=Command, 2=Control, 4=Option, 8=Shift.
+                let (code, mods): (i32, u32) = match k.as_str() {
+                    "find" => (3, 1),
+                    "select_all" => (0, 1),
+                    "copy" => (8, 1),
+                    "paste" => (9, 1),
+                    "undo" => (6, 1),
+                    "save" => (1, 1),
+                    "address_bar" => (37, 1),
+                    "new_tab" => (17, 1),
+                    "close_tab" => (13, 1),
+                    "next_tab" => (48, 2),            // Control+Tab
+                    "previous_tab" => (48, 2 | 8),    // Control+Shift+Tab
+                    "move_tab_left" => (116, 2 | 8),  // Control+Shift+PageUp
+                    "move_tab_right" => (121, 2 | 8), // Control+Shift+PageDown
+                    "reload" => (15, 1),
+                    "back" => (33, 1),
+                    "forward" => (30, 1),
+                    "tab" => (48, 0),
+                    "escape" => (53, 0),
+                    "enter" => (36, 0),
+                    "backspace" => (51, 0),
+                    "space" => (49, 0),
+                    "up" => (126, 0),
+                    "down" => (125, 0),
+                    "left" => (123, 0),
+                    "right" => (124, 0),
                     _ => bail!("Unknown shortcut"),
                 };
-                key(code, cmd, &[])?;
+                check()?;
+                ensure!(
+                    unsafe { rd_key_mods(code, mods, std::ptr::null(), 0) },
+                    "Key event failed"
+                );
             }
             Gesture::Type { text, submit } => {
                 unsafe { rd_mark_focus(win.pid as i32) };

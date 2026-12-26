@@ -115,6 +115,127 @@ pub fn same_control(label: &str, rect: Rect, name: &str, at: Rect) -> bool {
         && near(rect.h, at.h)
 }
 
+/// Only the Notepad editor reported in #33. A writable document alone
+/// does not identify a safe typing destination.
+pub fn notepad_editor(
+    app: &str,
+    pid: u32,
+    owner: i32,
+    class: &str,
+    read_only: Option<bool>,
+) -> bool {
+    app.eq_ignore_ascii_case("notepad.exe")
+        && pid != 0
+        && u32::try_from(owner) == Ok(pid)
+        && class == "RichEditD2DPT"
+        && read_only == Some(false)
+}
+
+/// Start with an empty document. If focus moves or another writer changes
+/// the contents, the next check must stop the remaining keystrokes.
+pub fn matches_typed_prefix(value: &[u16], text: &str, sent: usize) -> bool {
+    value.len() == sent && value.iter().copied().eq(text.encode_utf16().take(sent))
+}
+
+/// A writable, keyboard-focusable UIA Document control owned by the foreground
+/// window process. Typing into it still goes through Safety review.
+pub fn writable_document(pid: u32, owner: i32, read_only: Option<bool>, focusable: bool) -> bool {
+    pid != 0 && u32::try_from(owner) == Ok(pid) && read_only == Some(false) && focusable
+}
+
+/// Match result for typing into a blank or existing Notepad document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaMatch {
+    Unchanged,
+    At(usize),
+}
+
+/// Verify that typing `sent` UTF-16 units of `text` into a Notepad document
+/// that started with `initial` produced `value` at one consistent insertion
+/// offset, with no external edits or focus drift.
+pub fn matches_typed_delta(
+    initial: &[u16],
+    value: &[u16],
+    text: &str,
+    sent: usize,
+    locked_offset: Option<usize>,
+) -> Option<DeltaMatch> {
+    if sent == 0 {
+        return (value == initial).then_some(DeltaMatch::Unchanged);
+    }
+    if initial.is_empty() && locked_offset.is_none_or(|k| k == 0) {
+        return matches_typed_prefix(value, text, sent).then_some(DeltaMatch::At(0));
+    }
+    let inserted: Vec<u16> = text.encode_utf16().take(sent).collect();
+    if inserted.len() != sent || value.len() != initial.len() + sent {
+        return None;
+    }
+    let fits = |k: usize| {
+        k <= initial.len()
+            && value[..k] == initial[..k]
+            && value[k..k + sent] == inserted[..]
+            && value[k + sent..] == initial[k..]
+    };
+    if let Some(k) = locked_offset {
+        return fits(k).then_some(DeltaMatch::At(k));
+    }
+    if fits(initial.len()) {
+        return Some(DeltaMatch::At(initial.len()));
+    }
+    (0..initial.len()).find(|&k| fits(k)).map(DeltaMatch::At)
+}
+
+/// Convert a Windows HWND handle value into `LaunchInfo.window`.
+pub fn launch_window_id(hwnd: u64) -> u32 {
+    u32::try_from(hwnd).unwrap_or(0)
+}
+
+/// Whether a window found behind Hover may be reported as the launched target
+/// before Hover yields focus to it. Never report a background app while a
+/// different external application holds foreground focus.
+pub fn launch_candidate_visible(
+    fg_is_target: bool,
+    fg_is_own: bool,
+    target_minimized: bool,
+) -> bool {
+    fg_is_target || (fg_is_own && !target_minimized)
+}
+
+/// Only keep retrying `SetForegroundWindow` while foreground is transitioning
+/// (null) or still belongs to Hover. If another user app took focus, stop.
+pub fn retry_focus_on_foreground(fg_is_target: bool, fg_is_own: bool, fg_is_null: bool) -> bool {
+    !fg_is_target && (fg_is_own || fg_is_null)
+}
+
+/// Keyboard-only gestures follow keyboard focus and must not be blocked by
+/// Hover's bar or a small popup overlapping the center of the window.
+pub fn needs_pointer(gesture: &crate::model::Gesture) -> bool {
+    !matches!(
+        gesture,
+        crate::model::Gesture::Enter | crate::model::Gesture::Shortcut { .. }
+    )
+}
+
+/// Convert Hover's 3-tier logical scroll units (small=2, normal=6, large=12)
+/// into calibrated Win32 `MOUSEEVENTF_WHEEL` deltas (120 = 1 wheel notch).
+pub fn scroll_wheel_delta(lines: i32) -> i32 {
+    if lines == 0 {
+        return 0;
+    }
+    let sign = lines.signum();
+    let mag = lines.unsigned_abs();
+    let delta = if mag <= 2 {
+        120
+    } else if mag <= 6 {
+        360
+    } else if mag <= 12 {
+        720
+    } else {
+        (mag.min(24) as i32) * 60
+    };
+    sign * delta
+}
+
 /// `MOUSEEVENTF` down and up flags for the button that clicks. Input is sent
 /// as a physical button, so a swapped mouse clicks with the right one.
 pub fn primary_button(swapped: bool) -> (u32, u32) {
@@ -197,4 +318,62 @@ pub fn shortcut(roots: &[PathBuf], exe: &str) -> Option<PathBuf> {
     shortcut_names(exe)
         .iter()
         .find_map(|name| roots.iter().find_map(|root| find(root, name, 2)))
+}
+
+/// Stable non-zero 64-bit identity derived from a Windows UIA `RuntimeId`.
+pub fn runtime_id_hash(runtime_id: &[i32]) -> u64 {
+    use sha2::{Digest, Sha256};
+    if runtime_id.is_empty() {
+        return 0;
+    }
+    let mut h = Sha256::new();
+    for &part in runtime_id {
+        h.update(part.to_le_bytes());
+    }
+    let digest = h.finalize();
+    let val = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    if val == 0 {
+        1
+    } else {
+        val
+    }
+}
+
+/// Choose the display with the largest intersection area for `window`.
+pub fn display_for_rect(window: Rect, screens: &[(u32, Rect)]) -> Option<u32> {
+    if !window.valid() {
+        return None;
+    }
+    let mut best = None;
+    let mut largest = 0.0_f64;
+    for &(id, screen) in screens {
+        if !screen.valid() {
+            continue;
+        }
+        let left = window.x.max(screen.x);
+        let top = window.y.max(screen.y);
+        let right = (window.x + window.w).min(screen.x + screen.w);
+        let bottom = (window.y + window.h).min(screen.y + screen.h);
+        if right > left && bottom > top {
+            let area = (right - left) * (bottom - top);
+            if area > largest {
+                largest = area;
+                best = Some(id);
+            }
+        }
+    }
+    best
+}
+
+/// Number of `Ctrl+Shift+PageUp` (negative) or `Ctrl+Shift+PageDown` (positive)
+/// steps needed to move a tab from `from_index` to `to_index`.
+pub fn tab_move_steps(from_index: usize, to_index: usize, len: usize) -> Option<(bool, usize)> {
+    if len < 2 || from_index >= len || to_index >= len || from_index == to_index {
+        return None;
+    }
+    if to_index > from_index {
+        Some((true, to_index - from_index))
+    } else {
+        Some((false, from_index - to_index))
+    }
 }

@@ -3262,6 +3262,15 @@ body[data-status='idle'] .sheet .latency, .sheet .latency:disabled, .sheet.expan
 .model-line .choice .ico { pointer-events: none; color: color-mix(in oklab, var(--theme-accent) 21%, color-mix(in oklab, var(--theme-foreground) 95%, var(--theme-background))); }
 .model-line .choice select:hover:not(:disabled) { color: color-mix(in oklab, var(--theme-accent) 18%, var(--theme-foreground)); background: var(--theme-background); }
 .model-line .choice select:disabled { opacity: 1; color: color-mix(in oklab, var(--theme-accent) 10%, color-mix(in oklab, var(--theme-foreground) 66%, var(--theme-background))); cursor: default; }
+.heard-line {
+  display: inline;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.voice-tool .heard-line {
+  display: block;
+  margin-top: 2px;
+}
 .sheet .widget-strip.lower { margin: auto 10px 0; height: 30px; gap: 4px; }
 .sheet .widget-strip .handle { color: color-mix(in oklab, var(--theme-accent) 19%, color-mix(in oklab, var(--theme-foreground) 63%, var(--theme-background))); margin: 0 -4px 0 -5px; }
 .sheet .widget-strip .handle .ico { pointer-events: none; }

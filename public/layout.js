@@ -144,7 +144,7 @@ export function widget() {
       <div><small>Execution model</small>${select('widget-planner', executors, 'Execution model')}</div>
       <div><small id="widget-voice-label" role="status">Voice</small>${select('widget-voice', voices, 'Voice service')}</div>
     </div>
-    <div class="width-setting"><label for="bar-width">Bar width</label><input id="bar-width" type="range" min="316" max="640" step="4" value="424"><output for="bar-width">424</output><button type="button" data-action="reset-place">Reset position &amp; size</button></div>
+    <div class="width-setting"><label for="bar-width">Bar width</label><input id="bar-width" type="range" min="316" max="640" step="4" value="424"><output for="bar-width">424</output><button type="button" id="widget-voice-quick" data-action="enable-voice-quick" hidden></button><button type="button" data-action="reset-place">Reset position &amp; size</button></div>
   </div>
   <button type="button" class="task-mark" data-grab data-action="task-controls" title="Show controls" aria-label="Show controls">${iris}<img class="live-fire" alt="" src="./firecrawl.png"></button>
   <div class="widget-strip lower">
@@ -210,6 +210,7 @@ const setup = `<section class="intro" id="setup" hidden>
 </section>`
 const starters = `<div class="starters">
   <h2>Try a task</h2>
+  <button data-starter="Open Notes"><span>${icon('cursor-click')}</span><b>Open an app to test Hover</b><small>First step</small>${icon('arrow-up-left')}</button>
   <button data-starter="Go on YouTube and search for AI agents"><span>${icon('cursor-click')}</span><b>Control your browser or apps</b><small>Desktop</small>${icon('arrow-up-left')}</button>
   <button data-starter="Create a Nano Banana image of an obsidian minimalist desk at golden hour"><span>${icon('image-square')}</span><b>Create a Nano Banana image in Studio</b><small>Studio</small>${icon('arrow-up-left')}</button>
   <button data-starter="label Hello"><span>${icon('lightning')}</span><b>Show a label on my screen</b><small>Works offline</small>${icon('arrow-up-left')}</button>

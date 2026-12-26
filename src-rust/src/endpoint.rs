@@ -304,22 +304,25 @@ impl<'a> Target<'a> {
         }
         self.post(http, path, body).await
     }
+    fn provider_label(&self) -> &'static str {
+        if self.local {
+            "Local model"
+        } else if self.base == "https://api.openai.com/v1" {
+            "OpenAI API"
+        } else if self.base == "https://api.anthropic.com/v1" {
+            "Anthropic API"
+        } else if self.base == crate::settings::ROUTER_BASE {
+            "OpenRouter"
+        } else {
+            "Compatible API"
+        }
+    }
     async fn post(&self, http: &Client, path: &str, body: Value) -> Result<String> {
         let mut req = self.authorize(self.client(http).post(format!("{}/{path}", self.base)));
         if self.room.is_some() {
             req = req.timeout(LONG_REPLY);
         }
-        let data = request(
-            req.json(&body),
-            if self.local {
-                "Local model"
-            } else if self.base == "https://api.anthropic.com/v1" {
-                "Anthropic API"
-            } else {
-                self.protocol.label()
-            },
-        )
-        .await?;
+        let data = request(req.json(&body), self.provider_label()).await?;
         self.protocol.decode(&data)
     }
     fn encode(&self, text: &str, image: Option<&str>, structured: bool) -> (&'static str, Value) {
@@ -414,14 +417,6 @@ fn text_parts(data: &Value, kind: &str) -> Result<String> {
         .collect())
 }
 impl Protocol {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Chat => "Chat completions",
-            Self::Messages => "Messages API",
-            Self::Responses => "Responses API",
-            Self::Ollama => "Ollama",
-        }
-    }
     fn decode(self, data: &Value) -> Result<String> {
         ensure!(data["error"].is_null(), "Model server returned an error");
         let text = match self {

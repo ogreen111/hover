@@ -4,6 +4,10 @@ import { MicCheck } from './mic-check.js'
 const results = {
   passed: 'Passed',
   auth: 'Check sign-in or the API key.',
+  cli_signed_out: 'CLI is missing or signed out. Sign in under Connections > Execution.',
+  server_offline: 'Local model server is not running. Start Ollama or LM Studio, or pick another model.',
+  model_not_found: 'Model not installed on your local server. Click List models in Connections > Execution.',
+  local_key_untested: 'Local server key not tested this session. Test it in Connections > API keys.',
   limited: 'Provider limit reached. Try later.',
   failed: 'No usable reply. Check the saved model and connection.',
   image_rejected: 'Image request rejected. Check the model and endpoint.',
@@ -126,7 +130,7 @@ export function setupChecks({ current, send, panel, refresh, notify }) {
           : p.monitor
             ? 'Accessibility available · Input listener running'
             : p.monitor_allowed
-              ? 'Accessibility available · Input listener offline. Restart Hover.'
+              ? 'Accessibility available · Input listener offline. Quit and reopen Hover, or remove and re-add Hover in Input Monitoring.'
               : 'Accessibility available · Allow Input Monitoring for Hover.',
       enabled,
     )

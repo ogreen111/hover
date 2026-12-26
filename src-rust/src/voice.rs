@@ -45,6 +45,7 @@ pub(crate) fn instructions(native: bool) -> String {
         "Pass through the full goal, constraints, references to earlier actions and display wording. Your screen means the display with the Hover widget. ",
         "A request to open several links, results or headlines means the page already on screen unless the caller names another site. A request to change how an image looks means adjusting the current Studio image, not generating a new one. ",
         "When asked to see, view or describe the current screen or window, call inspect_screen with the caller's question before answering. It checks the active window on demand. Never claim a continuous video feed. ",
+        "If speech sounds like 'read screen' (for example 'greet screen', 'reed screen', or 'read the screen'), treat it as a screen inspection and call inspect_screen rather than a desktop click or typing action. ",
         "Use research_with_firecrawl for web research, save_memory to save a fact, and recall_memory to find a saved fact. {} ",
         "When the caller corrects themselves, use only their final wording. Keep relative dates as spoken unless asked to calculate a date. ",
         "Save a completed memory request once and confirm it briefly after success. Use the last verified result for immediate follow-ups. ",
@@ -398,6 +399,33 @@ fn receipt(name: &str, result: &Result<Value>) -> &'static str {
     }
 }
 
+// Local-only redacted preview of what a voice tool was asked to do so the user
+// can spot ASR mishearings (like "greet screen" for "read screen"). Never sent
+// back to external providers, and omitted if it contains any secret or memory.
+fn tool_ui_summary(rt: &Runtime, name: &str, args: &Value) -> String {
+    let raw = match name {
+        "run_desktop_task" => args["goal"].as_str(),
+        "inspect_screen" => args["question"].as_str(),
+        "research_with_firecrawl" => args["query_or_url"].as_str(),
+        "generate_image" => args["prompt"].as_str(),
+        _ => None,
+    };
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let redactor = &rt.secrets().redactor;
+    if redactor.secret(raw) {
+        return String::new();
+    }
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let compact = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = short(&compact, 100);
+    redactor.display(&shown)
+}
+
 fn note_local_result(sender: &mpsc::Sender<Value>, text: String) {
     let _ = sender.try_send(json!({"clientContent":{"turns":[{"role":"user",
         "parts":[{"text":text}]}],"turnComplete":false}}));
@@ -573,7 +601,7 @@ fn setup(name: &str, locale: &str, which: Speech, resume: Option<&str>) -> Value
     let mut payload = json!({"setup":{
         "model":model,"generationConfig":{"responseModalities":["AUDIO"],"thinkingConfig":{"thinkingLevel":"MINIMAL"},
             "speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":name}}}},
-        "realtimeInputConfig":{"automaticActivityDetection":{"disabled":false,"startOfSpeechSensitivity":"START_SENSITIVITY_HIGH","endOfSpeechSensitivity":"END_SENSITIVITY_LOW","prefixPaddingMs":140,"silenceDurationMs":380}},
+        "realtimeInputConfig":{"automaticActivityDetection":{"disabled":false,"startOfSpeechSensitivity":"START_SENSITIVITY_HIGH","endOfSpeechSensitivity":"END_SENSITIVITY_LOW","prefixPaddingMs":140,"silenceDurationMs":650}},
         "inputAudioTranscription":{},"outputAudioTranscription":{},
         "systemInstruction":{"parts":[{"text":instructions(true)}]},
         "tools":[{"functionDeclarations":declarations}]
@@ -966,9 +994,10 @@ impl Voice {
             return Ok(json!({"message":"Hover handles its own voice setting on this call."}));
         }
         let _session = rt.session()?;
+        let summary = tool_ui_summary(rt, name, &args);
         rt.event(
             "voice",
-            json!({"id":id,"type":"tool_started","callId":permit.call_id,"name":name}),
+            json!({"id":id,"type":"tool_started","callId":permit.call_id,"name":name,"summary":summary}),
         );
         let task = async {
             if native_tools && name == "generate_image" {
@@ -1014,14 +1043,14 @@ impl Voice {
         let limit = tool_limit(rt.preferences().voice);
         let result = tokio::select! {biased;
             _=permit.cancel.cancelled()=>{
-                rt.event("voice",json!({"id":id,"type":"tool_cancelled","callId":permit.call_id,"name":name}));
+                rt.event("voice",json!({"id":id,"type":"tool_cancelled","callId":permit.call_id,"name":name,"summary":summary}));
                 bail!("Voice tool cancelled")
             },
             response=timeout(limit,rt.interruptible(task))=>response.context(TOOL_TIMEOUT).and_then(|v|v)
         };
         rt.event(
             "voice",
-            json!({"id":id,"type":"tool","callId":permit.call_id,"name":name,"ok":result.is_ok(),"receipt":receipt(name, &result)}),
+            json!({"id":id,"type":"tool","callId":permit.call_id,"name":name,"ok":result.is_ok(),"receipt":receipt(name, &result),"summary":summary}),
         );
         result
     }
@@ -1714,6 +1743,7 @@ mod tests {
                         primary: true,
                         widget: self.widget_on_browser.load(Ordering::Relaxed),
                         windows: vec![],
+                        ..Default::default()
                     },
                     Display {
                         id: 9,
@@ -1725,6 +1755,7 @@ mod tests {
                             pid: 70,
                             ..Default::default()
                         }],
+                        ..Default::default()
                     },
                 ])
             }
@@ -2389,5 +2420,44 @@ mod tests {
             .is_ok());
         assert!(lab.voice.close_id(&id));
         assert!(lab.runtime.edit().is_ok());
+    }
+
+    #[test]
+    fn tool_ui_summary_surfaces_heard_goals_and_redacts_secrets_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::with_local_key("http://127.0.0.1:8317/v1", "sk-secret-token-12345");
+        let rt = Runtime::new(
+            dir.path().into(),
+            Arc::new(Native),
+            keys,
+            Prefs::default(),
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        assert_eq!(
+            tool_ui_summary(
+                &rt,
+                "run_desktop_task",
+                &json!({"goal":"  greet   screen "})
+            ),
+            "greet screen"
+        );
+        assert_eq!(
+            tool_ui_summary(&rt, "inspect_screen", &json!({"question":"Read screen"})),
+            "Read screen"
+        );
+        assert_eq!(
+            tool_ui_summary(&rt, "save_memory", &json!({"fact":"my private pin"})),
+            ""
+        );
+        assert_eq!(
+            tool_ui_summary(
+                &rt,
+                "run_desktop_task",
+                &json!({"goal":"type sk-secret-token-12345"})
+            ),
+            ""
+        );
     }
 }

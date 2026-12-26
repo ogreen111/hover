@@ -78,6 +78,7 @@ impl DesktopDriver for TestWindow {
                 pid: 17,
                 ..Default::default()
             }],
+            ..Default::default()
         }])
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {

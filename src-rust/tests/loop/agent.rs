@@ -16,7 +16,11 @@ struct Device {
     sensitive_title: bool,
     inject_on_read: Option<usize>,
     scroll_input: Mutex<Vec<i32>>,
+    #[cfg(target_os = "macos")]
+    page_input: Mutex<Vec<(i32, bool)>>,
+    changed_document: bool,
     terminal_in_front: bool,
+    editor_span: bool,
     editor_permission: Option<&'static str>,
     window: TestWindow,
     observations: AtomicUsize,
@@ -24,6 +28,15 @@ struct Device {
     document_reads: AtomicUsize,
     wrong_window: bool,
     expected_launch_window: u32,
+    mac_launch: bool,
+    launch_checks: AtomicUsize,
+    delayed_window: usize,
+    missing_reads: usize,
+    saved_document: bool,
+    existing_editor: bool,
+    unknown_value: bool,
+    switch_on_launch: bool,
+    no_foreground: bool,
     unreadable: bool,
     offline_monitor: bool,
     switched_browser: bool,
@@ -58,6 +71,7 @@ struct Device {
 impl DesktopDriver for Device {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
         reflexdesk::platform::Capabilities {
+            platform: if self.mac_launch { "macos" } else { "fixture" },
             tab_batches: !self.no_tab_adapter,
             ..reflexdesk::platform::Capabilities::everything()
         }
@@ -114,6 +128,10 @@ impl DesktopDriver for Device {
         Ok(())
     }
     fn dispatch(&self, w: &WindowInfo, action: &Action, lock: &Interlock, t: u64) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Gesture::ScrollPixels { pixels, read } = action.gesture {
+            self.page_input.lock().unwrap().push((pixels, read));
+        }
         if let Gesture::Scroll { lines } = action.gesture {
             self.scroll_input.lock().unwrap().push(lines);
         }
@@ -138,6 +156,12 @@ impl DesktopDriver for Device {
             "Read another app's window while waiting for Grok"
         );
         let read = self.observations.fetch_add(1, SeqCst) + 1;
+        if self.mac_launch
+            && (read <= self.missing_reads
+                || self.launch_checks.load(SeqCst) <= self.delayed_window)
+        {
+            anyhow::bail!("Focus a desktop window first");
+        }
         if self.slides_from.is_some_and(|from| read >= from) {
             self.window.moved.store(true, SeqCst);
         }
@@ -164,15 +188,39 @@ impl DesktopDriver for Device {
         }
         if let Some(label) = self.editor_permission {
             f.window.app = "Visual Studio Code".into();
-            f.targets[0].label = label.into();
+            if self.editor_span {
+                f.spans.push(Span {
+                    text: label.into(),
+                    ..Default::default()
+                });
+            } else {
+                f.targets[0].label = label.into();
+            }
+            f.targets.push(Target {
+                label: "Search".into(),
+                role: "AXButton".into(),
+                rect: Rect {
+                    x: 65.,
+                    y: 90.,
+                    w: 40.,
+                    h: 35.,
+                },
+                ..Default::default()
+            });
             f.targets[0].context = "Private project example".into();
         }
         if self.textedit {
             f.window.app = "TextEdit".into();
+            f.blank_textedit = self.mac_launch && !self.unknown_value && !self.typed.load(SeqCst);
             if self.window.moved.load(SeqCst) {
                 f.window.id += 1;
             }
-            f.window.title = "Fixture.txt".into();
+            f.window.title = if self.mac_launch && !self.saved_document {
+                "Untitled"
+            } else {
+                "Fixture.txt"
+            }
+            .into();
             f.source = "Accessibility (OCR unavailable)".into();
             f.targets = vec![Target {
                 role: "AXTextArea".into(),
@@ -311,6 +359,11 @@ impl DesktopDriver for Device {
                     app: "Google Chrome".into(),
                     ..Default::default()
                 },
+                document: if self.changed_document && self.window.writes.load(SeqCst) > 0 {
+                    "https://other.example/new".into()
+                } else {
+                    "https://private.example/opaque".into()
+                },
                 tabs: tab_ids.len(),
                 tab_ids,
                 ..Default::default()
@@ -383,6 +436,9 @@ impl DesktopDriver for Device {
         self.closed_tabs.lock().unwrap().push(tab);
         Ok(())
     }
+    fn textedit_stopped(&self) -> bool {
+        !self.existing_editor
+    }
     fn displays(&self, _: bool) -> Result<Vec<Display>> {
         if self.terminal_in_front {
             return Ok((1..=3)
@@ -391,6 +447,12 @@ impl DesktopDriver for Device {
                     name: format!("Screen {id}"),
                     primary: id == 1,
                     widget: id == 1,
+                    bounds: Rect {
+                        x: (id as f64 - 1.0) * 1920.,
+                        y: 0.,
+                        w: 1920.,
+                        h: 1080.,
+                    },
                     windows: if id == 1 {
                         vec![
                             WindowInfo {
@@ -428,6 +490,12 @@ impl DesktopDriver for Device {
             name: "Main".into(),
             primary: true,
             widget: true,
+            bounds: Rect {
+                x: 0.,
+                y: 0.,
+                w: 1920.,
+                h: 1080.,
+            },
             windows: (1..=count)
                 .map(|id| WindowInfo {
                     id: id as u64,
@@ -455,6 +523,9 @@ impl DesktopDriver for Device {
         self.open_url_in(url, Some("Google Chrome"))
     }
     fn launch_info(&self, expected: Option<u32>) -> Result<LaunchInfo> {
+        if self.no_foreground {
+            return Ok(LaunchInfo::default());
+        }
         if self.shortcut_tabs.is_some() {
             return Ok(LaunchInfo {
                 app: "Google Chrome".into(),
@@ -497,6 +568,14 @@ impl DesktopDriver for Device {
             window: self.expected_launch_window,
             ..Default::default()
         };
+        if self.mac_launch {
+            let check = self.launch_checks.fetch_add(1, SeqCst);
+            info.window = if check < self.delayed_window { 0 } else { 6 };
+            if check > 0 && self.switch_on_launch {
+                info.pid = 99;
+                info.app = "Mail".into();
+            }
+        }
         if let Some(pinned) = expected {
             self.document_reads.fetch_add(1, SeqCst);
             assert!(web && !self.unreadable);
@@ -511,6 +590,7 @@ impl DesktopDriver for Device {
     }
 }
 struct Script {
+    window_prompts: Mutex<Vec<String>>,
     product_reads: AtomicUsize,
     public_page: Mutex<Option<String>>,
     queue: Mutex<VecDeque<AgentMove>>,
@@ -523,6 +603,17 @@ struct Script {
 }
 #[async_trait]
 impl Brain for Script {
+    async fn answer_window(
+        &self,
+        _: &Session<'_>,
+        prompt: &str,
+        jpeg: Option<&str>,
+    ) -> Result<String> {
+        assert!(jpeg.unwrap_or_default().is_empty());
+        self.window_prompts.lock().unwrap().push(prompt.into());
+        Ok("Sample answer".into())
+    }
+
     async fn classify_post_links(&self, _: &Session<'_>, prompt: &str) -> Result<String> {
         self.post_evidence.lock().unwrap().push(prompt.into());
         self.post_selection
@@ -635,6 +726,7 @@ impl Scenario {
         let dir = tempfile::tempdir().unwrap();
         let d = Arc::new(d);
         let plan = Arc::new(Script {
+            window_prompts: Mutex::default(),
             product_reads: AtomicUsize::new(0),
             public_page: Mutex::new(None),
             queue: Mutex::new(moves.into()),
@@ -2391,6 +2483,63 @@ async fn planner_respects_guide_and_dry_run() {
 }
 
 #[tokio::test]
+async fn unresolved_app_launch_stops_with_focus_guidance() {
+    let lab = Scenario::new(
+        Device {
+            no_foreground: true,
+            ..Default::default()
+        },
+        vec![
+            AgentMove::OpenApp {
+                app: "Notepad".into(),
+                reason: String::new(),
+            },
+            done(),
+        ],
+        screen(),
+    );
+    let err = lab
+        .run("open notepad and put in the answer to 1+1 inside")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Bring the intended window forward"), "{err}");
+    assert_eq!((lab.launches(), lab.clicks()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_launch_alone_cannot_verify_writing_or_calculation() {
+    for (app, goal) in [
+        (
+            "Notepad",
+            "open notepad and put in the answer to 1+1 inside",
+        ),
+        ("Calculator", "open calculator and solve 1+1"),
+        ("Notes", "Open Notes then write a reminder"),
+    ] {
+        let lab = Scenario::steps(
+            TestWindow::default(),
+            vec![
+                AgentMove::OpenApp {
+                    app: app.into(),
+                    reason: String::new(),
+                },
+                AgentMove::Done {
+                    answer: "I finished the entire task".into(),
+                },
+                AgentMove::Done {
+                    answer: "I finished the entire task".into(),
+                },
+            ],
+        );
+        let err = lab.run(goal).await.unwrap_err().to_string();
+        assert!(err.contains("No follow-up input"), "{goal} {err}");
+        assert!(!err.contains("entire task"));
+        assert_eq!((lab.launches(), lab.clicks()), (1, 0));
+    }
+}
+
+#[tokio::test]
 async fn an_open_app_is_not_proof_of_a_requested_click() {
     let lab = Scenario::steps(TestWindow::default(), vec![launch(), done(), done()]);
     let e = lab
@@ -3407,7 +3556,12 @@ async fn tab_closure_with_terminal_in_front() {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("to the front"), "{goal}: {err}");
-            assert!(!err.contains("Terminal") && !err.contains("I closed"));
+            assert!(!err.contains("I closed"), "{goal}: {err}");
+            if origin == Origin::Voice {
+                assert!(!err.contains("Terminal"), "{goal}: {err}");
+            } else if goal == "Close this tab" {
+                assert!(err.contains("Terminal"), "{goal}: {err}");
+            }
         }
         assert!(lab.screens().is_empty() && lab.plan.route_views.lock().unwrap().is_empty());
         assert_eq!((lab.clicks(), lab.launches()), (0, 0));
@@ -3429,6 +3583,12 @@ async fn current_tab_closure_needs_more_than_a_planner_claim_or_changed_button()
         (vec![vec![1, 2, 3], vec![1]], true, 1, false),
         (
             vec![vec![1, 2, 3], vec![1, 2, 3], vec![1, 3], vec![3, 1]],
+            true,
+            1,
+            false,
+        ),
+        (
+            vec![vec![1, 2, 3], vec![1, 2, 3], vec![1, 3], vec![1, 3]],
             true,
             1,
             true,
@@ -3543,6 +3703,199 @@ const DENSE: &str = "Accessibility (partial) (many controls) + Vision";
 mod chrome_scroll {
     use super::*;
     const CUT: &str = "Accessibility (partial) + Vision";
+    const READ: &str = "Scroll and read: Which rows are visible?";
+
+    #[tokio::test]
+    async fn page_turns_are_one_wheel_event_only() {
+        for (q, pixels) in [
+            ("Please scroll this page.", -525),
+            ("scroll this screen", -525),
+            ("scroll the entire page", -30_000),
+            ("scroll to the bottom", -30_000),
+            ("scroll to the top", 30_000),
+            ("Could you scroll up one page?", 525),
+        ] {
+            let lab = page(&[DENSE], Device::default());
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                lab.rt.run("turn".into(), q.into(), Origin::Voice),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result["verified"], false);
+            assert_eq!(lab.clicks(), 1);
+            assert_eq!(*lab.d.page_input.lock().unwrap(), [(pixels, false)]);
+            assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+            assert!(lab.screens().is_empty() && lab.plan.routing.lock().unwrap().is_empty());
+            assert!(lab.d.scroll_input.lock().unwrap().is_empty());
+        }
+        for q in [
+            "don't scroll this page",
+            "scroll this page and click Send",
+            "scroll to the bottom then delete",
+            "scroll this screen\nclick ok",
+        ] {
+            assert_ne!(preview::preview(q, Default::default()).route, "shortcut");
+        }
+        assert!(serde_json::from_value::<Gesture>(
+            serde_json::json!({"kind":"scroll_pixels","pixels":100,"read":false})
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn two_view_read_is_explicit_and_pins_the_document() {
+        let lab = page(
+            &[DENSE],
+            Device {
+                window: TestWindow {
+                    followup: Some("Next headline"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let single = lab
+            .run("What is the 15th article on this page in the center column?")
+            .await
+            .unwrap();
+        assert!(single["answer"].as_str().unwrap().contains("one view only"));
+        assert_eq!(lab.clicks(), 0);
+        let reply = lab
+            .rt
+            .run("second".into(), READ.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert!(reply["answer"]
+            .as_str()
+            .unwrap()
+            .contains("two window views"));
+        assert_eq!(*lab.d.page_input.lock().unwrap(), [(-525, true)]);
+        let prompts = lab.plan.window_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[0].contains("Next headline"));
+        for evidence in [
+            "Refresh Metrics",
+            "Next headline",
+            "Which rows are visible?",
+            "overlapping",
+        ] {
+            assert!(prompts[1].contains(evidence), "{evidence}");
+        }
+        assert!(!prompts[1].contains("private.example"));
+    }
+
+    #[tokio::test]
+    async fn page_read_refuses_unsafe_or_unrelated_views() {
+        for d in [
+            Device {
+                changed_document: true,
+                ..Default::default()
+            },
+            Device {
+                window: TestWindow {
+                    injection_after: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Device {
+                window: TestWindow {
+                    protected_after: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Device {
+                window: TestWindow {
+                    opens_window: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            let lab = page(&[DENSE], d);
+            assert!(lab.run(READ).await.is_err());
+            assert_eq!(lab.clicks(), 1);
+            assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+        }
+        let lab = page(
+            &[DENSE],
+            Device {
+                window: TestWindow {
+                    stale: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(lab.run(READ).await.unwrap()["answer"]
+            .as_str()
+            .unwrap()
+            .contains("didn’t change"));
+        assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+        for (q, origin) in [
+            (READ, Origin::Mcp),
+            (READ, Origin::Voice),
+            ("Scroll to the bottom", Origin::Mcp),
+            ("Scroll and read:", Origin::Local),
+        ] {
+            let lab = page(&[DENSE], Device::default());
+            assert!(lab.rt.run("no".into(), q.into(), origin).await.is_err());
+            assert_eq!(lab.clicks(), 0);
+            assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn page_turn_approval_is_for_one_exact_scroll() {
+        for (q, allow, expected) in [(READ, false, 0), ("scroll to the bottom", true, 1)] {
+            let lab = page(&[CUT], Device::default());
+            let task = lab.start(q, Origin::Local);
+            let card = lab.review().await;
+            assert_eq!(
+                card.label,
+                if allow {
+                    "Long scroll down"
+                } else {
+                    "Scroll down and read both views"
+                }
+            );
+            assert!(card.details.contains(if allow {
+                "30000 px down"
+            } else {
+                "525 px down and read both views"
+            }));
+            assert_eq!(lab.clicks(), 0);
+            lab.rt.respond(&card.nonce, allow).unwrap();
+            assert_eq!(task.await.unwrap().is_ok(), allow);
+            assert_eq!(lab.clicks(), expected);
+            assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+        }
+        for d in [
+            Device {
+                offline_monitor: true,
+                ..Default::default()
+            },
+            Device {
+                unreadable: true,
+                ..Default::default()
+            },
+            Device {
+                inject_on_read: Some(1),
+                ..Default::default()
+            },
+            Device {
+                replaced_from: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let lab = page(&[DENSE], d);
+            assert!(lab.run("scroll this page").await.is_err());
+            assert_eq!(lab.clicks(), 0);
+        }
+    }
 
     fn page(sources: &[&'static str], d: Device) -> Scenario {
         Scenario::new(
@@ -3689,6 +4042,214 @@ mod chrome_scroll {
         let card = lab.review().await;
         lab.rt.respond(&card.nonce, true).unwrap();
         assert!(action.await.unwrap().is_err());
+        assert_eq!(lab.clicks(), 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn chrome_page_words_have_fixed_routes() {
+    let cases = [
+        ("please scroll this page", "shortcut"),
+        ("scroll this screen", "shortcut"),
+        ("scroll the entire page", "shortcut"),
+        ("scroll to the bottom", "shortcut"),
+        ("scroll and read: Which headlines are visible?", "shortcut"),
+        (
+            "review this page and tell me how many emails I have from Example",
+            "screen.question",
+        ),
+        (
+            "what is the 15th article on this page in the center column?",
+            "screen.question",
+        ),
+    ];
+    let missed: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(q, expected)| {
+            let actual = preview::preview(q, Default::default()).route;
+            (actual != expected).then_some((q, actual))
+        })
+        .collect();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[cfg(target_os = "macos")]
+const OPEN_TEXTEDIT: &str =
+    r#"Open TextEdit and type "hello from Hover" inside a new TextEdit document."#;
+#[cfg(target_os = "macos")]
+fn launch_edit(d: Device) -> Scenario {
+    Scenario::new(
+        Device {
+            mac_launch: true,
+            textedit: true,
+            text_result: Some("hello from Hover"),
+            ..d
+        },
+        vec![],
+        screen(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cold_textedit_waits_for_the_document_then_types_once() {
+    for mode in [Mode::Yolo, Mode::Drive] {
+        let lab = launch_edit(Device {
+            delayed_window: 1,
+            missing_reads: 1,
+            ..Default::default()
+        });
+        *lab.rt.mode.lock().unwrap() = mode;
+        let job = lab.start(OPEN_TEXTEDIT, Origin::Local);
+        if mode == Mode::Drive {
+            let card = lab.review().await;
+            assert_eq!(card.label, "Type in Text field");
+            assert!(card.details.contains("hello from Hover"));
+            assert_eq!(lab.clicks(), 0);
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let result = job.await.unwrap().unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(result["steps"], 2);
+        assert_eq!((lab.launches(), lab.clicks()), (1, 1));
+        assert!(lab.d.typed.load(SeqCst));
+        assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cold_textedit_never_types_into_a_different_or_unconfirmed_document() {
+    for origin in [Origin::Voice, Origin::Mcp] {
+        let lab = launch_edit(Device::default());
+        assert!(lab.start(OPEN_TEXTEDIT, origin).await.unwrap().is_err());
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+    }
+    let lab = launch_edit(Device {
+        existing_editor: true,
+        ..Default::default()
+    });
+    assert!(lab.run(OPEN_TEXTEDIT).await.is_err());
+    assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+    for d in [
+        Device {
+            unknown_value: true,
+            ..Default::default()
+        },
+        Device {
+            saved_document: true,
+            ..Default::default()
+        },
+        Device {
+            delayed_window: 1,
+            switch_on_launch: true,
+            ..Default::default()
+        },
+        Device {
+            wrong_window: true,
+            ..Default::default()
+        },
+        Device {
+            window: TestWindow {
+                private_field: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ] {
+        let lab = launch_edit(d);
+        *lab.rt.mode.lock().unwrap() = Mode::Yolo;
+        assert!(lab.run(OPEN_TEXTEDIT).await.is_err());
+        assert_eq!((lab.launches(), lab.clicks()), (1, 0));
+        assert!(lab.screens().len() <= 1);
+    }
+    let lab = launch_edit(Device {
+        delayed_window: usize::MAX,
+        ..Default::default()
+    });
+    let job = lab.start(OPEN_TEXTEDIT, Origin::Local);
+    for _ in 0..100 {
+        if lab.d.launch_checks.load(SeqCst) > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    lab.rt.stop();
+    assert!(tokio::time::timeout(Duration::from_secs(1), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert_eq!((lab.launches(), lab.clicks()), (1, 0));
+}
+
+#[tokio::test]
+async fn standalone_read_screen_cannot_plan_an_action() {
+    let lab = Scenario::new(Device::default(), vec![], screen());
+    let result = lab.run("Read screen").await.unwrap();
+    assert_eq!(result["answer"], "Sample answer");
+    assert_eq!(lab.plan.window_prompts.lock().unwrap().len(), 1);
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
+async fn editor_read_screen_returns_only_local_control_names_when_blocked() {
+    for in_span in [true, false] {
+        let lab = Scenario::new(
+            Device {
+                editor_permission: Some("Bypass Permissions"),
+                editor_span: in_span,
+                ..Default::default()
+            },
+            vec![],
+            Prefs {
+                pixels: true,
+                ..screen()
+            },
+        );
+        let result = lab.run("Read screen").await.unwrap();
+        let answer = result["answer"].as_str().unwrap();
+        assert!(
+            answer.contains("Search") && answer.contains("local") && answer.contains("blocked")
+        );
+        for private in [
+            "Bypass Permissions",
+            "Private project",
+            "Weekly",
+            "Refresh Metrics",
+        ] {
+            assert!(!result.to_string().contains(private));
+        }
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+        assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+        assert!(lab.rt.inspect("Read screen").await.is_err());
+        assert!(lab.run("Click the Search icon").await.is_err());
+        assert_eq!(lab.clicks(), 0);
+        assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+    }
+    for window in [
+        TestWindow {
+            private_field: true,
+            ..Default::default()
+        },
+        TestWindow {
+            malicious: true,
+            ..Default::default()
+        },
+    ] {
+        let lab = Scenario::new(
+            Device {
+                editor_permission: Some("Bypass Permissions"),
+                window,
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        assert!(lab.run("Read screen").await.is_err());
+        assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
         assert_eq!(lab.clicks(), 0);
     }
 }
