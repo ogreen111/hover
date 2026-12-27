@@ -131,16 +131,18 @@ impl Connections {
             && previous.local_url == p.local_url
             && previous.local_protocol == p.local_protocol
         {
-            old.clone()
+            None
         } else {
-            Keys::for_prefs(self.vault, &p)?
+            Some(Keys::for_prefs(self.vault, &p)?)
         };
         ensure!(
             !old.redactor.secret(&serde_json::to_string(&p)?),
             "Keep credentials out of preferences"
         );
-        settings::save_prefs(&rt.dir, &p, &next)?;
-        rt.replace_keys(next);
+        settings::save_prefs(&rt.dir, &p, next.as_ref().unwrap_or(&old))?;
+        if let Some(next) = next {
+            rt.replace_keys(next);
+        }
         if p != (Prefs {
             theme: p.theme,
             fish_voice: p.fish_voice.clone(),
@@ -716,6 +718,23 @@ mod tests {
         ] {
             assert!(!ready(s))
         }
+    }
+
+    #[tokio::test]
+    async fn keychain_wait_preserves_theme_edit_and_loads_delayed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = Prefs::default();
+        let (rt, _) = runtime(dir.path(), initial.clone(), Keys::default());
+        rt.set_keychain_wait(true);
+        let rev = rt.keys_rev();
+        let mut edited = initial.clone();
+        edited.theme = crate::theme::Theme::Dark;
+        Connections::new(false).write(&rt, edited).unwrap();
+
+        rt.complete_keychain_load(initial.clone(), Keys::with("google"), rev, &initial)
+            .await;
+        assert!(rt.secrets().present("google"));
+        assert_eq!(rt.preferences().theme, crate::theme::Theme::Dark);
     }
 
     #[tokio::test]

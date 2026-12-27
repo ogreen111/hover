@@ -628,24 +628,29 @@ impl Run<'_> {
         } else {
             None
         };
-        if let Some(reason) = reason.filter(|_| !self.mode.bypasses_review(self.origin)) {
-            self.review(Review {
-                nonce: Uuid::new_v4().to_string(),
-                req_id: self.id.clone(),
-                label: format!("Tile window {side}"),
-                context: app.clone(),
-                reason: reason.into(),
-                details: format!("Move {app} to the {side} half of its current monitor."),
-                probability: 1.,
-                rect: win.bounds,
-                expires: review_expiry(),
-            })
-            .await?;
-            ensure!(
-                self.checked_tile_target().await?.window == win,
-                "Window changed during approval. Nothing moved."
-            );
-        }
+        let deadline =
+            if let Some(reason) = reason.filter(|_| !self.mode.bypasses_review(self.origin)) {
+                let expires = self
+                    .review(Review {
+                        nonce: Uuid::new_v4().to_string(),
+                        req_id: self.id.clone(),
+                        label: format!("Tile window {side}"),
+                        context: app.clone(),
+                        reason: reason.into(),
+                        details: format!("Move {app} to the {side} half of its current monitor."),
+                        probability: 1.,
+                        rect: win.bounds,
+                        expires: review_expiry(),
+                    })
+                    .await?;
+                ensure!(
+                    self.checked_tile_target().await?.window == win,
+                    "Window changed during approval. Nothing moved."
+                );
+                Some(expires)
+            } else {
+                None
+            };
         self.check_drive_mode()?;
         ensure!(
             self.engine.preferences().screen,
@@ -657,6 +662,10 @@ impl Run<'_> {
         tokio::task::spawn_blocking(move || {
             dev.require_control()?;
             ensure!(lock.live(ticket), "Window action stopped");
+            ensure!(
+                deadline.is_none_or(|expiry| Instant::now() < expiry),
+                "Approval expired. Nothing moved."
+            );
             dev.tile_window(&win, side, &lock, ticket)
         })
         .await??;
