@@ -1535,11 +1535,19 @@ impl Run<'_> {
             }
             PlannedOp::MoveWholeWindow(dest_display) => {
                 let (dev, lock, ticket) = (engine.device.clone(), engine.lock.clone(), self.ticket);
-                let answer = tokio::task::spawn_blocking(move || {
+                let info = platform::LaunchInfo {
+                    app: window.app.clone(),
+                    pid: window.pid,
+                    title: window.title,
+                    document: String::new(),
+                    window: window.id.try_into()?,
+                };
+                tokio::task::spawn_blocking(move || {
                     ensure!(lock.live(ticket), "Window action stopped");
-                    dev.window_action("move_display", Some(dest_display))
+                    dev.place_launch(dest_display, &info)
                 })
                 .await??;
+                let answer = format!("Moved {} to the requested display.", window.app);
                 self.log(
                     "verified",
                     &answer,
