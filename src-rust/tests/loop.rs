@@ -17,6 +17,7 @@ struct TestWindow {
     writes: AtomicUsize,
     interrupt_scan: std::sync::Mutex<Option<Arc<Interlock>>>,
     chrome: bool,
+    tab_reads: AtomicUsize,
     moved: AtomicBool,
     external: bool,
     stale: bool,
@@ -250,6 +251,9 @@ impl DesktopDriver for TestWindow {
     }
     fn browser_tab_ids(&self, _: &WindowInfo) -> Result<Vec<u64>> {
         ensure!(self.chrome, "No tab strip");
+        if self.transient && self.tab_reads.fetch_add(1, SeqCst) > 0 {
+            return Ok(vec![7, 18, 32]);
+        }
         Ok(if self.stale { vec![7, 18] } else { vec![7, 32] })
     }
     fn dispatch(&self, _: &WindowInfo, _: &Action, l: &Interlock, t: u64) -> Result<()> {
@@ -2154,3 +2158,28 @@ async fn a_paused_approval_expires_without_sending_input() {
 
 #[path = "loop/phone.rs"]
 mod phone;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn transient_named_close_is_not_verified_or_retried() {
+    let lab = Lab::new(
+        TestWindow {
+            chrome: true,
+            transient: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab
+        .rt
+        .run(
+            "close".into(),
+            "Close the Example Domain tab in Chrome".into(),
+            Origin::Local,
+        )
+        .await;
+    assert_eq!(lab.count(), 1);
+    assert!(result.is_err());
+}

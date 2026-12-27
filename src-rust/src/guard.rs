@@ -552,6 +552,20 @@ fn is_scroll_gesture(gesture: &Gesture) -> bool {
 }
 
 pub(crate) const PARTIAL_REVIEW: &str = "Hover read only part of this window. Check the action.";
+pub(crate) fn window_review(f: &Frame, allow_capped_scroll: bool) -> Option<&'static str> {
+    if sensitive_window(&f.window) {
+        return Some("Sensitive application");
+    }
+    if f.source.contains("(partial)") && !(f.controls_capped && allow_capped_scroll) {
+        return Some(if f.controls_capped {
+            "Too many controls to list. Check the action."
+        } else {
+            PARTIAL_REVIEW
+        });
+    }
+    None
+}
+
 fn assess(
     f: &Frame,
     s: &Step,
@@ -627,37 +641,21 @@ fn assess(
     if p.external >= 0.35 {
         return Confirm("Model flagged an external or destructive effect".into());
     }
-    if sensitive_window(&f.window) {
-        return Confirm("Sensitive application".into());
-    }
     let is_scroll = is_scroll_gesture(&action.gesture);
+    // Only local window scrolling can proceed on a fully scanned but capped tree.
+    let allow_capped_scroll = matches!(request, Request::Shortcut)
+        && matches!(origin, Origin::Local | Origin::Voice)
+        && is_scroll
+        && !f.targets.iter().any(|t| t.protected);
+    if let Some(reason) = window_review(f, allow_capped_scroll) {
+        return Confirm(reason.into());
+    }
     if !is_scroll && (danger(&local) || danger(&s.goal) || s.text.as_deref().is_some_and(danger)) {
         return Confirm("Money, access, data or an external change".into());
     }
     let client_yolo = matches!(request, Request::Planned { client_yolo: true });
     if origin == Origin::Mcp && !(client_yolo && mode == Mode::Yolo) {
         return Confirm("Request from a connected client".into());
-    }
-    if f.source.contains("(partial)") {
-        // A completed tree can fill all target slots while still scanning the
-        // window for password fields and untrusted instructions. A direct local
-        // window scroll uses no button ID. Unread, changed and genuinely
-        // truncated trees never carry `controls_capped`.
-        let window_scroll = f.controls_capped
-            && matches!(request, Request::Shortcut)
-            && matches!(origin, Origin::Local | Origin::Voice)
-            && is_scroll
-            && !f.targets.iter().any(|t| t.protected);
-        if !window_scroll {
-            return Confirm(
-                if f.controls_capped {
-                    "Too many controls to list. Check the action."
-                } else {
-                    PARTIAL_REVIEW
-                }
-                .into(),
-            );
-        }
     }
     match &action.gesture {
         Gesture::OpenUrl { url } => {
