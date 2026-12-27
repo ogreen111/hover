@@ -898,26 +898,14 @@ pub fn resolve_browser_window(
         let chosen = displays::select_relative(&screens, target, reference_display)?;
         target_display_id = Some(chosen.id);
         vec![chosen]
-    } else if let Some(side) = side_hint {
+    } else if let Some(side) = side_hint.filter(|_| screens.len() > 1) {
         let spatial = match side {
             WindowSide::Left => displays::TargetDisplay::Left,
             WindowSide::Right => displays::TargetDisplay::Right,
         };
-        if let Ok(chosen) = displays::select_relative(&screens, spatial, reference_display) {
-            let has_match = chosen.windows.iter().any(|w| {
-                navigation::is_browser(&w.app)
-                    && browser.is_none_or(|b| navigation::same_app(b, &w.app))
-                    && !guard::private_window(w)
-            });
-            if has_match {
-                target_display_id = Some(chosen.id);
-                vec![chosen]
-            } else {
-                screens.iter().collect()
-            }
-        } else {
-            screens.iter().collect()
-        }
+        let chosen = displays::select_relative(&screens, spatial, reference_display)?;
+        target_display_id = Some(chosen.id);
+        vec![chosen]
     } else {
         screens.iter().collect()
     };
@@ -942,29 +930,18 @@ pub fn resolve_browser_window(
         }
     }
 
-    // If a side hint ("on the right") was given on a single-display side-by-side
-    // layout with multiple browser windows, narrow by horizontal half only when unambiguous.
-    if candidates.len() > 1 && display.is_none() {
-        if let Some(side) = side_hint {
-            let half: Vec<(u32, WindowInfo)> = candidates
-                .iter()
-                .filter(|(disp_id, win)| {
-                    screens.iter().find(|s| s.id == *disp_id).is_some_and(|s| {
-                        s.bounds.valid() && win.bounds.valid() && {
-                            let mid_x = s.bounds.x + s.bounds.w / 2.0;
-                            match side {
-                                WindowSide::Left => win.bounds.center().0 < mid_x,
-                                WindowSide::Right => win.bounds.center().0 >= mid_x,
-                            }
-                        }
-                    })
-                })
-                .cloned()
-                .collect();
-            if half.len() == 1 {
-                candidates = half;
-            }
-        }
+    // On a single display the side still constrains even a lone candidate.
+    if let Some(side) = side_hint.filter(|_| screens.len() == 1 && display.is_none()) {
+        let bounds = screens[0].bounds;
+        candidates.retain(|(_, win)| {
+            let mid = bounds.x + bounds.w / 2.;
+            bounds.valid()
+                && win.bounds.valid()
+                && match side {
+                    WindowSide::Left => win.bounds.center().0 < mid,
+                    WindowSide::Right => win.bounds.center().0 > mid,
+                }
+        });
     }
 
     if candidates.is_empty() {
@@ -1017,12 +994,11 @@ impl Run<'_> {
         goal: &str,
         cmd: TabCommand,
     ) -> Result<Option<Value>> {
-        if cmd.is_destructive() {
-            ensure!(
-                self.origin != Origin::Mcp,
-                "Use Hover directly to close a browser tab."
-            );
-        }
+        // Connected clients must stay on the normal reviewed desktop path.
+        ensure!(
+            self.origin != Origin::Mcp,
+            "Use Hover directly to control browser tabs."
+        );
         ensure!(
             self.mode != Mode::Background,
             "Choose a desktop mode to control browser tabs"
@@ -1400,21 +1376,8 @@ impl Run<'_> {
             );
         }
 
-        // Re-focus if Hover's review card took focus back during confirmation.
-        if needs_review {
-            let dev = engine.device.clone();
-            let win = window.clone();
-            let focused = tokio::task::spawn_blocking(move || {
-                dev.focus(&win)
-                    .map(|_| true)
-                    .or_else(|_| dev.activate_window(&win))
-            })
-            .await??;
-            ensure!(
-                focused,
-                "Browser window lost focus before input. No input sent."
-            );
-        }
+        // A lost focus check must never authorize activating a different window.
+        self.focus_with_retry(&window, needs_review).await?;
 
         // Confirm the exact ordered tab strip and selection did not change since planning.
         let dev = engine.device.clone();

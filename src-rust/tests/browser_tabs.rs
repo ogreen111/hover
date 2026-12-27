@@ -1275,3 +1275,47 @@ async fn detach_does_not_place_an_unrelated_popup() {
     assert!(lab.driver.placed.lock().unwrap().is_empty());
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn review_side_hint_excludes_lone_opposite_window() {
+    let lab = detach_lab();
+    lab.driver.displays.lock().unwrap().truncate(1);
+    let result = lab
+        .rt
+        .run(
+            "side".into(),
+            "Next tab in Chrome on the right".into(),
+            Origin::Local,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(lab.driver.total_inputs(), 0);
+}
+
+#[tokio::test]
+async fn review_focus_change_does_not_reactivate_browser() {
+    let lab = detach_lab();
+    let rt = lab.rt.clone();
+    let task = tokio::spawn(async move {
+        rt.run("focus".into(), "Close this tab".into(), Origin::Local)
+            .await
+    });
+    let card = lab.pending_review().await;
+    *lab.driver.front.lock().unwrap() = terminal_window(101, 302, 0.);
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert!(lab.driver.activations.lock().unwrap().is_empty());
+    assert_eq!(lab.driver.total_inputs(), 0);
+}
+
+#[tokio::test]
+async fn review_client_cannot_use_direct_tab_switch() {
+    let lab = detach_lab();
+    let result = lab
+        .rt
+        .run("client".into(), "Next tab".into(), Origin::Mcp)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(lab.driver.total_inputs(), 0);
+    assert!(lab.driver.activations.lock().unwrap().is_empty());
+}
