@@ -1068,6 +1068,7 @@ impl Run<'_> {
         };
         let side_req = cmd.side_hint;
 
+        let started = Instant::now();
         let resolved = tokio::task::spawn_blocking(move || {
             resolve_browser_window(
                 dev.as_ref(),
@@ -1133,7 +1134,9 @@ impl Run<'_> {
 
         // Verify the active window is non-private, clean of prompt injection, and pinned.
         let frame = match initial_frame {
-            Some(f) if !needs_activation => self.check_agent_frame(*f)?,
+            Some(f) if !needs_activation => {
+                self.check_agent_frame(engine.check_observation(*f, started)?)?
+            }
             _ => {
                 self.agent_observation(false, Some((window.pid, window.id)))
                     .await?

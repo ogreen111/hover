@@ -1348,3 +1348,15 @@ fn display_text_inside_a_tab_title_is_preserved() {
         assert_eq!(cmd.display.is_some(), display);
     }
 }
+
+#[tokio::test]
+async fn cached_tab_frame_respects_browser_guard() {
+    let lab = detach_lab();
+    lab.rt.web_block("Work".into());
+    let result = lab
+        .rt
+        .run("blocked-tab".into(), "Next tab".into(), Origin::Local)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(lab.driver.total_inputs(), 0);
+}

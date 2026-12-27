@@ -421,7 +421,7 @@ async fn open_calculator_and_solve_completes_multi_step_including_operator_click
             "Plus" => {
                 // Deliberately no display text change when operator is pressed!
             }
-            "One" => frame.spans[0].text = "Display is 1 ".into(),
+            "One" => frame.spans[0].text = "Display is 1".into(),
             "Equals" => frame.spans[0].text = "Display is 2".into(),
             _ => {}
         }
