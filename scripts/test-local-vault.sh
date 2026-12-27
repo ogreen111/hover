@@ -2,8 +2,8 @@
 # Exercise two app updates and a rejected client with a disposable Keychain item.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-signer=$(tr -d '[:space:]' < "$HOME/Library/Application Support/Hover Local Signing/identity.sha1")
-[[ "$signer" =~ ^[a-fA-F0-9]{40}$ ]]
+signer="$(python3 scripts/macos-signing.py select)"
+[[ "$signer" != "-" ]] || { echo "Vault tests require a signing identity." >&2; exit 1; }
 d=$(mktemp -d /private/tmp/hover-vault.XXXXXXXX)
 trap 'rm -rf "$d"' EXIT
 name="org.hover.fixture.xpc$(uuidgen)"
