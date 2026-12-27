@@ -2365,6 +2365,24 @@ impl Runtime {
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         let typed = goal.trim();
+        // Keep learning controls and their results out of model routing and chat history.
+        if explicit::recovery_command(typed) {
+            ensure!(
+                origin == Origin::Local && direct.is_none(),
+                "Type /recovery directly in Hover."
+            );
+            let mut recent = self.recent.lock().unwrap();
+            ensure!(!recent.contains(&id), "Duplicate request");
+            ensure!(
+                self.active.lock().unwrap().is_none(),
+                "Finish or stop your current task first"
+            );
+            recent.push_back(id);
+            if recent.len() > 256 {
+                recent.pop_front();
+            }
+            return explicit::recovery_status(&self.store, typed);
+        }
         // Bind integrations to the original request before model routing or replay.
         let direct = if typed.starts_with("/mcp ") || typed == "/mcp" {
             ensure!(
@@ -2465,7 +2483,10 @@ impl Runtime {
             && workflow_command.is_none())
         .then(|| workflow::named(request, &self.store.workflows().unwrap_or_default()))
         .flatten();
-        let request = named_request.as_deref().unwrap_or(request);
+        let request = named_request
+            .as_ref()
+            .map(|w| w.request.as_str())
+            .unwrap_or(request);
         let workflow_control = matches!(
             workflow_command,
             Some(workflow::Command::Save(_) | workflow::Command::List)
@@ -2498,6 +2519,8 @@ impl Runtime {
                     .workflow_named(name)?
                     .context("That saved workflow was not found")?,
             )
+        } else if let Some(saved) = &named_request {
+            Some(saved.clone())
         } else if chat.is_some()
             && direct.is_none()
             && !workflow_control
@@ -2506,7 +2529,18 @@ impl Runtime {
             && post_tabs::close_request(goal).is_none()
         {
             let saved = self.store.workflows().unwrap_or_default();
-            workflow::matched(&workflow::trigger(goal, &k.redactor), &saved).cloned()
+            workflow::matched(&workflow::trigger(goal, &k.redactor), &saved)
+                .filter(|candidate| {
+                    !self
+                        .store
+                        .workflow_outcomes()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|(name, _, misses)| {
+                            name == &candidate.name && *misses >= workflow::PAUSE_AFTER
+                        })
+                })
+                .cloned()
         } else {
             None
         };
@@ -2928,6 +2962,25 @@ impl Runtime {
                 }
                 if let Some(saved) = &selected_workflow {
                     value["workflow"] = json!(saved.name);
+                    if job.mode.drives_desktop()
+                        && p.screen
+                        && value["proposed"].is_null()
+                        && value["clarification"] != true
+                        && origin != Origin::Mcp
+                        && self.store.recovery_enabled().unwrap_or(false)
+                        && self.device.permissions().accessibility
+                    {
+                        // Ignore conflicting evidence and replies without an action outcome.
+                        match (value["verified"].as_bool(), job.workflow_uncertain) {
+                            (Some(true), false) if !job.workflow_steps.is_empty() => {
+                                let _ = self.store.record_workflow_outcome(saved, true);
+                            }
+                            (Some(false), true) => {
+                                let _ = self.store.record_workflow_outcome(saved, false);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let resumed_goal = resumed_post_request.map(post_tabs::Request::goal);
                 let completed_goal = resumed_goal.as_deref().unwrap_or(goal);
@@ -3040,12 +3093,23 @@ impl Runtime {
     }
 
     fn list_saved_workflows(&self) -> Result<Value> {
-        let names: Vec<_> = self
+        let mut names: Vec<_> = self
             .store
             .workflows()?
             .into_iter()
             .map(|workflow| workflow.name)
             .collect();
+        let outcomes = self.store.workflow_outcomes().unwrap_or_default();
+        if !outcomes.is_empty() {
+            names.sort_by_cached_key(|name| {
+                outcomes
+                    .iter()
+                    .find(|(n, _, _)| n == name)
+                    .map_or((false, 0), |(_, wins, misses)| {
+                        (*misses >= workflow::PAUSE_AFTER, -wins)
+                    })
+            });
+        }
         let answer = if names.is_empty() {
             "No saved workflows yet. After a verified task, say “remember how you did that.”".into()
         } else {

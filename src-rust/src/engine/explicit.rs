@@ -4,6 +4,90 @@ use crate::settings::Vessel;
 use regex::Regex;
 use std::sync::LazyLock;
 
+const EARLY_VISION: i64 = 2;
+
+pub(super) fn recovery_command(text: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("/recovery"))
+}
+
+fn recovery_app(words: &[&str]) -> Result<&'static str> {
+    let requested = words.join(" ");
+    crate::store::RECOVERY_APPS
+        .iter()
+        .copied()
+        .find(|app| app.eq_ignore_ascii_case(&requested))
+        .context("Use a supported app name such as Notes or Google Chrome.")
+}
+
+fn early_vision(score: i64, preference: Option<&str>) -> bool {
+    match preference {
+        Some("early") => true,
+        Some("standard") => false,
+        _ => score >= EARLY_VISION,
+    }
+}
+
+pub(super) fn recovery_status(store: &Store, text: &str) -> Result<Value> {
+    match text
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [_] | [_, "status"] => {}
+        [_, "on"] => store.set_recovery_enabled(true)?,
+        [_, "off"] => store.set_recovery_enabled(false)?,
+        [_, "prefer", timing, app @ ..] => {
+            ensure!(store.recovery_enabled()?, "Type /recovery on first.");
+            store.set_point_preference(recovery_app(app)?, timing)?;
+        }
+        [_, "forget", app @ ..] => store.forget_point_app(recovery_app(app)?)?,
+        _ => bail!("Try /recovery on, off, status, prefer early Notes, or forget Notes."),
+    }
+    let enabled = store.recovery_enabled()?;
+    let scores = store.recovery_scores()?;
+    let preferences = store.point_preferences()?;
+    let workflows = store.workflow_outcomes()?;
+    let mut answer = if enabled {
+        "Recovery memory is on. Use /recovery prefer early Notes, replacing early with standard or auto as needed. Type /recovery forget Notes to reset one app or /recovery off to erase all recovery memory.".to_owned()
+    } else {
+        "Recovery memory is off. Type /recovery on to learn local pointing and saved workflow outcomes.".to_owned()
+    };
+    for &app in crate::store::RECOVERY_APPS {
+        let score = scores.iter().find(|(a, _)| a == app).map(|x| x.1);
+        let preference = preferences
+            .iter()
+            .find(|(a, _)| a == app)
+            .map(|x| x.1.as_str());
+        if score.is_none() && preference.is_none() {
+            continue;
+        }
+        let score = score.unwrap_or_default();
+        let strategy = if early_vision(score, preference) {
+            "earlier text recognition"
+        } else {
+            "standard timing"
+        };
+        answer.push_str(&format!(
+            "\n{app} ({score:+}) · {strategy} ({})",
+            preference.unwrap_or("auto")
+        ));
+    }
+    for (name, verified, misses) in &workflows {
+        answer.push_str(&format!(
+            "\n{name} · {verified} verified · {misses} consecutive unverified"
+        ));
+        if *misses >= workflow::PAUSE_AFTER {
+            answer.push_str(" · automatic matching paused. Run by name to verify again.");
+        }
+    }
+    Ok(
+        json!({"answer":answer, "enabled":enabled, "scores":scores,"preferences":preferences,"workflows":workflows}),
+    )
+}
+
 pub(super) fn parse_point(goal: &str) -> Option<&str> {
     static POINT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -120,6 +204,8 @@ impl Run<'_> {
         let wanted = name.trim().to_lowercase();
         let mut pinned: Option<WindowInfo> = None;
         let mut visual = None;
+        let mut learn = c.store.recovery_enabled().unwrap_or(false);
+        let mut early = false;
         let mut seen = Vec::new();
         let mut before_scroll = None;
         let mut pane = None;
@@ -132,7 +218,7 @@ impl Run<'_> {
             self.ready().await?;
             let f = match &pinned {
                 Some(window)
-                    if (visual.is_some() || waits.len() == 0)
+                    if (visual.is_some() || waits.len() == 0 || (early && waits.len() == 1))
                         && self.engine.device.permissions().capture =>
                 {
                     self.point_scan(window.clone()).await?
@@ -153,6 +239,28 @@ impl Run<'_> {
                 !f.controls_capped && !f.source.contains("(partial)"),
                 "I couldn’t find one visible button or link with that exact label. Nothing clicked."
             );
+            learn &= !guard::sensitive_window(&f.window)
+                && !f.targets.iter().any(|t| t.protected)
+                && crate::store::RECOVERY_APPS.contains(&f.window.app.as_str());
+            // A shortcut changes only the timing of a local read. Scroll searches
+            // still need the ordinary second observation for pre-input checks.
+            if learn && pinned.is_none() && direction.is_none() {
+                let score = c
+                    .store
+                    .recovery_scores()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|(app, _)| app == &f.window.app)
+                    .map_or(0, |x| x.1);
+                let preference = c
+                    .store
+                    .point_preferences()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|(app, _)| app == &f.window.app)
+                    .map(|x| x.1);
+                early = early_vision(score, preference.as_deref());
+            }
             ensure!(
                 pinned.get_or_insert_with(|| f.window.clone()) == &f.window,
                 "The window changed while I was looking for the control. Nothing clicked."
@@ -206,6 +314,9 @@ impl Run<'_> {
                     None,
                     Some(rect),
                 )?;
+                if learn {
+                    let _ = c.store.record_recovery(&f.window.app, true);
+                }
                 let status = if seen.is_empty() {
                     "No input sent."
                 } else {
@@ -243,6 +354,9 @@ impl Run<'_> {
                 continue;
             }
             let Some(down) = direction else {
+                if learn && f.source.contains(" + Vision") {
+                    let _ = c.store.record_recovery(&f.window.app, false);
+                }
                 bail!("The control still isn't visible. Check the label or scroll it into view. No input sent.");
             };
             let view = (f.content_identity(), f.visual_digest.clone());
@@ -316,6 +430,9 @@ impl Run<'_> {
             None,
             Some(target.rect),
         )?;
+        if learn {
+            let _ = c.store.record_recovery(&f.window.app, false);
+        }
         Ok(
             json!({"answer":answer, "located":true,"verified":true,"visual":false,"scrolls":seen.len()}),
         )

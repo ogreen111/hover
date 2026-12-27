@@ -32,3 +32,22 @@ The origin remote is promptadvisers/hover. The fork remote is ogreen111/hover. K
 Try “Point to the Export button” to search only the current view. If Accessibility misses a label, Hover Local can use on-device text recognition. It checks the same location twice and tells you when it found text but could not confirm the control.
 
 To allow scrolling, say or type “Scroll down to find the Export button” or “Scroll up to find the Pricing link” directly in Hover. Use Safety mode with screen access and desktop control enabled. Hover checks the current view first and scrolls up to three times in the requested direction. It stops on a repeated view, a changed window, or an unsafe match. It leaves the page at the last position and never clicks the result. Activity records each scroll and the final location or stopping reason.
+
+## Local recovery memory
+
+Recovery memory starts off. Type these commands directly in Hover. Voice requests and MCP clients cannot manage it.
+
+- `/recovery on` enables learning in this local profile. `/recovery` shows app scores, timing preferences and saved workflow counts.
+- `/recovery prefer early Notes` tries on-device text recognition one read sooner when pointing misses on the first lookup. Substitute `standard` to keep normal timing or `auto` to use the learned score again.
+- `/recovery forget Notes` removes the score and preference for Notes alone.
+- `/recovery off` disables learning and clears all recovery scores, preferences and outcome counts. Saved workflows and ordinary Memory entries stay intact.
+
+By default, Hover tries earlier text recognition at +2. A stable visual match adds one point. A confirmed Accessibility match or an unsuccessful final Vision lookup while pointing subtracts one. Scores range from −3 to +3. Scroll-to-find can contribute matches but keeps its usual timing. Learning never authorizes input.
+
+Supported apps are Safari, Google Chrome, Firefox, Microsoft Edge, Brave Browser, Arc, Finder, Preview, Notes, and TextEdit. Recovery tables store no window titles, labels, screenshots, prompts or credentials. Other features such as Activity have their own storage.
+
+### Saved workflows
+
+“List saved workflows” puts workflows with more verified runs first and paused ones last. Two consecutive unverified actions pause automatic matching for that workflow. The request itself can still run normally. Say “Run my Video workflow” (using your saved name) to request it explicitly. A verified run restores automatic matching. Hover never retries an action solely to improve a score.
+
+Workflow counts require desktop control mode, screen context and Accessibility. Previews, clarifications and MCP requests do not count. Counts stop at 100 and reset when the workflow changes. Hover still asks before saving a workflow.

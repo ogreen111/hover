@@ -12,7 +12,19 @@ use std::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 5;
+pub(crate) const RECOVERY_APPS: &[&str] = &[
+    "Safari",
+    "Google Chrome",
+    "Firefox",
+    "Microsoft Edge",
+    "Brave Browser",
+    "Arc",
+    "Finder",
+    "Preview",
+    "Notes",
+    "TextEdit",
+];
 const EMBED_MAGIC: &[u8; 4] = b"F32\0";
 
 struct LogFile {
@@ -171,6 +183,27 @@ impl Store {
             }
             tx.execute_batch("CREATE TABLE IF NOT EXISTS workflows(name TEXT PRIMARY KEY COLLATE NOCASE,payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS workflow_repetitions(signature TEXT PRIMARY KEY, runs INTEGER NOT NULL);")?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS recovery_opt_in(slot INTEGER PRIMARY KEY CHECK(slot=1));
+                 CREATE TABLE IF NOT EXISTS recovery_scores(
+                    app TEXT PRIMARY KEY NOT NULL, score INTEGER NOT NULL CHECK(score BETWEEN -3 AND 3)
+                 );
+                 CREATE TABLE IF NOT EXISTS recovery_preferences(
+                    app TEXT PRIMARY KEY NOT NULL, preference TEXT NOT NULL CHECK(preference IN ('early','standard'))
+                 );
+                 CREATE TABLE IF NOT EXISTS recovery_outcomes(
+                    workflow_id INTEGER PRIMARY KEY,
+                    verified INTEGER NOT NULL CHECK(verified BETWEEN 0 AND 100),
+                    unverified INTEGER NOT NULL CHECK(unverified BETWEEN 0 AND 100)
+                 );
+                 CREATE TRIGGER IF NOT EXISTS reset_workflow_outcome AFTER UPDATE OF payload ON workflows
+                 WHEN old.payload <> new.payload BEGIN
+                    DELETE FROM recovery_outcomes WHERE workflow_id=old.rowid;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS delete_workflow_outcome AFTER DELETE ON workflows BEGIN
+                    DELETE FROM recovery_outcomes WHERE workflow_id=old.rowid;
+                 END;",
+            )?;
             tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
             tx.commit()?;
         }
@@ -325,6 +358,145 @@ impl Store {
         let log_path = self.dir.join("actions.jsonl");
         Ok(std::fs::read(&log_path).unwrap_or_default())
     }
+    pub(crate) fn recovery_enabled(&self) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(
+            c.query_row("SELECT EXISTS(SELECT 1 FROM recovery_opt_in)", [], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    pub(crate) fn set_recovery_enabled(&self, enabled: bool) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        if enabled {
+            tx.execute("INSERT OR IGNORE INTO recovery_opt_in(slot) VALUES(1)", [])?;
+        } else {
+            tx.execute("DELETE FROM recovery_opt_in", [])?;
+            tx.execute("DELETE FROM recovery_scores", [])?;
+            tx.execute("DELETE FROM recovery_preferences", [])?;
+            tx.execute("DELETE FROM recovery_outcomes", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn recovery_scores(&self) -> Result<Vec<(String, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut q = c.prepare(
+            "SELECT app,score FROM recovery_scores WHERE EXISTS(SELECT 1 FROM recovery_opt_in) ORDER BY app",
+        )?;
+        let mut rows = q.query([])?;
+        let mut scores = Vec::new();
+        while let Some(row) = rows.next()? {
+            let app: String = row.get(0)?;
+            if RECOVERY_APPS.contains(&app.as_str()) {
+                scores.push((app, row.get(1)?));
+            }
+        }
+        Ok(scores)
+    }
+
+    pub(crate) fn record_recovery(&self, app: &str, visual: bool) -> Result<()> {
+        if !RECOVERY_APPS.contains(&app) {
+            return Ok(());
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO recovery_scores(app,score)
+             SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM recovery_opt_in)
+             ON CONFLICT(app) DO UPDATE SET score=max(-3,min(3,score+excluded.score))",
+            params![app, if visual { 1 } else { -1 }],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_point_preference(&self, app: &str, preference: &str) -> Result<()> {
+        ensure!(RECOVERY_APPS.contains(&app), "Unsupported app");
+        ensure!(
+            matches!(preference, "early" | "standard" | "auto"),
+            "Invalid point preference"
+        );
+        let c = self.conn.lock().unwrap();
+        if preference == "auto" {
+            c.execute(
+                "DELETE FROM recovery_preferences WHERE app=? AND EXISTS(SELECT 1 FROM recovery_opt_in)",
+                [app],
+            )?;
+        } else {
+            c.execute(
+                "INSERT INTO recovery_preferences(app,preference)
+                 SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM recovery_opt_in)
+                 ON CONFLICT(app) DO UPDATE SET preference=excluded.preference",
+                [app, preference],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn point_preferences(&self) -> Result<Vec<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut q = c.prepare(
+            "SELECT app,preference FROM recovery_preferences
+             WHERE EXISTS(SELECT 1 FROM recovery_opt_in) ORDER BY app",
+        )?;
+        let mut rows = q.query([])?;
+        let mut preferences = Vec::new();
+        while let Some(row) = rows.next()? {
+            let app: String = row.get(0)?;
+            if RECOVERY_APPS.contains(&app.as_str()) {
+                preferences.push((app, row.get(1)?));
+            }
+        }
+        Ok(preferences)
+    }
+
+    pub(crate) fn forget_point_app(&self, app: &str) -> Result<()> {
+        ensure!(RECOVERY_APPS.contains(&app), "Unsupported app");
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM recovery_preferences WHERE app=? AND EXISTS(SELECT 1 FROM recovery_opt_in)",
+            [app],
+        )?;
+        tx.execute(
+            "DELETE FROM recovery_scores WHERE app=? AND EXISTS(SELECT 1 FROM recovery_opt_in)",
+            [app],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn record_workflow_outcome(
+        &self,
+        workflow: &Workflow,
+        verified: bool,
+    ) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO recovery_outcomes(workflow_id,verified,unverified)
+             SELECT rowid,?3,1-?3 FROM workflows
+             WHERE name=?1 AND payload=?2 AND EXISTS(SELECT 1 FROM recovery_opt_in)
+             ON CONFLICT(workflow_id) DO UPDATE SET
+                verified=min(100,verified+excluded.verified),
+                unverified=CASE WHEN excluded.verified THEN 0 ELSE min(100,unverified+1) END",
+            params![workflow.name, serde_json::to_string(workflow)?, verified],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn workflow_outcomes(&self) -> Result<Vec<(String, i64, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut q = c.prepare(
+            "SELECT w.name,o.verified,o.unverified FROM recovery_outcomes o
+             JOIN workflows w ON w.rowid=o.workflow_id
+             WHERE EXISTS(SELECT 1 FROM recovery_opt_in) ORDER BY w.name",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn save_workflow(&self, workflow: &Workflow) -> Result<()> {
         ensure!(
             !workflow.name.trim().is_empty()
@@ -596,5 +768,209 @@ mod chat_tests {
         assert_eq!(store.today().unwrap(), (0, 0, 0.0));
         store.cost("decision-2", 1200, 300, 0.015).unwrap();
         assert_eq!(store.today().unwrap(), (1200, 300, 0.015));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn example_workflow() -> Workflow {
+        Workflow {
+            name: "Example".into(),
+            request: "Open Notes".into(),
+            steps: vec![crate::workflow::WorkflowStep::new(
+                "open", "Notes", "visible",
+            )],
+            follow_up: vec![],
+        }
+    }
+
+    #[test]
+    fn upgrade_from_v4_keeps_opt_in_scores_and_saved_workflows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = Store::open(dir.path())?;
+        let workflow = example_workflow();
+        old.save_workflow(&workflow)?;
+        old.set_recovery_enabled(true)?;
+        old.record_recovery("Notes", true)?;
+        old.conn.lock().unwrap().execute_batch(
+            "DROP TRIGGER reset_workflow_outcome; DROP TRIGGER delete_workflow_outcome;
+             DROP TABLE recovery_outcomes; DROP TABLE recovery_preferences; PRAGMA user_version=4;",
+        )?;
+        drop(old);
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.recovery_scores()?, [("Notes".into(), 1)]);
+        assert!(store.point_preferences()?.is_empty());
+        store.record_workflow_outcome(&workflow, true)?;
+        assert_eq!(store.workflow_outcomes()?, [(workflow.name, 1, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_recovery_discards_preferences_and_outcomes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let workflow = example_workflow();
+        store.save_workflow(&workflow)?;
+        for enabled in [false, true] {
+            store.set_recovery_enabled(enabled)?;
+            store.set_point_preference("Notes", "early")?;
+            store.record_workflow_outcome(&workflow, true)?;
+            assert_eq!(store.point_preferences()?.is_empty(), !enabled);
+            assert_eq!(store.workflow_outcomes()?.is_empty(), !enabled);
+            store.set_recovery_enabled(false)?;
+            store.set_recovery_enabled(true)?;
+            assert!(store.point_preferences()?.is_empty());
+            assert!(store.workflow_outcomes()?.is_empty());
+            assert!(store.workflow_named(&workflow.name)?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_keeps_scores_and_forget_clears_only_one_app() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.set_recovery_enabled(true)?;
+        assert!(store.set_point_preference("notes", "early").is_err());
+        assert!(store.set_point_preference("Notes", "unknown").is_err());
+        for app in ["Notes", "Safari"] {
+            store.record_recovery(app, true)?;
+            store.set_point_preference(app, "early")?;
+        }
+        store.set_point_preference("Notes", "auto")?;
+        assert_eq!(
+            store.point_preferences()?,
+            [("Safari".into(), "early".into())]
+        );
+        store.set_point_preference("Notes", "standard")?;
+        store.forget_point_app("Safari")?;
+        assert_eq!(
+            store.point_preferences()?,
+            [("Notes".into(), "standard".into())]
+        );
+        assert_eq!(store.recovery_scores()?, [("Notes".into(), 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn outcomes_require_current_payload_and_saturate_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.set_recovery_enabled(true)?;
+        let workflow = example_workflow();
+        store.record_workflow_outcome(&workflow, true)?;
+        store.save_workflow(&workflow)?;
+        assert!(store.workflow_outcomes()?.is_empty());
+        for verified in [true, false] {
+            for _ in 0..105 {
+                store.record_workflow_outcome(&workflow, verified)?;
+            }
+        }
+        store.save_workflow(&workflow)?;
+        assert_eq!(store.workflow_outcomes()?, [("Example".into(), 100, 100)]);
+        store.record_workflow_outcome(&workflow, true)?;
+        assert_eq!(store.workflow_outcomes()?, [("Example".into(), 100, 0)]);
+        let mut replacement = workflow.clone();
+        replacement.steps[0].check = "focused".into();
+        store.save_workflow(&replacement)?;
+        store.record_workflow_outcome(&workflow, true)?;
+        assert!(store.workflow_outcomes()?.is_empty());
+        store.record_workflow_outcome(&replacement, false)?;
+        assert_eq!(store.workflow_outcomes()?, [(replacement.name, 0, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_preserves_existing_data_and_starts_disabled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = Store::open(dir.path())?;
+        old.count_workflow_run("example")?;
+        old.conn.lock().unwrap().execute_batch(
+            "DROP TRIGGER reset_workflow_outcome; DROP TRIGGER delete_workflow_outcome;
+             DROP TABLE recovery_outcomes; DROP TABLE recovery_preferences;
+             DROP TABLE recovery_opt_in; DROP TABLE recovery_scores; PRAGMA user_version=3;",
+        )?;
+        drop(old);
+        let upgraded = Store::open(dir.path())?;
+        assert!(!upgraded.recovery_enabled()?);
+        assert!(upgraded.recovery_scores()?.is_empty());
+        assert_eq!(upgraded.count_workflow_run("example")?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn opt_in_and_reset_persist_without_affecting_workflows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        assert!(!store.recovery_enabled()?);
+        store.record_recovery("Safari", true)?;
+        store.set_recovery_enabled(true)?;
+        assert!(store.recovery_scores()?.is_empty());
+        store.record_recovery("Safari", true)?;
+        store.record_recovery("Arc", false)?;
+        assert_eq!(store.count_workflow_run("example")?, 1);
+        drop(store);
+
+        let store = Store::open(dir.path())?;
+        assert!(store.recovery_enabled()?);
+        assert_eq!(
+            store.recovery_scores()?,
+            [("Arc".to_owned(), -1), ("Safari".to_owned(), 1)]
+        );
+        store.set_recovery_enabled(false)?;
+        drop(store);
+
+        let store = Store::open(dir.path())?;
+        assert!(!store.recovery_enabled()?);
+        store.set_recovery_enabled(true)?;
+        assert!(store.recovery_scores()?.is_empty());
+        assert_eq!(store.count_workflow_run("example")?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_only_records_and_returns_exact_allowed_names() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.set_recovery_enabled(true)?;
+        for app in ["safari", "Safari ", "Notes - document", ""] {
+            store.record_recovery(app, true)?;
+        }
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO recovery_scores(app,score) VALUES('unknown',1)",
+            [],
+        )?;
+        assert!(store.recovery_scores()?.is_empty());
+        for app in RECOVERY_APPS {
+            store.record_recovery(app, true)?;
+        }
+        let c = store.conn.lock().unwrap();
+        let count: i64 = c.query_row("SELECT count(*) FROM recovery_scores", [], |r| r.get(0))?;
+        assert_eq!(count, RECOVERY_APPS.len() as i64 + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn scores_saturate_independently_and_can_reverse() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.set_recovery_enabled(true)?;
+        for _ in 0..8 {
+            store.record_recovery("Finder", true)?;
+            store.record_recovery("Notes", false)?;
+        }
+        assert_eq!(
+            store.recovery_scores()?,
+            [("Finder".to_owned(), 3), ("Notes".to_owned(), -3)]
+        );
+        store.record_recovery("Finder", false)?;
+        store.record_recovery("Notes", true)?;
+        assert_eq!(
+            store.recovery_scores()?,
+            [("Finder".to_owned(), 2), ("Notes".to_owned(), -2)]
+        );
+        Ok(())
     }
 }

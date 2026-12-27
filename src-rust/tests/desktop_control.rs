@@ -1470,3 +1470,133 @@ async fn scroll_to_find_follows_visual_progress_without_text_changes() {
     assert_eq!(driver.actions().len(), 2);
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn recovery_memory_is_opt_in_local_and_uses_only_confirmed_visual_matches() {
+    let mut word = button("el_001", "Export", 200., 200.);
+    word.role = "ocr".into();
+    let frame = Frame {
+        window: sample_window("Notes", "Private project name", 50, 500),
+        source: "Accessibility + Vision".into(),
+        targets: vec![word],
+        ..Default::default()
+    };
+    let driver = ControlledDriver::new("macos", frame.clone());
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+    let ids = AtomicUsize::new(0);
+    let run = |cmd: &str, origin| {
+        rt.run(
+            format!("learn-{}", ids.fetch_add(1, SeqCst)),
+            cmd.into(),
+            origin,
+        )
+    };
+    let status = run("/recovery", Origin::Local).await.unwrap();
+    assert_eq!(status["enabled"], false);
+    for origin in [Origin::Voice, Origin::Mcp] {
+        assert!(run("/recovery on", origin).await.is_err());
+    }
+    assert_eq!(
+        run("/recovery on", Origin::Local).await.unwrap()["enabled"],
+        true
+    );
+    let mut moved = frame.clone();
+    moved.targets[0].rect.x += 100.;
+    *driver.observe_queue.lock().unwrap() = VecDeque::from([Ok(frame.clone()), Ok(moved)]);
+    assert!(run("Point to Export", Origin::Local).await.is_err());
+    assert_eq!(
+        run("/recovery", Origin::Local).await.unwrap()["scores"],
+        serde_json::json!([])
+    );
+    let mut sensitive = frame.clone();
+    sensitive.window.title = "Account security".into();
+    *driver.observe_queue.lock().unwrap() = VecDeque::from([Ok(sensitive.clone()), Ok(sensitive)]);
+    let _ = run("Point to Export", Origin::Local).await;
+    assert_eq!(
+        run("/recovery", Origin::Local).await.unwrap()["scores"],
+        serde_json::json!([])
+    );
+    let mut native = frame.clone();
+    native.targets[0].role = "AXButton".into();
+    driver.observe_queue.lock().unwrap().push_back(Ok(native));
+    assert_eq!(
+        run("Point to Export", Origin::Local).await.unwrap()["verified"],
+        true
+    );
+    assert_eq!(
+        run("/recovery", Origin::Local).await.unwrap()["scores"],
+        serde_json::json!([["Notes", -1]])
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            run("Point to Export", Origin::Local).await.unwrap()["visual"],
+            true
+        );
+    }
+    let status = run("/recovery", Origin::Local).await.unwrap();
+    assert_eq!(status["scores"], serde_json::json!([["Notes", 2]]));
+    assert!(!status.to_string().contains("Private project name"));
+    assert!(!status.to_string().contains("Export"));
+    assert!(run("/recovery prefer early Unknown", Origin::Local)
+        .await
+        .is_err());
+    assert!(run("/recovery prefer early Safari", Origin::Voice)
+        .await
+        .is_err());
+    for (cmd, app, expected) in [
+        ("/recovery prefer early Google Chrome", "Google Chrome", 2),
+        ("/recovery forget Google Chrome", "Google Chrome", 1),
+        ("/recovery prefer standard Notes", "Notes", 1),
+        ("/recovery prefer auto Notes", "Notes", 2),
+        ("/recovery", "Notes", 1),
+    ] {
+        let status = run(cmd, Origin::Local).await.unwrap();
+        if cmd.contains("forget") {
+            assert_eq!(status["preferences"], serde_json::json!([]));
+            assert_eq!(status["scores"], serde_json::json!([["Notes", 2]]));
+        }
+        let mut found = frame.clone();
+        found.window.app = app.into();
+        let mut waiting = found.clone();
+        waiting.targets.clear();
+        *driver.observe_queue.lock().unwrap() =
+            VecDeque::from([Ok(waiting), Ok(found.clone()), Ok(found)]);
+        driver.point_scans.store(0, SeqCst);
+        assert_eq!(
+            run("Point to Export", Origin::Local).await.unwrap()["visual"],
+            true
+        );
+        assert_eq!(driver.point_scans.load(SeqCst), expected);
+        if expected == 2 && app == "Notes" {
+            assert!(run("/recovery off", Origin::Voice).await.is_err());
+            let off = run("/recovery off", Origin::Local).await.unwrap();
+            assert_eq!(off["enabled"], false);
+        }
+    }
+    assert_eq!(
+        run("/recovery on", Origin::Local).await.unwrap()["scores"],
+        serde_json::json!([])
+    );
+    for (source, expected) in [
+        ("Accessibility", serde_json::json!([])),
+        ("Accessibility + Vision", serde_json::json!([["Notes", -1]])),
+    ] {
+        let mut empty = frame.clone();
+        empty.source = source.into();
+        empty.targets.clear();
+        *driver.observe_queue.lock().unwrap() =
+            VecDeque::from([Ok(empty.clone()), Ok(empty.clone()), Ok(empty)]);
+        assert!(run("Point to Export", Origin::Local)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("still isn't visible"));
+        assert_eq!(
+            run("/recovery", Origin::Local).await.unwrap()["scores"],
+            expected
+        );
+    }
+    assert!(driver.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

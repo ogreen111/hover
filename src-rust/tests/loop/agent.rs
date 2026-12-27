@@ -43,7 +43,7 @@ struct Device {
     no_foreground: bool,
     unreadable: bool,
     offline_monitor: bool,
-    switched_browser: bool,
+    switched_browser: std::sync::atomic::AtomicBool,
     transient_blank: bool,
     grok: bool,
     textedit: bool,
@@ -568,7 +568,7 @@ impl DesktopDriver for Device {
         }
         let (target, browser) = launches.last().expect("launch must precede observation");
         let web = target.starts_with("https://");
-        let pid = if self.switched_browser && expected.is_some() {
+        let pid = if self.switched_browser.load(SeqCst) && expected.is_some() {
             18
         } else {
             17
@@ -1606,7 +1606,7 @@ async fn search_recovery_requires_screen_consent_and_the_original_browser_proces
                 document_after_open_error: Some(""),
                 expected_launch_window: window,
                 unreadable,
-                switched_browser,
+                switched_browser: switched_browser.into(),
                 ..Default::default()
             },
             vec![],
@@ -1634,7 +1634,7 @@ async fn search_recovery_requires_screen_consent_and_the_original_browser_proces
 async fn a_different_browser_process_cannot_verify_a_launch() {
     let lab = Scenario::new(
         Device {
-            switched_browser: true,
+            switched_browser: true.into(),
             ..Default::default()
         },
         vec![],
@@ -1809,7 +1809,7 @@ async fn shopping_compares_reviews_and_opens_only_the_selected_product() {
         let lab = Scenario::new(
             Device {
                 unreadable: !read,
-                switched_browser: switched,
+                switched_browser: switched.into(),
                 ..Default::default()
             },
             vec![],
@@ -4618,4 +4618,76 @@ async fn phase2_waits_for_cold_editor_controls_without_relaunching() {
     assert_eq!(result["verified"], true);
     assert_eq!((lab.launches(), lab.clicks()), (1, 1));
     assert!(lab.d.typed.load(SeqCst));
+}
+
+#[tokio::test]
+async fn recovery_pauses_matching_until_a_named_run_is_verified() {
+    use reflexdesk::workflow::{Workflow, WorkflowStep};
+    let lab = Scenario::new(Device::default(), vec![], screen());
+    lab.rt
+        .store
+        .save_workflow(&Workflow {
+            name: "Video".into(),
+            request: "Open YouTube".into(),
+            steps: vec![WorkflowStep::new(
+                "open_url",
+                "Open the requested page",
+                "Document URL matched",
+            )],
+            follow_up: vec![],
+        })
+        .unwrap();
+    let run = |goal: &str| {
+        lab.rt.run(
+            uuid::Uuid::new_v4().to_string(),
+            goal.to_owned(),
+            Origin::Local,
+        )
+    };
+    run("/recovery on").await.unwrap();
+    lab.rt.prefs.write().unwrap().screen = false;
+    assert_eq!(run("Open YouTube").await.unwrap()["verified"], false);
+    assert_eq!(
+        run("/recovery").await.unwrap()["workflows"],
+        serde_json::json!([])
+    );
+    lab.rt.prefs.write().unwrap().screen = true;
+    lab.d.switched_browser.store(true, SeqCst);
+    for _ in 0..2 {
+        let result = run("Open YouTube").await.unwrap();
+        assert_eq!(result["workflow"], "Video");
+        assert_eq!(result["verified"], false);
+    }
+    assert_eq!(
+        run("/recovery").await.unwrap()["workflows"],
+        serde_json::json!([["Video", 0, 2]])
+    );
+    lab.d.switched_browser.store(false, SeqCst);
+    assert!(run("Open YouTube").await.unwrap()["workflow"].is_null());
+    let result = run("Run my Video workflow").await.unwrap();
+    assert_eq!(result["workflow"], "Video");
+    assert_eq!(result["verified"], true);
+    assert_eq!(run("Open YouTube").await.unwrap()["workflow"], "Video");
+    assert_eq!(
+        run("/recovery").await.unwrap()["workflows"],
+        serde_json::json!([["Video", 2, 0]])
+    );
+    assert_eq!(lab.launches(), 6);
+    let mut other = lab.rt.store.workflows().unwrap().remove(0);
+    other.name = "Another".into();
+    other.request = "Open Safari".into();
+    lab.rt.store.save_workflow(&other).unwrap();
+    assert_eq!(
+        run("List saved workflows").await.unwrap()["workflows"][0],
+        "Video"
+    );
+    run("/recovery off").await.unwrap();
+    assert_eq!(
+        run("/recovery on").await.unwrap()["workflows"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        run("List saved workflows").await.unwrap()["workflows"],
+        serde_json::json!(["Another", "Video"])
+    );
 }

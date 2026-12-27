@@ -285,7 +285,7 @@ fn command_text<'a>(goal: &'a str, whole: &'a str) -> Option<Command<'a>> {
 }
 
 /// The stored request of a workflow the user asks to run by its name.
-pub(crate) fn named(goal: &str, saved: &[Workflow]) -> Option<String> {
+pub(crate) fn named(goal: &str, saved: &[Workflow]) -> Option<Workflow> {
     static RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r#"(?i)^(?:run|use|start|do|repeat|play) (?:(?:my|the|that|saved) )*(?:(?:workflow|routine) (?:called |named )?["“']?(?P<a>.+?)["”']?"#,
@@ -297,7 +297,7 @@ pub(crate) fn named(goal: &str, saved: &[Workflow]) -> Option<String> {
     let name = found.name("a").or_else(|| found.name("b"))?.as_str().trim();
     let mut matches = saved.iter().filter(|w| w.name.eq_ignore_ascii_case(name));
     let one = matches.next()?;
-    matches.next().is_none().then(|| one.request.clone())
+    matches.next().is_none().then(|| one.clone())
 }
 
 fn terms(text: &str) -> BTreeSet<String> {
@@ -341,6 +341,8 @@ pub(crate) fn repeat_key(request: &str, steps: &[WorkflowStep]) -> String {
     let tools: Vec<_> = steps.iter().map(|step| &step.tool).collect();
     crate::model::signature((terms(request), tools))
 }
+
+pub(crate) const PAUSE_AFTER: i64 = 2;
 
 pub(crate) fn matched<'a>(current: &str, saved: &'a [Workflow]) -> Option<&'a Workflow> {
     let current_terms = terms(current);
@@ -491,7 +493,7 @@ mod tests {
             format!("use the workflow called {}", name.to_uppercase()),
         ] {
             assert_eq!(
-                named(&goal, &library).as_deref(),
+                named(&goal, &library).as_ref().map(|w| w.request.as_str()),
                 Some(&*library[0].request)
             );
         }

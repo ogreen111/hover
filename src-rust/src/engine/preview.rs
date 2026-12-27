@@ -39,6 +39,9 @@ fn fixed(route: &'static str, detail: impl Into<String>) -> Preview {
 
 pub fn preview(request: &str, context: Context) -> Preview {
     let request = request.trim();
+    if explicit::recovery_command(request) {
+        return fixed("recovery.settings", "");
+    }
     if context.fish_voice {
         if let Some(query) = crate::fish::voice_request(request) {
             return fixed("voice.switch", query);
