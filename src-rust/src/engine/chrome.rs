@@ -292,16 +292,22 @@ impl Run<'_> {
         // Only observe after the single press. A dialog or delayed result must
         // never turn into another press, even for a second tab with this title.
         let start = Instant::now();
+        let read_ids = || {
+            let dev = engine.device.clone();
+            let pinned = window.clone();
+            tokio::task::spawn_blocking(move || post_tabs::tab_ids_ordered(dev.as_ref(), &pinned))
+        };
         for at in [0, 30, 90, 200, 400, 700, 1100] {
             tokio::time::sleep(Duration::from_millis(at).saturating_sub(start.elapsed())).await;
             self.ready().await?;
-            let dev = engine.device.clone();
-            let pinned = window.clone();
-            let now = tokio::task::spawn_blocking(move || {
-                post_tabs::tab_ids_ordered(dev.as_ref(), &pinned)
-            })
-            .await??;
+            let now = read_ids().await??;
             if now == remaining_ordered {
+                tokio::time::sleep(Duration::from_millis(tabs::SETTLE_DELAY_MS)).await;
+                self.ready().await?;
+                ensure!(
+                    read_ids().await?? == remaining_ordered,
+                    "Chrome tabs changed unexpectedly. Check the tab strip."
+                );
                 let answer = "Closed the named Chrome tab.";
                 self.log(
                     "verified",

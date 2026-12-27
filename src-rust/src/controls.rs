@@ -117,22 +117,24 @@ pub enum DirectShortcut {
 pub fn direct_shortcut(input: &str) -> Option<DirectShortcut> {
     let q = crate::utterance::tail(command(input)).to_ascii_lowercase();
     match q.as_str() {
-        "scroll down slightly" | "scroll down a notch" | "scroll down a tiny bit" => {
-            Some(DirectShortcut::Scroll {
-                lines: -2,
-                label: "Scrolled down slightly",
-            })
-        }
-        "scroll up slightly" | "scroll up a notch" | "scroll up a tiny bit" => {
-            Some(DirectShortcut::Scroll {
-                lines: 2,
-                label: "Scrolled up slightly",
-            })
-        }
+        "scroll down a little"
+        | "scroll down a little bit"
+        | "scroll down slightly"
+        | "scroll down a notch"
+        | "scroll down a tiny bit" => Some(DirectShortcut::Scroll {
+            lines: -2,
+            label: "Scrolled down slightly",
+        }),
+        "scroll up a little"
+        | "scroll up a little bit"
+        | "scroll up slightly"
+        | "scroll up a notch"
+        | "scroll up a tiny bit" => Some(DirectShortcut::Scroll {
+            lines: 2,
+            label: "Scrolled up slightly",
+        }),
         "scroll down"
         | "scroll down a bit"
-        | "scroll down a little"
-        | "scroll down a little bit"
         | "scroll down a bit more"
         | "scroll down a little more"
         | "scroll down again" => Some(DirectShortcut::Scroll {
@@ -151,9 +153,7 @@ pub fn direct_shortcut(input: &str) -> Option<DirectShortcut> {
         }),
         "scroll up"
         | "scroll up a bit"
-        | "scroll up a little"
         | "scroll back up"
-        | "scroll up a little bit"
         | "scroll up a bit more"
         | "scroll up a little more"
         | "scroll up again" => Some(DirectShortcut::Scroll {
@@ -611,6 +611,8 @@ mod procedure_tests {
         for (request, expected) in [
             ("Could you scroll up a notch?", 2),
             ("Scroll down a tiny bit please", -2),
+            ("scroll down a little", -2),
+            ("scroll up a little", 2),
             ("scroll down a little more", -6),
             ("scroll back up", 6),
             ("scroll up further", 12),

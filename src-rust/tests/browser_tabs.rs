@@ -118,6 +118,7 @@ fn terminal_window(id: u64, pid: u32, x: f64) -> WindowInfo {
 
 #[derive(Default)]
 struct BrowserLabDriver {
+    partial: AtomicBool,
     displays: Mutex<Vec<Display>>,
     front: Mutex<WindowInfo>,
     strip: Mutex<Option<TabStrip>>,
@@ -182,7 +183,12 @@ impl DesktopDriver for BrowserLabDriver {
         let w = self.front.lock().unwrap().clone();
         Ok(Frame {
             window: w,
-            source: "Accessibility".into(),
+            source: if self.partial.load(SeqCst) {
+                "Accessibility (partial)"
+            } else {
+                "Accessibility"
+            }
+            .into(),
             ..Default::default()
         })
     }
@@ -1359,4 +1365,24 @@ async fn cached_tab_frame_respects_browser_guard() {
         .await;
     assert!(result.is_err());
     assert_eq!(lab.driver.total_inputs(), 0);
+}
+
+#[tokio::test]
+async fn tab_safety_review_precedes_input() {
+    for (goal, partial) in [("Next tab", true), ("Move this tab to the left", false)] {
+        let lab = detach_lab();
+        if partial {
+            lab.driver.partial.store(true, SeqCst);
+        } else {
+            lab.driver.front.lock().unwrap().title = "Online Banking - Checking".into();
+        }
+        let rt = lab.rt.clone();
+        let task =
+            tokio::spawn(async move { rt.run("safety".into(), goal.into(), Origin::Local).await });
+        let card = lab.pending_review().await;
+        assert_eq!(lab.driver.total_inputs(), 0);
+        lab.rt.respond(&card.nonce, false).unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(lab.driver.total_inputs(), 0);
+    }
 }

@@ -8,7 +8,7 @@ use crate::{
 use std::sync::LazyLock;
 
 const VERIFY_DELAYS_MS: &[u64] = &[0, 30, 80, 160, 300, 500, 750];
-const SETTLE_DELAY_MS: u64 = 60;
+pub(super) const SETTLE_DELAY_MS: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowSide {
@@ -1334,30 +1334,35 @@ impl Run<'_> {
             TabAction::NewTab => PlannedOp::NewTab,
         };
 
-        // Safety approval gate: always confirm destructive closes in Drive mode (Safety).
-        let needs_review =
-            !self.mode.bypasses_review(self.origin) && matches!(planned, PlannedOp::Close { .. });
-        let deadline = if needs_review {
+        let closing = matches!(planned, PlannedOp::Close { .. });
+        let reason = if self.mode.bypasses_review(self.origin) {
+            None
+        } else if closing {
+            Some("Close one browser tab. Unsaved work may be lost.")
+        } else if guard::danger(goal) {
+            Some("Money, access, data or an external change")
+        } else {
+            guard::window_review(&frame, false)
+        };
+        let needs_review = reason.is_some();
+        let deadline = if let Some(reason) = reason {
             let label = match &planned {
                 PlannedOp::Close { label, .. } => label.clone(),
                 _ => proposal.clone(),
             };
-            self.log(
-                "review",
-                &label,
-                "Confirm before closing a browser tab",
-                None,
-                None,
-                Some(window.bounds),
-            )?;
+            self.log("review", &label, reason, None, None, Some(window.bounds))?;
             Some(
                 self.review(Review {
                     nonce: Uuid::new_v4().to_string(),
                     req_id: self.id.clone(),
                     label,
                     context: window.app.clone(),
-                    reason: "Close one browser tab. Unsaved work may be lost.".into(),
-                    details: format!("Close one verified tab in {}.", window.app),
+                    reason: reason.into(),
+                    details: if closing {
+                        format!("Close one verified tab in {}.", window.app)
+                    } else {
+                        proposal.clone()
+                    },
                     probability: 0.,
                     rect: window.bounds,
                     expires: review_expiry(),
@@ -1411,6 +1416,10 @@ impl Run<'_> {
             "Browser tabs changed before input. No input sent."
         );
         ensure!(engine.lock.live(self.ticket), "This run has stopped");
+
+        if let Some(exp) = deadline {
+            ensure!(Instant::now() < exp, "Approval expired. Repeat the task.");
+        }
 
         // Dispatch ONCE and verify strictly against ordered tab identity.
         match planned {
