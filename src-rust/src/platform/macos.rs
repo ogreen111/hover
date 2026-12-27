@@ -868,7 +868,7 @@ impl DesktopDriver for Native {
         let strip: Option<TabStrip> =
             decode(unsafe { rd_browser_tab_strip_info(window.pid as i32, window.id as u32) });
         let Some(strip) = strip else {
-            bail!("Hover couldn’t read the browser’s tab strip. Bring the browser window to the front and try again.");
+            bail!(TabStripUnavailable);
         };
         Ok(Some(strip))
     }

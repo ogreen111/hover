@@ -118,6 +118,8 @@ fn terminal_window(id: u64, pid: u32, x: f64) -> WindowInfo {
 
 #[derive(Default)]
 struct BrowserLabDriver {
+    unreadable: AtomicUsize,
+    restrict_on_failure: AtomicBool,
     partial: AtomicBool,
     restricted: AtomicBool,
     displays: Mutex<Vec<Display>>,
@@ -211,6 +213,16 @@ impl DesktopDriver for BrowserLabDriver {
         Ok(true)
     }
     fn browser_tab_strip(&self, win: &WindowInfo) -> Result<Option<TabStrip>> {
+        if self
+            .unreadable
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            if self.restrict_on_failure.load(SeqCst) {
+                self.restricted.store(true, SeqCst);
+            }
+            bail!(reflexdesk::platform::TabStripUnavailable);
+        }
         if let Some(next) = self.strip_reads.lock().unwrap().pop_front() {
             return Ok(Some(next));
         }
@@ -1454,4 +1466,38 @@ async fn single_tab_move_places_only_the_pinned_window() {
     assert_eq!(result["verified"], true);
     assert!(lab.driver.window_actions.lock().unwrap().is_empty());
     assert_eq!(*lab.driver.placed.lock().unwrap(), vec![(2, 9)]);
+}
+
+#[tokio::test]
+async fn tab_read_recovery_switches_once() {
+    let lab = detach_lab();
+    lab.driver.unreadable.store(1, SeqCst);
+    let r = lab
+        .rt
+        .run("recover".into(), "Next tab".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert_eq!(r["verified"], true);
+    assert_eq!(lab.driver.total_inputs(), 1);
+    assert_eq!(*lab.driver.selects.lock().unwrap(), vec![33]);
+}
+
+#[tokio::test]
+async fn tab_read_recovery_is_bounded_and_rechecks_safety() {
+    for (goal, restricted, remaining) in [
+        ("Next tab", false, 1),
+        ("Next tab", true, 2),
+        ("Close this tab", false, 2),
+    ] {
+        let lab = detach_lab();
+        lab.driver.unreadable.store(3, SeqCst);
+        lab.driver.restrict_on_failure.store(restricted, SeqCst);
+        assert!(lab
+            .rt
+            .run("stop".into(), goal.into(), Origin::Local)
+            .await
+            .is_err());
+        assert_eq!(lab.driver.unreadable.load(SeqCst), remaining);
+        assert_eq!(lab.driver.total_inputs(), 0);
+    }
 }

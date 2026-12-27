@@ -315,6 +315,17 @@ pub struct TabInfo {
     pub has_close: bool,
 }
 
+#[derive(Debug)]
+pub struct TabStripUnavailable;
+
+impl std::fmt::Display for TabStripUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hover couldn’t read the browser’s tab strip. Bring the browser window to the front and try again.")
+    }
+}
+
+impl std::error::Error for TabStripUnavailable {}
+
 /// Complete ordered snapshot of one pinned browser window's native tab strip.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 #[serde(default)]

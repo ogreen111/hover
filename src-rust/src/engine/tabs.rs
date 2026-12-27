@@ -1133,7 +1133,7 @@ impl Run<'_> {
         }
 
         // Verify the active window is non-private, clean of prompt injection, and pinned.
-        let frame = match initial_frame {
+        let mut frame = match initial_frame {
             Some(f) if !needs_activation => {
                 self.check_agent_frame(engine.check_observation(*f, started)?)?
             }
@@ -1151,10 +1151,48 @@ impl Run<'_> {
             "Front window changed before tab action. No input sent."
         );
 
-        let dev = engine.device.clone();
-        let win_clone = window.clone();
-        let strip_opt =
-            tokio::task::spawn_blocking(move || dev.browser_tab_strip(&win_clone)).await??;
+        // Only retry the initial read for a switch. Never replay an input or
+        // substitute a different tab after approval or dispatch.
+        let read_strip = || {
+            let dev = engine.device.clone();
+            let pinned = window.clone();
+            tokio::task::spawn_blocking(move || dev.browser_tab_strip(&pinned))
+        };
+        let strip_opt = match read_strip().await? {
+            Err(e)
+                if e.is::<platform::TabStripUnavailable>()
+                    && matches!(
+                        cmd.action,
+                        TabAction::Next
+                            | TabAction::Previous
+                            | TabAction::First
+                            | TabAction::Last
+                            | TabAction::Number(_)
+                            | TabAction::NamedSwitch(_)
+                    ) =>
+            {
+                self.log(
+                    "retry",
+                    &proposal,
+                    "Reading the browser tab bar again",
+                    None,
+                    None,
+                    None,
+                )?;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.check_drive_mode()?;
+                let current = self
+                    .agent_observation(false, Some((window.pid, window.id)))
+                    .await?;
+                ensure!(
+                    !guard::private_frame(&current) && current.window.title == frame.window.title,
+                    "Browser window changed while reading tabs. No input sent."
+                );
+                frame = current;
+                read_strip().await??
+            }
+            result => result?,
+        };
 
         let Some(before) = strip_opt else {
             // Driver does not implement native TabStrip (e.g. legacy mock fixtures):
