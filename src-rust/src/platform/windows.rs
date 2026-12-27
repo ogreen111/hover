@@ -1709,7 +1709,7 @@ impl DesktopDriver for Native {
                     }
                     send(&[key(VIRTUAL_KEY(0), c, false), key(VIRTUAL_KEY(0), c, true)])?;
                 }
-                if *submit {
+                if *submit || a.target.role == "notepad-editor" {
                     let expected_len = text.encode_utf16().count();
                     let settled = rules::poll(
                         Duration::from_millis(150),
@@ -1721,6 +1721,8 @@ impl DesktopDriver for Native {
                     );
                     settled.unwrap_or_else(|| validate_field(expected_len))?;
                     check()?;
+                }
+                if *submit {
                     send(&[key(VK_RETURN, 0, false), key(VK_RETURN, 0, true)])?;
                 }
             }

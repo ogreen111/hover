@@ -1319,3 +1319,15 @@ async fn review_client_cannot_use_direct_tab_switch() {
     assert_eq!(lab.driver.total_inputs(), 0);
     assert!(lab.driver.activations.lock().unwrap().is_empty());
 }
+
+#[test]
+fn inline_browser_is_pinned_for_display_moves() {
+    for (name, expected) in [
+        ("Chrome", "Google Chrome"),
+        ("Firefox", "Firefox"),
+        ("Safari", "Safari"),
+    ] {
+        let cmd = tabs::parse(&format!("Move this {name} tab to display 2")).unwrap();
+        assert_eq!(cmd.browser, Some(expected));
+    }
+}

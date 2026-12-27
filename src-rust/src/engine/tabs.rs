@@ -558,11 +558,18 @@ pub fn parse(goal: &str) -> Option<TabCommand> {
     // 1. Move tab to display ("move this tab to the right screen")
     static MOVE_TO_DISPLAY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)^(?:move|send|put) (?:this |the |my )?(?:(?:current|active|selected) )?(?:(?:(?:google )?chrome|safari|firefox|brave(?: browser)?|(?:microsoft )?edge|arc|browser) )?tab$",
+            r"(?i)^(?:move|send|put) (?:this |the |my )?(?:(?:current|active|selected) )?(?:(?P<browser>(?:google )?chrome|safari|firefox|brave(?: browser)?|(?:microsoft )?edge|arc|browser) )?tab$",
         )
         .unwrap()
     });
-    if display.is_some() && MOVE_TO_DISPLAY.is_match(&q) {
+    if let Some(caps) = MOVE_TO_DISPLAY.captures(&q).filter(|_| display.is_some()) {
+        if let Some(inline) = caps.name("browser").filter(|m| m.as_str() != "browser") {
+            let named = navigation::application(inline.as_str())?;
+            if browser.is_some_and(|other| other != named) {
+                return None;
+            }
+            browser = Some(named);
+        }
         return Some(TabCommand {
             action: TabAction::MoveToDisplay,
             browser,
