@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct ActionChecks {
+    pub(super) seek: bool,
     joined: bool,
     tabs: Option<crate::platform::ChromeClose>,
 }
@@ -1347,6 +1348,7 @@ impl Run<'_> {
                     ActionChecks {
                         joined,
                         tabs: before_tabs.clone(),
+                        seek: false,
                     },
                 )
                 .await
@@ -1565,7 +1567,7 @@ impl Run<'_> {
         s: &Step,
         pick: &Pick,
         action: &Action,
-        ActionChecks { joined, tabs }: ActionChecks,
+        ActionChecks { joined, tabs, seek }: ActionChecks,
     ) -> Result<Option<Value>> {
         let engine = self.engine;
         let start = Instant::now();
@@ -1646,7 +1648,15 @@ impl Run<'_> {
                         "I could no longer verify the TextEdit document. No text sent."
                     );
                 }
-                let same = if action.target.role == "GrokComposer" {
+                let same = if seek {
+                    latest.window == f.window
+                        && latest.document == f.document
+                        && latest.content_identity() == f.content_identity()
+                        && !latest.controls_capped
+                        && !latest.browser_alert
+                        && !latest.source.contains("(partial)")
+                        && !latest.targets.iter().any(|t| t.protected)
+                } else if action.target.role == "GrokComposer" {
                     // Feeds and counters can refresh independently of this form. The native
                     // write additionally verifies focus, origin and exact value before Enter.
                     f.window == latest.window

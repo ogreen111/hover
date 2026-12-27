@@ -464,6 +464,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    /// Local text recognition for a pointing hint only. Never request a JPEG.
+    fn observe_for_point(&self, _window: &WindowInfo) -> Result<Frame> {
+        self.observe(false)
+    }
     fn textedit_stopped(&self) -> bool {
         false
     }

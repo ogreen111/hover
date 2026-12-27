@@ -93,6 +93,12 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if let Some(prompt) = codex_thread::prompt(goal) {
         return fixed("codex.thread", prompt);
     }
+    if let Some((label, _)) = explicit::parse_seek(goal) {
+        return Preview {
+            reads_screen: true,
+            ..fixed("guide.seek", label)
+        };
+    }
     if let Some(label) = explicit::parse_point(goal) {
         return Preview {
             reads_screen: true,

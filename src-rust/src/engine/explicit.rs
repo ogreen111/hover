@@ -34,6 +34,19 @@ pub(super) fn parse_point(goal: &str) -> Option<&str> {
     (!label.is_empty()).then_some(label)
 }
 
+pub(super) fn parse_seek(goal: &str) -> Option<(&str, bool)> {
+    static SEEK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^scroll (down|up) to find (?:the )?",
+            r"([\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (?:button|link))$"
+        ))
+        .unwrap()
+    });
+    let text = crate::utterance::tail(crate::utterance::lead(goal));
+    let m = SEEK.captures(text)?;
+    Some((m.get(2)?.as_str(), m[1].eq_ignore_ascii_case("down")))
+}
+
 fn position(window: Rect, target: Rect) -> &'static str {
     let (x, y) = target.center();
     let column = ((x - window.x) * 3. / window.w.max(1.)) as usize;
@@ -46,7 +59,28 @@ fn position(window: Rect, target: Rect) -> &'static str {
 }
 
 impl Run<'_> {
-    pub(super) async fn point(&mut self, c: &Session<'_>, label: &str) -> Result<Value> {
+    async fn point_scan(&self, window: WindowInfo) -> Result<Frame> {
+        let start = Instant::now();
+        let dev = self.engine.device.clone();
+        let lock = self.engine.lock.clone();
+        let ticket = self.ticket;
+        let mut frame = tokio::task::spawn_blocking(move || {
+            ensure!(lock.live(ticket), "Stopped");
+            let result = dev.observe_for_point(&window);
+            dev.release_capture();
+            result
+        })
+        .await??;
+        frame.index()?;
+        self.engine.check_observation(frame, start)
+    }
+
+    pub(super) async fn point(
+        &mut self,
+        c: &Session<'_>,
+        label: &str,
+        direction: Option<bool>,
+    ) -> Result<Value> {
         ensure!(
             self.origin != Origin::Mcp,
             "Ask Hover directly to point to a control."
@@ -84,13 +118,38 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         let wanted = name.trim().to_lowercase();
-        let mut pinned = None;
+        let mut pinned: Option<WindowInfo> = None;
+        let mut visual = None;
+        let mut seen = Vec::new();
+        let mut before_scroll = None;
+        let mut pane = None;
+        let mut confirming = None;
+        if direction.is_some() {
+            self.check_drive_mode()?;
+            ensure!(
+                !name.to_lowercase().split_whitespace().any(|word| matches!(
+                    word,
+                    "then" | "unless" | "until" | "if" | "click" | "tap" | "press"
+                )),
+                "Name one button or link to find."
+            );
+        }
         let mut waits = [100, 250].into_iter();
         let f = loop {
             self.ready().await?;
-            let observed = self.engine.observe(false).await;
-            self.engine.device.release_capture();
-            let f = observed?;
+            let f = match &pinned {
+                Some(window)
+                    if (visual.is_some() || waits.len() == 0)
+                        && self.engine.device.permissions().capture =>
+                {
+                    self.point_scan(window.clone()).await?
+                }
+                _ => {
+                    let observed = self.engine.observe(false).await;
+                    self.engine.device.release_capture();
+                    observed?
+                }
+            };
             ensure!(
                 !f.restricted && !guard::private_frame(&f),
                 "Protected window excluded"
@@ -99,26 +158,140 @@ impl Run<'_> {
             ensure!(guard::injection_region(&f).is_none(), "{}", READ_BLOCK);
             ensure!(
                 !f.controls_capped && !f.source.contains("(partial)"),
-                "I couldn’t find one visible button or link with that exact label. No input sent."
+                "I couldn’t find one visible button or link with that exact label. Nothing clicked."
             );
-            let identity = (f.window.pid, f.window.id, f.window.title.clone());
             ensure!(
-                pinned.get_or_insert(identity.clone()) == &identity,
-                "The window changed while I was looking for the control. No input sent."
+                pinned.get_or_insert_with(|| f.window.clone()) == &f.window,
+                "The window changed while I was looking for the control. Nothing clicked."
             );
-            // Never wait out ambiguity, a protected match or an incomplete scan.
-            if f.window.id == 0
-                || f.window.pid == 0
-                || f.targets
-                    .iter()
-                    .any(|t| t.label.trim().to_lowercase() == wanted)
-            {
+            if direction.is_some() {
+                ensure!(
+                    f.window.pid != 0 && !f.targets.iter().any(|t| t.protected),
+                    "Couldn't verify the active window for scrolling."
+                );
+                ensure!(
+                    pane.get_or_insert(f.document) == &f.document,
+                    "The document pane changed. Stopped scrolling."
+                );
+                if waits.len() == 1 {
+                    before_scroll = Some(f.clone());
+                }
+            }
+            let mut matches = f
+                .targets
+                .iter()
+                .filter(|t| t.label.trim().to_lowercase() == wanted);
+            let first = matches.next();
+            let word = first.filter(|t| {
+                t.role == "ocr"
+                    && !t.protected
+                    && !t.editable
+                    && matches.next().is_none()
+                    && f.window.pid != 0
+            });
+            if let Some((rect, ref role)) = confirming {
+                let candidates = step.click_candidates(&f)?;
+                ensure!(
+                    matches!(candidates.as_slice(), [t] if t.rect == rect && &t.role == role && t.is_button_or_link()),
+                    "The control changed during verification. Nothing clicked."
+                );
                 break f;
             }
-            let Some(delay) = waits.next() else {
+            if let Some(rect) = visual {
+                ensure!(
+                    word.is_some_and(|t| t.rect == rect),
+                    "The visual match changed. Nothing clicked."
+                );
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                let area = position(f.window.bounds, rect);
+                self.step = seen.len() + 1;
+                self.log(
+                    "point",
+                    "Located matching text",
+                    area,
+                    None,
+                    None,
+                    Some(rect),
+                )?;
+                let status = if seen.is_empty() {
+                    "No input sent."
+                } else {
+                    "Nothing clicked."
+                };
+                return Ok(
+                    json!({"located":true, "visual":true,"verified":false,"scrolls":seen.len(),
+                    "answer":format!("I found matching text at the {area} of the active window. I couldn’t confirm it’s a control. {status}")}),
+                );
+            }
+            if let Some(target) = word {
+                visual = Some(target.rect);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            // An existing label always goes through the ordinary control checks.
+            if first.is_some() || f.window.pid == 0 {
+                if direction.is_some() {
+                    let candidates = step.click_candidates(&f)?;
+                    let [target] = candidates.as_slice() else {
+                        bail!("The label is ambiguous. Nothing clicked.")
+                    };
+                    ensure!(
+                        target.is_button_or_link(),
+                        "The label isn't a control. Nothing clicked."
+                    );
+                    confirming = Some((target.rect, target.role.clone()));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                break f;
+            }
+            if let Some(delay) = waits.next() {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                continue;
+            }
+            let Some(down) = direction else {
                 bail!("The control still isn't visible. Check the label or scroll it into view. No input sent.");
             };
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let view = f.content_identity();
+            if seen.contains(&view) || seen.len() == 3 {
+                let (stop, reason) = if seen.contains(&view) {
+                    (
+                        "repeated_view",
+                        "Scrolling stopped because the view repeated.",
+                    )
+                } else {
+                    ("scroll_limit", "I reached the three-scroll limit.")
+                };
+                self.log("unverified", "Control not found", reason, None, None, None)?;
+                return Ok(
+                    json!({"answer":format!("{reason} I couldn't locate the control. Nothing clicked."),
+                    "verified":false,"located":false,"scrolls":seen.len(),"stop_reason":stop}),
+                );
+            }
+            let mut frame = before_scroll.take().context("Missing scroll observation")?;
+            let scroll = Step::new(if down { "Scroll down" } else { "Scroll up" });
+            let pick = agent::window_pick(if down { "scroll_down" } else { "scroll_up" });
+            let action = Action::resolve(&frame, &scroll, &pick)?;
+            self.step = seen.len() + 1;
+            let mut checks = agent::ActionChecks::default();
+            checks.seek = true;
+            if let Some(preview) = self
+                .execute_agent_action(c, &mut frame, &scroll, &pick, &action, checks)
+                .await?
+            {
+                return Ok(preview);
+            }
+            seen.push(view);
+            self.log(
+                "observed",
+                "Scrolled to find a control",
+                "Checking the same window",
+                None,
+                None,
+                None,
+            )?;
+            waits = [100, 250].into_iter();
+            tokio::time::sleep(Duration::from_millis(180)).await;
         };
         let candidates = step.click_candidates(&f).unwrap_or_default();
         let target = candidates
@@ -132,12 +305,16 @@ impl Run<'_> {
                         || t.role.eq_ignore_ascii_case("AXLink"))
             })
             .context(
-                "I couldn’t find one visible button or link with that exact label. No input sent.",
+                "I couldn’t find one visible button or link with that exact label. Nothing clicked.",
             )?;
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
         let area = position(f.window.bounds, target.rect);
-        self.step = 1;
-        let answer = format!("Look at the {area} of the active window. No input sent.");
+        self.step = seen.len() + 1;
+        let answer = if seen.is_empty() {
+            format!("Look at the {area} of the active window. No input sent.")
+        } else {
+            format!("I found the control at the {area} of the active window. Nothing clicked.")
+        };
         self.log(
             "point",
             "Located one control",
@@ -146,7 +323,9 @@ impl Run<'_> {
             None,
             Some(target.rect),
         )?;
-        Ok(json!({"answer":answer, "located":true}))
+        Ok(
+            json!({"answer":answer, "located":true,"verified":true,"visual":false,"scrolls":seen.len()}),
+        )
     }
 }
 

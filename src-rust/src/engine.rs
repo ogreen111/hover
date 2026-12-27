@@ -2520,7 +2520,9 @@ impl Runtime {
             None
         };
         let point_target = if direct.is_none() && thread_prompt.is_none() {
-            explicit::parse_point(goal)
+            explicit::parse_seek(goal)
+                .map(|(label, down)| (label, Some(down)))
+                .or_else(|| explicit::parse_point(goal).map(|label| (label, None)))
         } else {
             None
         };
@@ -2823,8 +2825,9 @@ impl Runtime {
                 }else if let Some(question)=thread_prompt {
                     tokio::time::timeout(Duration::from_secs(330), job.codex_thread(&ctx,question))
                         .await.context("Codex timed out. Check the thread before retrying.")?
-                }else if let Some(label)=point_target {
-                    job.point(&ctx,label).await
+                }else if let Some((label,direction))=point_target {
+                    ensure!(direction.is_none() || (typed == goal && resumed.is_none() && first_look.route == "guide.seek" && selected_workflow.is_none()), "Ask Hover directly to scroll and find a control.");
+                    job.point(&ctx,label,direction).await
                 }else if let Some(DirectTool::Research{mode})=direct{
                     self.lock.hands_off(ticket);
                     job.web_search(&ctx,goal,mode).await

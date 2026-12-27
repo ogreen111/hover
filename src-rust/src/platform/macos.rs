@@ -309,7 +309,7 @@ impl Native {
 
     fn read_window(&self, pixels: bool, display: Option<u32>) -> Result<Frame> {
         let _guard = SCAN.lock().unwrap();
-        self.scan_window(pixels, display, None, RESCANS)
+        self.scan_window(pixels, display, None, RESCANS, false)
     }
 
     fn scan_window(
@@ -318,6 +318,7 @@ impl Native {
         display: Option<u32>,
         retry: Option<&WindowInfo>,
         rescans: u8,
+        point: bool,
     ) -> Result<Frame> {
         let perms = self.permissions();
         ensure!(
@@ -409,7 +410,7 @@ impl Native {
                     rescans > 0 && title_change_only(&win, &current),
                     "Front window changed during capture"
                 );
-                return self.scan_window(pixels, display, Some(&current), rescans - 1);
+                return self.scan_window(pixels, display, Some(&current), rescans - 1, point);
             }
             let (retry, ms) = tree(&win);
             frame.clocks.ax_scan += ms;
@@ -433,7 +434,21 @@ impl Native {
         }
         frame.controls_capped = mark == Tree::CAPPED;
         frame.source.push_str(mark);
-        if !frame.restricted && needs_ocr(&frame) && (pixels || frame.x_page.text.is_empty()) {
+        if point {
+            ensure!(
+                retry == Some(&frame.window)
+                    && !frame.restricted
+                    && !frame.controls_capped
+                    && !frame.source.contains("(partial)")
+                    && !frame.targets.iter().any(|t| t.protected)
+                    && crate::guard::injection_region(&frame).is_none(),
+                "The window changed or couldn't be checked safely. No input sent."
+            );
+        }
+        if !frame.restricted
+            && (point || needs_ocr(&frame))
+            && (pixels || frame.x_page.text.is_empty())
+        {
             match capture(&win, true, share) {
                 Ok((pic, ms)) => {
                     frame.clocks.capture += ms;
@@ -466,7 +481,7 @@ impl Native {
                     && crate::guard::injection_region(&frame).is_none(),
                 "Front window changed during capture"
             );
-            return self.scan_window(pixels, display, Some(&end), rescans - 1);
+            return self.scan_window(pixels, display, Some(&end), rescans - 1, point);
         }
         Ok(frame)
     }
@@ -828,6 +843,10 @@ impl DesktopDriver for Native {
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, None)
+    }
+    fn observe_for_point(&self, window: &WindowInfo) -> Result<Frame> {
+        let _guard = SCAN.lock().unwrap();
+        self.scan_window(false, None, Some(window), 0, true)
     }
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, Some(display))
