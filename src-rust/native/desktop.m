@@ -2187,38 +2187,6 @@ void rd_request(int kind) {
         });
     }
 }
-static void raiseWindowById(int pid, unsigned int wid) {
-    if (!AXIsProcessTrusted() || pid <= 0 || wid == 0)
-        return;
-    CGRect targetBounds = CGRectZero;
-    BOOL foundBounds = NO;
-    for (NSDictionary *entry in visibleWindows()) {
-        if ([entry[(id)kCGWindowOwnerPID] intValue] == pid &&
-            [entry[(id)kCGWindowNumber] unsignedIntValue] == wid) {
-            targetBounds = windowRect(entry);
-            foundBounds = YES;
-            break;
-        }
-    }
-    if (!foundBounds)
-        return;
-    AXUIElementRef app = axApplication(pid, 0.12);
-    if (!app)
-        return;
-    CFTypeRef listed = NULL;
-    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &listed) == kAXErrorSuccess && listed) {
-        NSArray *windows = CFBridgingRelease(listed);
-        for (id win in windows) {
-            CGRect frame = axBounds((__bridge AXUIElementRef)win);
-            if (nearlySameFrame(frame, targetBounds)) {
-                AXUIElementSetAttributeValue((__bridge AXUIElementRef)win, kAXMainAttribute, kCFBooleanTrue);
-                AXUIElementPerformAction((__bridge AXUIElementRef)win, kAXRaiseAction);
-                break;
-            }
-        }
-    }
-    CFRelease(app);
-}
 static BOOL windowVisible(int pid, unsigned int wid) {
     for (NSDictionary *entry in visibleWindows()) {
         if ([entry[(id)kCGWindowOwnerPID] intValue] == pid &&
@@ -2239,15 +2207,8 @@ bool rd_focus(int pid, unsigned int wid) {
                 usleep(8000);
                 continue;
             }
-            if (front.processIdentifier == pid) {
-                if ([top()[@"id"] unsignedIntValue] == wid)
-                    return true;
-                raiseWindowById(pid, wid);
-                usleep(12000);
-                if ([top()[@"id"] unsignedIntValue] == wid)
-                    return true;
-                return false;
-            }
+            if (front.processIdentifier == pid)
+                return [top()[@"id"] unsignedIntValue] == wid;
             if (front.processIdentifier != getpid())
                 return false;
             if ([top()[@"id"] unsignedIntValue] == wid)
@@ -2266,21 +2227,16 @@ bool rd_focus(int pid, unsigned int wid) {
             return false;
         // macOS may decline an activation that the active app did not offer.
         for (int attempt = 0; attempt < 3; attempt++) {
+            if ([top()[@"id"] unsignedIntValue] != wid)
+                return false;
             onMain(^{
                 [NSApp yieldActivationToApplication:target];
                 [target activateWithOptions:0];
             });
-            if (attempt >= 1)
-                raiseWindowById(pid, wid);
             for (int i = 0; i < 100; i++) {
                 pid_t now = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-                if (now == pid) {
-                    if ([top()[@"id"] unsignedIntValue] != wid) {
-                        raiseWindowById(pid, wid);
-                        usleep(10000);
-                    }
+                if (now == pid)
                     return [top()[@"id"] unsignedIntValue] == wid;
-                }
                 if (now != getpid())
                     return false;
                 usleep(4000);

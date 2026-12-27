@@ -533,9 +533,8 @@ unsafe fn scan_once(win: &WindowInfo) -> Result<Frame> {
         }
     }
     if partial {
-        // Every UIA element above was already checked for passwords and overflow
-        // elements were checked for untrusted instructions.
-        f.controls_capped = true;
+        // Overflow names are checked separately, so instructions split across
+        // elements can be missed. Keep partial-scan review for scrolling too.
         f.source.push_str(" (partial) (many controls)");
     }
     f.clocks.ax_scan = elapsed(now);
