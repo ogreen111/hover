@@ -1702,6 +1702,7 @@ impl Runtime {
     ) {
         let _guard = self.connection.clone().write_owned().await;
         if self.keys_rev() == initial_rev {
+            let agent = loaded_keys.agent.clone();
             self.replace_keys(loaded_keys);
             if !self.dir.join("settings.json").is_file() {
                 let mut current = self.prefs.write().unwrap();
@@ -1709,6 +1710,10 @@ impl Runtime {
                     guard::set_incognito_shield(loaded_prefs.incognito_shield);
                     *current = loaded_prefs;
                 }
+            }
+            let mut current = self.prefs.write().unwrap();
+            if current.agent_id.is_empty() && current.agent_id == initial_prefs.agent_id {
+                current.agent_id = agent;
             }
         }
         self.set_keychain_wait(false);
