@@ -80,16 +80,18 @@ async fn show_thread(_: Uuid) -> bool {
     false
 }
 
-/// Write the question and follow the events until Codex exits. `None` means
-/// the time ran out. Codex has then been stopped, and `thread` keeps the ID it
-/// reported so the unfinished thread can still be opened.
+/// Start Codex, write the question and follow the events until it exits.
+/// `None` means the time ran out. Codex has then been stopped, and `thread`
+/// keeps the ID it reported so the unfinished thread can still be opened.
+/// Dropping this future stops Codex too, with everything its launcher started.
 async fn follow(
-    child: &mut tokio::process::Child,
+    cmd: &mut tokio::process::Command,
     question: &str,
     thread: &mut Thread,
     limit: Duration,
     mut started: impl FnMut() -> Result<()>,
 ) -> Result<Option<bool>> {
+    let (mut child, mut tree) = providers::spawn_tree(cmd).context("Could not start Codex")?;
     let mut input = child.stdin.take().context("Missing Codex input")?;
     let output = child.stdout.take().context("Missing Codex result")?;
     let work = async {
@@ -123,8 +125,11 @@ async fn follow(
     };
     let finished = tokio::time::timeout(limit, work).await;
     if let Ok(result) = finished {
-        return result.map(Some);
+        let success = result?;
+        tree.finished = true;
+        return Ok(Some(success));
     }
+    drop(tree);
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     Ok(None)
@@ -178,10 +183,9 @@ impl Run<'_> {
         providers::codex_command(&mut cmd, c.p, true);
         cmd.arg("-");
         self.ready().await?;
-        let mut child = cmd.spawn().context("Could not start Codex")?;
         let mut thread = Thread::default();
         let limit = WORK_LIMIT.min(REQUEST_LIMIT.saturating_sub(asked.elapsed()));
-        let finished = follow(&mut child, question, &mut thread, limit, || {
+        let finished = follow(&mut cmd, question, &mut thread, limit, || {
             self.log("working", "Codex is working", "", None, None, None)
         })
         .await?;
@@ -225,25 +229,25 @@ impl Run<'_> {
 mod tests {
     use super::*;
 
-    fn codex(script: &str) -> tokio::process::Child {
-        tokio::process::Command::new("/bin/sh")
+    fn codex(script: &str) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
             .args(["-c", script])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
+            .kill_on_drop(true);
+        command
     }
     const STARTED: &str = r#"cat >/dev/null; echo '{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}'"#;
 
     #[tokio::test]
     async fn a_slow_thread_is_stopped_and_keeps_its_id_so_it_can_be_opened() {
-        let mut child = codex(&format!("{STARTED}; exec sleep 30"));
+        let mut command = codex(&format!("{STARTED}; exec sleep 30"));
         let mut thread = Thread::default();
         let mut started = 0;
         let begin = Instant::now();
         let finished = follow(
-            &mut child,
+            &mut command,
             "question",
             &mut thread,
             Duration::from_millis(700),
@@ -257,18 +261,16 @@ mod tests {
         assert_eq!(finished, None);
         assert_eq!(started, 1);
         assert!(thread.id.is_some() && !thread.completed);
-        // The thread is only free to open once the process has gone.
-        assert!(child.try_wait().unwrap().is_some());
         assert!(begin.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
     async fn an_early_exit_reports_the_exit_and_not_a_broken_pipe() {
-        let mut child = codex("exec 0<&-; exit 3");
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The question is longer than a pipe holds, so writing it outlives Codex.
+        let mut command = codex("exec 0<&-; exit 3");
         let finished = follow(
-            &mut child,
-            "question",
+            &mut command,
+            &"question".repeat(65536),
             &mut Thread::default(),
             Duration::from_secs(5),
             || Ok(()),
@@ -276,5 +278,63 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(finished, Some(false));
+    }
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_timed_out_thread_stops_the_tool_behind_its_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = providers::test_launcher(dir.path(), providers::TEST_TOOL);
+        let finished = follow(
+            &mut command,
+            "question",
+            &mut Thread::default(),
+            Duration::from_secs(2),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, None);
+        assert!(
+            dir.path().join("started").exists(),
+            "the tool never started"
+        );
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            !dir.path().join("survived").exists(),
+            "the tool kept running"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_thread_stops_the_tool_behind_its_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = providers::test_launcher(dir.path(), providers::TEST_TOOL);
+        let mut thread = Thread::default();
+        let running = follow(
+            &mut command,
+            "question",
+            &mut thread,
+            Duration::from_secs(30),
+            || Ok(()),
+        );
+        let started = async {
+            while !dir.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = running => panic!("the tool ended early"),
+            _ = started => {}
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !dir.path().join("survived").exists(),
+            "the tool kept running"
+        );
     }
 }

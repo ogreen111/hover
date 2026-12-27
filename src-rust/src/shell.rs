@@ -1053,7 +1053,7 @@ impl Desktop {
         let rt = &self.rt;
         // Confirm and overlay may read only the theme, never the full snapshot.
         if op == "appearance" && matches!(label, "confirm" | "overlay") {
-            return Ok(crate::theme::appearance(rt.preferences().theme));
+            return Ok(crate::theme::appearance(&rt.preferences()));
         }
         if label == "confirm" {
             return match op {
@@ -2019,7 +2019,7 @@ fn startup(app: &AppHandle) -> Result<()> {
         *rt.mode.lock().unwrap() = rt.preferences().control_mode;
     }
     windows(app)?;
-    window_theme(app, &crate::theme::appearance(rt.preferences().theme));
+    window_theme(app, &crate::theme::appearance(&rt.preferences()));
     #[cfg(target_os = "macos")]
     {
         extern "C" {

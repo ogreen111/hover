@@ -2,6 +2,7 @@
 //!
 //! Omarchy is an opt-in choice on Linux. Its palette is read with byte caps and
 //! is only used when the checked interface colours meet contrast thresholds.
+use crate::settings::Prefs;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -20,6 +21,34 @@ pub enum Theme {
     Light,
     Dark,
     Omarchy,
+}
+
+/// How the box around a desktop target is drawn.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Highlight {
+    #[default]
+    Corners,
+    Outline,
+    Tinted,
+}
+
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightSize {
+    #[default]
+    Standard,
+    Large,
+}
+
+/// The size of the cursor the command bar collapses to.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
 }
 
 /// Largest `colors.toml` Hover reads. Omarchy's own files are under 1 KiB.
@@ -115,6 +144,20 @@ impl Lab {
         ]))
     }
 
+    /// The nearest sRGB colour, clipping anything outside the gamut.
+    fn to_hex(self) -> String {
+        let [r, g, b] = self.linear().map(|c| {
+            let c = c.clamp(0., 1.);
+            let c = if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1. / 2.4) - 0.055
+            };
+            (c * 255.).round() as u8
+        });
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+
     /// `color-mix(in oklab, self p, other)`.
     fn mix(self, p: f64, other: Lab) -> Lab {
         Lab(std::array::from_fn(|i| {
@@ -124,6 +167,11 @@ impl Lab {
 
     /// WCAG relative luminance after clipping to sRGB.
     fn luminance(self) -> f64 {
+        let [r, g, b] = self.linear().map(|c| c.clamp(0., 1.));
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn linear(self) -> [f64; 3] {
         let [l, a, b] = self.0;
         let l_ = (l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
         let m_ = (l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
@@ -131,7 +179,7 @@ impl Lab {
         let r = 4.076_741_662_1 * l_ - 3.307_711_591_3 * m_ + 0.230_969_929_2 * s_;
         let g = -1.268_438_004_6 * l_ + 2.609_757_401_1 * m_ - 0.341_319_396_5 * s_;
         let b = -0.004_196_086_3 * l_ - 0.703_418_614_7 * m_ + 1.707_614_701 * s_;
-        0.2126 * r.clamp(0., 1.) + 0.7152 * g.clamp(0., 1.) + 0.0722 * b.clamp(0., 1.)
+        [r, g, b]
     }
 }
 
@@ -387,6 +435,36 @@ fn readable(c: &Map<String, Value>) -> Result<(), &'static str> {
     }
 }
 
+/// The shade of a chosen accent that one of the built-in modes paints. The
+/// pick is kept when the interface passes the same contrast checks as an
+/// Omarchy palette with it. Otherwise its lightness moves the shortest way
+/// that passes, towards the foreground or towards the built-in accent.
+pub fn accent_for(accent: &str, dark: bool) -> Option<String> {
+    const STEPS: u32 = 50;
+    let builtin = if dark { DARK } else { LIGHT };
+    let pick = Lab::hex(accent)?;
+    let targets = [Lab::hex(builtin[1])?.0[0], Lab::hex(builtin[2])?.0[0]];
+    let mut colors: Map<String, Value> = ROLES
+        .iter()
+        .zip(builtin)
+        .map(|((role, _), value)| (role.to_string(), value.into()))
+        .collect();
+    (0..=STEPS)
+        .flat_map(|step| targets.map(|target| (f64::from(step) / f64::from(STEPS), target)))
+        .find_map(|(t, target)| {
+            // Hue survives the whole way. Chroma only fades near the end.
+            let chroma = 1. - t * t * t;
+            let shade = Lab([
+                pick.0[0] + (target - pick.0[0]) * t,
+                pick.0[1] * chroma,
+                pick.0[2] * chroma,
+            ])
+            .to_hex();
+            colors.insert("accent".into(), shade.as_str().into());
+            readable(&colors).is_ok().then_some(shade)
+        })
+}
+
 /// Read a regular file of at most `max` bytes. Larger files, directories,
 /// FIFOs, devices, dangling links and non-UTF-8 text are rejected. The read
 /// itself is capped, so a file that grows after the size check is still
@@ -545,10 +623,26 @@ pub fn omarchy_stamp(theme: Theme) -> Option<(SystemTime, u64, Option<SystemTime
 }
 
 /// What the windows need to paint. Omarchy files are read only when chosen.
-pub fn appearance(theme: Theme) -> Value {
+pub fn appearance(prefs: &Prefs) -> Value {
+    let theme = prefs.theme;
     let available = cfg!(target_os = "linux");
     let omarchy = (theme == Theme::Omarchy).then(omarchy).flatten();
-    json!({"theme": theme, "omarchy": omarchy, "omarchy_available": available})
+    let accent = (!prefs.accent.is_empty()).then(|| {
+        json!({
+            "pick": prefs.accent,
+            "light": accent_for(&prefs.accent, false),
+            "dark": accent_for(&prefs.accent, true),
+        })
+    });
+    json!({
+        "theme": theme,
+        "omarchy": omarchy,
+        "omarchy_available": available,
+        "accent": accent,
+        "highlight": prefs.highlight,
+        "highlight_size": prefs.highlight_size,
+        "cursor_size": prefs.cursor_size,
+    })
 }
 
 #[cfg(test)]
@@ -557,6 +651,67 @@ mod tests {
 
     use regex::Regex;
     use std::collections::HashMap;
+
+    fn builtin_with(accent: &str, dark: bool) -> Map<String, Value> {
+        ROLES
+            .iter()
+            .zip(if dark { DARK } else { LIGHT })
+            .map(|((role, _), default)| {
+                let value = if *role == "accent" { accent } else { default };
+                (role.to_string(), value.into())
+            })
+            .collect()
+    }
+
+    /// The swatches offered in `public/connections.js`, then awkward picks.
+    const ACCENTS: [&str; 14] = [
+        "#5b5bd6", "#8e4ec6", "#d6409f", "#e5700f", "#0d9488", "#64748b", "#ffff00", "#00ff00",
+        "#ff0000", "#0000ff", "#00ffff", "#ffffff", "#000000", "#777777",
+    ];
+
+    #[test]
+    fn every_accent_is_made_readable_in_both_modes() {
+        for accent in ACCENTS {
+            for dark in [false, true] {
+                let shown = accent_for(accent, dark)
+                    .unwrap_or_else(|| panic!("{accent} has no readable shade, dark {dark}"));
+                assert_eq!(
+                    readable(&builtin_with(&shown, dark)),
+                    Ok(()),
+                    "{accent} {shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_readable_accent_is_kept_and_an_adjusted_one_keeps_its_hue() {
+        assert_eq!(accent_for("#2468b5", false).as_deref(), Some("#2468b5"));
+        assert_eq!(accent_for("#6aa5ee", true).as_deref(), Some("#6aa5ee"));
+        // Pure yellow cannot be read on white, so it is darkened, not replaced.
+        let [r, g, b] = rgb(&accent_for("#ffff00", false).unwrap()).unwrap();
+        assert!(r > b && g > b, "{r} {g} {b}");
+        assert!(r < 200 && g < 200, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn appearance_reports_the_accent_and_marker_choices() {
+        let mut prefs = Prefs::default();
+        let plain = appearance(&prefs);
+        assert!(plain["accent"].is_null());
+        assert_eq!(plain["highlight"], "corners");
+        assert_eq!(plain["highlight_size"], "standard");
+        assert_eq!(plain["cursor_size"], "standard");
+
+        prefs.accent = "#ffff00".into();
+        let chosen = appearance(&prefs);
+        assert_eq!(chosen["accent"]["pick"], "#ffff00");
+        assert_eq!(
+            chosen["accent"]["light"],
+            accent_for("#ffff00", false).unwrap()
+        );
+        assert_eq!(chosen["accent"]["dark"], "#ffff00");
+    }
 
     impl Recipe {
         fn parse(value: &str, variables: &HashMap<&str, Vec<Recipe>>) -> Vec<Recipe> {
@@ -930,7 +1085,11 @@ cyan = "#56949f"
     #[test]
     fn omarchy_files_are_read_only_when_chosen() {
         for theme in [Theme::System, Theme::Light, Theme::Dark] {
-            assert!(appearance(theme)["omarchy"].is_null());
+            assert!(appearance(&Prefs {
+                theme,
+                ..Default::default()
+            })["omarchy"]
+                .is_null());
         }
         assert_eq!(
             serde_json::from_value::<Theme>(json!("omarchy")).unwrap(),

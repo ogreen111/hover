@@ -1302,9 +1302,16 @@ function displayReview(card) {
   details.onclick = (e) => {
     if (e.isTrusted) expand(!context.classList.contains('expanded'))
   }
-  expand(!!card.details && /^(Type in |Drag )/.test(card.details))
+  // An app can give a real button the same name as either model request.
+  const question =
+    card.rect?.w === 0 && card.rect?.h === 0 && card.context === 'Text only · One question' &&
+    (card.label === 'Ask Claude' || card.label === 'Ask Claude and Codex')
+  const snapshot =
+    card.rect?.w === 0 && card.rect?.h === 0 && card.context === 'Window snapshot' &&
+    card.label === 'Share this window?'
+  expand(!!card.details && (question || snapshot || /^(Type in |Drag )/.test(card.details)))
   $('#reason').textContent = plain(card.reason)
-  $('#risk-score').textContent = Math.round(card.probability * 100) + '% risk'
+  $('#risk-score').textContent = snapshot ? 'Screen read' : question ? 'External request' : Math.round(card.probability * 100) + '% risk'
   clearInterval(reviewTimer)
   function tick() {
     const remaining = Math.ceil((card.expires - Date.now()) / 1000)

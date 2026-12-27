@@ -16,6 +16,22 @@ const services = {
   local: 'Local server',
 }
 const themes = { system: 'Match system', light: 'Light', dark: 'Dark' }
+// The saved value, its name and the colour of its swatch. Empty keeps the built-in blue.
+const accents = [
+  ['', 'Hover blue', '#2468b5'],
+  ['#5b5bd6', 'Indigo'],
+  ['#8e4ec6', 'Violet'],
+  ['#d6409f', 'Pink'],
+  ['#e5700f', 'Orange'],
+  ['#0d9488', 'Teal'],
+  ['#64748b', 'Graphite'],
+]
+const highlights = { corners: 'Corners', outline: 'Outline', tinted: 'Tinted' }
+const highlightSizes = { standard: 'Standard', large: 'Large' }
+const cursorSizes = { small: 'Small', standard: 'Standard', large: 'Large' }
+const swatches = accents
+  .map(([value, name]) => `<button type="button" class="swatch" data-accent="${value}" aria-label="${name}" title="${name}" aria-pressed="false"></button>`)
+  .join('')
 const permissionNames = {
   accessibility: 'Accessibility',
   monitor: 'Input monitoring',
@@ -111,7 +127,10 @@ function form() {
       </div>
       ${bridgeForm()}
       ${phoneForm()}
-      <div class="group"><h2>Appearance</h2><div class="field-grid"><label>Theme${select('theme', themes, 'Theme')}</label></div><p class="hint" id="theme-hint" hidden></p></div>
+      <div class="group"><h2>Appearance</h2><div class="field-grid"><label>Theme${select('theme', themes, 'Theme')}</label></div><p class="hint" id="theme-hint" hidden></p>
+        <div class="accent-setting"><span id="accent-title">Accent color</span><div class="swatches" role="group" aria-labelledby="accent-title">${swatches}<input type="color" id="accent-custom" aria-label="Custom accent color" title="Custom accent color"></div><input type="hidden" id="accent"></div>
+        <p class="hint">Also colors the cursor and target highlight. Hover lightens or darkens a color that would be hard to read. Approval windows keep their built-in colors.</p>
+        <div class="field-grid marker-fields"><label>Target highlight${select('highlight', highlights, 'Target highlight')}</label><label>Highlight size${select('highlight_size', highlightSizes, 'Highlight size')}</label><label>Cursor size${select('cursor_size', cursorSizes, 'Cursor size')}</label></div></div>
       <div class="group"><h2>Local profile</h2><div class="field-grid">${field('display_name', 'Display name', 'Optional', 'maxlength="32"') + field('timezone', 'Time zone', 'local', 'maxlength="64"')}</div><p class="hint">Use local for the system time zone, or enter an IANA name such as Europe/London.</p></div><div class="group"><h2>Application</h2><div class="button-row"><button class="quiet" type="button" data-action="licenses">Interface licenses</button><button type="button" class="soft danger push" data-action="quit">Quit Hover</button></div></div>
     </div>
     </div><footer class="save-bar"><span class="hint" id="save-hint">Changes apply when you save.</span><div class="button-row"><button type="button" class="quiet" id="discard-settings" data-action="discard" hidden>Discard</button><button class="primary">Save settings ${icon('check')}</button></div></footer>
@@ -239,7 +258,25 @@ export function connections({ send, save, refresh, current, notify, protect }) {
     panel(next, false)
     $('#choose-' + next).focus()
   }
+  // Show which swatch, or the custom picker, holds the draft accent.
+  const markAccent = () => {
+    const value = $('#accent').value
+    for (const swatch of all('.swatch')) swatch.setAttribute('aria-pressed', String(swatch.dataset.accent === value))
+    const custom = $('#accent-custom')
+    custom.value = value || accents[0][2]
+    custom.dataset.chosen = String(!accents.some(([preset]) => preset === value))
+  }
+  for (const swatch of all('.swatch')) {
+    const [, , color] = accents.find(([value]) => value === swatch.dataset.accent)
+    swatch.style.setProperty('--swatch', color || swatch.dataset.accent)
+    swatch.onclick = () => {
+      $('#accent').value = swatch.dataset.accent
+      changed()
+    }
+  }
+  $('#accent-custom').addEventListener('input', (e) => ($('#accent').value = e.target.value))
   const change = () => {
+    markAccent()
     const voice = $('#voice').value
     library.update(voice)
     const portrait = portraits[voice] || portraits.text
@@ -296,11 +333,12 @@ export function connections({ send, save, refresh, current, notify, protect }) {
     else if (!omarchy_available && offered && theme.value !== 'omarchy' && s.prefs.theme !== 'omarchy') offered.remove()
     const hint = $('#theme-hint')
     hint.hidden = s.prefs.theme !== 'omarchy'
+    const followed = omarchy?.colors ? ' Its accent replaces the one below.' : ''
     hint.textContent = !omarchy
       ? 'No readable Omarchy theme was found, so Hover matches the system.'
       : omarchy.low_contrast
         ? `${omarchy.name} is too low contrast for ${omarchy.low_contrast}, so Hover uses its built-in ${omarchy.dark ? 'dark' : 'light'} palette.`
-        : `Following ${omarchy.name}. Hover updates when you switch Omarchy themes.`
+        : `Following ${omarchy.name}. Hover updates when you switch Omarchy themes.${followed}`
   }
   const render = (s = current(), force = false) => {
     if (!s?.prefs) return

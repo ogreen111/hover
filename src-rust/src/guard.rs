@@ -69,7 +69,7 @@ pub fn set_incognito_shield(on: bool) {
     }
 }
 static SENSITIVE_APP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:terminal|powershell|cmd\.exe|iterm|wezterm|alacritty|console host|command prompt|registry editor|system settings|system preferences|keychain|security|banking|bank\b|wallet|password)").unwrap()
+    Regex::new(r"(?i)(?:terminal|powershell|cmd\.exe|iterm|wezterm|alacritty|console host|command prompt|registry editor|system settings|system preferences|keychain|security|banking|bank\b|wallet|password|^(?:pwsh|mintty|bash|wsl|regedit|systemsettings|sechealthui)\.exe$)").unwrap()
 });
 static SENSITIVE_TITLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:online banking|banking|bank account|wire transfer|crypto wallet|wallet|password manager|passwords|change password|reset password|two-factor|2fa|security settings|account security|sign in to)\b").unwrap()
@@ -1327,6 +1327,33 @@ mod tests {
                 ..Default::default()
             };
             assert!(sensitive_window(&win), "{app} / {title}");
+        }
+    }
+
+    #[test]
+    fn windows_shells_and_system_tools_are_sensitive_by_program_name() {
+        // Windows reports the program file, not the name shown to the user.
+        for app in [
+            "pwsh.exe",
+            "mintty.exe",
+            "bash.exe",
+            "wsl.exe",
+            "regedit.exe",
+            "SystemSettings.exe",
+            "SecHealthUI.exe",
+        ] {
+            let win = WindowInfo {
+                app: app.into(),
+                ..Default::default()
+            };
+            assert!(sensitive_window(&win), "{app}");
+        }
+        for app in ["Rebash.exe", "Bash Guide", "notepad.exe"] {
+            let win = WindowInfo {
+                app: app.into(),
+                ..Default::default()
+            };
+            assert!(!sensitive_window(&win), "{app}");
         }
     }
 

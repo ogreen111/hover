@@ -364,10 +364,17 @@ async fn benign_text_only_apps_never_false_block_read_screen() {
         let brain = Arc::new(SpyBrain::default());
         let (rt, _dir) = runtime_with(dev.clone(), brain.clone(), Mode::Drive);
 
-        let reply = rt
-            .run("read".into(), "Read screen".into(), Origin::Local)
-            .await
-            .unwrap_or_else(|e| panic!("false block on {app_name}: {e}"));
+        let (reply, ()) = tokio::join!(
+            rt.run("read".into(), "Read screen".into(), Origin::Local),
+            async {
+                let card = next_snapshot(&rt).await;
+                assert!(card.details.starts_with(&app_name));
+                assert!(card.reason.contains("Text only"));
+                assert_eq!(brain.window_calls.load(SeqCst), 0);
+                rt.respond(&card.nonce, true).unwrap();
+            }
+        );
+        let reply = reply.unwrap_or_else(|e| panic!("false block on {app_name}: {e}"));
         assert_eq!(reply["answer"], "Window text summarized", "{app_name}");
         assert_eq!(brain.window_calls.load(SeqCst), 1, "{app_name}");
         assert_eq!(dev.dispatches.load(SeqCst), 0, "{app_name}");
@@ -751,4 +758,58 @@ fn security_invariants_hold_across_all_modes_and_origins() {
     assert!(secret_frame.jpeg.is_empty());
     assert!(!secret_frame.all_text().contains("my-secret-token-99"));
     assert!(!secret_frame.all_text().contains("sk-1234567890abcdef1234"));
+}
+
+async fn next_snapshot(rt: &Runtime) -> Review {
+    for _ in 0..200 {
+        if let Some(card) = rt.card() {
+            assert_eq!(card.label, "Share this window?");
+            return card;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("missing local approval");
+}
+
+#[tokio::test]
+async fn read_screen_rejects_wrong_app_and_never_swaps_the_approved_capture() {
+    let frame = |app: &str, title: &str| Frame {
+        window: WindowInfo {
+            id: 21,
+            pid: 201,
+            app: app.into(),
+            title: title.into(),
+            bounds: bounds(),
+        },
+        source: "Accessibility".into(),
+        spans: vec![span("Sample document", 100., 180.)],
+        ..Default::default()
+    };
+    for mode in [Mode::Drive, Mode::Yolo] {
+        let dev = Arc::new(FixtureDevice::sequence(vec![
+            frame("ChatGPT", "Wrong\nwindow\u{202e}"),
+            frame("Preview", "sample.png"),
+            frame("ChatGPT", "Focus changed"),
+        ]));
+        let brain = Arc::new(SpyBrain::default());
+        let (rt, _dir) = runtime_with(dev.clone(), brain.clone(), mode);
+        for (id, app, allow) in [
+            ("one", "ChatGPT · Wrongwindow", false),
+            ("two", "Preview · sample.png", true),
+        ] {
+            let (reply, ()) = tokio::join!(
+                rt.run(id.into(), "Read screen".into(), Origin::Local),
+                async {
+                    let card = next_snapshot(&rt).await;
+                    assert_eq!(card.details, app);
+                    assert_eq!(brain.window_calls.load(SeqCst), 0);
+                    rt.respond(&card.nonce, allow).unwrap();
+                }
+            );
+            assert_eq!(reply.is_ok(), allow);
+        }
+        assert_eq!(brain.window_calls.load(SeqCst), 1);
+        assert_eq!(dev.observations.load(SeqCst), 2);
+        assert_eq!(dev.dispatches.load(SeqCst), 0);
+    }
 }

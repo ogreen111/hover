@@ -368,3 +368,74 @@ fn keyboard_gestures_skip_pointer_hit_and_scroll_deltas_are_calibrated() {
     assert_eq!(scroll_wheel_delta(-12), -720);
     assert_eq!(scroll_wheel_delta(12), 720);
 }
+
+#[test]
+fn halves_cover_work_area_on_either_side_of_the_primary_display() {
+    for (x, y, w, h) in [
+        (0., 40., 1920., 1040.),
+        (-2553., -200., 2505., 1440.),
+        (1920., -1080., 1920., 1011.),
+        (0., 0., 3840., 2080.),
+    ] {
+        let work = Rect { x, y, w, h };
+        let a = tile_half(work, "left").unwrap();
+        let b = tile_half(work, "right").unwrap();
+        assert_eq!(a.x, work.x);
+        assert_eq!(a.x + a.w, b.x);
+        assert_eq!(b.x + b.w, work.x + work.w);
+        assert_eq!((a.y, a.h, b.y, b.h), (y, h, y, h));
+        assert_eq!(a.w, (w / 2.).floor());
+        assert!(tile_half(work, "move_display").is_none());
+        assert!(!tile_matches(a, b));
+    }
+    assert!(tile_half(Rect::default(), "left").is_none());
+}
+
+#[test]
+fn window_tiles_compensate_for_invisible_borders_and_reject_clamped_results() {
+    let half = Rect {
+        x: -960.,
+        y: 40.,
+        w: 960.,
+        h: 1040.,
+    };
+    for (left, top, right, bottom) in [
+        (0., 0., 0., 0.),
+        (7., 0., 7., 7.),
+        (11., 1., 10., 11.),
+        (16., 0., 16., 16.),
+    ] {
+        let outer = Rect {
+            x: 80.,
+            y: 90.,
+            w: 800.,
+            h: 600.,
+        };
+        let visible = Rect {
+            x: 80. + left,
+            y: 90. + top,
+            w: 800. - left - right,
+            h: 600. - top - bottom,
+        };
+        let pos = tile_outer(half, visible, outer).unwrap();
+        assert_eq!(
+            (
+                pos.x + left,
+                pos.y + top,
+                pos.w - left - right,
+                pos.h - top - bottom
+            ),
+            (half.x, half.y, half.w, half.h)
+        );
+    }
+    assert!(tile_matches(
+        Rect {
+            x: half.x + 1.,
+            ..half
+        },
+        half
+    ));
+    assert!(!tile_matches(Rect { w: 1200., ..half }, half));
+    assert!(!tile_matches(Rect { y: 0., ..half }, half));
+    assert!(tile_outer(half, half, Rect { x: 0., ..half }).is_none());
+}

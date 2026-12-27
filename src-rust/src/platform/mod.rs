@@ -199,7 +199,7 @@ pub fn capabilities() -> Capabilities {
             screen_capture: true,
             tab_batches: false,
             displays: true,
-            window_actions: false,
+            window_actions: true,
             system_commands: false,
             grok_composer: false,
             credential_store: true,
@@ -634,6 +634,20 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn system_command(&self, _cmd: &str) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Read a local target for a window-only change. No pixels are needed.
+    fn tile_target(&self) -> Result<Frame> {
+        self.observe(false)
+    }
+    /// Move only this previously checked window. Success requires a bounds readback.
+    fn tile_window(
+        &self,
+        _window: &WindowInfo,
+        _side: &str,
+        _lock: &Interlock,
+        _ticket: u64,
+    ) -> Result<()> {
+        anyhow::bail!("Window tiling is unavailable on this device")
+    }
     fn window_action(&self, _action: &str, _display: Option<u32>) -> Result<String> {
         anyhow::bail!("Window management is available on macOS")
     }
@@ -792,7 +806,7 @@ pub fn grid(f: &mut Frame) {
 // Only resolve known app names. Passing arbitrary stems to ShellExecute
 // would also make command-line utilities available as desktop apps.
 #[cfg(any(windows, test))]
-fn windows_executable(app: &str) -> Result<String> {
+pub(crate) fn windows_executable(app: &str) -> Result<String> {
     let lower = app.trim().to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     let name = match stem {

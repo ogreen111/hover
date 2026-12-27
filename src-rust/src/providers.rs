@@ -327,12 +327,12 @@ async fn read_tail(mut stream: impl AsyncRead + Unpin, keep: usize) -> Result<Ve
 /// Stops a CLI together with everything it started, unless it finished. An npm
 /// launcher runs the real tool as a child process. Ending only the launcher
 /// would leave that child working and spending quota after Stop.
-struct ProcessTree {
+pub(crate) struct ProcessTree {
     #[cfg(unix)]
     group: Option<i32>,
     #[cfg(windows)]
     job: Option<isize>,
-    finished: bool,
+    pub(crate) finished: bool,
 }
 impl ProcessTree {
     #[cfg(unix)]
@@ -353,7 +353,9 @@ impl ProcessTree {
         };
         let job = child.raw_handle().and_then(|process| unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
-            if AssignProcessToJobObject(job, HANDLE(process)).is_err() {
+            if kill_on_close(job, true).is_err()
+                || AssignProcessToJobObject(job, HANDLE(process)).is_err()
+            {
                 let _ = CloseHandle(job);
                 return None;
             }
@@ -388,7 +390,9 @@ impl Drop for ProcessTree {
             };
             let job = HANDLE(job as *mut std::ffi::c_void);
             unsafe {
-                if !self.finished {
+                if self.finished {
+                    let _ = kill_on_close(job, false);
+                } else {
                     let _ = TerminateJobObject(job, 1);
                 }
                 let _ = CloseHandle(job);
@@ -396,16 +400,52 @@ impl Drop for ProcessTree {
         }
     }
 }
+/// Start a CLI so that dropping its `ProcessTree` stops everything it started.
+pub(crate) fn spawn_tree(c: &mut Command) -> std::io::Result<(Child, ProcessTree)> {
+    #[cfg(unix)]
+    c.process_group(0);
+    let child = c.spawn()?;
+    let tree = ProcessTree::new(&child);
+    // Do not hand the task to a launcher that Hover cannot supervise.
+    #[cfg(windows)]
+    if tree.job.is_none() {
+        let mut child = child;
+        let _ = child.start_kill();
+        return Err(std::io::Error::other(
+            "Windows could not supervise this CLI request",
+        ));
+    }
+    Ok((child, tree))
+}
+/// Whether closing the last handle to a job, which Windows also does when Hover
+/// exits, ends every process in it.
+#[cfg(windows)]
+unsafe fn kill_on_close(
+    job: windows::Win32::Foundation::HANDLE,
+    on: bool,
+) -> windows::core::Result<()> {
+    use windows::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    if on {
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    }
+    SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        std::ptr::from_ref(&limits).cast(),
+        std::mem::size_of_val(&limits) as u32,
+    )
+}
 pub(crate) async fn output(
     mut c: Command,
     input: &str,
     secs: u64,
     limit: usize,
 ) -> Result<(bool, Vec<u8>, Vec<u8>)> {
-    #[cfg(unix)]
-    c.process_group(0);
-    let mut child = c.spawn().context("Could not launch CLI")?;
-    let mut tree = ProcessTree::new(&child);
+    let (mut child, mut tree) = spawn_tree(&mut c).context("Could not launch CLI")?;
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take().context("Missing CLI output")?;
     let stderr = child.stderr.take();
@@ -1678,6 +1718,38 @@ mod cli_tests {
         }
         assert!(!alive, "the tool kept running");
     }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_tool_does_not_outlive_hover() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        let mut c = Command::new("cmd.exe");
+        c.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .kill_on_drop(true);
+        let mut child = c.spawn().unwrap();
+        let tree = ProcessTree::new(&child);
+        let job = HANDLE(tree.job.unwrap() as *mut std::ffi::c_void);
+        // Quitting ends Hover without running Drop. Windows only closes its handles.
+        std::mem::forget(tree);
+        unsafe { CloseHandle(job) }.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the tool kept running")
+            .unwrap();
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_finished_tool_keeps_what_it_left_running() {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .kill_on_drop(true);
+        let mut child = c.spawn().unwrap();
+        let mut tree = ProcessTree::new(&child);
+        tree.finished = true;
+        drop(tree);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
+    }
     #[tokio::test]
     async fn a_chatty_error_stream_does_not_fail_a_good_answer() {
         let mut c = Command::new("node");
@@ -1796,3 +1868,33 @@ mod workflow_prompt_tests {
         assert_eq!(crate::decision::routing(current)["input"], current);
     }
 }
+/// A launcher that runs a tool as its child, the way an npm shim does.
+#[cfg(test)]
+pub(crate) fn test_launcher(dir: &std::path::Path, script: &str) -> Command {
+    let tool = dir.join("tool.js");
+    std::fs::write(&tool, script).unwrap();
+    #[cfg(windows)]
+    let mut command = {
+        let shim = dir.join("tool.cmd");
+        std::fs::write(&shim, "@node \"%~dp0tool.js\" %*\r\n").unwrap();
+        Command::new(shim)
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut sh = Command::new("/bin/sh");
+        // The trailing command keeps the shell from replacing itself.
+        sh.args(["-c", "node \"$0\"; true"]).arg(&tool);
+        sh
+    };
+    command
+        .current_dir(dir)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+/// Says it started, then leaves `survived` behind unless it is stopped first.
+#[cfg(test)]
+pub(crate) const TEST_TOOL: &str = "const fs=require('fs');fs.writeFileSync('started','');\
+setTimeout(()=>{fs.writeFileSync('survived','');process.exit(0)},4000);";

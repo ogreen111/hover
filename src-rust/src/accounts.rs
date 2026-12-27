@@ -1,7 +1,7 @@
 //! Subscription sessions stay in the official CLI. Only normalized status, plan
 //! labels, and model IDs cross the webview boundary.
 use crate::{
-    providers::{cli, executable, output},
+    providers::{cli, executable, output, spawn_tree, ProcessTree},
     settings::{data_dir, private_dir, valid_model, valid_profile, Keys, Prefs},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -392,21 +392,23 @@ impl Account {
 type Lines = FramedRead<ChildStdout, LinesCodec>;
 struct Codex {
     child: Child,
+    /// Stops the app server behind an npm launcher if it has to be killed.
+    tree: ProcessTree,
     reader: Lines,
     completions: Vec<(String, bool)>,
 }
 impl Codex {
     async fn start(mut cmd: Command) -> Result<Self> {
-        let mut child = cmd
-            .args(["app-server", "--listen", "stdio://"])
-            .spawn()
-            .context("Unable to start the Codex app server")?;
+        cmd.args(["app-server", "--listen", "stdio://"]);
+        let (mut child, tree) =
+            spawn_tree(&mut cmd).context("Unable to start the Codex app server")?;
         let reader = FramedRead::new(
             child.stdout.take().context("Missing app server stream")?,
             LinesCodec::new_with_max_length(1_048_576),
         );
         let mut session = Self {
             child,
+            tree,
             reader,
             completions: vec![],
         };
@@ -467,10 +469,9 @@ impl Codex {
     }
     async fn close(&mut self) {
         self.child.stdin.take();
-        if timeout(Duration::from_millis(350), self.child.wait())
-            .await
-            .is_err()
-        {
+        if let Ok(Ok(_)) = timeout(Duration::from_millis(350), self.child.wait()).await {
+            self.tree.finished = true;
+        } else {
             let _ = self.child.kill().await;
         }
     }
@@ -1027,5 +1028,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(timeout.to_string().contains("timed out"));
+    }
+    #[tokio::test]
+    async fn closing_a_stuck_app_server_stops_the_tool_behind_its_launcher() {
+        // Answers the handshake, then ignores that its input closed.
+        const HANDSHAKE: &str =
+            r#"process.stdin.once('data',()=>console.log('{"id":1,"result":{}}'));"#;
+        let server = format!("{HANDSHAKE}{}", crate::providers::TEST_TOOL);
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = Codex::start(crate::providers::test_launcher(dir.path(), &server))
+            .await
+            .unwrap();
+        let started = dir.path().join("started");
+        timeout(Duration::from_secs(5), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("launcher never started");
+        client.close().await;
+        drop(client);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !dir.path().join("survived").exists(),
+            "the tool kept running"
+        );
     }
 }

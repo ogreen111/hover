@@ -2,6 +2,28 @@
 
 All notable changes to Hover are documented here.
 
+## [0.9.17] - 2026-12-27
+
+- Tile a resizable Windows app to the left or right half of its current monitor with a typed or spoken command. Hover uses the monitor work area, accounts for invisible window borders, and checks placement before reporting success (#40).
+- Keep the selected window pinned through approval. Stop on focus changes, protected views or fixed-size dialogs. Dry Run and Guide preview without moving the window.
+- Added Windows x64 and ARM64 CI checks using disposable application windows, plus cross-platform tests for taskbar offsets, scaling, odd widths and displays with negative coordinates.
+
+## [0.9.16] - 2026-12-27
+
+Thanks to [@louisdibiasi](https://github.com/louisdibiasi) for all six contributions.
+
+- Stop and timeout now clean up Codex launcher processes and their child tools. Stuck account checks use the same cleanup. Quitting Hover on Windows closes supervised CLI requests (#34, #38).
+- Hover recognizes more Windows app names locally, including File Explorer, Paint, Office, Teams, Opera and Vivaldi. The existing launch restrictions still apply (#35).
+- Appearance adds color presets, a custom picker, target highlight styles and sizes, and cursor sizes. Approval colors stay fixed. Restore defaults before downgrading to avoid recovery mode in an older build (#36).
+- Safety mode recognizes additional Windows shells and system tools by executable name and requests review (#37).
+- The Windows doctor command now distinguishes an unchecked microphone from a denied one. Its JSON format is unchanged (#39).
+
+## [0.9.15] - 2026-12-27
+
+- Type **Read screen** to check the captured app, title when available, content type and recipient before sharing. Escape cancels. Approval uses only the reviewed snapshot. Existing safety stops still apply. This addresses the unexpected window reported in #13.
+- Ask Claude a text question or compare Claude and Codex replies with one local approval. A failed provider no longer hides the other reply. Inspired by [TerpPilot](https://github.com/OnlyTerp/TerpPilot).
+- Added voice feedback for pointing at a control without clicking. Rechecked dense-page scrolling and permission handling (#31), plus TextEdit launch, focus changes and the floating bar (#32).
+
 ## [0.9.14] - 2026-12-25
 
 ### Browser tabs, side-by-side apps and multi-display targeting

@@ -1,4 +1,5 @@
 mod rules;
+mod tiling;
 
 use super::*;
 use crate::guard::{private_frame, private_window};
@@ -149,7 +150,10 @@ unsafe fn foreground() -> Result<WindowInfo> {
 /// `expected` still counts when it is always on top, unless an ordinary
 /// window is above it.
 unsafe fn front_window(expected: Option<HWND>) -> Result<WindowInfo> {
-    let mut w = GetForegroundWindow();
+    window_from(GetForegroundWindow(), expected)
+}
+
+unsafe fn window_from(mut w: HWND, expected: Option<HWND>) -> Result<WindowInfo> {
     let mut spare = None;
     for step in 0..512 {
         let id = pid(w);
@@ -1060,6 +1064,18 @@ impl DesktopDriver for Native {
         annotate(&mut f);
         f.index()?;
         Ok(f)
+    }
+    fn tile_target(&self) -> Result<Frame> {
+        tiling::target()
+    }
+    fn tile_window(
+        &self,
+        window: &WindowInfo,
+        side: &str,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
+        tiling::apply(window, side, lock, ticket)
     }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         unsafe { foreground() }.ok().map(|w| (w.pid, w.id))

@@ -4187,7 +4187,12 @@ async fn cold_textedit_never_types_into_a_different_or_unconfirmed_document() {
 #[tokio::test]
 async fn standalone_read_screen_cannot_plan_an_action() {
     let lab = Scenario::new(Device::default(), vec![], screen());
-    let result = lab.run("Read screen").await.unwrap();
+    let task = lab.start("Read screen", Origin::Local);
+    let card = lab.review().await;
+    assert_eq!(card.label, "Share this window?");
+    assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = task.await.unwrap().unwrap();
     assert_eq!(result["answer"], "Sample answer");
     assert_eq!(lab.plan.window_prompts.lock().unwrap().len(), 1);
     assert!(lab.plan.routing.lock().unwrap().is_empty());
@@ -4252,4 +4257,207 @@ async fn editor_read_screen_returns_only_local_control_names_when_blocked() {
         assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
         assert_eq!(lab.clicks(), 0);
     }
+}
+
+#[tokio::test]
+async fn named_questions_require_local_consent_and_respect_device_only() {
+    let goal = "Ask Codex and Claude to click Refresh Metrics.";
+    for private in [
+        "Ask Claude to quote passcode = fixture-only",
+        "Ask Claude and Codex: Explain \u{202e}this",
+    ] {
+        let lab = Scenario::steps(TestWindow::default(), vec![]);
+        assert!(lab.run(private).await.is_err());
+        assert!(lab.rt.card().is_none());
+    }
+    for origin in [Origin::Voice, Origin::Local] {
+        let lab = Scenario::steps(TestWindow::default(), vec![]);
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let task = lab.start(goal, origin);
+        let card = lab.review().await;
+        assert_eq!(card.label, "Ask Claude and Codex");
+        assert_eq!(card.details, "click Refresh Metrics.");
+        lab.rt.respond(&card.nonce, false).unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(lab.d.observations.load(SeqCst), 0);
+        assert_eq!(lab.clicks(), 0);
+    }
+    for goal in [
+        goal,
+        "Ask Claude how to close the last tab",
+        "Point to Refresh Metrics",
+    ] {
+        let lab = Scenario::steps(TestWindow::default(), vec![]);
+        assert!(lab.start(goal, Origin::Mcp).await.unwrap().is_err());
+        assert!(lab.rt.card().is_none());
+        assert_eq!(lab.d.observations.load(SeqCst), 0);
+    }
+    let lab = Scenario::new(
+        Device::default(),
+        vec![],
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            embedding: false,
+            workspace: false,
+            ..screen()
+        },
+    );
+    assert!(lab
+        .run(goal)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Device only"));
+    assert!(lab.rt.card().is_none());
+    let lab = Scenario::steps(TestWindow::default(), vec![]);
+    lab.rt.select_mode(Mode::DryRun, false).unwrap();
+    assert_eq!(lab.run(goal).await.unwrap()["needs_drive"], true);
+    assert!(lab.rt.card().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn compare_clis_are_isolated_concurrent_and_keep_a_partial_answer() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    if std::env::var_os("HOVER_COMPARE_FIXTURE").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in ["codex", "claude"] {
+            let file = bin.join(name);
+            fs::write(
+                &file,
+                r#"#!/bin/sh
+set -eu
+case "$1" in
+    login) echo "Logged in using ChatGPT" >&2; exit 0 ;;
+    auth) echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'; exit 0 ;;
+    exec) me=codex; other=claude ;;
+    -p) me=claude; other=codex ;;
+    *) exit 3 ;;
+esac
+printf '%s\n' "$@" > "$HOME/$me.args"
+cat > "$HOME/$me.input"
+if test -f "$HOME/solo"; then
+    test "$me" = claude
+    echo "only claude"
+    exit 0
+fi
+if test -f "$HOME/partial" && test "$me" = codex; then echo private-error >&2; exit 2; fi
+i=0
+while ! test -f "$HOME/$other.input"; do
+    i=$((i+1)); test "$i" -lt 100 || exit 1
+    sleep 0.02
+done
+echo "$me answer"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .env("HOME", tmp.path())
+            .env("HOVER_COMPARE_FIXTURE", tmp.path())
+            .args([
+                "compare_clis_are_isolated_concurrent_and_keep_a_partial_answer",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let read = |name: &str| fs::read_to_string(tmp.path().join(name)).unwrap();
+        let claude = read("claude.args");
+        let codex = read("codex.args");
+        assert!(
+            claude.contains("--tools\n\n")
+                && claude.contains("--no-session-persistence")
+                && claude.contains("--strict-mcp-config")
+        );
+        assert!(
+            codex.contains("--ephemeral")
+                && codex.contains("web_search=\"disabled\"")
+                && codex.contains("read-only")
+        );
+        assert_eq!(read("claude.input"), read("codex.input"));
+        assert!(read("claude.input").ends_with("Which is faster?"));
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(
+        std::env::var_os("HOVER_COMPARE_FIXTURE").unwrap(),
+        home.as_os_str()
+    );
+    assert!(home.starts_with(std::env::temp_dir()) && home != std::env::temp_dir());
+    for name in ["codex", "claude"] {
+        assert_eq!(
+            reflexdesk::providers::executable(name).unwrap(),
+            home.join(".local/bin").join(name)
+        );
+    }
+    fs::write(home.join("solo"), "").unwrap();
+    let solo = Scenario::steps(TestWindow::default(), vec![]);
+    let task = solo.start("Please ask Claude: How do indexes work?", Origin::Voice);
+    let card = solo.review().await;
+    assert_eq!(card.label, "Ask Claude");
+    assert_eq!(card.details, "How do indexes work?");
+    solo.rt.respond(&card.nonce, true).unwrap();
+    let response = task.await.unwrap().unwrap();
+    assert_eq!(response["speech_summary"], "only claude");
+    assert!(!home.join("codex.input").exists());
+    assert_eq!(solo.d.observations.load(SeqCst), 0);
+    fs::remove_file(home.join("solo")).unwrap();
+    fs::remove_file(home.join("claude.input")).unwrap();
+    for partial in [false, true] {
+        if partial {
+            fs::write(home.join("partial"), "").unwrap();
+        }
+        let lab = Scenario::new(
+            Device {
+                unreadable: true,
+                offline_monitor: true,
+                ..Default::default()
+            },
+            vec![],
+            Prefs {
+                screen: false,
+                ..screen()
+            },
+        );
+        let task = lab.start("Ask Claude and Codex: Which is faster?", Origin::Local);
+        let card = lab.review().await;
+        assert_eq!(card.details, "Which is faster?");
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let v = task.await.unwrap().unwrap();
+        let answer = v["answer"].as_str().unwrap();
+        assert!(
+            answer.contains("claude answer") && !answer.contains("private-error"),
+            "{answer}"
+        );
+        assert_eq!(answer.contains("codex answer"), !partial);
+        assert_eq!(answer.contains("No usable reply"), partial);
+        assert_eq!(v["route"], "ask.compare");
+        assert_eq!(v["trace"]["executor_calls"], 2);
+        assert_eq!(v["trace"]["decision_calls"], 0);
+        let calls = v["trace"]["executor_for"].as_array().unwrap();
+        for name in ["ask_claude", "ask_codex"] {
+            assert!(calls.iter().any(|call| call == name));
+        }
+        assert_eq!(lab.d.observations.load(SeqCst), 0);
+        assert_eq!((lab.clicks(), lab.launches()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn read_screen_does_not_send_after_settings_change() {
+    let lab = Scenario::new(Device::default(), vec![], screen());
+    let task = lab.start("Read screen", Origin::Local);
+    let card = lab.review().await;
+    lab.rt.prefs.write().unwrap().screen = false;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+    assert_eq!(lab.clicks(), 0);
 }

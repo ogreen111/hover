@@ -87,6 +87,9 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if stop_request(goal) {
         return fixed("stop", "");
     }
+    if let Some((question, both)) = explicit::parse_ask(goal) {
+        return fixed(if both { "ask.compare" } else { "ask.claude" }, question);
+    }
     if let Some(prompt) = codex_thread::prompt(goal) {
         return fixed("codex.thread", prompt);
     }

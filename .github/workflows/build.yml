@@ -80,6 +80,10 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --no-fail-fast
           cargo check --locked --no-default-features --all-targets
+      - name: Verify left and right tiling against disposable Windows forms
+        if: runner.os == 'Windows'
+        working-directory: src-rust
+        run: cargo test --locked --lib tile_current_window_end_to_end -- --ignored --nocapture
       - name: Score the routing development set
         shell: bash
         working-directory: src-rust

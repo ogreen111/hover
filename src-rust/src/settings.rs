@@ -358,6 +358,11 @@ pub struct Prefs {
     pub display_name: String,
     pub timezone: String,
     pub budget: f64,
+    /// `#rrggbb`, or empty for the built-in blue.
+    pub accent: String,
+    pub highlight: crate::theme::Highlight,
+    pub highlight_size: crate::theme::HighlightSize,
+    pub cursor_size: crate::theme::CursorSize,
     pub theme: crate::theme::Theme,
 }
 impl Default for Prefs {
@@ -405,6 +410,10 @@ impl Default for Prefs {
             timezone: "local".into(),
             budget: 1.0,
             theme: crate::theme::Theme::System,
+            accent: String::new(),
+            highlight: Default::default(),
+            highlight_size: Default::default(),
+            cursor_size: Default::default(),
         }
     }
 }
@@ -522,11 +531,20 @@ impl Prefs {
             "Invalid local profile"
         );
         ensure!(
+            self.accent.is_empty() || valid_accent(&self.accent),
+            "Choose an accent colour such as #8e4ec6"
+        );
+        ensure!(
             serde_json::to_vec(self)?.len() <= 8192,
             "Settings too large"
         );
         Ok(())
     }
+}
+fn valid_accent(value: &str) -> bool {
+    value.strip_prefix('#').is_some_and(|hex| {
+        hex.len() == 6 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 pub const SERVICES: [&str; 7] = [
     "google",
@@ -998,6 +1016,35 @@ impl Keys {
         Self::for_prefs(true, p)
     }
 }
+/// Older releases reject unknown preferences. Omit unchanged additions on
+/// disk only. The UI still needs the complete set of fields for editing.
+fn saved_form(p: &Prefs) -> Result<String> {
+    let mut saved = serde_json::to_value(p)?;
+    let fields = saved
+        .as_object_mut()
+        .context("Expected a settings object")?;
+    for (key, unchanged) in [
+        ("accent", p.accent.is_empty()),
+        (
+            "highlight",
+            p.highlight == crate::theme::Highlight::default(),
+        ),
+        (
+            "highlight_size",
+            p.highlight_size == crate::theme::HighlightSize::default(),
+        ),
+        (
+            "cursor_size",
+            p.cursor_size == crate::theme::CursorSize::default(),
+        ),
+    ] {
+        if unchanged {
+            fields.remove(key);
+        }
+    }
+    Ok(serde_json::to_string_pretty(&saved)?)
+}
+
 fn parse_saved(data: &[u8]) -> Option<Prefs> {
     serde_json::from_slice::<Prefs>(data)
         .ok()
@@ -1029,7 +1076,7 @@ fn saved_prefs(dir: &Path) -> Option<Prefs> {
 pub fn save_prefs(dir: &Path, p: &Prefs, keys: &Keys) -> Result<()> {
     p.validate()?;
     private_dir(dir)?;
-    let data = serde_json::to_string_pretty(p)?;
+    let data = saved_form(p)?;
     ensure!(
         !keys.redactor.secret(&data),
         "Keep credentials out of preferences"
@@ -1376,6 +1423,65 @@ mod tests {
         assert_eq!(keys.tested_local_key(&p), Some("fixture-local"));
         p.local_url = "http://127.0.0.1:8318/v1".into();
         assert!(keys.tested_local_key(&p).is_none());
+    }
+    #[test]
+    fn appearance_choices_are_validated_and_optional() {
+        let old: Prefs = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(old.accent.is_empty());
+        assert_eq!(old.highlight, crate::theme::Highlight::Corners);
+        assert_eq!(old.highlight_size, crate::theme::HighlightSize::Standard);
+        assert_eq!(old.cursor_size, crate::theme::CursorSize::Standard);
+        for accent in ["", "#8e4ec6", "#000000"] {
+            let p = Prefs {
+                accent: accent.into(),
+                ..Default::default()
+            };
+            p.validate().unwrap();
+        }
+        for accent in ["red", "#abc", "#8E4EC6", "#8e4ec6;}", "url(x)", "#8e4ec600"] {
+            let p = Prefs {
+                accent: accent.into(),
+                ..Default::default()
+            };
+            assert!(p.validate().is_err(), "{accent}");
+        }
+        for bad in [
+            r#"{"highlight":"none"}"#,
+            r#"{"highlight_size":"0"}"#,
+            r#"{"cursor_size":"hidden"}"#,
+        ] {
+            assert!(serde_json::from_str::<Prefs>(bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn default_appearance_choices_stay_out_of_the_saved_file() {
+        const NAMES: [&str; 4] = ["accent", "highlight", "highlight_size", "cursor_size"];
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let keys = Keys::default();
+        let mut p = Prefs::default();
+        save_prefs(dir.path(), &p, &keys).unwrap();
+        // An earlier Hover rejects fields it does not know.
+        let saved = fs::read_to_string(&file).unwrap();
+        for name in NAMES {
+            assert!(!saved.contains(&format!("\"{name}\":")), "{name}");
+        }
+        assert_eq!(serde_json::from_str::<Prefs>(&saved).unwrap(), p);
+        // The windows still receive every field.
+        let sent = serde_json::to_value(&p).unwrap();
+        assert!(NAMES.iter().all(|name| sent.get(name).is_some()));
+
+        p.accent = "#8e4ec6".into();
+        p.cursor_size = crate::theme::CursorSize::Large;
+        save_prefs(dir.path(), &p, &keys).unwrap();
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("\"accent\": \"#8e4ec6\""));
+        assert!(saved.contains("\"cursor_size\": \"large\""));
+        assert!(!saved.contains("\"highlight"));
+        let restored = load_prefs(dir.path(), &keys);
+        assert!(!restored.recovery);
+        assert_eq!(restored.accent, p.accent);
+        assert_eq!(restored.cursor_size, p.cursor_size);
     }
     #[test]
     fn old_preferences_gain_explicit_defaults_without_changing_selected_service() {

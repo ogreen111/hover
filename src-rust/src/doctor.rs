@@ -100,6 +100,27 @@ pub async fn report() -> Value {
     report
 }
 
+fn access_rows(report: &Value, windows: bool) -> [(&'static str, &'static str); 4] {
+    let yes = |ok: bool| if ok { "yes" } else { "no" };
+    let access = |name: &str| report["permissions"][name] == true;
+    [
+        ("Accessibility", yes(access("accessibility"))),
+        (
+            "Input monitoring",
+            yes(access("monitor_allowed") || access("monitor")),
+        ),
+        ("Screen recording", yes(access("capture"))),
+        (
+            "Microphone",
+            if windows {
+                "not checked by doctor"
+            } else {
+                yes(access("microphone"))
+            },
+        ),
+    ]
+}
+
 fn line(label: &str, value: impl std::fmt::Display) {
     println!("{label:<22}{value}");
 }
@@ -173,18 +194,8 @@ pub fn run(args: &[String]) -> i32 {
         println!();
     }
     if report["supports"]["desktop_control"] == true {
-        let input_monitoring = report["permissions"]["monitor_allowed"] == true
-            || report["permissions"]["monitor"] == true;
-        for (label, ok) in [
-            (
-                "Accessibility",
-                report["permissions"]["accessibility"] == true,
-            ),
-            ("Input monitoring", input_monitoring),
-            ("Screen recording", report["permissions"]["capture"] == true),
-            ("Microphone", report["permissions"]["microphone"] == true),
-        ] {
-            line(label, if ok { "yes" } else { "no" });
+        for (label, value) in access_rows(&report, cfg!(windows)) {
+            line(label, value);
         }
         println!();
     }
@@ -296,4 +307,15 @@ async fn diagnostics_contact_loopback_without_credentials_or_redirects() {
         false
     );
     task.abort();
+}
+
+#[test]
+fn windows_does_not_report_an_unchecked_microphone_as_missing() {
+    // The Windows adapter has no microphone check and always reports false.
+    let report = json!({"permissions":{"accessibility":true,"capture":true,"microphone":false}});
+    let windows = access_rows(&report, true);
+    assert_eq!(windows[3], ("Microphone", "not checked by doctor"));
+    assert_eq!(access_rows(&report, false)[3], ("Microphone", "no"));
+    assert_eq!(windows[0], ("Accessibility", "yes"));
+    assert_eq!(windows[1], ("Input monitoring", "no"));
 }

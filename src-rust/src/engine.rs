@@ -1783,7 +1783,7 @@ impl Runtime {
             crate::connections::needs(&p, &k)
         };
         json!({"prefs":p,"settings_recovery":p.recovery,"keychain_wait":keychain_wait,"executor":p.executor(),"settings_id":signature(&p),"keys":k.status(),"sources":k.sources(),"router_key":k.present("openrouter"),"local_key_tested":k.tested_local_key(&p).is_some(),"mode":*self.mode.lock().unwrap(),"state":self.lock.state(),
-               "permissions":self.device.permissions(),"cost":self.store.today().unwrap_or_default(),"claude_token":k.present("claude"),"needs":needs,"appearance":crate::theme::appearance(p.theme)})
+               "permissions":self.device.permissions(),"cost":self.store.today().unwrap_or_default(),"claude_token":k.present("claude"),"needs":needs,"appearance":crate::theme::appearance(&p)})
     }
     pub async fn interruptible<T>(
         &self,
@@ -2024,16 +2024,16 @@ impl Runtime {
         q: &str,
         chat: Option<&Mutex<Chat>>,
     ) -> Result<Value> {
-        self.read_window(q, chat, false, None, false).await
+        self.read_window(q, chat, None).await
     }
     async fn read_window(
         &self,
         q: &str,
         chat: Option<&Mutex<Chat>>,
-        local_editor_help: bool,
-        req_id: Option<&str>,
-        local_detail: bool,
+        run: Option<&Run<'_>>,
     ) -> Result<Value> {
+        let req_id = run.map(|job| job.id.as_str());
+        let local_detail = run.is_some_and(|job| job.origin == Origin::Local);
         self.require_keys_ready()?;
         let p = self.preferences();
         let k = self.secrets();
@@ -2078,7 +2078,7 @@ impl Runtime {
         if let Some((area, source, kind)) = guard::injection_finding(&f) {
             // Consume the blocked view locally. Neither the original nor a filtered
             // version may go to a model, a connected client or an input procedure.
-            if local_editor_help && kind == "skipping a safety check" {
+            if local_detail && kind == "skipping a safety check" {
                 if let Some(answer) = blocked_editor_summary(f) {
                     return Ok(
                         json!({"answer":answer,"local_only":true,"blocked":true,"app":safe_app}),
@@ -2128,6 +2128,62 @@ impl Runtime {
             }
         }
         k.redactor.sanitize(&mut f, p.pixels);
+        // Only the explicit local command gets this confirmation. Never
+        // re-observe after approval. The card itself can change focus.
+        if let Some(job) = run.filter(|_| {
+            local_detail && crate::utterance::core(q).eq_ignore_ascii_case("read screen")
+        }) {
+            let clean = |s: &str| {
+                s.chars()
+                    .filter(|ch| {
+                        !ch.is_control()
+                            && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+                    .collect::<String>()
+            };
+            let app = clean(&safe_app);
+            ensure!(
+                !app.trim().is_empty(),
+                "Could not identify this window. Nothing shared."
+            );
+            let title = clean(&f.window.title);
+            // Keep the recipient visible even with a very long custom model ID.
+            use crate::settings::Vessel;
+            let destination = match p.vessel {
+                Vessel::Gemini | Vessel::Carbon => "Gemini",
+                Vessel::Openai => "OpenAI",
+                Vessel::Anthropic => "Anthropic",
+                Vessel::Claude => "Claude CLI",
+                Vessel::Codex => "Codex CLI",
+                Vessel::Local => "local model",
+                Vessel::Compatible => "configured API",
+            };
+            let content = if f.jpeg.is_empty() {
+                "Text only"
+            } else {
+                "Text and image"
+            };
+            job.review(Review {
+                nonce: Uuid::new_v4().to_string(),
+                req_id: job.id.clone(),
+                label: "Share this window?".into(),
+                context: "Window snapshot".into(),
+                reason: format!("{content} to {destination}. Cancel if this is the wrong window."),
+                details: if title.trim().is_empty() {
+                    app
+                } else {
+                    format!("{app} · {}", short(&title, 120))
+                },
+                probability: 1.,
+                rect: Rect::default(),
+                expires: review_expiry(),
+            })
+            .await?;
+            ensure!(
+                self.preferences() == p,
+                "Settings changed. Repeat Read screen."
+            );
+        }
         let where_from = display
             .as_ref()
             .map(|d| k.redactor.display(&short(&d.name, 60)));
@@ -2441,7 +2497,11 @@ impl Runtime {
         } else {
             None
         };
-        let thread_prompt = if direct.is_none() {
+        // A model name in classified text or a resumed workflow is not consent.
+        let ask_request = (direct.is_none() && typed == goal && resumed.is_none())
+            .then(|| explicit::parse_ask(goal))
+            .flatten();
+        let thread_prompt = if direct.is_none() && ask_request.is_none() {
             codex_thread::prompt(goal)
         } else {
             None
@@ -2451,7 +2511,8 @@ impl Runtime {
         } else {
             None
         };
-        let handled_explicit = thread_prompt.is_some() || point_target.is_some();
+        let handled_explicit =
+            ask_request.is_some() || thread_prompt.is_some() || point_target.is_some();
         // A prompt the user hands to Grok by name is sent as written. The
         // post-ranking research job runs only when ranking is what was asked.
         let delegated = (!handled_explicit && direct.is_none() && origin != Origin::Mcp)
@@ -2738,6 +2799,8 @@ impl Runtime {
                     job.desktop(&ctx, DesktopPlan::PhoneButton(&step), None).await
                 }else if let Some(title)=chrome_tab {
                     job.close_chrome_tab(&ctx,title).await
+                }else if let Some((question,both))=ask_request {
+                    job.ask(&ctx,question,both).await
                 }else if let Some(question)=thread_prompt {
                     tokio::time::timeout(Duration::from_secs(330), job.codex_thread(&ctx,question))
                         .await.context("Codex timed out. Check the thread before retrying.")?
@@ -2814,7 +2877,10 @@ impl Runtime {
         // Voice results are visible for this session. Keep spoken requests
         // out of the typed history and don't duplicate live transcripts.
         if let (Origin::Voice, Ok(value)) = (origin, &output) {
-            if value["listing"].is_string() || value["rows"].is_array() {
+            if value["listing"].is_string()
+                || value["rows"].is_array()
+                || value["model_reply"] == true
+            {
                 let mut result = json!({"req_id":job.id,"via":job.via,"answer":value["answer"],
                     "listing":value["listing"],"listing_source":value["listing_source"],"summary":value["summary"],"alternatives":value["alternatives"]});
                 if let Some(rows) = value["rows"].as_array() {
@@ -2855,6 +2921,7 @@ impl Runtime {
                 } else if verified
                     || (value["verified"].is_null()
                         && value["coding"] != true
+                        && value["model_reply"] != true
                         && value["image"].is_null()
                         && value["proposed"].is_null())
                 {
@@ -3375,6 +3442,11 @@ impl Run<'_> {
         if self.origin == Origin::Mcp {
             ensure!(c.p.screen, "Desktop access is off for connected clients");
             ensure!(memory_command(goal).is_none(), "Memory is local only");
+            ensure!(
+                self.engine.device.supports().platform != "windows"
+                    || !displays::is_window_procedure(goal),
+                "Ask Hover directly to arrange windows."
+            );
         }
         if cfg!(target_os = "macos")
             && engine.device.supports().platform == "macos"
@@ -3644,11 +3716,7 @@ impl Run<'_> {
                 self.log("routing", "Reading the active window", "", None, None, None)?;
                 self.ready().await?;
                 self.via = c.p.executor();
-                let editor_help = self.origin == Origin::Local;
-                let local_detail = self.origin == Origin::Local;
-                let result = engine
-                    .read_window(goal, self.chat, editor_help, Some(&self.id), local_detail)
-                    .await?;
+                let result = engine.read_window(goal, self.chat, Some(self)).await?;
                 if result["blocked"] == true {
                     let app = result["app"].as_str().unwrap_or_default();
                     self.log_with_app(

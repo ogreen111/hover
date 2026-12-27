@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { resolveTheme } from '../public/theme.js'
+import { markers, resolveTheme } from '../public/theme.js'
 
 const tokyo = {
   name: 'Tokyo Night',
@@ -48,6 +48,38 @@ test('A missing or malformed Omarchy palette changes no colours', () => {
     const broken = { ...tokyo, colors: { ...tokyo.colors, cyan: bad } }
     assert.deepEqual(resolveTheme({ theme: 'omarchy', omarchy: broken }), { mode: 'dark', colors: {} })
   }
+})
+
+const violet = { pick: '#8e4ec6', light: '#8e4ec6', dark: '#b681e8' }
+
+test('A chosen accent paints the shade checked for that mode', () => {
+  const light = { mode: 'light', colors: { accent: violet.light } }
+  const dark = { mode: 'dark', colors: { accent: violet.dark } }
+  assert.deepEqual(resolveTheme({ theme: 'light', accent: violet }, true), light)
+  assert.deepEqual(resolveTheme({ theme: 'system', accent: violet }, true), dark)
+  assert.deepEqual(resolveTheme({ theme: 'dark', accent: violet }), dark)
+})
+
+test('An Omarchy palette keeps its own accent', () => {
+  assert.deepEqual(resolveTheme({ theme: 'omarchy', omarchy: tokyo, accent: violet }).colors, tokyo.colors)
+  const dim = { ...tokyo, colors: null, low_contrast: 'approval text' }
+  assert.deepEqual(resolveTheme({ theme: 'omarchy', omarchy: dim, accent: violet }).colors, { accent: violet.dark })
+})
+
+test('A missing or malformed accent changes no colours', () => {
+  for (const accent of [null, {}, { light: 'red', dark: 'url(x)' }])
+    assert.deepEqual(resolveTheme({ theme: 'light', accent }), { mode: 'light', colors: {} })
+})
+
+test('Highlight and cursor choices fall back to the defaults', () => {
+  const plain = { highlight: 'corners', highlightSize: 'standard', cursorSize: 'standard' }
+  assert.deepEqual(markers(), plain)
+  assert.deepEqual(markers({ highlight: 'x', highlight_size: 9, cursor_size: null }), plain)
+  assert.deepEqual(markers({ highlight: 'tinted', highlight_size: 'large', cursor_size: 'small' }), {
+    highlight: 'tinted',
+    highlightSize: 'large',
+    cursorSize: 'small',
+  })
 })
 
 test('Interface colours are drawn from the theme roles', async () => {

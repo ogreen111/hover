@@ -1,6 +1,6 @@
-//! Read-only local control pointing. Resolves one exact visible button or link
-//! in the active window without sending input or calling a model.
+//! Explicit pointing and one-off questions, handled before any planner.
 use super::*;
+use crate::settings::Vessel;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -141,5 +141,164 @@ impl Run<'_> {
             Some(target.rect),
         )?;
         Ok(json!({"answer":answer, "located":true}))
+    }
+}
+
+pub(super) fn parse_ask(goal: &str) -> Option<(&str, bool)> {
+    static ASK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?is)^ask\s+(?:(?P<pair>(?:both\s+)?(?:claude(?:\s+code)?\s+(?:and|&)\s+codex|",
+            r"codex\s+(?:and|&)\s+claude(?:\s+code)?))|claude(?:\s+code)?)",
+            r"(?:\s*[:,]\s*|\s+(?:to\s+)?|$)(?P<question>.*)$"
+        ))
+        .unwrap()
+    });
+
+    let caps = ASK.captures(crate::utterance::lead(goal))?;
+    Some((
+        caps.name("question")?.as_str().trim(),
+        caps.name("pair").is_some(),
+    ))
+}
+
+async fn reply(c: &Session<'_>, vessel: Vessel, question: &str) -> Result<String> {
+    let prefs = Prefs {
+        vessel,
+        ..c.p.clone()
+    };
+    let prompt = format!("A user asks through Hover. Answer the following question in text only. You have no screen, files or tools.\n\n{question}");
+    let purpose = if vessel == Vessel::Claude {
+        "ask_claude"
+    } else {
+        "ask_codex"
+    };
+    let answer = crate::trace::labelled(
+        purpose,
+        providers::generate(c.http, c.k, &prefs, &prompt, None, false),
+    )
+    .await?;
+    ensure!(
+        !guard::injected(&answer),
+        "Reply withheld by a local safety check"
+    );
+    Ok(answer)
+}
+
+impl Run<'_> {
+    pub(super) async fn ask(
+        &mut self,
+        c: &Session<'_>,
+        question: &str,
+        both: bool,
+    ) -> Result<Value> {
+        ensure!(
+            self.origin != Origin::Mcp,
+            "Ask Hover directly to contact a model by name."
+        );
+        ensure!(
+            !question.is_empty(),
+            "Include a question after the model name."
+        );
+        ensure!(
+            self.mode != Mode::Background,
+            "Choose Safety or YOLO to ask a model by name."
+        );
+        let names = if both { "Claude and Codex" } else { "Claude" };
+        let label = format!("Ask {names}");
+        if !self.mode.drives_desktop() {
+            return Ok(
+                json!({"proposed":label,"message":format!("{label}. No question sent."),"needs_drive":self.mode==Mode::DryRun}),
+            );
+        }
+        c.p.require_network()?;
+        ensure!(
+            !c.k.redactor.secret(question),
+            "Remove sensitive values from the task"
+        );
+        ensure!(
+            !question
+                .chars()
+                .any(|ch| (ch.is_control() && !matches!(ch, '\n' | '\t'))
+                    || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+            "Remove hidden control characters from the question."
+        );
+        // Local review is mandatory even for voice and YOLO. No running
+        // conversations, file access, web search or shared provider history.
+        self.review(Review {
+            nonce: Uuid::new_v4().to_string(),
+            req_id: self.id.clone(),
+            label,
+            context: "Text only · One question".into(),
+            reason: if self.origin == Origin::Voice {
+                "Text only. Short replies also go to the voice service."
+            } else {
+                "Only this question will be sent. No screen, files or tools."
+            }
+            .into(),
+            details: question.into(),
+            probability: 1.,
+            rect: Rect::default(),
+            expires: review_expiry(),
+        })
+        .await?;
+        self.check_drive_mode()?;
+        self.engine.preferences().require_network()?;
+        self.engine.lock.hands_off(self.ticket);
+        self.via = format!("{names} · CLI");
+        self.log(
+            "working",
+            &format!("Waiting for {names}"),
+            "Text only",
+            None,
+            None,
+            None,
+        )?;
+        self.ready().await?;
+        // Both futures stay in this run. Stop drops them and their CLI children.
+        let claude = reply(c, Vessel::Claude, question);
+        let (answer, summary, complete) = if both {
+            let (a, b) = tokio::join!(claude, reply(c, Vessel::Codex, question));
+            ensure!(
+                a.is_ok() || b.is_ok(),
+                "Neither model answered. Check Claude and Codex in Connections."
+            );
+            let complete = a.is_ok() && b.is_ok();
+            let section = |name: &str, result: Result<String>| match result {
+                Ok(text) => format!("**{name}**\n\n{text}"),
+                Err(_) => format!("**{name}**\n\nNo usable reply. Check {name} in Connections."),
+            };
+            let a = section("Claude", a);
+            let b = section("Codex", b);
+            (
+                format!("{a}\n\n{b}"),
+                format!("{}\n\n{}", short(&a, 900), short(&b, 900)),
+                complete,
+            )
+        } else {
+            let text = claude
+                .await
+                .context("Claude did not return a usable reply. Check Claude in Connections.")?;
+            let summary = short(&text, 1800);
+            (text, summary, true)
+        };
+        self.log(
+            "complete",
+            if !both {
+                "Claude answered"
+            } else if complete {
+                "Both models answered"
+            } else {
+                "One of two models answered"
+            },
+            names,
+            None,
+            None,
+            None,
+        )?;
+        let mut result = json!({"answer":answer, "model_reply":true});
+        if self.origin == Origin::Voice {
+            result["speech_summary"] = json!(summary);
+        }
+        Ok(result)
     }
 }

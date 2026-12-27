@@ -1194,3 +1194,11 @@ test('A network that blocks WebRTC gets one new Duplex call over the socket', as
   assert.equal(peers, 1)
   await voice.end()
 })
+
+test('pointer and named question receipts use fixed outcomes without repeating tool output', () => {
+  const event = { type: 'tool', name: 'run_desktop_task', text: 'private fixture', ok: false }
+  assert.match(voiceLine({ ...event, receipt: 'point_missing' }).text, /exact label/)
+  assert.match(voiceLine({ ...event, receipt: 'ask_unavailable' }).text, /Connections/)
+  const found = voiceLine({ ...event, receipt: 'located', ok: true })
+  assert.equal(found.text, 'Control located. No input sent.')
+})

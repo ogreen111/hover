@@ -7,7 +7,7 @@
     "url": "https://github.com/promptadvisers/hover.git"
   },
   "private": true,
-  "version": "0.9.14",
+  "version": "0.9.17",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",

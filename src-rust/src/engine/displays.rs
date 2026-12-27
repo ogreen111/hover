@@ -584,6 +584,87 @@ fn parse_window_procedure(input: &str) -> Option<WindowProcedure> {
 }
 
 impl Run<'_> {
+    async fn checked_tile_target(&mut self) -> Result<Frame> {
+        self.ready().await?;
+        self.check_drive_mode()?;
+        ensure!(
+            self.engine.preferences().screen,
+            "Enable Read the active window before tiling."
+        );
+        let dev = self.engine.device.clone();
+        let start = Instant::now();
+        let mut frame = tokio::task::spawn_blocking(move || {
+            dev.require_control()?;
+            dev.tile_target()
+        })
+        .await??;
+        frame.index()?;
+        let frame = self.engine.check_observation(frame, start)?;
+        ensure!(
+            !frame.restricted && !guard::private_frame(&frame) && !frame.browser_alert,
+            "Protected window excluded. Nothing moved."
+        );
+        self.check_instructions(&frame, false)?;
+        Ok(frame)
+    }
+
+    async fn tile_windows_app(&mut self, c: &Session<'_>, side: &'static str) -> Result<Value> {
+        ensure!(c.p.screen, "Enable Read the active window before tiling.");
+        let frame = self.checked_tile_target().await?;
+        let win = frame.window;
+        ensure!(
+            win.id != 0 && win.pid != 0 && win.bounds.valid(),
+            "Choose a resizable application window."
+        );
+        let app = guard::safe_app_name(&win, &c.k.redactor);
+        ensure!(
+            !app.is_empty(),
+            "Could not identify this application. Nothing moved."
+        );
+        let reason = if guard::sensitive_window(&win) {
+            Some("Sensitive application")
+        } else if frame.source.contains("(partial)") {
+            Some("Only part of this window could be checked")
+        } else {
+            None
+        };
+        if let Some(reason) = reason.filter(|_| !self.mode.bypasses_review(self.origin)) {
+            self.review(Review {
+                nonce: Uuid::new_v4().to_string(),
+                req_id: self.id.clone(),
+                label: format!("Tile window {side}"),
+                context: app.clone(),
+                reason: reason.into(),
+                details: format!("Move {app} to the {side} half of its current monitor."),
+                probability: 1.,
+                rect: win.bounds,
+                expires: review_expiry(),
+            })
+            .await?;
+            ensure!(
+                self.checked_tile_target().await?.window == win,
+                "Window changed during approval. Nothing moved."
+            );
+        }
+        self.check_drive_mode()?;
+        ensure!(
+            self.engine.preferences().screen,
+            "Window access changed. Nothing moved."
+        );
+        let dev = self.engine.device.clone();
+        let lock = self.engine.lock.clone();
+        let ticket = self.ticket;
+        tokio::task::spawn_blocking(move || {
+            dev.require_control()?;
+            ensure!(lock.live(ticket), "Window action stopped");
+            dev.tile_window(&win, side, &lock, ticket)
+        })
+        .await??;
+        let done = format!("Tiled {app} to the {side} half.");
+        self.log("verified", &done, "Window bounds checked", None, None, None)?;
+        Ok(json!({"answer":done,"message":done,"verified":true}))
+    }
+
     pub(super) async fn window_procedure(
         &mut self,
         c: &Session<'_>,
@@ -610,6 +691,12 @@ impl Run<'_> {
             "desktop",
             json!({"req_id":self.id,"mode":self.mode,"activity":"Arranging window"}),
         );
+        if self.engine.device.supports().platform == "windows" {
+            if let WindowProcedure::Tile(side @ ("left" | "right"), None) = proc {
+                return self.tile_windows_app(c, side).await.map(Some);
+            }
+            bail!("On Windows, try Tile this window left or Tile this window right.");
+        }
         let done = match proc {
             WindowProcedure::Hide(app) => {
                 let dev = self.engine.device.clone();

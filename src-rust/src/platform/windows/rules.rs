@@ -377,3 +377,55 @@ pub fn tab_move_steps(from_index: usize, to_index: usize, len: usize) -> Option<
         Some((false, from_index - to_index))
     }
 }
+
+/// Use physical pixels throughout, including negative desktop coordinates.
+/// Give an odd spare pixel to the right half so the halves meet exactly.
+pub fn tile_half(work: Rect, side: &str) -> Option<Rect> {
+    if !work.valid() || work.w < 2. {
+        return None;
+    }
+    let split = (work.w / 2.).floor();
+    match side {
+        "left" => Some(Rect { w: split, ..work }),
+        "right" => Some(Rect {
+            x: work.x + split,
+            w: work.w - split,
+            ..work
+        }),
+        _ => None,
+    }
+}
+
+/// SetWindowPos takes the outer rectangle, including invisible resize borders.
+/// Preserve each individual inset, as the title bar and bottom can differ.
+pub fn tile_outer(half: Rect, visible: Rect, outer: Rect) -> Option<Rect> {
+    if !half.valid() || !visible.valid() || !outer.valid() {
+        return None;
+    }
+    let left = visible.x - outer.x;
+    let top = visible.y - outer.y;
+    let right = outer.w - visible.w - left;
+    let bottom = outer.h - visible.h - top;
+    if ![left, top, right, bottom]
+        .into_iter()
+        .all(|v| (0.0..=64.).contains(&v))
+    {
+        return None;
+    }
+    let r = Rect {
+        x: half.x - left,
+        y: half.y - top,
+        w: half.w + left + right,
+        h: half.h + top + bottom,
+    };
+    r.valid().then_some(r)
+}
+
+pub fn tile_matches(actual: Rect, half: Rect) -> bool {
+    actual.valid()
+        && half.valid()
+        && (actual.x - half.x).abs() <= 2.
+        && (actual.y - half.y).abs() <= 2.
+        && (actual.x + actual.w - half.x - half.w).abs() <= 2.
+        && (actual.y + actual.h - half.y - half.h).abs() <= 2.
+}

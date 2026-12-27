@@ -154,7 +154,11 @@ To allow desktop requests, stop the bridge, enable **Desktop requests**, start t
 
 ### About subscription sign-ins
 
-Codex and Claude modes run the vendor's own command line tool on your machine, one call at a time, with tools and file access switched off and a scrubbed environment. Hover does not read, copy or store those tools' credentials. Whether a subscription may be used for automated work is set by each vendor's terms, which change. If you are unsure, use an API key or a local model.
+Codex and Claude modes run the vendor's own command line tool on your machine with tools and file access switched off and a scrubbed environment. Hover does not read, copy or store those tools' credentials. Whether a subscription may be used for automated work is set by each vendor's terms, which change. If you are unsure, use an API key or a local model.
+
+For [questions directed to Claude or both models](README.md#ask-claude-or-compare-two-answers), Hover uses the CLI profiles and models selected in Connections. For Claude alone, only Claude Code is required. A comparison starts one separate, temporary request per provider after you approve. Each can count toward your subscription limits. Stop cancels outstanding work locally. It cannot recall a question already sent.
+
+The CLI requests use empty working folders and do not resume existing threads. Typed questions and replies still appear in Hover history. During a call, the voice service receives a short version of each available answer. The full replies appear in Hover. An MCP client cannot initiate these commands.
 
 ### Connect Claude Code in a private project scope
 

@@ -5052,3 +5052,49 @@ body.live #session[data-view='voice'] .talk .mic:hover:not(:disabled) {
 .check-actions { border-top: 1px solid var(--line); padding-top: 12px; justify-content: space-between; }
 #practice-result { margin-right: auto; font-size: 13px; }
 #setup-summary pre { font: 12px/1.6 var(--mono); user-select: text; -webkit-user-select: text; white-space: pre-wrap; }
+
+/* A chosen accent also colours the logo, the collapsed cursor and the voice view. */
+:root[data-accent] .iris i {
+  background: linear-gradient(150deg, color-mix(in oklab, var(--theme-accent) 60%, var(--theme-background)), var(--theme-accent) 55%);
+  opacity: 0.8;
+}
+:root[data-accent] .iris::before { background: color-mix(in oklab, var(--theme-accent) 50%, transparent); }
+:root[data-accent] .iris::after { background: color-mix(in oklab, var(--theme-accent) 85%, transparent); }
+:root[data-accent] .iris svg { fill: var(--theme-background); filter: none; }
+:root[data-accent] .pebble .iris svg { stroke: var(--theme-accent); }
+:root[data-accent] .voice-channel canvas { filter: var(--wave-tint); }
+:root[data-accent] #session[data-view='voice'] .voice-channel {
+  color: color-mix(in oklab, var(--theme-accent) 40%, white);
+  border-color: color-mix(in oklab, var(--theme-accent) 30%, transparent);
+}
+
+:root[data-cursor-size='small'] .pebble .iris { width: 22px; height: 22px; }
+:root[data-cursor-size='large'] .pebble .iris { width: 38px; height: 38px; }
+
+/* --stroke keeps a blocked target red in every style. */
+:root[data-highlight='outline'] .reticle { box-shadow: inset 0 0 0 2px var(--stroke); }
+:root[data-highlight='tinted'] .reticle {
+  background: color-mix(in oklab, var(--stroke) 16%, transparent);
+  box-shadow: inset 0 0 0 1px var(--stroke);
+}
+:root[data-highlight-size='large'] .reticle i { width: 24px; height: 24px; border-width: 4px; }
+:root[data-highlight-size='large'] .reticle span { font-size: 12px; line-height: 18px; }
+:root[data-highlight-size='large'][data-highlight='outline'] .reticle { box-shadow: inset 0 0 0 4px var(--stroke); }
+:root[data-highlight-size='large'][data-highlight='tinted'] .reticle { box-shadow: inset 0 0 0 3px var(--stroke); }
+
+.accent-setting { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; font-size: 12.5px; font-weight: 510; }
+.swatches { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.swatches .swatch {
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--swatch);
+  border: 2px solid var(--theme-background);
+  box-shadow: 0 0 0 1px var(--line-hi);
+}
+.swatches .swatch[aria-pressed='true'] { box-shadow: 0 0 0 2px var(--theme-foreground); }
+.swatches #accent-custom { width: 44px; height: 28px; padding: 2px; border-radius: 8px; cursor: pointer; }
+.swatches #accent-custom[data-chosen='true'] { box-shadow: 0 0 0 2px var(--theme-foreground); }
+.group .marker-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
