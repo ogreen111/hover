@@ -1430,3 +1430,28 @@ async fn tab_review_close_rejects_substring() {
     assert!(err.contains("exact title"), "{err}");
     assert_eq!(lab.driver.total_inputs(), 0);
 }
+
+#[tokio::test]
+async fn single_tab_move_places_only_the_pinned_window() {
+    let lab = detach_lab();
+    lab.driver
+        .strip
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .tabs
+        .retain(|t| t.id == 22);
+    let result = lab
+        .rt
+        .run(
+            "single".into(),
+            "Move this tab to the right screen".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    assert!(lab.driver.window_actions.lock().unwrap().is_empty());
+    assert_eq!(*lab.driver.placed.lock().unwrap(), vec![(2, 9)]);
+}
