@@ -1411,3 +1411,62 @@ async fn scroll_to_find_needs_direct_consent_and_drive_mode() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn scroll_to_find_treats_action_words_as_literal_labels() {
+    for label in ["Click here", "Tap to Pay", "Press"] {
+        let driver = ControlledDriver::new(
+            "macos",
+            Frame {
+                window: sample_window("Safari", "Reports", 91, 910),
+                targets: vec![button("el_001", label, 400., 300.)],
+                ..Default::default()
+            },
+        );
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt
+            .run(
+                "literal".into(),
+                format!("Scroll down to find the {label} button"),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["verified"], true);
+        assert!(driver.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn scroll_to_find_follows_visual_progress_without_text_changes() {
+    let driver = ControlledDriver::new(
+        "macos",
+        Frame {
+            window: sample_window("Safari", "Canvas", 91, 910),
+            visual_digest: "first".into(),
+            ..Default::default()
+        },
+    );
+    *driver.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| {
+        if f.visual_digest == "first" {
+            f.visual_digest = "second".into();
+        } else {
+            f.targets.push(button("el_001", "Export", 400., 300.));
+        }
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+    let result = rt
+        .run(
+            "canvas".into(),
+            "Scroll down to find the Export button".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(driver.actions().len(), 2);
+    assert_eq!(brain.call_count(), 0);
+}

@@ -126,13 +126,6 @@ impl Run<'_> {
         let mut confirming = None;
         if direction.is_some() {
             self.check_drive_mode()?;
-            ensure!(
-                !name.to_lowercase().split_whitespace().any(|word| matches!(
-                    word,
-                    "then" | "unless" | "until" | "if" | "click" | "tap" | "press"
-                )),
-                "Name one button or link to find."
-            );
         }
         let mut waits = [100, 250].into_iter();
         let f = loop {
@@ -252,7 +245,7 @@ impl Run<'_> {
             let Some(down) = direction else {
                 bail!("The control still isn't visible. Check the label or scroll it into view. No input sent.");
             };
-            let view = f.content_identity();
+            let view = (f.content_identity(), f.visual_digest.clone());
             if seen.contains(&view) || seen.len() == 3 {
                 let (stop, reason) = if seen.contains(&view) {
                     (
