@@ -83,20 +83,43 @@ impl Run<'_> {
         };
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
-        self.ready().await?;
-        let observed = self.engine.observe(false).await;
-        self.engine.device.release_capture();
-        let f = observed?;
-        ensure!(
-            !f.restricted && !guard::private_frame(&f),
-            "Protected window excluded"
-        );
-        ensure!(!f.browser_alert, "{}", READ_BROWSER_BLOCK);
-        ensure!(guard::injection_region(&f).is_none(), "{}", READ_BLOCK);
-        ensure!(
-            !f.controls_capped && !f.source.contains("(partial)"),
-            "I couldn’t find one visible button or link with that exact label. No input sent."
-        );
+        let wanted = name.trim().to_lowercase();
+        let mut pinned = None;
+        let mut waits = [100, 250].into_iter();
+        let f = loop {
+            self.ready().await?;
+            let observed = self.engine.observe(false).await;
+            self.engine.device.release_capture();
+            let f = observed?;
+            ensure!(
+                !f.restricted && !guard::private_frame(&f),
+                "Protected window excluded"
+            );
+            ensure!(!f.browser_alert, "{}", READ_BROWSER_BLOCK);
+            ensure!(guard::injection_region(&f).is_none(), "{}", READ_BLOCK);
+            ensure!(
+                !f.controls_capped && !f.source.contains("(partial)"),
+                "I couldn’t find one visible button or link with that exact label. No input sent."
+            );
+            let identity = (f.window.pid, f.window.id, f.window.title.clone());
+            ensure!(
+                pinned.get_or_insert(identity.clone()) == &identity,
+                "The window changed while I was looking for the control. No input sent."
+            );
+            // Never wait out ambiguity, a protected match or an incomplete scan.
+            if f.window.id == 0
+                || f.window.pid == 0
+                || f.targets
+                    .iter()
+                    .any(|t| t.label.trim().to_lowercase() == wanted)
+            {
+                break f;
+            }
+            let Some(delay) = waits.next() else {
+                bail!("The control still isn't visible. Check the label or scroll it into view. No input sent.");
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        };
         let candidates = step.click_candidates(&f).unwrap_or_default();
         let target = candidates
             .first()

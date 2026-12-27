@@ -3365,6 +3365,13 @@ impl Run<'_> {
             match tokio::task::spawn_blocking(move || dev.focus(&pinned)).await? {
                 Ok(()) => return Ok(()),
                 Err(error) if idx + 1 < delays.len() && transient_focus_error(&error) => {
+                    let dev = self.engine.device.clone();
+                    let front =
+                        tokio::task::spawn_blocking(move || dev.observe_front_window()).await?;
+                    ensure!(
+                        front.is_none_or(|id| id == (window.pid, window.id)),
+                        "Focus changed to another window. I stopped before sending input."
+                    );
                     last = Some(error);
                 }
                 Err(error) => return Err(error),
@@ -3386,6 +3393,7 @@ impl Run<'_> {
     ) -> Result<Frame> {
         let check = async {
             let engine = self.engine;
+            let mut waiting_for_button = false;
             loop {
                 self.ready().await?;
                 let sequence = engine.lock.sequence();
@@ -3396,6 +3404,34 @@ impl Run<'_> {
                     .agent_observation(visual, Some((window.pid, window.id)))
                     .await?;
                 ensure!(!guard::private_frame(&latest), "Protected window excluded");
+                // An accessibility refresh can briefly remove all controls.
+                // Only wait before an unreviewed, ordinary click. Re-run focus,
+                // safety and the caller's full frame verification before dispatch.
+                if waiting_for_button {
+                    ensure!(
+                        latest.window == *window
+                            && !latest.controls_capped
+                            && !latest.source.contains("(partial)")
+                            && latest.targets.contains(&action.target),
+                        "The original control did not return unchanged. I stopped before clicking."
+                    );
+                } else if approval_deadline.is_none()
+                    && self.origin != Origin::Mcp
+                    && matches!(action.gesture, Gesture::Click)
+                    && action.target.is_button_or_link()
+                    && !guard::commits(action)
+                    && window.id != 0
+                    && window.pid != 0
+                    && latest.window == *window
+                    && latest.targets.is_empty()
+                    && !latest.controls_capped
+                    && !latest.source.contains("(partial)")
+                    && !guard::sensitive_window(window)
+                {
+                    waiting_for_button = true;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
                 verify(&latest)?;
                 let validation = platform::validate(&latest, action, &engine.lock, self.ticket);
                 if !engine.lock.live(self.ticket) || engine.lock.sequence() != sequence {

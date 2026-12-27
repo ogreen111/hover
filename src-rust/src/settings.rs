@@ -30,6 +30,7 @@ pub fn http() -> Client {
 #[derive(Debug)]
 pub(crate) struct HttpFailure {
     pub status: u16,
+    pub has_retry_after: bool,
     message: String,
 }
 impl std::fmt::Display for HttpFailure {
@@ -92,6 +93,7 @@ pub async fn request(req: RequestBuilder, provider: &str) -> Result<Value> {
     if !status.is_success() {
         // Never mirror error bodies. A gateway may echo keys or private prompts.
         let code = status.as_u16();
+        let has_retry_after = response.headers().contains_key("retry-after");
         let wrong_key = code == 400 && rejected_key(response).await;
         let why = match code {
             400 if wrong_key => "Google did not accept this API key. Update it in Connections",
@@ -108,6 +110,7 @@ pub async fn request(req: RequestBuilder, provider: &str) -> Result<Value> {
         };
         return Err(HttpFailure {
             status: code,
+            has_retry_after,
             message: format!("{provider} returned {status}. {why}"),
         }
         .into());

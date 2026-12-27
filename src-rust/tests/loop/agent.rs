@@ -30,6 +30,7 @@ struct Device {
     expected_launch_window: u32,
     mac_launch: bool,
     launch_checks: AtomicUsize,
+    empty_launch_reads: usize,
     delayed_window: usize,
     missing_reads: usize,
     saved_document: bool,
@@ -234,6 +235,10 @@ impl DesktopDriver for Device {
                 },
                 ..Default::default()
             }];
+            if read <= self.empty_launch_reads {
+                f.targets.clear();
+                f.blank_textedit = false;
+            }
             if self.typed.load(SeqCst) {
                 if let Some(value) = self.text_result {
                     f.field_values.push(value.into());
@@ -4460,4 +4465,18 @@ async fn read_screen_does_not_send_after_settings_change() {
     assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
     assert!(lab.plan.routing.lock().unwrap().is_empty());
     assert_eq!(lab.clicks(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase2_waits_for_cold_editor_controls_without_relaunching() {
+    let lab = launch_edit(Device {
+        empty_launch_reads: 2,
+        ..Default::default()
+    });
+    *lab.rt.mode.lock().unwrap() = Mode::Yolo;
+    let result = lab.run(OPEN_TEXTEDIT).await.unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!((lab.launches(), lab.clicks()), (1, 1));
+    assert!(lab.d.typed.load(SeqCst));
 }

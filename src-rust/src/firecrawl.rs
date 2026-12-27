@@ -322,20 +322,42 @@ pub fn save_export(dir: &Path, name: &str, format: &str, bytes: &[u8]) -> Result
     out.persist_noclobber(&file)?;
     Ok(file.to_string_lossy().into_owned())
 }
+async fn firecrawl_request(
+    http: &Client,
+    url: &str,
+    key: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let budget = Duration::from_secs(85);
+    let send =
+        |req: reqwest::RequestBuilder| request(req.bearer_auth(key).timeout(budget), "Firecrawl");
+    // Search, scrape and crawl creation can incur charges. Only replay reads.
+    if let Some(body) = body {
+        return send(http.post(url).json(&body)).await;
+    }
+    tokio::time::timeout(budget, async {
+        let first = send(http.get(url)).await;
+        if let Err(error) = &first {
+            if error
+                .downcast_ref::<crate::settings::HttpFailure>()
+                .is_some_and(|failure| {
+                    !failure.has_retry_after && matches!(failure.status, 408 | 502 | 503 | 504)
+                })
+            {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                return send(http.get(url)).await;
+            }
+        }
+        first
+    })
+    .await
+    .context("Firecrawl timed out")?
+}
+
 impl Research<'_> {
     async fn call(&self, op: &str, body: Option<Value>) -> Result<Value> {
         let url = format!("{BASE}/{op}");
-        let req = if let Some(body) = body {
-            self.http.post(url).json(&body)
-        } else {
-            self.http.get(url)
-        };
-        let result = request(
-            req.bearer_auth(self.keys.need("firecrawl")?)
-                .timeout(Duration::from_secs(85)),
-            "Firecrawl",
-        )
-        .await?;
+        let result = firecrawl_request(self.http, &url, self.keys.need("firecrawl")?, body).await?;
         ensure!(
             result["success"] != false,
             "Firecrawl could not complete this request"
@@ -665,6 +687,47 @@ fn redact_value(value: &mut Value, r: &crate::guard::Redactor) {
 #[cfg(test)]
 mod interactive_tests {
     use super::*;
+    #[tokio::test]
+    async fn only_transient_crawl_reads_retry_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (method, first, second, expected, success) in [
+            ("GET", "503 Busy", "200 OK", 2, true),
+            ("GET", "502 Bad Gateway", "504 Timeout", 2, false),
+            ("GET", "503 Busy\r\nRetry-After: 60", "200 OK", 1, false),
+            ("GET", "401 Unauthorized", "200 OK", 1, false),
+            ("POST", "503 Busy", "200 OK", 1, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/crawl/example?skip=2",
+                listener.local_addr().unwrap()
+            );
+            let mut calls = 0;
+            let server = async {
+                for status in [first, second, "200 OK"] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    calls += 1;
+                    let mut buf = [0; 1024];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(buf[..n].starts_with(method.as_bytes()));
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            };
+            let body = (method == "POST").then(|| json!({}));
+            let result = firecrawl_request(&client, &url, "dummy", body);
+            let result = tokio::select! {
+                result = result => result,
+                _ = server => panic!("too many requests"),
+            };
+            assert_eq!(calls, expected, "{method} {first}");
+            assert_eq!(result.is_ok(), success, "{method} {first}");
+        }
+    }
+
     #[test]
     fn a_missing_cell_is_left_blank_and_keeps_the_table() {
         let mut rows = vec![

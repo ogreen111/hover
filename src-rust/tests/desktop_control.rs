@@ -111,6 +111,7 @@ struct ControlledDriver {
     dispatched: Mutex<Vec<Action>>,
     opened_apps: Mutex<Vec<String>>,
     tiles: Mutex<Vec<(u64, String)>>,
+    front: Mutex<Option<(u32, u64)>>,
     focus_calls: AtomicUsize,
     textedit_stopped: bool,
     on_dispatch: Mutex<Option<DispatchHook>>,
@@ -127,6 +128,7 @@ impl ControlledDriver {
             dispatched: Mutex::new(Vec::new()),
             opened_apps: Mutex::new(Vec::new()),
             tiles: Mutex::new(Vec::new()),
+            front: Mutex::new(None),
             focus_calls: AtomicUsize::new(0),
             textedit_stopped: true,
             on_dispatch: Mutex::new(None),
@@ -202,6 +204,9 @@ impl DesktopDriver for ControlledDriver {
         anyhow::ensure!(*win == self.steady_frame.lock().unwrap().window);
         self.tiles.lock().unwrap().push((win.id, side.into()));
         Ok(())
+    }
+    fn observe_front_window(&self) -> Option<(u32, u64)> {
+        *self.front.lock().unwrap()
     }
     fn focus(&self, _: &WindowInfo) -> Result<()> {
         self.focus_calls.fetch_add(1, SeqCst);
@@ -989,5 +994,108 @@ async fn windows_tile_approval_cannot_move_a_replacement_or_cancelled_window() {
             usize::from(case == "approve")
         );
         assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase2_focus_retry_stops_on_another_window_of_same_app() {
+    let frame = Frame {
+        window: sample_window("Notes", "Draft", 50, 500),
+        source: "Accessibility".into(),
+        targets: vec![button("el_001", "Refresh", 200., 200.)],
+        ..Default::default()
+    };
+    let driver = ControlledDriver::new("macos", frame);
+    *driver.front.lock().unwrap() = Some((50, 501));
+    driver
+        .focus_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow::anyhow!("Focus changed, run the step again")));
+    let brain = ScriptedBrain::new(vec![AgentMove::Click {
+        goal: "Click Refresh".into(),
+        target: Some("el_001".into()),
+        double: false,
+        reason: String::new(),
+    }]);
+    let (rt, _, _dir) = runtime_with(driver.clone(), brain, Mode::Yolo, true);
+    let result = rt
+        .run("lost".into(), "Click Refresh".into(), Origin::Local)
+        .await;
+    assert_eq!(driver.focus_calls.load(SeqCst), 1);
+    assert!(driver.actions().is_empty());
+    assert!(result.unwrap_err().to_string().contains("Focus changed"));
+}
+
+#[tokio::test]
+async fn phase2_point_waits_for_a_label_only_in_the_same_safe_window() {
+    for case in ["appears", "other", "injected", "partial", "absent"] {
+        let first = Frame {
+            window: sample_window("Notes", "Draft", 50, 500),
+            source: "Accessibility".into(),
+            ..Default::default()
+        };
+        let mut next = first.clone();
+        next.targets.push(button("el_001", "Refresh", 200., 200.));
+        match case {
+            "other" => next.window.id += 1,
+            "injected" => next.browser_alert = true,
+            "partial" => next.controls_capped = true,
+            "absent" => next.targets.clear(),
+            _ => {}
+        }
+        let driver = ControlledDriver::new("macos", next);
+        driver.observe_queue.lock().unwrap().push_back(Ok(first));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt
+            .run(
+                case.into(),
+                "Point to the Refresh button".into(),
+                Origin::Local,
+            )
+            .await;
+        assert_eq!(result.is_ok(), case == "appears", "{case} {result:?}");
+        assert!(driver.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase2_rechecks_a_missing_button_before_clicking_once() {
+    for replaced in [false, true] {
+        let mut frame = Frame {
+            window: sample_window("Notes", "Draft", 50, 500),
+            source: "Accessibility".into(),
+            targets: vec![button("el_001", "Refresh", 200., 200.)],
+            ..Default::default()
+        };
+        frame.index().unwrap();
+        let mut missing = frame.clone();
+        missing.targets.clear();
+        let mut restored = frame.clone();
+        if replaced {
+            restored.targets[0].label = "Remove".into();
+        }
+        let driver = ControlledDriver::new("macos", restored);
+        *driver.observe_queue.lock().unwrap() = VecDeque::from([Ok(frame), Ok(missing)]);
+        *driver.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| f.targets.clear()));
+        let brain = ScriptedBrain::new(vec![
+            AgentMove::Click {
+                goal: "Click Refresh".into(),
+                target: Some("el_001".into()),
+                double: false,
+                reason: String::new(),
+            },
+            AgentMove::Done {
+                answer: "Refreshed.".into(),
+            },
+        ]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain, Mode::Yolo, true);
+        let result = rt
+            .run("restore".into(), "Click Refresh".into(), Origin::Local)
+            .await;
+        assert_eq!(driver.actions().len(), usize::from(!replaced), "{result:?}");
+        assert_eq!(result.is_ok(), !replaced, "{result:?}");
     }
 }

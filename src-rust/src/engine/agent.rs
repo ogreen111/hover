@@ -586,7 +586,8 @@ impl Run<'_> {
     // Never retry an input, a guard refusal or a change of app or window.
     async fn launched_view(&mut self, pid: u32, mut id: u64, pixels: bool) -> Result<Frame> {
         let start = Instant::now();
-        let is_windows = self.engine.device.supports().platform == "windows";
+        let platform = self.engine.device.supports().platform;
+        let is_windows = platform == "windows";
         for at in [0, 60, 160, 340, 600, 950, 1450, 2100, 3000] {
             tokio::time::sleep(Duration::from_millis(at).saturating_sub(start.elapsed())).await;
             self.ready().await?;
@@ -617,6 +618,21 @@ impl Run<'_> {
                     ) =>
                 {
                     continue;
+                }
+                // The first AX snapshot can expose a window before its controls.
+                // Wait on that window only, without launching the app again.
+                Ok(frame)
+                    if platform == "macos"
+                        && id != 0
+                        && frame.targets.is_empty()
+                        && frame.spans.is_empty()
+                        && frame.field_values.is_empty()
+                        && !frame.controls_capped
+                        && !frame.source.contains("(partial)")
+                        && !guard::private_frame(&frame)
+                        && at < 3000 =>
+                {
+                    continue
                 }
                 Ok(frame)
                     if is_windows
