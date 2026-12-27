@@ -3326,16 +3326,16 @@ impl Run<'_> {
     // A stable loading view can arrive between two steps. Refresh only the
     // pending step's evidence, never the action that led to this window.
     async fn await_next_control(&mut self, frame: &mut Frame, step: &Step) -> Result<()> {
-        if self.origin == Origin::Mcp
-            || !self.mode.drives_desktop()
-            || (!frame.targets.is_empty()
-                && !frame.spans.iter().any(|s| {
+        let loading = |f: &Frame| {
+            f.targets.is_empty()
+                || f.spans.iter().any(|s| {
                     s.text
                         .trim()
                         .trim_end_matches(['.', '…'])
                         .eq_ignore_ascii_case("loading")
-                }))
-        {
+                })
+        };
+        if self.origin == Origin::Mcp || !self.mode.drives_desktop() || !loading(frame) {
             return Ok(());
         }
         let window = frame.window.clone();
@@ -3353,7 +3353,15 @@ impl Run<'_> {
                     && !guard::private_frame(frame),
                 "The window changed or is unavailable. No further input sent."
             );
+            // Once loading ends, let normal targeting resolve descriptions
+            // like "the icon beside the date" and row-qualified requests.
             let matches = step.pending_click(frame)?;
+            if !loading(frame)
+                && step.click_binding() == Some(ClickBinding::Requested)
+                && matches.iter().all(|t| !t.protected)
+            {
+                return Ok(());
+            }
             if !matches.is_empty() {
                 ensure!(
                     matches!(matches.as_slice(), [target] if target.is_button_or_link()),

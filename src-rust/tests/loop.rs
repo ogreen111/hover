@@ -2191,6 +2191,7 @@ async fn phase3_resumes_only_the_pending_click_after_a_slow_transition() {
     for (delay, expected, label) in [
         (7, 2, "Preview"),
         (7, 2, "the Preview button"),
+        (7, 2, "the icon beside the date"),
         (usize::MAX, 1, "Preview"),
     ] {
         let lab = Lab::new(
