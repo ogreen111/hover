@@ -119,6 +119,7 @@ fn terminal_window(id: u64, pid: u32, x: f64) -> WindowInfo {
 #[derive(Default)]
 struct BrowserLabDriver {
     partial: AtomicBool,
+    restricted: AtomicBool,
     displays: Mutex<Vec<Display>>,
     front: Mutex<WindowInfo>,
     strip: Mutex<Option<TabStrip>>,
@@ -183,6 +184,7 @@ impl DesktopDriver for BrowserLabDriver {
         let w = self.front.lock().unwrap().clone();
         Ok(Frame {
             window: w,
+            restricted: self.restricted.load(SeqCst),
             source: if self.partial.load(SeqCst) {
                 "Accessibility (partial)"
             } else {
@@ -1385,4 +1387,46 @@ async fn tab_safety_review_precedes_input() {
         assert!(task.await.unwrap().is_err());
         assert_eq!(lab.driver.total_inputs(), 0);
     }
+}
+
+#[tokio::test]
+async fn tab_review_rechecks_restricted_window_after_approval() {
+    let lab = detach_lab();
+    let rt = lab.rt.clone();
+    let task = tokio::spawn(async move {
+        rt.run("alert".into(), "Close this tab".into(), Origin::Local)
+            .await
+    });
+    let card = lab.pending_review().await;
+    lab.driver.restricted.store(true, SeqCst);
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.driver.total_inputs(), 0);
+}
+
+#[tokio::test]
+async fn tab_review_close_rejects_substring() {
+    let lab = detach_lab();
+    lab.driver.front.lock().unwrap().app = "Safari".into();
+    lab.driver
+        .strip
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .window
+        .app = "Safari".into();
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    lab.driver.strip.lock().unwrap().as_mut().unwrap().tabs[0].title = "Gmail".into();
+    let result = lab
+        .rt
+        .run(
+            "mail".into(),
+            "Close the Mail tab in Safari".into(),
+            Origin::Local,
+        )
+        .await;
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("exact title"), "{err}");
+    assert_eq!(lab.driver.total_inputs(), 0);
 }

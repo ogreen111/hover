@@ -1321,7 +1321,7 @@ impl Run<'_> {
                     before.tabs.len() > 1,
                     "Closing the only tab would close the browser window. No input sent."
                 );
-                let target = match_tab_title(&before, query, false)?;
+                let target = match_tab_title(&before, query, true)?;
                 PlannedOp::Close {
                     tab: target.id,
                     label: format!(
@@ -1402,6 +1402,22 @@ impl Run<'_> {
         // A lost focus check must never authorize activating a different window.
         self.focus_with_retry(&window, needs_review).await?;
 
+        if needs_review {
+            let current = self
+                .agent_observation(false, Some((window.pid, window.id)))
+                .await?;
+            ensure!(
+                !guard::private_frame(&current)
+                    && current.window.title == frame.window.title
+                    && guard::window_review(&current, false) == guard::window_review(&frame, false)
+                    && !current
+                        .targets
+                        .iter()
+                        .any(|t| t.protected && !frame.targets.contains(t)),
+                "Browser window changed during approval. No input sent."
+            );
+        }
+
         // Confirm the exact ordered tab strip and selection did not change since planning.
         let dev = engine.device.clone();
         let win = window.clone();
@@ -1412,6 +1428,10 @@ impl Run<'_> {
                     && s.valid()
                     && s.ids() == before.ids()
                     && s.selected_id() == before.selected_id()
+                    && s.tabs
+                        .iter()
+                        .zip(&before.tabs)
+                        .all(|(now, old)| now.title == old.title)
             }),
             "Browser tabs changed before input. No input sent."
         );
