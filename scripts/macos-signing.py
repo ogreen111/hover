@@ -6,6 +6,7 @@ settings or privacy permissions are written. The cached pin is public data.
 """
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -16,9 +17,12 @@ import subprocess
 import sys
 import tempfile
 
-BUNDLE = "app.reflexdesk.desktop"
+BUNDLE = json.loads((Path(__file__).resolve().parents[1] / "src-rust/tauri.conf.json").read_text())["identifier"]
+if BUNDLE not in ("app.reflexdesk.desktop", "app.reflexdesk.hoverlocal"):
+    raise SystemExit("Unexpected application ID.")
+SIGNING_DIR = "Hover Local Signing" if BUNDLE == "app.reflexdesk.hoverlocal" else "Hover Signing"
 COMMON_NAME = "Hover Local Development (" + BUNDLE + ")"
-PIN = Path.home() / "Library/Application Support/Hover Signing/identity.sha1"
+PIN = Path.home() / "Library/Application Support" / SIGNING_DIR / "identity.sha1"
 SECURITY = "/usr/bin/security"
 OPENSSL = "/usr/bin/openssl"
 CODESIGN = "/usr/bin/codesign"
