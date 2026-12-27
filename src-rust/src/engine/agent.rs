@@ -261,6 +261,14 @@ fn required_inputs(goal: &str, submissions: usize, launched_app: bool) -> usize 
         .unwrap()
     });
     let clean = navigation::without_prefix(goal);
+    // Count instructions outside the literal text that will be inserted.
+    static PAYLOAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(\b(?:type|paste|write|enter)\s+)(?:"[^"]*"|“[^”]*”|'[^']*'|‘[^’]*’)"#,
+        )
+        .unwrap()
+    });
+    let clean = PAYLOAD.replace_all(&clean, "${1}text");
     let clean = JOINED.replace_all(&clean, "$1$2$3");
     let mut n = 0;
     let mut typed = false;
@@ -1828,6 +1836,9 @@ mod tests {
             ("Open Notes and click Refresh Metrics", 2),
             ("Click Next then click Save", 2),
             ("Click Save and type hello", 2),
+            (r#"Type "How to write Rust""#, 1),
+            ("Paste “hello, click Save” then press Tab", 2),
+            ("Type 'hello, press Enter' then click Save", 2),
         ] {
             assert_eq!(required_actions(goal, 0), n, "{goal}");
         }
