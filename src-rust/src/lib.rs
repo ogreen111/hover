@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod model;
 pub mod navigation;
 pub mod phone;
+mod places;
 pub mod platform;
 pub mod providers;
 pub mod settings;

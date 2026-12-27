@@ -23,11 +23,20 @@ async fn reply(headers: HeaderMap, Json(msg): Json<Value>) -> Response {
         }
         "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
-            json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})
+            json!({"tools":[{"name":"local_time","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})
         }
         "tools/call" => {
-            assert_eq!(msg["params"], json!({"name":"lookup","arguments":{"n":1}}));
-            json!({"content":[{"type":"text","text":"Open Notes"}]})
+            if msg["params"]["name"] == "local_time" {
+                let text = match msg["params"]["arguments"]["zone"].as_str() {
+                    Some("America/New_York") => "Monday, December 21, 2026 09:04 AM EST",
+                    None => "Monday, December 21, 2026 08:04 AM CST",
+                    _ => "Open Notes",
+                };
+                json!({"content":[{"type":"text","text":text}]})
+            } else {
+                assert_eq!(msg["params"], json!({"name":"lookup","arguments":{"n":1}}));
+                json!({"content":[{"type":"text","text":"Open Notes"}]})
+            }
         }
         _ => panic!("unexpected request"),
     };
@@ -45,7 +54,7 @@ async fn only_local_explicit_reads() {
         "HOVER_READONLY_MCP_URL",
         format!("http://{}/mcp", listener.local_addr().unwrap()),
     );
-    std::env::set_var("HOVER_READONLY_MCP_TOOLS", "lookup");
+    std::env::set_var("HOVER_READONLY_MCP_TOOLS", "lookup,local_time");
     std::env::set_var("HOVER_WEATHER_PLACE", "Example Town, New York");
     let fixture = tokio::spawn(async move {
         axum::serve(
@@ -79,7 +88,15 @@ async fn only_local_explicit_reads() {
             assert!(rt.run("remote".into(), cmd.into(), origin).await.is_err());
         }
         let result = rt.run("local".into(), cmd.into(), Origin::Local).await;
+        let clock = rt
+            .run(
+                "clock".into(),
+                "What time is it in New York?".into(),
+                Origin::Voice,
+            )
+            .await;
         if local_only {
+            assert!(clock.unwrap_err().to_string().contains("Device only"));
             assert!(result.is_err());
             let weather = rt
                 .run(
@@ -90,7 +107,57 @@ async fn only_local_explicit_reads() {
                 .await
                 .unwrap_err();
             assert!(weather.to_string().contains("Device only"));
+            for (id, goal) in [
+                "Hourly weather for Portland, Oregon",
+                "What's the weather tomorrow?",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let err = rt
+                    .run(format!("blocked-{id}"), goal.into(), Origin::Voice)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("Device only"), "{err}");
+            }
         } else {
+            let ambiguous = rt
+                .run(
+                    "place".into(),
+                    "Weather in Springfield tomorrow".into(),
+                    Origin::Voice,
+                )
+                .await
+                .unwrap();
+            assert!(ambiguous["answer"]
+                .as_str()
+                .unwrap()
+                .contains("city and state"));
+            assert_eq!(clock.unwrap()["answer"], "It’s 09:04 AM EST.");
+            let voice = reflexdesk::tools::client_tool(
+                &rt,
+                "research_with_firecrawl",
+                json!({"query_or_url":"What time is it in New York?"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(voice["answer"], "It’s 09:04 AM EST.");
+            let now = rt
+                .run("now".into(), "What time is it?".into(), Origin::Local)
+                .await
+                .unwrap();
+            assert_eq!(now["answer"], "It’s 08:04 AM CST.");
+            let invalid = rt
+                .run(
+                    "invalid".into(),
+                    "What time is it in UTC?".into(),
+                    Origin::Voice,
+                )
+                .await;
+            assert!(invalid
+                .unwrap_err()
+                .to_string()
+                .contains("Unexpected clock response"));
             assert_eq!(result.unwrap()["answer"], "Open Notes");
         }
     }

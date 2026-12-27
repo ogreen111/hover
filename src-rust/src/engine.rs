@@ -310,6 +310,7 @@ struct Pending {
 enum DirectTool<'a> {
     Forecast,
     LocalRead,
+    Clock(&'static str),
     PhoneButton,
     Image {
         ratio: &'a str,
@@ -2371,10 +2372,17 @@ impl Runtime {
             && crate::weather::matches(typed)
         {
             Some(DirectTool::Forecast)
+        } else if origin != Origin::Mcp
+            && matches!(direct, None | Some(DirectTool::Research { .. }))
+        {
+            crate::local_mcp::clock_request(typed)
+                .map(DirectTool::Clock)
+                .or(direct)
         } else {
             direct
         };
-        let chat = chat.filter(|_| !matches!(direct, Some(DirectTool::LocalRead)));
+        let chat =
+            chat.filter(|_| !matches!(direct, Some(DirectTool::LocalRead | DirectTool::Clock(_))));
         let resumed = chat
             .filter(|_| direct.is_none() && origin != Origin::Mcp)
             .and_then(|chat| chat.lock().unwrap().resume(typed));
@@ -2781,7 +2789,13 @@ impl Runtime {
                     p.require_network()?;
                     job.via = "National Weather Service".into();
                     let answer = crate::weather::forecast(typed).await
-                        .map_err(|_| anyhow::anyhow!("NWS forecast unavailable. Check the configured place and coordinates."))?;
+                        .map_err(|_| anyhow::anyhow!("The National Weather Service forecast is unavailable for that location or time."))?;
+                    Ok(json!({"answer":answer,"speech_summary":answer}))
+                }else if let Some(DirectTool::Clock(zone)) = direct {
+                    self.lock.hands_off(ticket);
+                    p.require_network()?;
+                    job.via = "Local MCP clock".into();
+                    let answer = crate::local_mcp::clock(zone).await?;
                     Ok(json!({"answer":answer,"speech_summary":answer}))
                 }else if let Some(DirectTool::LocalRead) = direct {
                     self.lock.hands_off(ticket);
@@ -2943,7 +2957,9 @@ impl Runtime {
                 }
             }
         }
-        if origin == Origin::Local && !matches!(direct, Some(DirectTool::LocalRead)) {
+        if origin == Origin::Local
+            && !matches!(direct, Some(DirectTool::LocalRead | DirectTool::Clock(_)))
+        {
             let text = match &mut output {
                 Ok(v) => {
                     if v.is_object() {

@@ -181,6 +181,53 @@ pub async fn call(tool: &str, arguments: Value) -> Result<String> {
     plain_text(&result)
 }
 
+/// Only the fixed clock tool can be selected by a natural-language request.
+pub fn clock_request(goal: &str) -> Option<&'static str> {
+    let text = goal.trim_end_matches(['?', '.', '!']).to_lowercase();
+    let zone = match text.as_str() {
+        "what time is it" | "what's the time" | "what’s the time" | "what is the current time" => {
+            ""
+        }
+        "what time is it in chicago" | "what time is it in central time" => "America/Chicago",
+        "what time is it in new york" | "what time is it in eastern time" => "America/New_York",
+        "what time is it in utc" | "what is the utc time" => "UTC",
+        _ => return None,
+    };
+    validate(
+        &env::var("HOVER_READONLY_MCP_URL").ok()?,
+        &env::var("HOVER_READONLY_MCP_TOOLS").ok()?,
+        "local_time",
+    )
+    .ok()?;
+    Some(zone)
+}
+
+pub async fn clock(zone: &str) -> Result<String> {
+    let args = if zone.is_empty() {
+        json!({})
+    } else {
+        json!({"zone":zone})
+    };
+    let reply = call("local_time", args).await?;
+    // Never forward arbitrary tool prose to a voice session.
+    let time = regex::Regex::new(
+        r"^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?:January|February|March|April|May|June|July|August|September|October|November|December) [0-3][0-9], [0-9]{4} ((?:0[1-9]|1[0-2]):[0-5][0-9] [AP]M (?:[CE][DS]T|UTC))$",
+    )?;
+    let parsed = time.captures(&reply).context("Unexpected clock response")?;
+    let suffix = parsed[1].split_whitespace().last().unwrap_or_default();
+    ensure!(
+        match zone {
+            "America/New_York" => matches!(suffix, "EST" | "EDT"),
+            "America/Chicago" => matches!(suffix, "CST" | "CDT"),
+            "UTC" => suffix == "UTC",
+            "" => true,
+            _ => false,
+        },
+        "Unexpected clock zone"
+    );
+    Ok(format!("It’s {}.", &parsed[1]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

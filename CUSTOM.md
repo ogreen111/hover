@@ -4,11 +4,22 @@ The signed upstream application does not include these changes. Build the custom
 
 ## Forecast
 
-Set HOVER_WEATHER_PLACE to a US city and state separated by a comma. Set HOVER_WEATHER_LAT and HOVER_WEATHER_LON to its decimal coordinates. Ask “Look up the weather for Example Town, New York through this Saturday” using your configured location. The direct route supports one location, Fahrenheit and up to 14 periods. It sends the coordinates to api.weather.gov. It handles typed requests and matching voice tool requests. A voice provider may rephrase the request or answer without using a tool. Other places keep Hover’s ordinary routing. No Firecrawl key is required for this direct route.
+Set HOVER_WEATHER_PLACE to a US city and state separated by a comma. Set HOVER_WEATHER_LAT and HOVER_WEATHER_LON to its decimal coordinates. This enables direct forecast routing. The configured place takes priority when the location is omitted or matches the configured city.
+
+- “What's the weather tomorrow?”
+- “Hourly weather for Portland, Oregon” returns up to six hourly periods.
+- “Weather in Chicago on Friday” selects one day.
+- “Look up the weather for Example Town, New York through this Saturday” includes Saturday night when available.
+
+Other US places are looked up locally using the [2026 Census National Places Gazetteer](https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html). Include the state name or postal abbreviation to avoid ambiguous names. If asked to clarify, repeat the complete request with the state. Coordinates represent places, not exact addresses. To reproduce the index, download the national places archive linked in scripts/weather-places.py and run that script from the repository root with the archive path.
+
+The direct route sends coordinates to api.weather.gov for Fahrenheit forecasts of up to 14 daily and nightly periods. It needs no Firecrawl key. Unrecognized wording and locations can follow ordinary research routing. A voice provider can still rephrase a question or answer without calling a tool.
 
 ## Local MCP reads
 
 Only configure a server you trust. Set HOVER_READONLY_MCP_URL to http://127.0.0.1:PORT/mcp and HOVER_READONLY_MCP_TOOLS to a comma-separated list of tool names. Type `/mcp lookup {"n":1}` for an allowed tool named lookup. This is a local text command. It does not let a voice model, phone or connected MCP client choose a tool. Never include secrets in arguments. The server can log or forward requests. Read-only annotations are self-reported. Results are untrusted text.
+
+When the trusted server has an allowlisted local_time tool, typed questions and matching voice tool calls such as “What time is it?” use that tool automatically. The default comes from the server. New York, Chicago and UTC requests use fixed zone names. The clock must return an English date and time like “Monday, December 21, 2026 09:04 AM EST”. Only the validated time and zone are spoken. No other MCP tool is selected automatically.
 
 The client supports MCP 2025-11-25 JSON over HTTP with a single tools page, no authentication, no redirects and no streaming. It is independent of Hover's incoming MCP bridge.
 
