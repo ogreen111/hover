@@ -457,6 +457,14 @@ impl Step {
     /// semantic targeting for requests like "click the icon beside the date".
     /// The same constraints apply to the prompt and the final action check.
     pub(crate) fn click_candidates<'a>(&self, frame: &'a Frame) -> Result<Vec<&'a Target>> {
+        self.match_click(frame, false)
+    }
+    // During a loading transition an absent label is pending, but ambiguity
+    // and protected controls must still stop recovery.
+    pub(crate) fn pending_click<'a>(&self, frame: &'a Frame) -> Result<Vec<&'a Target>> {
+        self.match_click(frame, true)
+    }
+    fn match_click<'a>(&self, frame: &'a Frame, loading: bool) -> Result<Vec<&'a Target>> {
         let Some(binding) = self.click_binding() else {
             return Ok(Vec::new());
         };
@@ -499,6 +507,9 @@ impl Step {
             found
         };
         let exact = matching(&name);
+        if loading && exact.is_empty() && binding != ClickBinding::Requested {
+            return Ok(exact);
+        }
         if binding == ClickBinding::NamedButton {
             let unique_button = matches!(exact.as_slice(), [t] if t.is_button_or_link() &&
                 (t.role.eq_ignore_ascii_case("button") || t.role.eq_ignore_ascii_case("AXButton")));
@@ -526,7 +537,7 @@ impl Step {
             .or_else(|| label.strip_prefix('“').and_then(|s| s.strip_suffix('”')));
         let matches = matching(literal.unwrap_or(label));
         ensure!(
-            literal.is_none() || !matches.is_empty(),
+            loading || literal.is_none() || !matches.is_empty(),
             "Missing quoted control"
         );
         ensure!(

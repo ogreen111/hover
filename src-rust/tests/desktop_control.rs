@@ -1105,6 +1105,7 @@ async fn phase3_waits_for_a_named_button_after_launch_without_reopening() {
     for case in [
         "empty",
         "toolbar",
+        "wrapped",
         "changed",
         "ambiguous",
         "protected",
@@ -1123,6 +1124,13 @@ async fn phase3_waits_for_a_named_button_after_launch_without_reopening() {
             text: "Loading".into(),
             ..Default::default()
         });
+        if case == "wrapped" {
+            for (id, role) in [("el_002", "AXRow"), ("el_003", "AXCell")] {
+                let mut wrapper = button(id, "Refresh", 200., 200.);
+                wrapper.role = role.into();
+                ready.targets.push(wrapper);
+            }
+        }
         let driver = ControlledDriver::new("macos", ready.clone());
         match case {
             "toolbar" => loading.targets.push(button("el_001", "Cancel", 100., 100.)),
@@ -1135,7 +1143,7 @@ async fn phase3_waits_for_a_named_button_after_launch_without_reopening() {
             }),
             _ => {}
         }
-        let success = matches!(case, "empty" | "toolbar");
+        let success = matches!(case, "empty" | "toolbar" | "wrapped");
         *driver.observe_queue.lock().unwrap() = VecDeque::from([Ok(loading), Ok(ready)]);
         *driver.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| f.targets.clear()));
         let brain = ScriptedBrain::new(vec![

@@ -1107,7 +1107,8 @@ impl Run<'_> {
                             .await?;
                         if !c.p.pixels && !c.p.thumbnails {
                             if let Some(label) = click_directive(goal, count + 1) {
-                                self.await_next_control(&mut view, &label).await?;
+                                let step = Step::new(format!("Click {label}"));
+                                self.await_next_control(&mut view, &step).await?;
                             }
                         }
                         expected = Some((pid, view.window.id));

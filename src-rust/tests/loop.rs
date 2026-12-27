@@ -2188,7 +2188,11 @@ async fn transient_named_close_is_not_verified_or_retried() {
 
 #[tokio::test]
 async fn phase3_resumes_only_the_pending_click_after_a_slow_transition() {
-    for (delay, expected) in [(7, 2), (usize::MAX, 1)] {
+    for (delay, expected, label) in [
+        (7, 2, "Preview"),
+        (7, 2, "the Preview button"),
+        (usize::MAX, 1, "Preview"),
+    ] {
         let lab = Lab::new(
             TestWindow {
                 followup: Some("Preview"),
@@ -2202,7 +2206,7 @@ async fn phase3_resumes_only_the_pending_click_after_a_slow_transition() {
             .rt
             .run(
                 "slow".into(),
-                "Click Refresh Metrics, then click Preview.".into(),
+                format!("Click Refresh Metrics, then click {label}."),
                 Origin::Local,
             )
             .await;

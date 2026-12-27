@@ -3325,11 +3325,9 @@ impl Run<'_> {
     }
     // A stable loading view can arrive between two steps. Refresh only the
     // pending step's evidence, never the action that led to this window.
-    async fn await_next_control(&mut self, frame: &mut Frame, label: &str) -> Result<()> {
-        let named = |t: &Target| t.label.trim().to_lowercase() == label;
+    async fn await_next_control(&mut self, frame: &mut Frame, step: &Step) -> Result<()> {
         if self.origin == Origin::Mcp
             || !self.mode.drives_desktop()
-            || frame.targets.iter().any(named)
             || (!frame.targets.is_empty()
                 && !frame.spans.iter().any(|s| {
                     s.text
@@ -3355,10 +3353,10 @@ impl Run<'_> {
                     && !guard::private_frame(frame),
                 "The window changed or is unavailable. No further input sent."
             );
-            let mut matches = frame.targets.iter().filter(|t| named(t));
-            if let Some(target) = matches.next() {
+            let matches = step.pending_click(frame)?;
+            if !matches.is_empty() {
                 ensure!(
-                    target.is_button_or_link() && matches.next().is_none(),
+                    matches!(matches.as_slice(), [target] if target.is_button_or_link()),
                     "Couldn't identify the next control safely. No further input sent."
                 );
                 return Ok(());
@@ -4578,11 +4576,8 @@ impl Run<'_> {
                 let gone = f.lost_target(&after, &action.target);
                 let mut after = after;
                 if gone && watch_button && !last && !c.p.pixels && !c.p.thumbnails {
-                    if let Some((_, label)) =
-                        next.and_then(|s| s.goal.split_once(char::is_whitespace))
-                    {
-                        self.await_next_control(&mut after, &label.trim().to_lowercase())
-                            .await?;
+                    if let Some(step) = next {
+                        self.await_next_control(&mut after, step).await?;
                         ensure!(
                             f.lost_target(&after, &action.target),
                             "The previous control returned. No further input sent."
