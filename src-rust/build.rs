@@ -1,7 +1,21 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(hover_local_xpc)");
+    println!("cargo:rerun-if-env-changed=HOVER_LOCAL_VAULT_SIGNER");
     #[cfg(feature = "desktop")]
     tauri_build::build();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        if let Ok(signer) = std::env::var("HOVER_LOCAL_VAULT_SIGNER") {
+            assert!(signer.len() == 40 && signer.bytes().all(|b| b.is_ascii_hexdigit()));
+            println!("cargo:rustc-cfg=hover_local_xpc");
+            println!("cargo:rerun-if-changed=native/local-vault.m");
+            cc::Build::new()
+                .file("native/local-vault.m")
+                .define("VAULT_SIGNER", format!("\"{signer}\"").as_str())
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .flag("-mmacosx-version-min=14.0")
+                .compile("hover_vault");
+        }
         println!("cargo:rerun-if-changed=native/desktop.m");
         println!("cargo:rerun-if-changed=native/studio-input.m");
         println!("cargo:rerun-if-changed=native/system-plane.h");

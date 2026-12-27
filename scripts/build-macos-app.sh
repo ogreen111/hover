@@ -19,6 +19,11 @@ fi
 # A development update must retain its designated requirement. Only a
 # disposable build on an unconfigured machine may opt in to ad hoc signing.
 signer="$(python3 scripts/macos-signing.py select)"
+unset HOVER_LOCAL_VAULT_SIGNER
+if [[ "$(plutil -extract identifier raw src-rust/tauri.conf.json)" == app.reflexdesk.hoverlocal ]]; then
+  [[ "$signer" != "-" ]] || { echo "Hover Local requires a signing identity." >&2; exit 1; }
+  export HOVER_LOCAL_VAULT_SIGNER="$signer"
+fi
 ensure_closed() {
   if /bin/ps -ax -o comm= | grep -Fx "$root/release/Hover.app/Contents/MacOS/reflexdesk" >/dev/null; then
     echo "Quit this copy of Hover before replacing it. Its files are unchanged." >&2
@@ -81,7 +86,15 @@ p.update(CFBundleName=cfg['productName'], CFBundleDisplayName=cfg['productName']
 (Path(sys.argv[1])/'Contents/Info.plist').write_bytes(plistlib.dumps(p))
 PY
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign "$signer" --timestamp=none "$app"
+if [[ -n "${HOVER_LOCAL_VAULT_SIGNER:-}" ]]; then
+  plutil -insert HoverVaultClient -string 1 "$app/Contents/Info.plist"
+  archs=()
+  if ((universal)); then archs=(-arch arm64 -arch x86_64); fi
+  bash "$root/scripts/embed-local-vault.sh" "$app" "$signer" app.reflexdesk.hoverlocal ${archs[@]+"${archs[@]}"}
+  codesign --force --options runtime --entitlements "$root/scripts/release.entitlements" --sign "$signer" --timestamp=none "$app"
+else
+  codesign --force --sign "$signer" --timestamp=none "$app"
+fi
 python3 "$root/scripts/macos-signing.py" check "$root/release/Hover.app" "$app" "$signer"
 python3 - "$app" "$stage/dist" <<'PY'
 import sys,pathlib,os

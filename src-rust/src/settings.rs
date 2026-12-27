@@ -640,11 +640,62 @@ mod vault {
         assert!(copy_missing("google", read, |_, _| Ok(())).is_err());
     }
     const NOT_FOUND: i32 = -25300;
+    #[cfg(hover_local_xpc)]
+    mod xpc {
+        use super::*;
+        use std::ffi::{c_char, CStr, CString};
+        use std::ptr;
+
+        unsafe extern "C" {
+            fn hover_local_vault(
+                account: *const c_char,
+                value: *const c_char,
+                output: *mut *mut c_char,
+            ) -> i32;
+            fn hover_local_free(output: *mut c_char);
+        }
+
+        pub(super) fn read(name: &str) -> Result<Option<String>> {
+            let account = CString::new(name)?;
+            let mut output = ptr::null_mut();
+            // A null value requests a read. Success transfers a C string to us.
+            let status = unsafe { hover_local_vault(account.as_ptr(), ptr::null(), &mut output) };
+            if status == NOT_FOUND {
+                return Ok(None);
+            }
+            ensure!(status == 0, "Keychain XPC read failed ({status})");
+            ensure!(!output.is_null(), "Missing Keychain XPC output");
+            let value = unsafe { CStr::from_ptr(output) }
+                .to_str()
+                .map(str::to_owned);
+            unsafe { hover_local_free(output) };
+            Ok(Some(value.map_err(|_| anyhow!("Invalid Keychain item"))?))
+        }
+
+        pub(super) fn set(name: &str, value: &str) -> Result<()> {
+            let account = CString::new(name)?;
+            let delete = value.is_empty();
+            let value = CString::new(value).map_err(|_| anyhow!("Invalid Keychain item"))?;
+            // Both strings live through the call. An empty value requests deletion.
+            let status =
+                unsafe { hover_local_vault(account.as_ptr(), value.as_ptr(), ptr::null_mut()) };
+            ensure!(
+                status == 0 || (delete && status == NOT_FOUND),
+                "Keychain XPC update failed ({status})"
+            );
+            Ok(())
+        }
+    }
+
     /// `Err` means the Keychain refused, which is not the same as no key.
     pub fn get(name: &str) -> Result<Option<String>> {
         read(&ACTIVE, name)
     }
     fn read(service: &str, name: &str) -> Result<Option<String>> {
+        #[cfg(hover_local_xpc)]
+        if *ACTIVE == LOCAL && service == LOCAL {
+            return xpc::read(name);
+        }
         match get_generic_password(service, name) {
             Ok(data) => Ok(Some(
                 String::from_utf8(data).map_err(|_| anyhow!("Invalid Keychain item"))?,
@@ -654,6 +705,10 @@ mod vault {
         }
     }
     pub fn set(name: &str, value: &str) -> Result<()> {
+        #[cfg(hover_local_xpc)]
+        if *ACTIVE == LOCAL {
+            return xpc::set(name, value);
+        }
         if value.is_empty() {
             if get(name)?.is_some() {
                 delete_generic_password(&ACTIVE, name)?
