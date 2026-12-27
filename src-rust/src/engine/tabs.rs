@@ -528,7 +528,15 @@ pub fn parse(goal: &str) -> Option<TabCommand> {
         return None;
     }
 
-    let (without_display, display) = displays::extract_source(core);
+    // A named tab may itself contain "on display 2". Only interpret a
+    // display qualifier after the tab noun as a destination.
+    let (without_display, display) = if let Some(at) = lower_full.rfind(" tab") {
+        let (head, tail) = core.split_at(at + 4);
+        let (rest, display) = displays::extract_source(tail);
+        (format!("{head}{rest}"), display)
+    } else {
+        displays::extract_source(core)
+    };
     let cleaned = without_display
         .split_whitespace()
         .collect::<Vec<_>>()

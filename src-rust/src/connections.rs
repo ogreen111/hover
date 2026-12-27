@@ -731,8 +731,11 @@ mod tests {
         edited.theme = crate::theme::Theme::Dark;
         Connections::new(false).write(&rt, edited).unwrap();
 
-        rt.complete_keychain_load(initial.clone(), Keys::with("google"), rev, &initial)
+        let mut loaded = Keys::with("google");
+        loaded.agent = "fixture-agent".into();
+        rt.complete_keychain_load(initial.clone(), loaded, rev, &initial)
             .await;
+        assert_eq!(rt.preferences().agent_id, "fixture-agent");
         assert!(rt.secrets().present("google"));
         assert_eq!(rt.preferences().theme, crate::theme::Theme::Dark);
     }

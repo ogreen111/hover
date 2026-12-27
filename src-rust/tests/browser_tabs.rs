@@ -1331,3 +1331,20 @@ fn inline_browser_is_pinned_for_display_moves() {
         assert_eq!(cmd.browser, Some(expected));
     }
 }
+
+#[test]
+fn display_text_inside_a_tab_title_is_preserved() {
+    for (text, display) in [
+        ("Close the Report on display 2 tab in Safari", false),
+        (
+            "Close the Report on display 2 tab in Safari on display 3",
+            true,
+        ),
+    ] {
+        let cmd = tabs::parse(text).unwrap();
+        assert!(
+            matches!(cmd.action, tabs::TabAction::CloseNamed(ref name) if name=="Report on display 2")
+        );
+        assert_eq!(cmd.display.is_some(), display);
+    }
+}
