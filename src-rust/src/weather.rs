@@ -140,12 +140,46 @@ fn forecast_url<'a>(point: &'a Value, request: &Request) -> Result<&'a str> {
 }
 
 async fn fetch(client: &Client, url: &str) -> Result<Value> {
-    let mut response = client
-        .get(url)
-        .header("Accept", "application/geo+json")
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+    let send = || {
+        client
+            .get(url)
+            .header("Accept", "application/geo+json")
+            .send()
+    };
+    let pause = Duration::from_millis(400);
+    let delay = match send().await {
+        Ok(r) if matches!(r.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504) => {
+            // Honor short cooldowns. Never retry early or stall a voice call for a long one.
+            if let Some(value) = r.headers().get("retry-after") {
+                match value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) {
+                    Some(seconds @ 0..=2) => Duration::from_secs(seconds),
+                    _ => anyhow::bail!("NWS returned {}", r.status()),
+                }
+            } else {
+                pause
+            }
+        }
+        response => {
+            let result = match response {
+                Ok(r) => read_response(r, url).await,
+                Err(e) => Err(e.without_url().into()),
+            };
+            match &result {
+                Err(e)
+                    if e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_body()) =>
+                {
+                    pause
+                }
+                _ => return result,
+            }
+        }
+    };
+    tokio::time::sleep(delay).await;
+    read_response(send().await.map_err(reqwest::Error::without_url)?, url).await
+}
+
+async fn read_response(mut response: reqwest::Response, url: &str) -> Result<Value> {
     ensure!(
         response.status().is_success(),
         "NWS returned {}",
@@ -284,6 +318,53 @@ fn speech(periods: &[Value], request: &Request) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn retry_only_transient_weather_failures_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        for (first, second, expected_calls, success) in [
+            ("timeout", "200 OK", 2, true),
+            ("503 Unavailable", "200 OK", 2, true),
+            ("504 Timeout", "503 Unavailable", 2, false),
+            ("429 Busy\r\nRetry-After: 0", "200 OK", 2, true),
+            ("429 Busy\r\nRetry-After: 60", "200 OK", 1, false),
+            ("404 Missing", "200 OK", 1, false),
+            ("200 OK", "200 OK", 1, true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/forecast", listener.local_addr().unwrap());
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = calls.clone();
+            let server = tokio::spawn(async move {
+                for status in [first, second, "200 OK"] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if status == "timeout" {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        continue;
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let result = fetch(&client, &url).await;
+            server.abort();
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::Relaxed),
+                expected_calls,
+                "{first}"
+            );
+            assert_eq!(result.is_ok(), success, "{first}");
+        }
+    }
 
     #[test]
     fn configured_location_requests() {

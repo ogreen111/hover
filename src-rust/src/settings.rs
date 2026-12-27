@@ -561,11 +561,94 @@ const SERVICE: &str = "app.reflexdesk.desktop";
 mod vault {
     use super::*;
     use security_framework::passwords::*;
+    const LOCAL: &str = "app.reflexdesk.hoverlocal";
+    static ACTIVE: LazyLock<&str> = LazyLock::new(|| {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        if config["identifier"] == LOCAL {
+            LOCAL
+        } else {
+            SERVICE
+        }
+    });
+
+    fn copy_missing(
+        name: &str,
+        read: impl Fn(&str, &str) -> Result<Option<String>>,
+        write: impl Fn(&str, &str) -> Result<()>,
+    ) -> Result<bool> {
+        if read(LOCAL, name)?.is_some() {
+            return Ok(false);
+        }
+        let Some(value) = read(SERVICE, name)? else {
+            return Ok(false);
+        };
+        ensure!(!value.is_empty(), "Empty Keychain item");
+        write(name, &value)?;
+        ensure!(
+            read(LOCAL, name)?.as_ref() == Some(&value),
+            "Keychain verification failed"
+        );
+        Ok(true)
+    }
+
+    // Only the explicit import can read the original app's service.
+    pub fn import() -> Result<usize> {
+        ensure!(
+            *ACTIVE == LOCAL && use_vault(),
+            "Only available in Hover Local"
+        );
+        let prefs = saved_prefs(&data_dir()).context("Missing preferences")?;
+        ensure!(!prefs.recovery, "Cannot recover endpoint settings");
+        let (remote, local) = Keys::bases(&prefs)?;
+        let mut copied = 0;
+        for provider in SERVICES {
+            let name = match provider {
+                "compatible" => Keys::endpoint_vault(provider, &remote),
+                "local" => Keys::endpoint_vault(provider, &local),
+                _ => provider.to_owned(),
+            };
+            if copy_missing(&name, read, set)? {
+                copied += 1;
+            }
+        }
+        Ok(copied)
+    }
+
+    #[test]
+    fn migration_preserves_existing_keys_and_propagates_denial() {
+        let existing = |_: &str, _: &str| Ok(Some("local".to_owned()));
+        assert!(!copy_missing("google", existing, |_, _| panic!("overwrite")).unwrap());
+        let denied = |_: &str, _: &str| bail!("denied");
+        assert!(copy_missing("google", denied, |_, _| panic!("overwrite")).is_err());
+        let missing = |_: &str, _: &str| Ok(None);
+        assert!(!copy_missing("google", missing, |_, _| panic!("empty")).unwrap());
+        let local = std::cell::RefCell::new(None);
+        let read = |service: &str, _: &str| {
+            Ok(if service == SERVICE {
+                Some("fake".to_owned())
+            } else {
+                local.borrow().clone()
+            })
+        };
+        assert!(copy_missing("google", read, |_, value| {
+            *local.borrow_mut() = Some(value.to_owned());
+            Ok(())
+        })
+        .unwrap());
+        assert!(!copy_missing("google", read, |_, _| panic!("repeat")).unwrap());
+        *local.borrow_mut() = None;
+        assert!(copy_missing("google", read, |_, _| Ok(())).is_err());
+    }
     const NOT_FOUND: i32 = -25300;
     /// `Err` means the Keychain refused, which is not the same as no key.
     pub fn get(name: &str) -> Result<Option<String>> {
-        match get_generic_password(SERVICE, name) {
-            Ok(data) => Ok(String::from_utf8(data).ok()),
+        read(&ACTIVE, name)
+    }
+    fn read(service: &str, name: &str) -> Result<Option<String>> {
+        match get_generic_password(service, name) {
+            Ok(data) => Ok(Some(
+                String::from_utf8(data).map_err(|_| anyhow!("Invalid Keychain item"))?,
+            )),
             Err(e) if e.code() == NOT_FOUND => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -573,14 +656,16 @@ mod vault {
     pub fn set(name: &str, value: &str) -> Result<()> {
         if value.is_empty() {
             if get(name)?.is_some() {
-                delete_generic_password(SERVICE, name)?
+                delete_generic_password(&ACTIVE, name)?
             }
         } else {
-            set_generic_password(SERVICE, name, value.as_bytes())?
+            set_generic_password(&ACTIVE, name, value.as_bytes())?
         }
         Ok(())
     }
 }
+#[cfg(target_os = "macos")]
+pub use vault::import as import_hover_keychain;
 #[cfg(windows)]
 mod vault {
     use super::*;

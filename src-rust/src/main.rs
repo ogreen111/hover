@@ -2,6 +2,14 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(target_os = "macos")]
+        Some("--import-hover-keychain") => match reflexdesk::settings::import_hover_keychain() {
+            Ok(count) => println!("Verified {count} new Keychain items."),
+            Err(_) => {
+                eprintln!("Import incomplete. Existing keys were preserved.");
+                std::process::exit(1);
+            }
+        },
         Some("mcp") => {
             if tokio::runtime::Runtime::new()
                 .unwrap()
