@@ -134,6 +134,7 @@ struct BrowserLabDriver {
     moves: Mutex<Vec<(u64, usize)>>,
     closes: Mutex<Vec<u64>>,
     detaches: Mutex<Vec<u64>>,
+    popup_only: AtomicBool,
     dispatches: Mutex<Vec<(WindowInfo, Gesture)>>,
     placed: Mutex<Vec<(u32, u32)>>,
     window_actions: Mutex<Vec<(String, Option<u32>)>>,
@@ -205,6 +206,19 @@ impl DesktopDriver for BrowserLabDriver {
         if let Some(next) = self.strip_reads.lock().unwrap().pop_front() {
             return Ok(Some(next));
         }
+        if let Some(&id) = self.detaches.lock().unwrap().last() {
+            if matches!(win.id, 998 | 999) {
+                return Ok(Some(TabStrip {
+                    window: win.clone(),
+                    tabs: vec![tab(
+                        if win.id == 998 { 777 } else { id },
+                        "Same title",
+                        true,
+                        0,
+                    )],
+                }));
+            }
+        }
         let strip = self.strip.lock().unwrap().clone();
         Ok(strip.filter(|s| s.same_window(win)))
     }
@@ -267,7 +281,12 @@ impl DesktopDriver for BrowserLabDriver {
         if let Some(first) = displays.first_mut() {
             first
                 .windows
-                .push(chrome_window(999, win.pid, "Detached", 100.));
+                .push(chrome_window(998, win.pid, "Same title", 100.));
+            if !self.popup_only.load(SeqCst) {
+                first
+                    .windows
+                    .push(chrome_window(999, win.pid, "Same title", 100.));
+            }
         }
         Ok(())
     }
@@ -645,51 +664,7 @@ async fn matrix_10_11_15_next_prev_wrap_duplicate_titles_and_single_tab_noop() {
 
 #[tokio::test]
 async fn move_tab_left_right_start_end_and_detach_verify_ordered_position() {
-    let win = chrome_window(9, 25, "Work", 0.);
-    let lab = Lab::new(
-        BrowserLabDriver {
-            displays: Mutex::new(vec![
-                Display {
-                    id: 1,
-                    name: "Left".into(),
-                    primary: true,
-                    widget: true,
-                    bounds: Rect {
-                        x: 0.,
-                        y: 0.,
-                        w: 1920.,
-                        h: 1080.,
-                    },
-                    windows: vec![win.clone()],
-                },
-                Display {
-                    id: 2,
-                    name: "Right".into(),
-                    primary: false,
-                    widget: false,
-                    bounds: Rect {
-                        x: 1920.,
-                        y: 0.,
-                        w: 1920.,
-                        h: 1080.,
-                    },
-                    windows: vec![],
-                },
-            ]),
-            front: Mutex::new(win.clone()),
-            strip: Mutex::new(Some(TabStrip {
-                window: win,
-                tabs: vec![
-                    tab(11, "One", false, 0),
-                    tab(22, "Two", true, 1),
-                    tab(33, "Three", false, 2),
-                ],
-            })),
-            ..Default::default()
-        },
-        Mode::Drive,
-    );
-
+    let lab = detach_lab();
     let out = lab
         .rt
         .run(
@@ -1235,4 +1210,68 @@ fn tab_command_parser_handles_all_browser_tab_variants() {
         let cmd = tabs::parse(goal).unwrap_or_else(|| panic!("expected parse for: {goal}"));
         assert_eq!(cmd.route_name(), expected_route, "{goal}");
     }
+}
+
+fn detach_lab() -> Lab {
+    let win = chrome_window(9, 25, "Work", 0.);
+    Lab::new(
+        BrowserLabDriver {
+            displays: Mutex::new(vec![
+                Display {
+                    id: 1,
+                    name: "Left".into(),
+                    primary: true,
+                    widget: true,
+                    bounds: Rect {
+                        x: 0.,
+                        y: 0.,
+                        w: 1920.,
+                        h: 1080.,
+                    },
+                    windows: vec![win.clone()],
+                },
+                Display {
+                    id: 2,
+                    name: "Right".into(),
+                    primary: false,
+                    widget: false,
+                    bounds: Rect {
+                        x: 1920.,
+                        y: 0.,
+                        w: 1920.,
+                        h: 1080.,
+                    },
+                    windows: vec![],
+                },
+            ]),
+            front: Mutex::new(win.clone()),
+            strip: Mutex::new(Some(TabStrip {
+                window: win,
+                tabs: vec![
+                    tab(11, "One", false, 0),
+                    tab(22, "Two", true, 1),
+                    tab(33, "Three", false, 2),
+                ],
+            })),
+            ..Default::default()
+        },
+        Mode::Drive,
+    )
+}
+
+#[tokio::test]
+async fn detach_does_not_place_an_unrelated_popup() {
+    let lab = detach_lab();
+    lab.driver.popup_only.store(true, SeqCst);
+    let result = lab
+        .rt
+        .run(
+            "popup".into(),
+            "Move this tab to the right screen".into(),
+            Origin::Local,
+        )
+        .await;
+    assert_eq!(*lab.driver.detaches.lock().unwrap(), vec![22]);
+    assert!(lab.driver.placed.lock().unwrap().is_empty());
+    assert!(result.is_err());
 }

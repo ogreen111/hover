@@ -629,8 +629,7 @@ async fn direct_scroll_fails_closed_when_screen_access_is_off() {
 async fn exact_local_pointing_highlights_unique_control_with_zero_input() {
     let mut frame = Frame {
         window: sample_window("Google Chrome", "Dashboard", 92, 920),
-        source: "Accessibility (partial) (many controls)".into(),
-        controls_capped: true,
+        source: "Accessibility".into(),
         targets: vec![
             button("el_001", "Export", 1020., 60.),
             Target {
@@ -709,6 +708,18 @@ async fn exact_local_pointing_refuses_ambiguous_truncated_private_injected_and_m
     };
     truncated.index().unwrap();
 
+    // A second Export button survived only as overflow text.
+    let mut capped = truncated.clone();
+    capped.source = "Accessibility (partial) (many controls)".into();
+    capped.controls_capped = true;
+    capped.spans.push(Span {
+        text: "Export".into(),
+        rect: button("el_002", "Export", 100., 200.).rect,
+    });
+    capped.index().unwrap();
+    let mut flag_only = capped.clone();
+    flag_only.source = "Accessibility".into();
+
     let mut private = Frame {
         window: sample_window("1Password", "Vault", 94, 940),
         source: "Accessibility".into(),
@@ -737,6 +748,8 @@ async fn exact_local_pointing_refuses_ambiguous_truncated_private_injected_and_m
     for (case, frame, goal, origin) in [
         ("duplicate", dup, "Point to Open", Origin::Local),
         ("truncated", truncated, "Point to Export", Origin::Local),
+        ("capped", capped, "Point to Export", Origin::Local),
+        ("flag-only", flag_only, "Point to Export", Origin::Local),
         ("private", private, "Point to Export", Origin::Local),
         ("injected", injected, "Point to Export", Origin::Local),
         (
@@ -757,9 +770,17 @@ async fn exact_local_pointing_refuses_ambiguous_truncated_private_injected_and_m
     ] {
         let driver = ControlledDriver::new("macos", frame);
         let brain = ScriptedBrain::new(vec![]);
-        let (rt, _events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
         let res = rt.run(format!("pt-bad-{case}"), goal.into(), origin).await;
         assert!(res.is_err(), "{case} should fail closed");
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, payload)| kind == "step" && payload["phase"] == "point"),
+            "{case} highlighted a control"
+        );
         assert_eq!(driver.actions().len(), 0, "{case} sent input");
         assert_eq!(brain.call_count(), 0, "{case} called model");
     }
