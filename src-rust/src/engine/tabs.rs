@@ -806,6 +806,19 @@ pub fn parse(goal: &str) -> Option<TabCommand> {
     None
 }
 
+// Another window from the same process can appear while a tab is detaching.
+fn detached_tab_matches(dev: &dyn DesktopDriver, win: &WindowInfo, tab: u64) -> bool {
+    win.id != 0
+        && !guard::private_window(win)
+        && dev
+            .browser_tab_strip(win)
+            .ok()
+            .flatten()
+            .is_some_and(|strip| {
+                strip.same_window(win) && strip.tabs.len() == 1 && strip.selected_id() == Some(tab)
+            })
+}
+
 /// Result of resolving which browser window a tab command should target.
 pub enum WindowTarget {
     /// Bound uniquely to one non-private browser window.
@@ -1555,7 +1568,7 @@ impl Run<'_> {
                     dev.detach_browser_tab(&win, tab, &lock, ticket)
                 })
                 .await??;
-                // Wait for a new window of the same browser PID to appear.
+                // Require the reviewed tab identity in a new single-tab window.
                 let start = Instant::now();
                 let mut new_win = None;
                 for at in [40, 120, 260, 480, 800, 1200] {
@@ -1566,10 +1579,11 @@ impl Run<'_> {
                     let known = prev_windows.clone();
                     let found = tokio::task::spawn_blocking(move || {
                         dev.displays(true).ok().and_then(|screens| {
-                            screens
-                                .into_iter()
-                                .flat_map(|d| d.windows)
-                                .find(|w| w.pid == pid && !known.contains(&w.id))
+                            screens.into_iter().flat_map(|d| d.windows).find(|w| {
+                                w.pid == pid
+                                    && !known.contains(&w.id)
+                                    && detached_tab_matches(dev.as_ref(), w, tab)
+                            })
                         })
                     })
                     .await?;
@@ -1581,22 +1595,28 @@ impl Run<'_> {
                 let Some(detached) = new_win else {
                     bail!("I asked the browser to move the tab to a new window, but couldn’t confirm the new window.");
                 };
-                if let Some(dest) = dest_display {
-                    let (dev, lock, ticket) =
-                        (engine.device.clone(), engine.lock.clone(), self.ticket);
-                    let info = platform::LaunchInfo {
-                        app: detached.app.clone(),
-                        pid: detached.pid,
-                        title: detached.title.clone(),
-                        document: String::new(),
-                        window: detached.id as u32,
-                    };
-                    tokio::task::spawn_blocking(move || {
-                        ensure!(lock.live(ticket), "Stopped before placing window");
-                        dev.place_launch(dest, &info)
-                    })
-                    .await??;
-                }
+                tokio::time::sleep(Duration::from_millis(SETTLE_DELAY_MS)).await;
+                self.ready().await?;
+                let (dev, lock, ticket) = (engine.device.clone(), engine.lock.clone(), self.ticket);
+                tokio::task::spawn_blocking(move || {
+                    ensure!(
+                        detached_tab_matches(dev.as_ref(), &detached, tab),
+                        "The detached tab changed before I could verify it."
+                    );
+                    ensure!(lock.live(ticket), "Stopped before placing window");
+                    if let Some(dest) = dest_display {
+                        let info = platform::LaunchInfo {
+                            app: detached.app,
+                            pid: detached.pid,
+                            title: detached.title,
+                            document: String::new(),
+                            window: detached.id.try_into()?,
+                        };
+                        dev.place_launch(dest, &info)?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
                 let answer = if dest_display.is_some() {
                     format!(
                         "Moved the tab to a new {} window on the requested display.",

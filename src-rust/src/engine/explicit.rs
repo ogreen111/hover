@@ -93,41 +93,24 @@ impl Run<'_> {
         );
         ensure!(!f.browser_alert, "{}", READ_BROWSER_BLOCK);
         ensure!(guard::injection_region(&f).is_none(), "{}", READ_BLOCK);
-        let incomplete = f.source.contains("(partial)") && !f.controls_capped;
         ensure!(
-            !incomplete,
+            !f.controls_capped && !f.source.contains("(partial)"),
             "I couldn’t find one visible button or link with that exact label. No input sent."
         );
-        let target = if f.controls_capped {
-            let needle = name.trim().to_ascii_lowercase();
-            let matches: Vec<&Target> = f
-                .targets
-                .iter()
-                .filter(|t| {
-                    t.is_button_or_link()
-                        && t.label.trim().to_ascii_lowercase() == needle
-                        && (!button
-                            || t.role.eq_ignore_ascii_case("button")
-                            || t.role.eq_ignore_ascii_case("AXButton"))
-                        && (!link
-                            || t.role.eq_ignore_ascii_case("link")
-                            || t.role.eq_ignore_ascii_case("AXLink"))
-                })
-                .collect();
-            (matches.len() == 1).then(|| matches[0])
-        } else {
-            let candidates = step.click_candidates(&f).unwrap_or_default();
-            candidates.first().copied().filter(|t| {
+        let candidates = step.click_candidates(&f).unwrap_or_default();
+        let target = candidates
+            .first()
+            .copied()
+            .filter(|t| {
                 candidates.len() == 1
                     && t.is_button_or_link()
                     && (!link
                         || t.role.eq_ignore_ascii_case("link")
                         || t.role.eq_ignore_ascii_case("AXLink"))
             })
-        }
-        .context(
-            "I couldn’t find one visible button or link with that exact label. No input sent.",
-        )?;
+            .context(
+                "I couldn’t find one visible button or link with that exact label. No input sent.",
+            )?;
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
         let area = position(f.window.bounds, target.rect);
         self.step = 1;
