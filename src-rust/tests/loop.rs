@@ -37,6 +37,7 @@ struct TestWindow {
     protected_after: bool,
     followup: Option<&'static str>,
     loading_frame: bool,
+    followup_delay: usize,
     /// A running clock: no two reads are the same.
     ticking: bool,
     /// A line that appears after input and then stays.
@@ -171,7 +172,7 @@ impl DesktopDriver for TestWindow {
         if self.stale
             || !sent
             || read < self.pending_reads
-            || (second && (!self.loading_frame || read > 0))
+            || (second && read >= self.followup_delay && (!self.loading_frame || read > 0))
         {
             if sent && (self.transient || read < self.temporary_reads) {
                 f.spans.push(Span {
@@ -1628,6 +1629,7 @@ async fn early_followup_still_waits_for_local_review_and_stops_on_rejection() {
     let lab = Lab::new(
         TestWindow {
             followup: Some("Send Email"),
+            followup_delay: 7,
             ..Default::default()
         },
         0,
@@ -2182,4 +2184,34 @@ async fn transient_named_close_is_not_verified_or_retried() {
         .await;
     assert_eq!(lab.count(), 1);
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn phase3_resumes_only_the_pending_click_after_a_slow_transition() {
+    for (delay, expected) in [(7, 2), (usize::MAX, 1)] {
+        let lab = Lab::new(
+            TestWindow {
+                followup: Some("Preview"),
+                followup_delay: delay,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let result = lab
+            .rt
+            .run(
+                "slow".into(),
+                "Click Refresh Metrics, then click Preview.".into(),
+                Origin::Local,
+            )
+            .await;
+        assert_eq!(lab.count(), expected, "{result:?}");
+        assert_eq!(lab.b.calls.load(SeqCst), expected);
+        if expected == 2 {
+            assert_eq!(result.unwrap()["verified"], true);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("next control"));
+        }
+    }
 }

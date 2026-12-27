@@ -25,7 +25,10 @@ struct Device {
     window: TestWindow,
     observations: AtomicUsize,
     destinations: Mutex<Vec<(String, Option<String>)>>,
+    document_after_open_error: Option<&'static str>,
     document_reads: AtomicUsize,
+    recovery_page: Mutex<Option<BrowserPage>>,
+    recovery_reads: Mutex<Vec<bool>>,
     wrong_window: bool,
     expected_launch_window: u32,
     mac_launch: bool,
@@ -352,9 +355,16 @@ impl DesktopDriver for Device {
             .lock()
             .unwrap()
             .push((url.to_owned(), browser.map(str::to_owned)));
+        if self.document_after_open_error.is_some() {
+            anyhow::bail!("Browser launch returned an error after dispatch");
+        }
         Ok(())
     }
     fn browser_page(&self, read_links: bool) -> Result<Option<BrowserPage>> {
+        if self.document_after_open_error.is_some() {
+            self.recovery_reads.lock().unwrap().push(read_links);
+            return Ok(self.recovery_page.lock().unwrap().take());
+        }
         if let Some(tabs) = &self.shortcut_tabs {
             let tab_ids = tabs.lock().unwrap().pop_front().unwrap_or_default();
             return Ok(Some(BrowserPage {
@@ -585,7 +595,7 @@ impl DesktopDriver for Device {
             self.document_reads.fetch_add(1, SeqCst);
             assert!(web && !self.unreadable);
             if pid == pinned {
-                info.document = target.to_owned();
+                info.document = self.document_after_open_error.unwrap_or(target).to_owned();
                 if self.grok && target.ends_with("/i/grok") && self.window.writes.load(SeqCst) > 0 {
                     info.document.push_str("?conversation=one");
                 }
@@ -1489,6 +1499,135 @@ async fn direct_search_respects_browser_and_observation_consent() {
         );
         assert_eq!(lab.d.observations.load(SeqCst), 0);
         assert!(lab.screens().is_empty());
+    }
+}
+#[tokio::test]
+async fn safari_search_after_dispatch_error_requires_the_exact_query_without_retrying() {
+    const SEARCH: &str = "https://www.google.com/search?q=football";
+    for (document, success) in [
+        (SEARCH, true),
+        (
+            "https://www.google.com/search?client=safari&q=football",
+            true,
+        ),
+        ("https://www.google.com/search?q=baseball", false),
+    ] {
+        let lab = Scenario::new(
+            Device {
+                mac_launch: true,
+                document_after_open_error: Some(document),
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        let result = lab.run("Open Safari and search for football").await;
+        assert_eq!(
+            lab.d.destinations.lock().unwrap().as_slice(),
+            &[(SEARCH.to_owned(), Some("Safari".to_owned()))]
+        );
+        assert!(lab.d.document_reads.load(SeqCst) > 0);
+        assert!(lab.d.recovery_reads.lock().unwrap().is_empty());
+        if success {
+            assert_eq!(result.unwrap()["verified"], true);
+        } else {
+            result.unwrap_err();
+        }
+    }
+}
+#[tokio::test]
+async fn search_recovery_checks_one_page_without_links_only_for_the_same_window_and_query() {
+    for case in [
+        "match",
+        "query",
+        "pid",
+        "window",
+        "app",
+        "private",
+        "restricted",
+        "missing",
+    ] {
+        let mut page = BrowserPage {
+            window: WindowInfo {
+                pid: 17,
+                id: 6,
+                app: "Safari".into(),
+                ..Default::default()
+            },
+            document: "https://www.google.com/search?client=safari&q=football".into(),
+            ..Default::default()
+        };
+        match case {
+            "query" => page.document.push_str("&q=baseball"),
+            "pid" => page.window.pid += 1,
+            "window" => page.window.id += 1,
+            "app" => page.window.app = "Google Chrome".into(),
+            "private" => page.window.title = "Private Browsing".into(),
+            "restricted" => page.restricted = true,
+            _ => {}
+        }
+        let lab = Scenario::new(
+            Device {
+                expected_launch_window: 6,
+                document_after_open_error: Some(""),
+                recovery_page: Mutex::new((case != "missing").then_some(page)),
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        let result = lab.run("Open Safari and search for football").await;
+        assert_eq!(lab.launches(), 1);
+        assert_eq!(*lab.d.recovery_reads.lock().unwrap(), [false], "{case}");
+        assert_eq!(lab.d.window.writes.load(SeqCst), 0);
+        if case == "match" {
+            assert_eq!(result.unwrap()["verified"], true);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Browser launch returned an error"),
+                "{case}"
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn search_recovery_requires_screen_consent_and_the_original_browser_process() {
+    for (screen, unreadable, switched_browser, window) in [
+        (false, false, false, 6),
+        (true, true, false, 6),
+        (true, false, true, 6),
+        (true, false, false, 0),
+    ] {
+        let lab = Scenario::new(
+            Device {
+                document_after_open_error: Some(""),
+                expected_launch_window: window,
+                unreadable,
+                switched_browser,
+                ..Default::default()
+            },
+            vec![],
+            Prefs {
+                screen,
+                ..Prefs::default()
+            },
+        );
+        let err = lab
+            .run("Open Safari and search for football")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Browser launch returned an error"));
+        assert_eq!(lab.launches(), 1);
+        assert!(lab.d.recovery_reads.lock().unwrap().is_empty());
+        if window != 0 {
+            assert_eq!(
+                lab.d.document_reads.load(SeqCst),
+                usize::from(switched_browser)
+            );
+        }
     }
 }
 #[tokio::test]

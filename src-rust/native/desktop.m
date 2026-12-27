@@ -3063,7 +3063,8 @@ bool rd_open_browser_tab(int pid, uint32_t wid, const char *urlStr) {
         return opened;
     }
 }
-bool rd_open_url(const char *urlStr, const char *appName, bool background) {
+// 0 permits the command-line fallback, 1 accepted, -1 still pending.
+int rd_open_url(const char *urlStr, const char *appName, bool background) {
     @autoreleasepool {
         NSURL *target = [NSURL URLWithString:[NSString stringWithUTF8String:urlStr]];
         if (!target) return false;
@@ -3083,7 +3084,7 @@ bool rd_open_url(const char *urlStr, const char *appName, bool background) {
                                     ok = (e == nil && a != nil);
                                     dispatch_semaphore_signal(sem);
                                 }];
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) return -1;
             return ok;
         }
         NSURL *appURL = findAppURL([NSString stringWithUTF8String:appName]);
@@ -3099,7 +3100,7 @@ bool rd_open_url(const char *urlStr, const char *appName, bool background) {
                                 ok = (e == nil && a != nil);
                                 dispatch_semaphore_signal(sem);
                             }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) return -1;
         return ok;
     }
 }

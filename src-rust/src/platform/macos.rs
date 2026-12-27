@@ -66,7 +66,7 @@ extern "C" {
     fn rd_mouse(kind: i32, x: f64, y: f64, count: i32) -> bool;
     fn rd_key(code: i32, command: bool, value: *const u16, length: i32) -> bool;
     fn rd_key_mods(code: i32, mods: u32, value: *const u16, length: i32) -> bool;
-    fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> bool;
+    fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> i32;
     fn rd_open_app(app: *const c_char) -> bool;
     fn rd_hide_app(app: *const c_char) -> bool;
     fn rd_set_volume(mode: i32, value: i32) -> i32;
@@ -517,6 +517,35 @@ fn titled(title: &str) -> WindowInfo {
         ..Default::default()
     }
 }
+// A late NSWorkspace completion may still open the page. Only a definite
+// rejection can fall through to /usr/bin/open.
+fn url_accepted(status: i32) -> Result<bool> {
+    match status {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => bail!("The browser hasn't confirmed the request. I didn't send it again."),
+    }
+}
+
+// Resolve Safari by bundle identity if the native name/path lookup failed.
+// Never fall back to the user's default browser for a named destination.
+fn browser_selector(browser: &str) -> [&str; 2] {
+    if browser.eq_ignore_ascii_case("Safari") {
+        ["-b", "com.apple.Safari"]
+    } else {
+        ["-a", browser]
+    }
+}
+
+#[test]
+fn only_a_rejected_url_can_use_the_alternate_launcher() {
+    assert!(!url_accepted(0).unwrap());
+    assert!(url_accepted(1).unwrap());
+    assert!(url_accepted(-1).is_err());
+    assert_eq!(browser_selector("Safari"), ["-b", "com.apple.Safari"]);
+    assert_eq!(browser_selector("Firefox"), ["-a", "Firefox"]);
+}
+
 #[test]
 fn counters_and_activity_symbols_do_not_look_like_another_page() {
     for (before, after) in [
@@ -715,7 +744,7 @@ impl DesktopDriver for Native {
         let url =
             format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{section}");
         if let Ok(c_url) = CString::new(url.as_str()) {
-            if unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) } {
+            if url_accepted(unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) })? {
                 return Ok(());
             }
         }
@@ -939,7 +968,7 @@ impl DesktopDriver for Native {
             "Use an http or https URL"
         );
         if let Ok(c_url) = CString::new(url) {
-            if unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) } {
+            if url_accepted(unsafe { rd_open_url(c_url.as_ptr(), std::ptr::null(), false) })? {
                 return Ok(());
             }
         }
@@ -962,12 +991,13 @@ impl DesktopDriver for Native {
             return self.open_url(url);
         };
         if let (Ok(c_url), Ok(c_app)) = (CString::new(url), CString::new(browser)) {
-            if unsafe { rd_open_url(c_url.as_ptr(), c_app.as_ptr(), false) } {
+            if url_accepted(unsafe { rd_open_url(c_url.as_ptr(), c_app.as_ptr(), false) })? {
                 return Ok(());
             }
         }
         let status = std::process::Command::new("/usr/bin/open")
-            .args(["-a", browser, "--", url])
+            .args(browser_selector(browser))
+            .args(["--", url])
             .status()
             .with_context(|| format!("Could not start {browser}"))?;
         ensure!(
@@ -1130,7 +1160,7 @@ impl DesktopDriver for Native {
         if let Ok(c_url) = CString::new(url) {
             let c_app = browser.and_then(|b| CString::new(b).ok());
             let app_ptr = c_app.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-            if unsafe { rd_open_url(c_url.as_ptr(), app_ptr, true) } {
+            if url_accepted(unsafe { rd_open_url(c_url.as_ptr(), app_ptr, true) })? {
                 return Ok(());
             }
         }

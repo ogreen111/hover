@@ -23,6 +23,7 @@ pub struct Navigation {
     pub destination: Destination,
     pub browser: Option<&'static str>,
     pub video: Option<VideoQuery>,
+    pub(crate) google_terms: Option<String>,
     pub(crate) compare: Option<String>,
     pub(crate) observed_post: Option<u32>,
     pub label: String,
@@ -35,6 +36,7 @@ impl Navigation {
             browser: None,
             label: name.into(),
             video: None,
+            google_terms: None,
             observed_post: None,
             compare: None,
         }
@@ -46,6 +48,7 @@ impl Navigation {
             label: url.into(),
             observed_post: None,
             video: None,
+            google_terms: None,
             compare: None,
         }
     }
@@ -637,6 +640,7 @@ pub fn parse(input: &str) -> Option<Navigation> {
         let mut url = Url::parse("https://www.google.com/search").ok()?;
         url.query_pairs_mut().append_pair("q", terms);
         let mut nav = Navigation::web(url.as_str(), browser);
+        nav.google_terms = Some(terms.to_owned());
         nav.label = format!("Google search for “{terms}”");
         return Some(nav);
     }

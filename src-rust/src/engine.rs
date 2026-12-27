@@ -3323,6 +3323,56 @@ impl Run<'_> {
         }
         Ok(())
     }
+    // A stable loading view can arrive between two steps. Refresh only the
+    // pending step's evidence, never the action that led to this window.
+    async fn await_next_control(&mut self, frame: &mut Frame, label: &str) -> Result<()> {
+        let named = |t: &Target| t.label.trim().to_lowercase() == label;
+        if self.origin == Origin::Mcp
+            || !self.mode.drives_desktop()
+            || frame.targets.iter().any(named)
+            || (!frame.targets.is_empty()
+                && !frame.spans.iter().any(|s| {
+                    s.text
+                        .trim()
+                        .trim_end_matches(['.', '…'])
+                        .eq_ignore_ascii_case("loading")
+                }))
+        {
+            return Ok(());
+        }
+        let window = frame.window.clone();
+        let mut delays = [80, 160, 320, 480].into_iter();
+        loop {
+            self.ready().await?;
+            self.check_drive_mode()?;
+            ensure!(
+                window.pid != 0
+                    && window.id != 0
+                    && frame.window.title == window.title
+                    && !frame.controls_capped
+                    && !frame.source.contains("(partial)")
+                    && !frame.browser_alert
+                    && !guard::private_frame(frame),
+                "The window changed or is unavailable. No further input sent."
+            );
+            let mut matches = frame.targets.iter().filter(|t| named(t));
+            if let Some(target) = matches.next() {
+                ensure!(
+                    target.is_button_or_link() && matches.next().is_none(),
+                    "Couldn't identify the next control safely. No further input sent."
+                );
+                return Ok(());
+            }
+            let delay = delays
+                .next()
+                .context("The next control didn't appear. No further input sent.")?;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            *frame = self
+                .agent_observation(false, Some((window.pid, window.id)))
+                .await?;
+        }
+    }
+
     async fn observe_feedback(&mut self, expected: &WindowInfo, pixels: bool) -> Result<Frame> {
         self.ready().await?;
         let after = self.engine.observe(pixels).await?;
@@ -4526,6 +4576,19 @@ impl Run<'_> {
                     bail!("Input sent once. No stable change verified.")
                 };
                 let gone = f.lost_target(&after, &action.target);
+                let mut after = after;
+                if gone && watch_button && !last && !c.p.pixels && !c.p.thumbnails {
+                    if let Some((_, label)) =
+                        next.and_then(|s| s.goal.split_once(char::is_whitespace))
+                    {
+                        self.await_next_control(&mut after, &label.trim().to_lowercase())
+                            .await?;
+                        ensure!(
+                            f.lost_target(&after, &action.target),
+                            "The previous control returned. No further input sent."
+                        );
+                    }
+                }
                 let mut verified = gone;
                 if last && !gone && matches!(plan, DesktopPlan::Steps(_)) {
                     let mut view = after.clone();
@@ -4599,7 +4662,6 @@ impl Run<'_> {
                         &c.k.redactor,
                     );
                 }
-                let mut after = after;
                 after.previous_click_removed = gone
                     && matches!(action.gesture, Gesture::Click)
                     && action.target.is_button_or_link()

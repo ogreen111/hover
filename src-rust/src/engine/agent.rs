@@ -1102,9 +1102,14 @@ impl Run<'_> {
                     }
                     if (mac || win_os) && matches!(nav.destination, navigation::Destination::App(_))
                     {
-                        let view = self
+                        let mut view = self
                             .launched_view(pid, receipt.window, c.p.pixels || c.p.thumbnails)
                             .await?;
+                        if !c.p.pixels && !c.p.thumbnails {
+                            if let Some(label) = click_directive(goal, count + 1) {
+                                self.await_next_control(&mut view, &label).await?;
+                            }
+                        }
                         expected = Some((pid, view.window.id));
                         cached_after = Some(view);
                     } else {
