@@ -247,17 +247,13 @@ impl Run<'_> {
         }
         self.report(1, 2, "running", "Creating and checking the approved item");
         self.sequence_started = true;
-        let dev = self.engine.device.clone();
-        let lock = self.engine.lock.clone();
-        let ticket = self.ticket;
-        tokio::task::spawn_blocking(move || {
-            ensure!(
-                lock.live(ticket) && Instant::now() < deadline,
-                "Approval expired or task stopped."
-            );
-            dev.create_item(&item)
-        })
-        .await??;
+        ensure!(
+            self.engine.lock.live(self.ticket) && Instant::now() < deadline,
+            "Approval expired or task stopped."
+        );
+        tokio::time::timeout_at(deadline.into(), self.engine.device.create_item(&item))
+            .await
+            .context("Approval expired. Check the destination before trying again.")??;
         self.report(2, 2, "running", "Saved item verified");
         Ok(
             json!({"verified":true,"steps":2,"answer":format!("Created and verified one item in {context}.")}),

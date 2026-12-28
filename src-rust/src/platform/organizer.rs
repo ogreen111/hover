@@ -1,6 +1,6 @@
 use super::OrganizerItem;
 use anyhow::{ensure, Result};
-use std::process::Command;
+use tokio::process::Command;
 
 const NOTE: &str = r#"
 on run argv
@@ -75,7 +75,7 @@ fn note_html(text: &str) -> String {
     format!("<div>{body}</div>")
 }
 
-pub(super) fn create(item: &OrganizerItem) -> Result<()> {
+pub(super) async fn create(item: &OrganizerItem) -> Result<()> {
     let mut command = Command::new("/usr/bin/osascript");
     // End option parsing before passing any user text, including leading "-e".
     command.arg("-e");
@@ -111,7 +111,8 @@ pub(super) fn create(item: &OrganizerItem) -> Result<()> {
 
     // A failed read-back can follow a successful write. Never retry or echo
     // osascript diagnostics, which can contain private text.
-    let output = command.output()?;
+    // Dropping the task must also stop a script waiting for app launch or permission.
+    let output = command.kill_on_drop(true).output().await?;
     let actual = output.stdout.strip_suffix(b"\n");
     ensure!(
         output.status.success() && actual == Some(expected.as_bytes()),

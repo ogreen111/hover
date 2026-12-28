@@ -15,6 +15,7 @@ struct Device {
     items: Mutex<Vec<String>>,
     progress: Mutex<Vec<Value>>,
     uncertain_item: bool,
+    pending_item: Option<Arc<tokio::sync::Notify>>,
     search_page: bool,
     search_reads: AtomicUsize,
 
@@ -86,10 +87,19 @@ struct Device {
     private_toolbar_after_review: bool,
 }
 impl DesktopDriver for Device {
-    fn create_item(&self, item: &reflexdesk::platform::OrganizerItem) -> Result<()> {
-        self.items.lock().unwrap().push(format!("{item:?}"));
-        ensure!(!self.uncertain_item, "Could not verify creation");
-        Ok(())
+    fn create_item<'a>(
+        &'a self,
+        item: &'a reflexdesk::platform::OrganizerItem,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(started) = self.pending_item.clone() {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.items.lock().unwrap().push(format!("{item:?}"));
+            ensure!(!self.uncertain_item, "Could not verify creation");
+            Ok(())
+        })
     }
 
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -5741,6 +5751,35 @@ async fn phase11_denied_or_uncertain_creation_never_replays() {
             "stopped"
         );
     }
+}
+
+#[tokio::test]
+async fn phase11_stop_cancels_pending_organizer_write() {
+    let lab = Scenario::new(
+        Device {
+            mac_launch: true,
+            pending_item: Some(Default::default()),
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    );
+    let job = lab.start("Create a reminder to Water plants", Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let wait = std::time::Duration::from_secs(3);
+    tokio::time::timeout(wait, lab.d.pending_item.as_ref().unwrap().notified())
+        .await
+        .unwrap();
+    lab.rt.stop();
+    let error = tokio::time::timeout(wait, job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("Stopped"));
+    assert_eq!(Arc::strong_count(lab.d.pending_item.as_ref().unwrap()), 1);
+    assert!(lab.d.items.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

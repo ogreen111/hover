@@ -681,8 +681,11 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn launch_info_auto(&self) -> Result<LaunchInfo> {
         self.launch_info(None)
     }
-    fn create_item(&self, _item: &OrganizerItem) -> Result<()> {
-        anyhow::bail!("Native organizer actions require macOS.")
+    fn create_item<'a>(
+        &'a self,
+        _item: &'a OrganizerItem,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move { anyhow::bail!("Native organizer actions require macOS.") })
     }
     fn open_app(&self, _app: &str) -> Result<()> {
         anyhow::bail!("Opening applications is unavailable on this driver")
