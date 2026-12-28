@@ -94,8 +94,10 @@ required-features = ["desktop","custom-protocol"]
 
 [[example]]
 name = "review_check"
+path = "examples/review_check.rs"
 required-features = ["desktop", "custom-protocol"]
 
 [[example]]
 name = "overlay_check"
+path = "examples/overlay_check.rs"
 required-features = ["desktop", "custom-protocol"]
