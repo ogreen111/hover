@@ -313,6 +313,8 @@ impl Run<'_> {
         // Each step still notices Stop, and most launches end at the first reads.
         const RECOVERY_END: u64 = 1450;
         let mut document_seen = false;
+        let mut window_changed = false;
+        let mut page_verified = false;
         for at in [
             0,
             60,
@@ -363,11 +365,10 @@ impl Run<'_> {
             if read.is_some_and(|pid| info.pid != 0 && pid != info.pid) {
                 break;
             }
-            if failure.is_some()
-                && observed
-                    .as_ref()
-                    .is_some_and(|prev| prev.window != 0 && info.window != prev.window)
-            {
+            window_changed |= observed
+                .as_ref()
+                .is_some_and(|prev| prev.window != 0 && info.window != prev.window);
+            if failure.is_some() && window_changed {
                 break;
             }
             if info.pid == 0 {
@@ -396,10 +397,12 @@ impl Run<'_> {
             if display.is_some() {
                 verified &= info.window > 0 && !previous_windows.contains(&u64::from(info.window));
             }
-            // Only the final pinned read can authorize a single AX web-area
-            // lookup. Never override a conflicting document or a lost window.
+            // One pinned web-area read can verify an explicit search when the
+            // browser never exposed its URL, even after a successful OS handoff.
             document_seen |= !info.document.is_empty();
-            if failure.is_some()
+            if search.is_some()
+                && can_read
+                && !window_changed
                 && at == RECOVERY_END
                 && !document_seen
                 && read == Some(info.pid)
@@ -429,6 +432,8 @@ impl Run<'_> {
                     }),
                 )
                 .await;
+                self.ready().await?;
+                self.check_drive_mode()?;
                 if let Ok(Ok(Some(page))) = result {
                     verified = page.window.pid == info.pid
                         && page.window.id == u64::from(info.window)
@@ -436,6 +441,7 @@ impl Run<'_> {
                         && !page.restricted
                         && !guard::private_window(&page.window)
                         && search.is_some_and(|terms| search_matches(terms, &page.document));
+                    page_verified = verified;
                 }
             }
             observed = Some(info);
@@ -489,7 +495,9 @@ impl Run<'_> {
             }
         };
         let reason = if verified {
-            if recovered {
+            if page_verified {
+                "Search verified through the browser page without resending"
+            } else if recovered {
                 "Search URL verified after a launch error"
             } else if display.is_some() {
                 "Requested display verified"
@@ -526,6 +534,9 @@ impl Run<'_> {
             self.record_step(tool, operation, reason, &c.k.redactor);
         }
         let mut message = message;
+        if page_verified || recovered {
+            message.push_str(" I verified the search without sending it again.");
+        }
         let mut suggestion = None;
         let mut review_target = None;
         let mut reviews_verified = false;

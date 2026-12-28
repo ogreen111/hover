@@ -53,3 +53,11 @@ Supported apps are Safari, Google Chrome, Firefox, Microsoft Edge, Brave Browser
 “List saved workflows” puts workflows with more verified runs first and paused ones last. Two consecutive unverified actions pause automatic matching for that workflow. The request itself can still run normally. Say “Run my Video workflow” (using your saved name) to request it explicitly. A verified run restores automatic matching. Hover never retries an action solely to improve a score.
 
 Workflow counts require desktop control mode, screen context and Accessibility. Previews, clarifications and MCP requests do not count. Counts stop at 100 and reset when the workflow changes. Hover still asks before saving a workflow.
+
+## Desktop recovery
+
+- For a direct search such as “Open Safari and search for football,” Hover can check the browser page once if the usual URL read stays empty. It requires screen access, Accessibility, the same browser process and window, and the requested Google query. It reads no links and never resends the search to verify it.
+- For “Click Refresh Metrics, then click Preview,” a slow first click can leave the old view unchanged. With image sharing and thumbnails off, Hover can take up to four extra local readings in the same window. The old control must disappear and the next button or link must be newly visible and stable across two readings. The remaining step still goes through the usual safety checks. Activity records the recovery and the result lists the recovered step numbers.
+- If a click sequence stops after dispatch, “try again” in the same conversation asks you to check the result and name the remaining step. Hover keeps no pending clicks for a later task.
+- During “Scroll down to find the Export button,” a native control that moves once gets one more position check. Hover reports the settled position without clicking. A second move, ambiguous label, or changed window stops the check.
+- During a planned desktop task, Hover stops before repeating the same action on a view it left and returned to. This uses temporary fingerprints within the current run. Explicit repetitions and calculator keys retain their existing limits. A page whose contents keep changing may still reach the normal step limit.

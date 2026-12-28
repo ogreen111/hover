@@ -38,6 +38,8 @@ struct TestWindow {
     followup: Option<&'static str>,
     loading_frame: bool,
     followup_delay: usize,
+    hold_first: usize,
+    revert_followup: bool,
     /// A running clock: no two reads are the same.
     ticking: bool,
     /// A line that appears after input and then stays.
@@ -162,7 +164,9 @@ impl DesktopDriver for TestWindow {
             });
         }
         let second = self.writes.load(SeqCst) == 1 && self.followup.is_some();
-        let label = if second {
+        let waiting =
+            second && (read < self.hold_first || (self.revert_followup && read > self.hold_first));
+        let label = if second && !waiting {
             self.followup.unwrap()
         } else if self.external {
             "Send Email"
@@ -2218,5 +2222,96 @@ async fn phase3_resumes_only_the_pending_click_after_a_slow_transition() {
         } else {
             assert!(result.unwrap_err().to_string().contains("next control"));
         }
+    }
+}
+
+#[tokio::test]
+async fn phase6_late_transition_requires_stable_evidence_without_replaying_input() {
+    for case in ["stable", "revert", "different", "never"] {
+        let lab = Lab::new(
+            TestWindow {
+                hold_first: if case == "never" { usize::MAX } else { 8 },
+                followup: Some(if case == "different" {
+                    "Other"
+                } else {
+                    "Preview"
+                }),
+                revert_followup: case == "revert",
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let result = lab
+            .rt
+            .run(
+                "late".into(),
+                "Click Refresh Metrics, then click Preview.".into(),
+                Origin::Local,
+            )
+            .await;
+        if case == "stable" {
+            let result = result.unwrap();
+            assert_eq!(result["verified"], true);
+            assert_eq!(result["recovered_steps"], serde_json::json!([2]));
+            assert_eq!(lab.count(), 2);
+            assert!(lab
+                .rt
+                .store
+                .history()
+                .unwrap()
+                .iter()
+                .any(|r| r.phase == "observed" && r.reason.contains("without repeating")));
+        } else {
+            assert!(result.is_err(), "{case}: {result:?}");
+            assert_eq!(lab.count(), 1);
+            let retry = lab
+                .rt
+                .run("retry".into(), "try again".into(), Origin::Local)
+                .await;
+            assert!(retry.unwrap_err().to_string().contains("remaining step"));
+            assert_eq!(lab.count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase6_late_transition_does_not_skip_approval_or_stop() {
+    for cancel in [false, true] {
+        let lab = Lab::new(
+            TestWindow {
+                hold_first: 8,
+                followup: Some("Send Email"),
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let rt = lab.rt.clone();
+        let job = tokio::spawn(async move {
+            rt.run(
+                "late-review".into(),
+                "Click Refresh Metrics, then click Send Email.".into(),
+                Origin::Local,
+            )
+            .await
+        });
+        if cancel {
+            for _ in 0..200 {
+                if lab.d.post_reads.load(SeqCst) >= 8 {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert!(lab.d.post_reads.load(SeqCst) >= 8);
+            lab.rt.stop();
+        } else {
+            let card = lab.pending().await;
+            assert!(card.label.contains("Send Email"));
+            lab.rt.respond(&card.nonce, false).unwrap();
+        }
+        assert!(job.await.unwrap().is_err());
+        assert_eq!(lab.count(), 1);
+        assert!(lab.rt.card().is_none());
     }
 }

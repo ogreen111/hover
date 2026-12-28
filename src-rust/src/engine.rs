@@ -346,6 +346,7 @@ struct Run<'a> {
     chat: Option<&'a Mutex<Chat>>,
     workflow_steps: Vec<WorkflowStep>,
     workflow_uncertain: bool,
+    sequence_started: bool,
     workflow_parent: Option<String>,
     /// The original request matched a shortcut without a rewrite or replay.
     literal_shortcut: bool,
@@ -1520,6 +1521,7 @@ pub(crate) struct Chat {
     workflow_ready: bool,
     /// The last request, so "try again" has something to try.
     last_goal: Option<String>,
+    incomplete_sequence: bool,
     /// A request that is waiting for an answer to Hover's question.
     asked: Option<(String, String)>,
 }
@@ -1530,13 +1532,16 @@ struct Resumed {
     answer: Option<(String, String)>,
 }
 impl Chat {
-    fn resume(&mut self, said: &str) -> Option<Resumed> {
+    fn retry_request(said: &str) -> bool {
         static AGAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?i)^(?:(?:try|do|run) (?:it |that |this )?(?:again|once more|one more time)|retry(?: it| that)?|again|one more time)$").unwrap()
         });
+        AGAIN.is_match(crate::utterance::core(said))
+    }
+    fn resume(&mut self, said: &str) -> Option<Resumed> {
         let asked = self.asked.take();
         let words = crate::utterance::core(said);
-        if AGAIN.is_match(words) {
+        if Self::retry_request(said) {
             return self
                 .last_goal
                 .clone()
@@ -2406,9 +2411,15 @@ impl Runtime {
         };
         let chat =
             chat.filter(|_| !matches!(direct, Some(DirectTool::LocalRead | DirectTool::Clock(_))));
-        let resumed = chat
-            .filter(|_| direct.is_none() && origin != Origin::Mcp)
-            .and_then(|chat| chat.lock().unwrap().resume(typed));
+        let resumed = if let Some(chat) = chat.filter(|_| direct.is_none() && origin != Origin::Mcp)
+        {
+            let mut chat = chat.lock().unwrap();
+            ensure!(!chat.incomplete_sequence || !Chat::retry_request(typed),
+                "I already sent input for that sequence. Check the window and request just the remaining step.");
+            chat.resume(typed)
+        } else {
+            None
+        };
         let said = resumed.as_ref().map_or(typed, |r| r.goal.as_str());
         let trace = Arc::new(crate::trace::Trace::default());
         // When no local rule recognizes the wording, ask the intent
@@ -2702,6 +2713,7 @@ impl Runtime {
             chat,
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
+            sequence_started: false,
             workflow_parent: None,
             literal_shortcut: first_look.route == "shortcut"
                 && typed == goal
@@ -2952,7 +2964,9 @@ impl Runtime {
         if let Some(chat) = chat.filter(|_| !workflow_control) {
             let mut chat = chat.lock().unwrap();
             chat.workflow_ready = false;
-            chat.last_goal = Some(said.to_owned());
+            chat.incomplete_sequence = job.sequence_started
+                && !output.as_ref().is_ok_and(|value| value["verified"] == true);
+            chat.last_goal = (!chat.incomplete_sequence).then(|| said.to_owned());
             if let Ok(value) = &mut output {
                 // A question about which display has its own follow-up.
                 if value["clarification"] == true && chat.pending_browser.is_none() {
@@ -3444,6 +3458,50 @@ impl Run<'_> {
                 .agent_observation(false, Some((window.pid, window.id)))
                 .await?;
         }
+    }
+
+    // The first click may still be taking effect. Only a newly visible, stable
+    // native control can resume the plan. The next step still goes through review.
+    async fn late_transition(
+        &mut self,
+        before: &Frame,
+        clicked: &Target,
+        next: &Step,
+    ) -> Result<Option<Frame>> {
+        if !next.pending_click(before)?.is_empty() {
+            return Ok(None);
+        }
+        let initial = before.content_identity();
+        let mut candidate = None;
+        for delay in [120, 220, 320, 400] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            self.check_drive_mode()?;
+            let after = self.observe_feedback(&before.window, false).await?;
+            ensure!(
+                after.window == before.window
+                    && after.document == before.document
+                    && !after.controls_capped
+                    && !after.source.contains("(partial)")
+                    && !after.browser_alert
+                    && !guard::private_frame(&after)
+                    && !after.targets.iter().any(|t| t.protected),
+                "The window changed or is unavailable. No further input sent."
+            );
+            let identity = after.content_identity();
+            if let Some(expected) = candidate {
+                return Ok((identity == expected).then_some(after));
+            }
+            if identity == initial {
+                continue;
+            }
+            if !before.lost_target(&after, clicked)
+                || !matches!(next.pending_click(&after)?.as_slice(), [t] if t.is_button_or_link())
+            {
+                return Ok(None);
+            }
+            candidate = Some(identity);
+        }
+        Ok(None)
     }
 
     async fn observe_feedback(&mut self, expected: &WindowInfo, pixels: bool) -> Result<Frame> {
@@ -4320,6 +4378,7 @@ impl Run<'_> {
         let engine = self.engine;
         let mut previous: Option<String> = None;
         let mut verified_steps = 0;
+        let mut recovered_steps = Vec::new();
         let mut owner = None;
         for (index, s) in steps.iter().enumerate() {
             self.step = index + 1;
@@ -4587,6 +4646,7 @@ impl Run<'_> {
                 let t = self.ticket;
                 let a = action.clone();
                 let start = Instant::now();
+                self.sequence_started |= steps.len() > 1;
                 tokio::task::spawn_blocking(move || dev.dispatch(&raw, &a, &lock, t)).await??;
                 f.clocks.dispatch = elapsed(start);
                 let start = Instant::now();
@@ -4613,6 +4673,7 @@ impl Run<'_> {
                     &[18, 32, 80, 145]
                 };
                 let mut previous_scan = None;
+                let mut unchanged = true;
                 for &ms in schedule {
                     let wait = Duration::from_millis(ms)
                         .saturating_sub(start.elapsed())
@@ -4622,6 +4683,14 @@ impl Run<'_> {
                         .observe_feedback(&latest.window, !last && (c.p.pixels || c.p.thumbnails))
                         .await?;
                     let identity = after.content_identity();
+                    unchanged &= identity == content
+                        && after.window == latest.window
+                        && after.document == latest.document
+                        && !after.source.contains("(partial)")
+                        && !after.controls_capped
+                        && !after.browser_alert
+                        && !guard::private_frame(&after)
+                        && !after.targets.iter().any(|t| t.protected);
                     if identity == content || (watch_button && after.source.contains("(partial)")) {
                         previous_scan = None;
                         continue;
@@ -4635,6 +4704,31 @@ impl Run<'_> {
                     }
                     feedback = Some(after);
                     break;
+                }
+                if feedback.is_none()
+                    && unchanged
+                    && watch_button
+                    && !last
+                    && verified_steps == index
+                    && self.origin != Origin::Mcp
+                    && latest.window.pid != 0
+                    && latest.window.id != 0
+                    && !guard::sensitive_window(&latest.window)
+                {
+                    feedback = self
+                        .late_transition(&latest, &action.target, &steps[index + 1])
+                        .await?;
+                    if feedback.is_some() {
+                        recovered_steps.push(index + 2);
+                        self.log(
+                            "observed",
+                            "The next control appeared late",
+                            "Resuming without repeating the previous click.",
+                            None,
+                            None,
+                            None,
+                        )?;
+                    }
                 }
                 f.clocks.feedback = elapsed(start);
                 let Some(after) = feedback else {
@@ -4762,7 +4856,12 @@ impl Run<'_> {
         } else {
             "Some changes could not be verified. Check the active window."
         };
-        Ok(json!({"message":message, "steps":steps.len(),"verified":all_verified}))
+        let mut result = json!({"message":message, "steps":steps.len(),"verified":all_verified});
+        if !recovered_steps.is_empty() {
+            result["recovered_steps"] = json!(recovered_steps);
+            result["message"]=json!(format!("{message} I waited for the next control and continued without repeating earlier clicks."));
+        }
+        Ok(result)
     }
 
     async fn generate_studio_asset(

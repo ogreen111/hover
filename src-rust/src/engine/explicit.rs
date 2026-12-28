@@ -210,6 +210,7 @@ impl Run<'_> {
         let mut before_scroll = None;
         let mut pane = None;
         let mut confirming = None;
+        let mut repositioned = false;
         if direction.is_some() {
             self.check_drive_mode()?;
         }
@@ -292,11 +293,24 @@ impl Run<'_> {
             });
             if let Some((rect, ref role)) = confirming {
                 let candidates = step.click_candidates(&f)?;
+                let [target] = candidates.as_slice() else {
+                    bail!("The control changed during verification. Nothing clicked.");
+                };
                 ensure!(
-                    matches!(candidates.as_slice(), [t] if t.rect == rect && &t.role == role && t.is_button_or_link()),
+                    &target.role == role && target.is_button_or_link(),
                     "The control changed during verification. Nothing clicked."
                 );
-                break f;
+                if target.rect == rect {
+                    break f;
+                }
+                ensure!(
+                    !repositioned,
+                    "The control is still moving. Nothing clicked."
+                );
+                repositioned = true;
+                confirming = Some((target.rect, target.role.clone()));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
             }
             if let Some(rect) = visual {
                 ensure!(
@@ -417,7 +431,9 @@ impl Run<'_> {
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
         let area = position(f.window.bounds, target.rect);
         self.step = seen.len() + 1;
-        let answer = if seen.is_empty() {
+        let answer = if repositioned {
+            format!("The control moved. I confirmed it at the {area} of the active window. Nothing clicked.")
+        } else if seen.is_empty() {
             format!("Look at the {area} of the active window. No input sent.")
         } else {
             format!("I found the control at the {area} of the active window. Nothing clicked.")
@@ -434,7 +450,7 @@ impl Run<'_> {
             let _ = c.store.record_recovery(&f.window.app, false);
         }
         Ok(
-            json!({"answer":answer, "located":true,"verified":true,"visual":false,"scrolls":seen.len()}),
+            json!({"answer":answer, "located":true,"verified":true,"visual":false,"scrolls":seen.len(),"repositioned":repositioned}),
         )
     }
 }

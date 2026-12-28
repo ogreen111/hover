@@ -661,6 +661,8 @@ impl Run<'_> {
         let engine = self.engine;
         let mut history = Vec::<String>::new();
         let mut actions = HashMap::<String, usize>::new();
+        // At most one pair of digests per turn, local to this 12-turn run.
+        let mut visits = Vec::<(String, String)>::new();
         let (minimum, repeats) = requested_repeats(goal);
         ensure!(
             minimum > 0 && minimum <= repeats,
@@ -1332,6 +1334,20 @@ impl Run<'_> {
                 _ if calculator_key => 12,
                 _ => repeats,
             };
+            // Ignore consecutive inputs on one view. Only a return after acting
+            // elsewhere can be a cycle, including otherwise unlimited scrolls.
+            let view = f.content_identity();
+            let counted = minimum > 1 && allowed == repeats;
+            if !counted && !calculator_key {
+                ensure!(
+                    !visits
+                        .iter()
+                        .rev()
+                        .skip_while(|(state, _)| state == &view)
+                        .any(|(state, input)| state == &view && input == &key),
+                    "I returned to the same view and stopped before repeating the same action."
+                );
+            }
             let sent = actions.entry(key.clone()).or_default();
             ensure!(
                 *sent < allowed,
@@ -1376,6 +1392,7 @@ impl Run<'_> {
             if let Some(preview) = result {
                 return Ok(preview);
             }
+            visits.push((view, key));
             let (verified_change, after_frame) = self
                 .verify_agent_action(
                     c,

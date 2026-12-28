@@ -25,6 +25,7 @@ struct Device {
     window: TestWindow,
     observations: AtomicUsize,
     destinations: Mutex<Vec<(String, Option<String>)>>,
+    missing_document: bool,
     document_after_open_error: Option<&'static str>,
     document_reads: AtomicUsize,
     recovery_page: Mutex<Option<BrowserPage>>,
@@ -361,7 +362,7 @@ impl DesktopDriver for Device {
         Ok(())
     }
     fn browser_page(&self, read_links: bool) -> Result<Option<BrowserPage>> {
-        if self.document_after_open_error.is_some() {
+        if self.missing_document || self.document_after_open_error.is_some() {
             self.recovery_reads.lock().unwrap().push(read_links);
             return Ok(self.recovery_page.lock().unwrap().take());
         }
@@ -594,7 +595,7 @@ impl DesktopDriver for Device {
         if let Some(pinned) = expected {
             self.document_reads.fetch_add(1, SeqCst);
             assert!(web && !self.unreadable);
-            if pid == pinned {
+            if pid == pinned && !self.missing_document {
                 info.document = self.document_after_open_error.unwrap_or(target).to_owned();
                 if self.grok && target.ends_with("/i/grok") && self.window.writes.load(SeqCst) > 0 {
                     info.document.push_str("?conversation=one");
@@ -2203,6 +2204,47 @@ async fn an_answer_without_input_is_shown_and_never_reads_as_done() {
     let v = lab.run("banana bread recipe").await.unwrap();
     assert_eq!(v["answer"], "Refreshed");
     assert_eq!(lab.clicks(), 0);
+}
+
+fn returning_view(moves: Vec<AgentMove>) -> Scenario {
+    let lab = Scenario::steps(
+        TestWindow {
+            stale: true,
+            // Only the view after the first input differs from the original.
+            followup: Some("Other section"),
+            ..Default::default()
+        },
+        moves,
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    lab
+}
+
+#[tokio::test]
+async fn planner_cycle_stops_only_the_replayed_scroll_on_the_original_view() {
+    let scroll = |direction: &str| AgentMove::Scroll {
+        direction: direction.into(),
+        amount: None,
+        reason: String::new(),
+    };
+    for goal in ["Find the metrics legend", "Press Tab three times"] {
+        let lab = returning_view(vec![scroll("down"), scroll("up"), scroll("down")]);
+        let e = lab.run(goal).await.unwrap_err().to_string();
+        assert_eq!(lab.clicks(), 2, "{e}");
+        assert!(e.contains("same view"), "{e}");
+        assert!(!e.contains("Metrics") && !e.contains("Other section"));
+    }
+
+    let lab = returning_view(vec![scroll("down"), scroll("up"), scroll("up"), done()]);
+    lab.run("Find the metrics legend").await.unwrap();
+    assert_eq!(lab.clicks(), 3);
+}
+
+#[tokio::test]
+async fn planner_cycle_allows_counted_tabs_across_returning_views() {
+    let lab = returning_view(vec![hotkey("tab"), hotkey("tab"), hotkey("tab"), done()]);
+    lab.run("Press Tab three times").await.unwrap();
+    assert_eq!(lab.clicks(), 3);
 }
 
 #[tokio::test]
@@ -4690,4 +4732,53 @@ async fn recovery_pauses_matching_until_a_named_run_is_verified() {
         run("List saved workflows").await.unwrap()["workflows"],
         serde_json::json!(["Another", "Video"])
     );
+}
+
+#[tokio::test]
+async fn phase6_search_recovers_a_missing_document_without_relaunching() {
+    for (enabled, matched) in [(true, true), (true, false), (false, true)] {
+        let lab = Scenario::new(
+            Device {
+                missing_document: true,
+                expected_launch_window: 6,
+                recovery_page: Mutex::new(Some(BrowserPage {
+                    window: WindowInfo {
+                        pid: 17,
+                        id: 6,
+                        app: "Safari".into(),
+                        ..Default::default()
+                    },
+                    document: format!(
+                        "https://www.google.com/search?q={}",
+                        if matched { "football" } else { "baseball" }
+                    ),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            vec![],
+            Prefs {
+                screen: enabled,
+                ..Default::default()
+            },
+        );
+        let value = lab
+            .run("Open Safari and search for football")
+            .await
+            .unwrap();
+        assert_eq!(value["verified"], enabled && matched);
+        assert_eq!(
+            value["answer"]
+                .as_str()
+                .unwrap()
+                .contains("without sending"),
+            enabled && matched
+        );
+        assert_eq!(lab.launches(), 1);
+        assert_eq!(lab.d.window.writes.load(SeqCst), 0);
+        assert_eq!(
+            *lab.d.recovery_reads.lock().unwrap(),
+            if enabled { vec![false] } else { vec![] }
+        );
+    }
 }

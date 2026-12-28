@@ -1600,3 +1600,45 @@ async fn recovery_memory_is_opt_in_local_and_uses_only_confirmed_visual_matches(
     assert!(driver.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn phase6_tracks_one_moving_native_control_without_clicking() {
+    for case in ["settled", "moving", "changed", "duplicate"] {
+        let frame = Frame {
+            window: sample_window("Notes", "Report", 91, 910),
+            targets: vec![button("el_001", "Export", 100., 100.)],
+            source: "Accessibility".into(),
+            ..Default::default()
+        };
+        let mut moved = frame.clone();
+        moved.targets[0].rect.x = 380.;
+        let mut last = moved.clone();
+        match case {
+            "moving" => last.targets[0].rect.x += 50.,
+            "changed" => last.window.id += 1,
+            "duplicate" => last.targets.push(button("el_002", "Export", 200., 100.)),
+            _ => {}
+        }
+        let driver = ControlledDriver::new("macos", last);
+        *driver.observe_queue.lock().unwrap() = VecDeque::from([Ok(frame), Ok(moved)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt
+            .run(
+                case.into(),
+                "Scroll down to find the Export button".into(),
+                Origin::Local,
+            )
+            .await;
+        if case == "settled" {
+            let value = result.unwrap();
+            assert_eq!(value["verified"], true);
+            assert_eq!(value["repositioned"], true);
+            assert!(value["answer"].as_str().unwrap().contains("moved"));
+        } else {
+            assert!(result.is_err(), "{case}");
+        }
+        assert!(driver.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
