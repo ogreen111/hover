@@ -502,6 +502,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
         lock: &Interlock,
         ticket: u64,
     ) -> Result<()>;
+    fn selected_text(&self, _window: &WindowInfo) -> Result<String> {
+        anyhow::bail!("Selected text unavailable")
+    }
     fn focus(&self, _: &WindowInfo) -> Result<()> {
         Ok(())
     }

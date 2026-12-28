@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct ActionChecks {
     pub(super) seek: bool,
     joined: bool,
+    transfer: Option<&'static str>,
     tabs: Option<crate::platform::ChromeClose>,
 }
 
@@ -81,6 +82,19 @@ pub(super) fn new_textedit(goal: &str) -> Option<&str> {
     });
     let text = COMMAND.captures(goal)?.get(1)?.as_str().trim();
     (quoted_literal(text) && !guard::injected(text)).then_some(text)
+}
+
+pub(super) fn transfer_source(goal: &str) -> Option<&'static str> {
+    let lower = crate::utterance::tail(goal).to_ascii_lowercase();
+    let command = lower.strip_prefix("please ").unwrap_or(&lower);
+    let rest = command
+        .strip_prefix("copy the selected text from ")
+        .or_else(|| command.strip_prefix("copy selected text from "))?;
+    Some(match rest {
+        "notes to a new textedit document" => "Notes",
+        "preview to a new textedit document" => "Preview",
+        _ => "",
+    })
 }
 
 fn untitled_document(frame: &Frame) -> Option<&Target> {
@@ -581,6 +595,117 @@ impl Run<'_> {
         }
         Ok(frame)
     }
+    pub(super) async fn transfer_selection(
+        &mut self,
+        c: &Session<'_>,
+        source: &'static str,
+    ) -> Result<Value> {
+        ensure!(!source.is_empty(), "Copy a selection from Notes or Preview to a new TextEdit document as a single request.");
+        if matches!(self.mode, Mode::DryRun | Mode::Guide) {
+            return Ok(
+                json!({"message":format!("Preview · Copy selected text from {source} to a new TextEdit document after review. No selection read."),"needs_drive":true}),
+            );
+        }
+        ensure!(
+            self.mode == Mode::Drive
+                && c.p.screen
+                && self.engine.device.supports().platform == "macos",
+            "Use Safety mode with desktop access on Mac to review a selection transfer."
+        );
+        self.engine.device.require_control()?;
+        self.check_drive_mode()?;
+        self.via = "Direct · Selection transfer".into();
+        self.engine
+            .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
+        let frame = self.agent_observation(false, None).await?;
+        ensure!(
+            frame.window.app == source
+                && frame.window.pid != 0
+                && frame.window.id != 0
+                && !guard::sensitive_window(&frame.window)
+                && !guard::private_frame(&frame)
+                && !frame.controls_capped
+                && !frame.browser_alert
+                && !frame.source.contains("(partial)")
+                && !frame.targets.iter().any(|t| t.protected),
+            "Focus an unprotected {source} document and select a short line first."
+        );
+        let dev = self.engine.device.clone();
+        let text = tokio::task::spawn_blocking(move || -> Result<String> {
+            ensure!(
+                dev.textedit_stopped(),
+                "Quit TextEdit before copying to a new document."
+            );
+            let text = dev.selected_text(&frame.window)?;
+            ensure!(
+                text == dev.selected_text(&frame.window)?,
+                "Selection changed. No text sent."
+            );
+            Ok(text)
+        })
+        .await??;
+        ensure!(
+            quoted_literal(&text)
+                && text.trim() == text
+                && !c.k.redactor.secret(&text)
+                && !guard::injected(&text)
+                && text
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || " ,.!?'’:-".contains(ch)),
+            "Select a short, single line of plain text without sensitive information."
+        );
+        self.ready().await?;
+        self.check_drive_mode()?;
+        self.sequence_started = true;
+        self.step = 1;
+        let launch = self
+            .launch(c, Navigation::app("TextEdit"), None, 0., true)
+            .await?;
+        let pid = launch.pid.context("Could not verify TextEdit.")?;
+        self.step = 2;
+        let mut f = self.launched_view(pid, launch.window, false).await?;
+        if let Some(button) = textedit_new_document_button(&f) {
+            let step = Step::new("Click New Document");
+            let pick = window_pick(&button.id);
+            let action = Action::resolve(&f, &step, &pick)?;
+            self.execute_agent_action(c, &mut f, &step, &pick, &action, ActionChecks::default())
+                .await?;
+            let (verified, after) = self
+                .verify_agent_action(c, &mut f, &action, &pick, None)
+                .await?;
+            ensure!(
+                verified && after.window.pid == pid,
+                "Could not verify the new document."
+            );
+            f = after;
+            self.step += 1;
+        }
+        let area = untitled_document(&f)
+            .context("Could not verify a blank, untitled TextEdit document. No text sent.")?;
+        let pick = window_pick(&area.id);
+        let step = Step {
+            text: Some(text.clone()),
+            ..Step::new("Type in the TextEdit document")
+        };
+        let action = Action::resolve(&f, &step, &pick)?;
+        let checks = ActionChecks {
+            transfer: Some(source),
+            ..Default::default()
+        };
+        self.execute_agent_action(c, &mut f, &step, &pick, &action, checks)
+            .await?;
+        let (verified, after) = self
+            .verify_agent_action(c, &mut f, &action, &pick, Some(&text))
+            .await?;
+        ensure!(
+            verified && after.window.pid == pid && after.window.id == f.window.id,
+            "Could not verify the transfer. I won’t repeat it."
+        );
+        Ok(
+            json!({"answer":format!("Copied the selection from {source} into a new TextEdit document and verified it. The document is unsaved."),"steps":self.step,"verified":true}),
+        )
+    }
+
     // macOS and Windows may activate a process before the window server or UIA
     // publishes a usable window (for example UWP Store apps hosted by
     // ApplicationFrameHost.exe). Wait only immediately after an app launch.
@@ -1365,6 +1490,7 @@ impl Run<'_> {
                         joined,
                         tabs: before_tabs.clone(),
                         seek: false,
+                        transfer: None,
                     },
                 )
                 .await
@@ -1584,19 +1710,30 @@ impl Run<'_> {
         s: &Step,
         pick: &Pick,
         action: &Action,
-        ActionChecks { joined, tabs, seek }: ActionChecks,
+        ActionChecks {
+            joined,
+            tabs,
+            seek,
+            transfer,
+        }: ActionChecks,
     ) -> Result<Option<Value>> {
         let engine = self.engine;
         let start = Instant::now();
         let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
-        let verdict = match verdict {
-            Verdict::Allow if joined => {
+        let verdict = match (verdict, transfer) {
+            (Verdict::Allow, Some(source)) => Verdict::Confirm(format!(
+                "Copy the selection from {source} to the blank TextEdit document?"
+            )),
+            (Verdict::Confirm(why), Some(source)) => Verdict::Confirm(format!(
+                "{why}. Copy the selection from {source} to the blank TextEdit document?"
+            )),
+            (Verdict::Allow, _) if joined => {
                 Verdict::Confirm("Check the text. Line breaks removed.".into())
             }
-            Verdict::Confirm(why) if joined => {
+            (Verdict::Confirm(why), _) if joined => {
                 Verdict::Confirm(format!("{why}. Line breaks removed."))
             }
-            other => other,
+            (other, _) => other,
         };
         let rect = action.target.rect;
         let title = c.k.redactor.display(&action.label());
@@ -1661,7 +1798,8 @@ impl Run<'_> {
             .before_input(&f.window, action, deadline, |latest| {
                 if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some() {
                     ensure!(
-                        textedit_area(latest).is_some(),
+                        textedit_area(latest).is_some()
+                            && (transfer.is_none() || untitled_document(latest).is_some()),
                         "I could no longer verify the TextEdit document. No text sent."
                     );
                 }

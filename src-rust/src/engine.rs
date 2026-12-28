@@ -2523,6 +2523,10 @@ impl Runtime {
             !k.redactor.secret(said) && !k.redactor.secret(typed),
             "Remove sensitive values from the task"
         );
+        let transfer = direct
+            .is_none()
+            .then(|| agent::transfer_source(goal))
+            .flatten();
         let selected_workflow = if let Some(workflow::Command::Use { name, .. }) = &workflow_command
         {
             Some(
@@ -2533,6 +2537,7 @@ impl Runtime {
         } else if let Some(saved) = &named_request {
             Some(saved.clone())
         } else if chat.is_some()
+            && transfer.is_none()
             && direct.is_none()
             && !workflow_control
             && chrome_tab.is_none()
@@ -2731,10 +2736,16 @@ impl Runtime {
         // Resolve explicit desktop commands once, before the first UI event.
         // The shell can clear both surfaces in one pass instead of leaving the
         // console in front while a screen command waits for the router.
+        let pair = direct
+            .is_none()
+            .then(|| crate::navigation::app_pair(goal))
+            .flatten();
         let mut navigation = None;
         let mut ordered = None;
         let tab_cmd_present = direct.is_none() && tabs::parse(goal).is_some();
         if !page_scroll
+            && transfer.is_none()
+            && pair.is_none()
             && !workflow_control
             && direct.is_none()
             && post_tabs.is_none()
@@ -2782,7 +2793,9 @@ impl Runtime {
             }
         }
         if origin == Origin::Local {
-            let desktop = point_target.is_some()
+            let desktop = transfer.is_some()
+                || pair.is_some()
+                || point_target.is_some()
                 || (!handled_explicit
                     && (page_scroll
                         || x_search
@@ -2836,6 +2849,15 @@ impl Runtime {
                 }
                 if let Some(saved) = &selected_workflow {
                     job.log("workflow", &format!("Using saved workflow: {}", saved.name), "", None, None, None)?;
+                }
+                if let Some(source)=transfer {
+                    ensure!(origin!=Origin::Mcp && typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="transfer.textedit","Ask Hover directly to transfer a selection.");
+                    return job.transfer_selection(&ctx,source).await;
+                }
+                if let Some(apps) = pair {
+                    ensure!(origin != Origin::Mcp && typed == goal && resumed.is_none() && first_look.route == "navigation.pair",
+                        "Ask Hover directly to open both apps.");
+                    return job.open_pair(&ctx, apps).await;
                 }
                 if let Some(DirectTool::Forecast) = direct {
                     self.lock.hands_off(ticket);
@@ -2998,7 +3020,9 @@ impl Runtime {
                 }
                 let resumed_goal = resumed_post_request.map(post_tabs::Request::goal);
                 let completed_goal = resumed_goal.as_deref().unwrap_or(goal);
-                job.capture_workflow_result(completed_goal, value, &mut chat, &k.redactor);
+                if transfer.is_none() {
+                    job.capture_workflow_result(completed_goal, value, &mut chat, &k.redactor);
+                }
 
                 let verified = value["verified"] == true;
                 if value["image"] == true && value["loaded"] == true {

@@ -90,6 +90,16 @@ impl Navigation {
     }
 }
 
+/// Only two explicit launch commands, with no generated names or extra actions.
+pub(crate) fn app_pair(goal: &str) -> Option<[&'static str; 2]> {
+    let text = crate::utterance::tail(goal.trim()).to_ascii_lowercase();
+    let text = text.strip_prefix("please ").unwrap_or(&text);
+    let (first, second) = text.strip_prefix("open ")?.split_once(" then open ")?;
+    let first = application(first.strip_suffix(',').unwrap_or(first))?;
+    let second = application(second)?;
+    (first != second).then_some([first, second])
+}
+
 pub(crate) fn application(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "safari" => Some("Safari"),
@@ -814,6 +824,29 @@ pub fn same_page(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_apps_require_two_distinct_known_destinations() {
+        assert_eq!(
+            app_pair("Please open Calculator, then open Apple Notes."),
+            Some(["Calculator", "Notes"])
+        );
+        assert_eq!(
+            app_pair("Open Google Chrome then open Preview"),
+            Some(["Google Chrome", "Preview"])
+        );
+        for goal in [
+            "Open Notes then open Apple Notes",
+            "Never mind, open Notes then open Preview",
+            "Open Notes then open https://example.com",
+            "Open Calculator if ready then open Notes",
+            "Open Notes then open Preview then open Mail",
+            "Open Notes then open Mail and send a message",
+            "Open Notes then open /tmp/app",
+        ] {
+            assert!(app_pair(goal).is_none(), "{goal}");
+        }
+    }
 
     #[test]
     fn bare_filenames_are_not_domains() {

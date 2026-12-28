@@ -12,6 +12,9 @@ use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Default)]
 struct Device {
+    selection: Option<&'static str>,
+    selection_reads: AtomicUsize,
+    change_selection: bool,
     scroll_sources: Vec<&'static str>,
     sensitive_title: bool,
     inject_on_read: Option<usize>,
@@ -41,6 +44,8 @@ struct Device {
     existing_editor: bool,
     unknown_value: bool,
     switch_on_launch: bool,
+    changed_focus: Option<LaunchInfo>,
+    failing_app: Option<&'static str>,
     no_foreground: bool,
     unreadable: bool,
     offline_monitor: bool,
@@ -161,6 +166,9 @@ impl DesktopDriver for Device {
             "Read another app's window while waiting for Grok"
         );
         let read = self.observations.fetch_add(1, SeqCst) + 1;
+        if self.selection.is_some() && self.destinations.lock().unwrap().is_empty() {
+            return self.window.observe(pixels);
+        }
         if self.mac_launch
             && (read <= self.missing_reads
                 || self.launch_checks.load(SeqCst) <= self.delayed_window)
@@ -333,6 +341,9 @@ impl DesktopDriver for Device {
             .lock()
             .unwrap()
             .push((app.to_owned(), None));
+        if self.failing_app == Some(app) {
+            anyhow::bail!("App launch failed after dispatch");
+        }
         Ok(())
     }
     fn post_frame(&self, pid: u32, url: &str) -> Result<Option<Frame>> {
@@ -451,6 +462,16 @@ impl DesktopDriver for Device {
         assert!(current.tab_ids.contains(&tab) && lock.live(t));
         self.closed_tabs.lock().unwrap().push(tab);
         Ok(())
+    }
+    fn selected_text(&self, w: &WindowInfo) -> Result<String> {
+        assert_eq!((w.pid, w.id), (17, 6));
+        let n = self.selection_reads.fetch_add(1, SeqCst);
+        Ok(if n > 0 && self.change_selection {
+            "different"
+        } else {
+            self.selection.unwrap()
+        }
+        .into())
     }
     fn textedit_stopped(&self) -> bool {
         !self.existing_editor
@@ -587,6 +608,11 @@ impl DesktopDriver for Device {
         if self.mac_launch {
             let check = self.launch_checks.fetch_add(1, SeqCst);
             info.window = if check < self.delayed_window { 0 } else { 6 };
+            if check > 0 && launches.len() == 1 && expected.is_none() {
+                if let Some(changed) = &self.changed_focus {
+                    return Ok(changed.clone());
+                }
+            }
             if check > 0 && self.switch_on_launch {
                 info.pid = 99;
                 info.app = "Mail".into();
@@ -1649,6 +1675,98 @@ async fn a_different_browser_process_cannot_verify_a_launch() {
         .contains("couldn’t verify the page"));
     assert_eq!(lab.launches(), 1);
 }
+
+const TWO_APPS: &str = "Open Calculator, then open Notes";
+
+fn ordered_apps(device: Device) -> Scenario {
+    Scenario::new(
+        Device {
+            mac_launch: true,
+            ..device
+        },
+        vec![],
+        screen(),
+    )
+}
+
+#[tokio::test]
+async fn phase7_opens_and_verifies_both_apps_in_order_without_screen_input() {
+    let lab = ordered_apps(Device::default());
+    let value = lab.run(TWO_APPS).await.unwrap();
+    assert_eq!(value["verified"], true);
+    assert_eq!(value["opened"], serde_json::json!(["Calculator", "Notes"]));
+    assert_eq!(
+        *lab.d.destinations.lock().unwrap(),
+        [("Calculator".into(), None), ("Notes".into(), None)]
+    );
+    assert!(lab.d.launch_checks.load(SeqCst) >= 3);
+    assert_eq!(lab.d.observations.load(SeqCst), 0);
+    assert!(lab.screens().is_empty());
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
+async fn phase7_rechecks_the_first_app_before_opening_the_second() {
+    for (app, pid, window) in [
+        ("Calculator", 99, 6),
+        ("Calculator", 17, 9),
+        ("Mail", 17, 6),
+    ] {
+        let lab = ordered_apps(Device {
+            changed_focus: Some(LaunchInfo {
+                app: app.into(),
+                pid,
+                window,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(lab.run(TWO_APPS).await.is_err());
+        assert!(lab.d.launch_checks.load(SeqCst) >= 2);
+        assert_eq!(
+            *lab.d.destinations.lock().unwrap(),
+            [("Calculator".into(), None)]
+        );
+        assert_eq!(lab.clicks(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase7_preview_and_background_never_dispatch_either_app() {
+    for mode in [Mode::DryRun, Mode::Background] {
+        let lab = ordered_apps(Device::default());
+        *lab.rt.mode.lock().unwrap() = mode;
+        let result = lab.run(TWO_APPS).await;
+        if mode == Mode::Background {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap()["needs_drive"], true);
+        }
+        assert_eq!(lab.launches(), 0);
+        assert_eq!(lab.clicks(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase7_retry_does_not_replay_a_partial_app_sequence() {
+    let lab = ordered_apps(Device {
+        failing_app: Some("Notes"),
+        ..Default::default()
+    });
+    assert!(lab.run(TWO_APPS).await.is_err());
+    assert_eq!(
+        *lab.d.destinations.lock().unwrap(),
+        [("Calculator".into(), None), ("Notes".into(), None)]
+    );
+    let retry = lab
+        .rt
+        .run("retry".into(), "try again".into(), Origin::Local)
+        .await;
+    assert!(retry.is_err());
+    assert_eq!(lab.launches(), 2);
+    assert_eq!(lab.clicks(), 0);
+}
+
 #[tokio::test]
 async fn navigation_preview_background_device_only_and_no_access_client_never_launch() {
     for mode in [Mode::DryRun, Mode::Guide, Mode::Background] {
@@ -4782,5 +4900,183 @@ async fn phase6_search_recovers_a_missing_document_without_relaunching() {
             *lab.d.recovery_reads.lock().unwrap(),
             if enabled { vec![false] } else { vec![] }
         );
+    }
+}
+
+#[tokio::test]
+async fn phase7_keeps_review_and_rejects_remote_requests() {
+    let lab = ordered_apps(Device::default());
+    let job = lab.start("Open Calculator, then open Terminal", Origin::Local);
+    let card = lab.review().await;
+    assert!(card.label.contains("Terminal"));
+    assert_eq!(lab.launches(), 1);
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.launches(), 1);
+    let remote = ordered_apps(Device::default());
+    assert!(remote.start(TWO_APPS, Origin::Mcp).await.unwrap().is_err());
+    assert_eq!(remote.launches(), 0);
+}
+
+#[tokio::test]
+async fn phase7_voice_waits_for_a_real_window_and_never_replays_a_failed_launch() {
+    let voice = ordered_apps(Device {
+        delayed_window: 2,
+        ..Default::default()
+    });
+    assert_eq!(
+        voice.start(TWO_APPS, Origin::Voice).await.unwrap().unwrap()["verified"],
+        true
+    );
+    assert_eq!(voice.launches(), 2);
+    let failed = ordered_apps(Device {
+        failing_app: Some("Calculator"),
+        ..Default::default()
+    });
+    assert!(failed.run(TWO_APPS).await.is_err());
+    assert!(failed
+        .rt
+        .run("retry".into(), "try again".into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(failed.launches(), 1);
+}
+
+#[tokio::test]
+async fn phase7_requires_desktop_access_before_starting() {
+    let lab = ordered_apps(Device::default());
+    lab.rt.prefs.write().unwrap().screen = false;
+    assert!(lab.run(TWO_APPS).await.is_err());
+    assert_eq!(lab.launches(), 0);
+    assert_eq!(lab.d.observations.load(SeqCst), 0);
+}
+
+#[cfg(target_os = "macos")]
+const TRANSFER: &str = "Copy the selected text from Notes to a new TextEdit document.";
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase7_transfer_requires_review_and_verifies_once() {
+    for (origin, accept) in [
+        (Origin::Local, true),
+        (Origin::Voice, true),
+        (Origin::Local, false),
+    ] {
+        let lab = launch_edit(Device {
+            selection: Some("hello from Hover"),
+            ..Default::default()
+        });
+        let job = lab.start(TRANSFER, origin);
+        let card = lab.review().await;
+        assert!(card.details.contains("hello from Hover") && card.reason.contains("Notes"));
+        assert_eq!(lab.clicks(), 0);
+        lab.rt.respond(&card.nonce, accept).unwrap();
+        let result = job.await.unwrap();
+        if accept {
+            let value = result.unwrap();
+            assert_eq!(value["verified"], true);
+            assert!(!value.to_string().contains("hello from Hover"));
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!((lab.launches(), lab.clicks()), (1, usize::from(accept)));
+        assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+        assert!(!serde_json::to_string(&lab.rt.store.history().unwrap())
+            .unwrap()
+            .contains("hello from Hover"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase7_transfer_stops_on_unsafe_or_changed_source() {
+    for (text, change, existing, goal) in [
+        ("password is 123", false, false, TRANSFER),
+        ("hello\nworld", false, false, TRANSFER),
+        ("hello", true, false, TRANSFER),
+        ("hello", false, true, TRANSFER),
+        (
+            "hello",
+            false,
+            false,
+            "Copy selected text from Preview to a new TextEdit document",
+        ),
+        (
+            "hello",
+            false,
+            false,
+            "Copy selected text from Notes to a new TextEdit document and save it",
+        ),
+    ] {
+        let lab = launch_edit(Device {
+            selection: Some(text),
+            change_selection: change,
+            existing_editor: existing,
+            ..Default::default()
+        });
+        assert!(lab.start(goal, Origin::Local).await.unwrap().is_err());
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+        assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase7_transfer_refuses_unreviewed_reads() {
+    for (mode, origin) in [
+        (Mode::DryRun, Origin::Local),
+        (Mode::Yolo, Origin::Local),
+        (Mode::Drive, Origin::Mcp),
+    ] {
+        let lab = launch_edit(Device {
+            selection: Some("hello"),
+            ..Default::default()
+        });
+        *lab.rt.mode.lock().unwrap() = mode;
+        let result = lab.start(TRANSFER, origin).await.unwrap();
+        assert_eq!(result.is_ok(), mode == Mode::DryRun);
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase7_transfer_mismatch_never_retypes() {
+    let lab = Scenario::new(
+        Device {
+            mac_launch: true,
+            textedit: true,
+            selection: Some("hello"),
+            text_result: Some("different"),
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    );
+    let job = lab.start(TRANSFER, Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!((lab.launches(), lab.clicks()), (1, 1));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase7_transfer_rechecks_blank_document_after_approval() {
+    for saved in [true, false] {
+        let lab = launch_edit(Device {
+            selection: Some("hello from Hover"),
+            saved_document: saved,
+            ..Default::default()
+        });
+        let job = lab.start(TRANSFER, Origin::Local);
+        if !saved {
+            let card = lab.review().await;
+            lab.d.window.moved.store(true, SeqCst);
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        assert!(job.await.unwrap().is_err());
+        assert_eq!((lab.launches(), lab.clicks()), (1, 0));
     }
 }

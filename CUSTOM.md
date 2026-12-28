@@ -61,3 +61,19 @@ Workflow counts require desktop control mode, screen context and Accessibility. 
 - If a click sequence stops after dispatch, “try again” in the same conversation asks you to check the result and name the remaining step. Hover keeps no pending clicks for a later task.
 - During “Scroll down to find the Export button,” a native control that moves once gets one more position check. Hover reports the settled position without clicking. A second move, ambiguous label, or changed window stops the check.
 - During a planned desktop task, Hover stops before repeating the same action on a view it left and returned to. This uses temporary fingerprints within the current run. Explicit repetitions and calculator keys retain their existing limits. A page whose contents keep changing may still reach the normal step limit.
+
+## Opening two apps in order
+
+Type or say “Open Calculator, then open Notes” directly in Hover. This local route accepts two distinct names from Hover’s built-in app list. Use Safety mode with desktop access enabled. Preview and Guide show both destinations without launching them.
+
+Hover verifies the first app’s process and window, then checks both again immediately before opening the second app. If focus changed, it stops. Each app keeps its normal review rules. The result lists both apps only after Hover confirms the second window. A generic “try again” cannot repeat a partially dispatched pair. Check the active window and ask for the remaining app by name.
+
+This route uses the system launcher. It does not transfer content between apps, click controls, or accept requests from MCP clients.
+
+## Copying selected text into TextEdit
+
+On macOS, quit TextEdit and select a short line in Notes. With Safety mode and desktop access on, type or say “Copy the selected text from Notes to a new TextEdit document.” You can also name Preview if it exposes the selection through an accessible text control. Preview mode and Guide describe the request without reading the selection.
+
+Hover reads the selection twice from the same window, opens TextEdit and checks for a blank Untitled document. Review the exact text before approving. Cancel leaves the document empty. Hover checks the destination again after approval, types once and verifies the resulting text. If verification fails, check the document before doing anything else. Hover leaves it unsaved.
+
+The transfer uses macOS Accessibility without the clipboard or a planning model. It accepts one line of letters, numbers, spaces and basic punctuation up to 120 UTF-8 bytes. Protected fields, missing protection information, inaccessible PDF selections, existing documents and MCP requests are unsupported. The text goes on the approval card and is excluded from the task result and history.

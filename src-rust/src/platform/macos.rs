@@ -32,6 +32,7 @@ extern "C" {
     fn rd_select_browser_tab_for_close(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_verify_selected_browser_tab(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_textedit_stopped() -> bool;
+    fn rd_selected_text(pid: i32, wid: u32, app: *const c_char) -> *mut c_char;
     fn rd_top() -> *mut c_char;
     fn rd_top_on(display: u32) -> *mut c_char;
     fn rd_displays(list_windows: bool) -> *mut c_char;
@@ -901,6 +902,23 @@ impl DesktopDriver for Native {
     }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         top().ok().map(|w| (w.pid, w.id))
+    }
+    fn selected_text(&self, window: &WindowInfo) -> Result<String> {
+        const UNAVAILABLE: &str = "Selected text unavailable";
+        let pid = i32::try_from(window.pid).context(UNAVAILABLE)?;
+        let wid = u32::try_from(window.id).context(UNAVAILABLE)?;
+        ensure!(!window.app.trim().is_empty(), UNAVAILABLE);
+        let app = CString::new(window.app.as_str()).context(UNAVAILABLE)?;
+        let [text] = decode::<[String; 1]>(unsafe { rd_selected_text(pid, wid, app.as_ptr()) })
+            .context(UNAVAILABLE)?;
+        ensure!(
+            !text.trim().is_empty()
+                && text.chars().count() <= 120
+                && !text.contains(char::is_control)
+                && !text.contains(['\u{2028}', '\u{2029}']),
+            UNAVAILABLE
+        );
+        Ok(text)
     }
     fn focus(&self, win: &WindowInfo) -> Result<()> {
         ensure!(

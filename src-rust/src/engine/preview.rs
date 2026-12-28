@@ -127,6 +127,15 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if post_tabs::unresolved_tab_follow_up(goal) {
         return fixed("browser.close_unresolved", "");
     }
+    if let Some(source) = agent::transfer_source(goal) {
+        return Preview {
+            reads_screen: true,
+            ..fixed("transfer.textedit", source)
+        };
+    }
+    if let Some([first, second]) = crate::navigation::app_pair(goal) {
+        return fixed("navigation.pair", format!("{first} then {second}"));
+    }
     let navigation = crate::navigation::parse(goal);
     let ordered = if navigation.is_none() {
         click_sequence(goal)

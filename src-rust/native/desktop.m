@@ -1177,6 +1177,57 @@ static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
     return match;
 }
 
+// top() can fall back to a visible window when the active app has no candidate.
+static BOOL selectionMatches(AXUIElementRef app, pid_t pid, uint32_t wid, NSString *owner,
+                             id window, id field) {
+    pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if ((active == getpid() ? atomic_load(&lastExternalApp) : active) != pid) return NO;
+    NSDictionary *front = top();
+    if ([front[@"pid"] intValue] != pid || [front[@"id"] unsignedIntValue] != wid ||
+        ![front[@"app"] isEqual:owner] || ![attribute(app, @"AXFocusedWindow") isEqual:window] ||
+        ![standardWindowForBounds(app, front) isEqual:window] ||
+        ![attribute(app, @"AXFocusedUIElement") isEqual:field]) return NO;
+
+    AXUIElementRef control = (__bridge AXUIElementRef)field;
+    pid_t actual = 0;
+    if (AXUIElementGetPid((__bridge AXUIElementRef)window, &actual) != kAXErrorSuccess || actual != pid ||
+        AXUIElementGetPid(control, &actual) != kAXErrorSuccess || actual != pid ||
+        ![attribute(control, @"AXWindow") isEqual:window] ||
+        attribute(control, NSAccessibilityContainsProtectedContentAttribute) != (__bridge id)kCFBooleanFalse)
+        return NO;
+    id role = attribute(control, @"AXRole");
+    if (![role isEqual:@"AXTextArea"] && ![role isEqual:@"AXTextField"]) return NO;
+    // Plain text controls can have no subrole. Reject failed reads and unrecognized subroles.
+    CFTypeRef raw = NULL;
+    AXError status = AXUIElementCopyAttributeValue(control, kAXSubroleAttribute, &raw);
+    if (raw) CFRelease(raw);
+    return status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue;
+}
+
+char *rd_selected_text(int pid, uint32_t wid, const char *expectedApp) {
+    @autoreleasepool {
+        if (pid <= 0 || pid == getpid() || !wid || !expectedApp || !AXIsProcessTrusted()) return NULL;
+        NSString *owner = [NSString stringWithUTF8String:expectedApp];
+        if (!owner.length) return NULL;
+        AXUIElementRef app = axApplication(pid, .12);
+        if (!app) return NULL;
+        id window = attribute(app, @"AXFocusedWindow");
+        id field = attribute(app, @"AXFocusedUIElement");
+        NSString *text = nil;
+        if (window && field && CFGetTypeID((__bridge CFTypeRef)window) == AXUIElementGetTypeID() &&
+            CFGetTypeID((__bridge CFTypeRef)field) == AXUIElementGetTypeID() &&
+            selectionMatches(app, pid, wid, owner, window, field)) {
+            text = attribute((__bridge AXUIElementRef)field, @"AXSelectedText");
+            // Up to two UTF-16 units per scalar. Rust checks the exact 120-scalar limit.
+            if (![text isKindOfClass:NSString.class] || !text.length || text.length > 240 ||
+                ![text dataUsingEncoding:NSUTF8StringEncoding] ||
+                !selectionMatches(app, pid, wid, owner, window, field)) text = nil;
+        }
+        CFRelease(app);
+        return text ? encoded(@[text]) : NULL;
+    }
+}
+
 // Find the single visible browser window on a requested display when another
 // app (such as Terminal) sits side-by-side higher in Z-order. Never guess if
 // multiple browser windows exist on that display.

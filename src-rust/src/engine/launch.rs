@@ -35,14 +35,91 @@ fn search_matches(terms: &str, document: &str) -> bool {
     found
 }
 
+#[derive(Clone, Copy)]
+enum Handoff {
+    Single,
+    First,
+    Second {
+        app: &'static str,
+        pid: u32,
+        window: u64,
+    },
+}
+
 impl Run<'_> {
+    pub(super) async fn open_pair(
+        &mut self,
+        c: &Session<'_>,
+        apps: [&'static str; 2],
+    ) -> Result<Value> {
+        ensure!(
+            self.mode != Mode::Background,
+            "Choose a desktop mode to open apps."
+        );
+        let [first, second] = apps;
+        if !self.mode.drives_desktop() {
+            let proposal = format!("Open {first}, then open {second}");
+            return Ok(
+                json!({"message":format!("Preview · {proposal}. No apps opened."), "proposed":proposal,
+                "remaining":2, "needs_drive":self.mode==Mode::DryRun}),
+            );
+        }
+        ensure!(
+            c.p.screen,
+            "Enable desktop access to verify both app windows."
+        );
+        self.via = "Direct · System launcher".into();
+        self.engine
+            .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
+        self.engine.event(
+            "plan",
+            json!({"req_id":self.id,"steps":apps.map(|app| format!("Open {app}"))}),
+        );
+        self.step = 1;
+        let start = self
+            .launch_from(c, Navigation::app(first), None, 0., true, Handoff::First)
+            .await?;
+        let pid = start.pid.filter(|_| start.window != 0).with_context(|| {
+            format!("I couldn’t verify the {first} window. I stopped before opening {second}.")
+        })?;
+        self.step = 2;
+        let previous = Handoff::Second {
+            app: first,
+            pid,
+            window: start.window,
+        };
+        let finish = self
+            .launch_from(c, Navigation::app(second), None, 0., true, previous)
+            .await?;
+        ensure!(
+            finish.pid.is_some() && finish.window != 0,
+            "I verified {first} but couldn’t verify the {second} window."
+        );
+        Ok(
+            json!({"answer":format!("Opened {first}, then {second}. {second} is in front."),"opened":apps,"verified":true,"steps":2}),
+        )
+    }
+
     pub(super) async fn launch(
+        &mut self,
+        c: &Session<'_>,
+        nav: Navigation,
+        origin_frame: Option<&Frame>,
+        plan_ms: f64,
+        explicit: bool,
+    ) -> Result<Launch> {
+        self.launch_from(c, nav, origin_frame, plan_ms, explicit, Handoff::Single)
+            .await
+    }
+
+    async fn launch_from(
         &mut self,
         c: &Session<'_>,
         mut nav: Navigation,
         origin_frame: Option<&Frame>,
         plan_ms: f64,
         explicit: bool,
+        handoff: Handoff,
     ) -> Result<Launch> {
         let engine = self.engine;
         self.ready().await?;
@@ -284,9 +361,27 @@ impl Run<'_> {
         let search = nav.google_terms.as_deref().filter(|_| {
             explicit && self.origin != Origin::Mcp && display.is_none() && browser.is_some()
         });
+        if matches!(handoff, Handoff::First) {
+            self.sequence_started = true;
+        }
         // Running on a blocking thread must not let a cancelled request launch later.
         let dispatch = tokio::task::spawn_blocking(move || {
             ensure!(lock.live(ticket), "Stopped before launch");
+            if let Handoff::Second {
+                app: name,
+                pid,
+                window,
+            } = handoff
+            {
+                let front = dev.launch_info(None)?;
+                ensure!(
+                    front.pid == pid
+                        && u64::from(front.window) == window
+                        && same_app(name, &front.app),
+                    "Focus changed before the second app. Stopped."
+                );
+                ensure!(lock.live(ticket), "Stopped before launch");
+            }
             match destination {
                 Destination::Url(url) if post_browser.is_some() => dev.open_post(&url, browser),
                 Destination::Url(url) if display.is_some() => {
@@ -389,6 +484,9 @@ impl Run<'_> {
                 ..Default::default()
             }) {
                 bail!("Private window excluded. I won’t inspect or repeat the launch.");
+            }
+            if !matches!(handoff, Handoff::Single) && info.window == 0 {
+                continue;
             }
             verified = !web
                 || ((read == Some(info.pid) || (auto_first && !info.document.is_empty()))
