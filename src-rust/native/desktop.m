@@ -1156,7 +1156,7 @@ static uint32_t browserSourceID;
 static uint32_t browserSourceDisplay;
 static pid_t browserSourceForeground;
 
-static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
+static id uniqueWindowForBounds(AXUIElementRef app, NSDictionary *front, BOOL standardOnly) {
     NSDictionary *b = front[@"bounds"];
     CGRect expected = CGRectMake([b[@"x"] doubleValue], [b[@"y"] doubleValue],
                                  [b[@"w"] doubleValue], [b[@"h"] doubleValue]);
@@ -1164,7 +1164,7 @@ static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
     id match = nil;
     for (id entry in attribute(app, @"AXWindows")) {
         AXUIElementRef element = (__bridge AXUIElementRef)entry;
-        if (![attribute(element, @"AXSubrole") isEqual:@"AXStandardWindow"]) continue;
+        if (standardOnly && ![attribute(element, @"AXSubrole") isEqual:@"AXStandardWindow"]) continue;
         CGRect r = axBounds(element);
         if (fabs(r.origin.x - expected.origin.x) <= 4 &&
             fabs(r.origin.y - expected.origin.y) <= 4 &&
@@ -1175,6 +1175,10 @@ static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
         }
     }
     return match;
+}
+
+static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
+    return uniqueWindowForBounds(app, front, YES);
 }
 
 // top() can fall back to a visible window when the active app has no candidate.
@@ -1202,6 +1206,62 @@ static BOOL selectionMatches(AXUIElementRef app, pid_t pid, uint32_t wid, NSStri
     AXError status = AXUIElementCopyAttributeValue(control, kAXSubroleAttribute, &raw);
     if (raw) CFRelease(raw);
     return status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue;
+}
+
+// Unsupported optional attributes are normal. A failed AX request is inconclusive.
+static BOOL dialogAttributesClear(AXUIElementRef window) {
+    for (NSString *key in @[@"AXSubrole", @"AXModal", @"AXSheets", @"AXChildren"]) {
+        CFTypeRef raw = NULL;
+        AXError status = AXUIElementCopyAttributeValue(window, (__bridge CFStringRef)key, &raw);
+        id value = CFBridgingRelease(raw);
+        if (status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue) continue;
+        if (status != kAXErrorSuccess || !value) return NO;
+        if ([key isEqual:@"AXSubrole"]) {
+            if (![value isKindOfClass:NSString.class] || [value containsString:@"Dialog"] ||
+                [value isEqual:@"AXSheet"]) return NO;
+        } else if ([key isEqual:@"AXModal"]) {
+            if (![value isEqual:@NO]) return NO;
+        } else {
+            if (![value isKindOfClass:NSArray.class]) return NO;
+            if ([key isEqual:@"AXSheets"] && [value count]) return NO;
+            for (id child in value) {
+                if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) return NO;
+                id role = attribute((__bridge AXUIElementRef)child, @"AXRole");
+                if (!role || [role isEqual:@"AXSheet"] || [role isEqual:@"AXDialog"]) return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+bool rd_check_dialog(int pid, uint32_t wid, const char *expectedApp) {
+    @autoreleasepool {
+        if (pid <= 0 || pid == getpid() || !wid || !expectedApp || !AXIsProcessTrusted()) return false;
+        NSString *owner = [NSString stringWithUTF8String:expectedApp];
+        pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        if ((active == getpid() ? atomic_load(&lastExternalApp) : active) != pid) return false;
+        NSDictionary *front = top();
+        if (!owner.length || ![front[@"app"] isEqual:owner] || [front[@"pid"] intValue] != pid ||
+            [front[@"id"] unsignedIntValue] != wid) return false;
+        AXUIElementRef app = axApplication(pid, .1);
+        if (!app) return false;
+        id window = attribute(app, @"AXFocusedWindow");
+        id pinned = uniqueWindowForBounds(app, front, NO);
+        CFRelease(app);
+        if (![pinned isEqual:window] || CFGetTypeID((__bridge CFTypeRef)window) != AXUIElementGetTypeID()) return false;
+        AXUIElementRef focused = (__bridge AXUIElementRef)window;
+        pid_t actual = 0;
+        if (AXUIElementGetPid(focused, &actual) != kAXErrorSuccess || actual != pid ||
+            ![attribute(focused, @"AXRole") isEqual:@"AXWindow"] || !dialogAttributesClear(focused))
+            return false;
+
+        app = axApplication(pid, .1);
+        if (!app) return false;
+        BOOL unchanged = [attribute(app, @"AXFocusedWindow") isEqual:window];
+        CFRelease(app);
+        active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        return unchanged && (active == getpid() ? atomic_load(&lastExternalApp) : active) == pid;
+    }
 }
 
 char *rd_selected_text(int pid, uint32_t wid, const char *expectedApp) {

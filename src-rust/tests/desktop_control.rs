@@ -113,6 +113,7 @@ struct ControlledDriver {
     tiles: Mutex<Vec<(u64, String)>>,
     front: Mutex<Option<(u32, u64)>>,
     point_scans: AtomicUsize,
+    dialog: std::sync::atomic::AtomicBool,
     focus_calls: AtomicUsize,
     textedit_stopped: bool,
     on_dispatch: Mutex<Option<DispatchHook>>,
@@ -131,6 +132,7 @@ impl ControlledDriver {
             tiles: Mutex::new(Vec::new()),
             front: Mutex::new(None),
             point_scans: AtomicUsize::new(0),
+            dialog: Default::default(),
             focus_calls: AtomicUsize::new(0),
             textedit_stopped: true,
             on_dispatch: Mutex::new(None),
@@ -188,6 +190,10 @@ impl DesktopDriver for ControlledDriver {
             },
             windows,
         }])
+    }
+    fn check_dialog(&self, _: &WindowInfo) -> Result<()> {
+        anyhow::ensure!(!self.dialog.load(SeqCst), "Unexpected dialog");
+        Ok(())
     }
     fn observe_for_point(&self, window: &WindowInfo) -> Result<Frame> {
         assert_ne!(window.id, 0);
@@ -1641,4 +1647,272 @@ async fn phase6_tracks_one_moving_native_control_without_clicking() {
         assert!(driver.actions().is_empty());
         assert_eq!(brain.call_count(), 0);
     }
+}
+
+const SEEK_CLICK: &str = "Scroll down to find and click the Next page button";
+
+fn phase9_frame() -> Frame {
+    let window = sample_window("Safari", "Reports", 91, 910);
+    let mut frame = Frame {
+        document: Some(window.bounds),
+        window,
+        source: "Accessibility".into(),
+        targets: vec![button("el_001", "Overview", 400., 300.)],
+        ..Default::default()
+    };
+    frame.index().unwrap();
+    frame
+}
+
+#[tokio::test]
+async fn phase9_split_text_guides_without_clicking() {
+    for case in [
+        "stable",
+        "moved",
+        "window",
+        "duplicate",
+        "pane",
+        "protected",
+    ] {
+        let mut first = phase9_frame();
+        first.source = "Accessibility + Vision".into();
+        for (label, x) in [("Next", 100.), ("page", 154.)] {
+            let mut t = button("", label, x, 125.);
+            t.role = "ocr".into();
+            t.rect.w = 50.;
+            t.rect.h = 20.;
+            first.targets.push(t);
+        }
+        first.index().unwrap();
+        let mut second = first.clone();
+        match case {
+            "moved" => second.targets[2].rect.x += 2.,
+            "window" => second.window.id += 1,
+            "duplicate" => second.targets.push(button("", "Next page", 500., 300.)),
+            "pane" => second.document = None,
+            "protected" => second.targets[2].protected = true,
+            _ => {}
+        }
+        second.index().unwrap();
+        let driver = ControlledDriver::new("macos", second);
+        driver.observe_queue.lock().unwrap().push_back(Ok(first));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt.run(case.into(), SEEK_CLICK.into(), Origin::Local).await;
+        if case == "stable" {
+            let value = result.unwrap();
+            assert_eq!(value["visual"], true);
+            assert_eq!(value["verified"], false);
+            assert!(value["answer"].as_str().unwrap().contains("top left"));
+        } else {
+            assert!(result.is_err(), "{case} {result:?}");
+        }
+        assert!(driver.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase9_scroll_and_click_requires_fresh_approval() {
+    for case in [
+        "approve",
+        "deny",
+        "changed",
+        "duplicate",
+        "unchanged",
+        "moved",
+        "twice",
+        "dialog",
+        "decline_move",
+        "after_dialog",
+    ] {
+        let driver = ControlledDriver::new("macos", phase9_frame());
+        let weak = Arc::downgrade(&driver);
+        *driver.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+            if matches!(a.gesture, Gesture::Click) {
+                if case == "after_dialog" {
+                    weak.upgrade().unwrap().dialog.store(true, SeqCst);
+                }
+                if case == "unchanged" {
+                    return;
+                }
+                f.targets = vec![button("", "Previous", 400., 300.)];
+            } else {
+                f.targets.push(button("", "Next page", 400., 400.));
+            }
+            f.index().unwrap();
+        }));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let runner = rt.clone();
+        let task = tokio::spawn(async move {
+            runner
+                .run(case.into(), SEEK_CLICK.into(), Origin::Local)
+                .await
+        });
+        for _ in 0..300 {
+            if task.is_finished() || rt.card().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let Some(card) = rt.card() else {
+            task.abort();
+            panic!("missing review {case}: {:?}", task.await)
+        };
+        assert!(card.label.contains("Next page"));
+        assert_eq!(driver.actions().len(), 1);
+        assert!(matches!(
+            driver.actions()[0].gesture,
+            Gesture::Scroll { .. }
+        ));
+        {
+            let mut f = driver.steady_frame.lock().unwrap();
+            if case == "dialog" {
+                driver.dialog.store(true, SeqCst);
+            }
+            if case == "changed" {
+                f.targets[0].label = "Other".into();
+            }
+            if matches!(case, "moved" | "twice" | "decline_move" | "changed") {
+                f.targets[1].rect.x += 50.;
+            }
+            if case == "duplicate" {
+                f.targets.push(button("", "Next page", 400., 500.));
+            }
+            f.index().unwrap();
+        }
+        rt.respond(&card.nonce, case != "deny").unwrap();
+        if matches!(case, "moved" | "twice" | "decline_move") {
+            for _ in 0..200 {
+                if task.is_finished() || rt.card().is_some_and(|r| r.nonce != card.nonce) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let Some(next) = rt.card() else {
+                task.abort();
+                panic!("missing second review {case}: {:?}", task.await)
+            };
+            assert_ne!(next.nonce, card.nonce);
+            assert_eq!(next.rect.x, card.rect.x + 50.);
+            assert_eq!(driver.actions().len(), 1);
+            if case == "twice" {
+                driver.steady_frame.lock().unwrap().targets[1].rect.x += 5.;
+            }
+            rt.respond(&next.nonce, case != "decline_move").unwrap();
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(case, "approve" | "moved") {
+            let receipt = result.unwrap();
+            assert_eq!(receipt["clicked"], true);
+            assert_eq!(receipt["repositioned"], case == "moved");
+            assert_eq!(
+                driver.actions()[1].target.rect.x,
+                if case == "moved" { 450. } else { 400. }
+            );
+            assert_eq!(driver.actions().len(), 2);
+            assert!(matches!(driver.actions()[1].gesture, Gesture::Click));
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert_eq!(
+                driver.actions().len(),
+                if matches!(case, "unchanged" | "after_dialog") {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert!(rt
+                .run("retry".into(), "try again".into(), Origin::Local)
+                .await
+                .is_err());
+        }
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase9_find_click_rejects_remote_or_unreviewed_actions() {
+    for (mode, origin) in [
+        (Mode::Yolo, Origin::Local),
+        (Mode::Drive, Origin::Mcp),
+        (Mode::Drive, Origin::Voice),
+        (Mode::Guide, Origin::Local),
+    ] {
+        let driver = ControlledDriver::new("macos", phase9_frame());
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), mode, true);
+        assert!(rt
+            .run("blocked".into(), SEEK_CLICK.into(), origin)
+            .await
+            .is_err());
+        assert!(driver.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase9_modal_stops_before_first_scroll() {
+    let driver = ControlledDriver::new("macos", phase9_frame());
+    driver.dialog.store(true, SeqCst);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+    let err = rt
+        .run("modal".into(), SEEK_CLICK.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dialog"));
+    assert!(driver.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase9_visual_preference_during_search_is_local_and_resettable() {
+    let mut frame = phase9_frame();
+    frame.window.app = "Notes".into();
+    let driver = ControlledDriver::new("macos", frame.clone());
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+    rt.run("opt".into(), "/recovery on".into(), Origin::Local)
+        .await
+        .unwrap();
+    for (id, setting, scans) in [
+        ("early", "prefer early Notes", 2),
+        ("reset", "forget Notes", 1),
+    ] {
+        rt.run(
+            format!("set-{id}"),
+            format!("/recovery {setting}"),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+        let mut label = frame.clone();
+        label.targets[0].label = "Export".into();
+        label.targets[0].role = "ocr".into();
+        *driver.observe_queue.lock().unwrap() =
+            VecDeque::from([Ok(frame.clone()), Ok(label.clone()), Ok(label)]);
+        driver.point_scans.store(0, SeqCst);
+        let result = rt
+            .run(
+                id.into(),
+                "Scroll down to find the Export button".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["visual"], true);
+        assert_eq!(driver.point_scans.load(SeqCst), scans);
+        assert!(driver.actions().is_empty());
+    }
+    let memory = rt
+        .run("status".into(), "/recovery status".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(!memory.to_string().contains("Export"));
+    assert_eq!(brain.call_count(), 0);
 }

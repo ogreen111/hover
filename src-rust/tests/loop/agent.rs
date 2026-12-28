@@ -5378,3 +5378,35 @@ async fn phase8_visual_check_is_optional_and_follows_verified_input() {
         assert_eq!(lab.clicks(), 1);
     }
 }
+
+#[tokio::test]
+async fn phase9_spoken_saved_plan_keeps_each_launch_review() {
+    let lab = ordered_apps(Device::default());
+    lab.run(TWO_APPS).await.unwrap();
+    lab.rt
+        .run(
+            "save".into(),
+            "Save this workflow as Morning desk".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    let rt = lab.rt.clone();
+    let task = tokio::spawn(async move {
+        rt.run(
+            "voice".into(),
+            "Run my Morning desk workflow".into(),
+            Origin::Voice,
+        )
+        .await
+    });
+    for (i, name) in ["Calculator", "Notes"].iter().enumerate() {
+        let card = lab.review().await;
+        assert!(card.label.contains(name));
+        assert_eq!(lab.launches(), 2 + i);
+        lab.rt.respond(&card.nonce, i == 0).unwrap();
+    }
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.launches(), 3);
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}

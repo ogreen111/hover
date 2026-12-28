@@ -657,6 +657,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         None
     }
+    /// Check that a dialog or sheet isn't blocking the pinned window.
+    fn check_dialog(&self, _window: &WindowInfo) -> Result<()> {
+        Ok(())
+    }
     fn launch_info_auto(&self) -> Result<LaunchInfo> {
         self.launch_info(None)
     }

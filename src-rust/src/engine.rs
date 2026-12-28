@@ -62,6 +62,7 @@ mod ranking;
 mod retail;
 mod shopping;
 pub mod tabs;
+mod visual_phrase;
 
 pub(crate) fn is_browser_link_batch(goal: &str) -> bool {
     post_tabs::requested(goal).is_some()
@@ -2464,48 +2465,49 @@ impl Runtime {
         // guess can suppress the initial view or rewrite the task.
         let lane_bound =
             first_look.route.starts_with("lane.") && !first_look.route.starts_with("lane.desktop.");
-        let named_plan = (chat.is_some()
-            && direct.is_none()
+        // Only an explicit name can replay a saved app plan. Keep the same
+        // record through routing, including when the request came from voice.
+        let named_plan = (direct.is_none()
             && resumed.is_none()
-            && origin == Origin::Local
-            && lane_bound
+            && origin != Origin::Mcp
             && (typed.to_ascii_lowercase().contains("workflow")
                 || typed.to_ascii_lowercase().contains("routine")))
         .then(|| workflow::named(typed, &self.store.workflows().unwrap_or_default()))
         .flatten()
-        .is_some_and(|w| crate::navigation::app_plan(&w.request).is_some());
-        let understood = if direct.is_none() && origin != Origin::Mcp && lane_bound && !named_plan {
-            let (keys, prefs) = (self.secrets(), self.preferences());
-            let session = Session {
-                http: &self.http,
-                k: &keys,
-                p: &prefs,
-                store: &self.store,
-            };
-            let context = PlanningContext {
-                prior_turns: chat
-                    .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            let classify = crate::trace::scope(
-                trace.clone(),
-                Box::pin(self.brain.understand(&session, said, &context)),
-            );
-            tokio::pin!(classify);
-            loop {
-                let changed = self.lock.notified();
-                ensure!(self.lock.emergencies() == emergency, "Stopped");
-                tokio::select! {
-                    biased;
-                    _ = stops.changed() => bail!("Stopped"),
-                    _ = changed => continue,
-                    answer = &mut classify => break answer,
+        .filter(|w| crate::navigation::app_plan(&w.request).is_some());
+        let understood =
+            if direct.is_none() && origin != Origin::Mcp && lane_bound && named_plan.is_none() {
+                let (keys, prefs) = (self.secrets(), self.preferences());
+                let session = Session {
+                    http: &self.http,
+                    k: &keys,
+                    p: &prefs,
+                    store: &self.store,
+                };
+                let context = PlanningContext {
+                    prior_turns: chat
+                        .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
+                        .unwrap_or_default(),
+                    ..Default::default()
+                };
+                let classify = crate::trace::scope(
+                    trace.clone(),
+                    Box::pin(self.brain.understand(&session, said, &context)),
+                );
+                tokio::pin!(classify);
+                loop {
+                    let changed = self.lock.notified();
+                    ensure!(self.lock.emergencies() == emergency, "Stopped");
+                    tokio::select! {
+                        biased;
+                        _ = stops.changed() => bail!("Stopped"),
+                        _ = changed => continue,
+                        answer = &mut classify => break answer,
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let request = understood
             .as_ref()
             .and_then(|u| u.canonical.as_deref())
@@ -2516,12 +2518,14 @@ impl Runtime {
             None
         };
         // "Run my Daily Digest workflow" repeats the request it was saved from.
-        let named_request = (chat.is_some()
-            && direct.is_none()
-            && origin != Origin::Mcp
-            && workflow_command.is_none())
-        .then(|| workflow::named(request, &self.store.workflows().unwrap_or_default()))
-        .flatten();
+        let named_request = named_plan.or_else(|| {
+            (chat.is_some()
+                && direct.is_none()
+                && origin != Origin::Mcp
+                && workflow_command.is_none())
+            .then(|| workflow::named(request, &self.store.workflows().unwrap_or_default()))
+            .flatten()
+        });
         let request = named_request
             .as_ref()
             .map(|w| w.request.as_str())
@@ -2610,8 +2614,8 @@ impl Runtime {
         };
         let point_target = if direct.is_none() && thread_prompt.is_none() {
             explicit::parse_seek(goal)
-                .map(|(label, down)| (label, Some(down)))
-                .or_else(|| explicit::parse_point(goal).map(|label| (label, None)))
+                .map(|(label, down, click)| (label, Some(down), click))
+                .or_else(|| explicit::parse_point(goal).map(|label| (label, None, false)))
         } else {
             None
         };
@@ -2898,7 +2902,7 @@ impl Runtime {
                 }
                 if let Some(plan) = app_plan {
                     let saved = named_request.as_ref().is_some_and(|w|
-                        origin==Origin::Local && understood.is_none()
+                        origin!=Origin::Mcp && understood.is_none()
                         && workflow::named(typed,std::slice::from_ref(w)).is_some()
                         && plan.matches_workflow(w));
                     ensure!(origin != Origin::Mcp && resumed.is_none() && (saved ||
@@ -2940,9 +2944,10 @@ impl Runtime {
                 }else if let Some(question)=thread_prompt {
                     tokio::time::timeout(Duration::from_secs(330), job.codex_thread(&ctx,question))
                         .await.context("Codex timed out. Check the thread before retrying.")?
-                }else if let Some((label,direction))=point_target {
-                    ensure!(direction.is_none() || (typed == goal && resumed.is_none() && first_look.route == "guide.seek" && selected_workflow.is_none()), "Ask Hover directly to scroll and find a control.");
-                    job.point(&ctx,label,direction).await
+                }else if let Some((label,direction,click))=point_target {
+                    let route = if click { "guide.seek_click" } else { "guide.seek" };
+                    ensure!(direction.is_none() || (typed == goal && resumed.is_none() && first_look.route == route && selected_workflow.is_none()), "Ask Hover directly to scroll and find a control.");
+                    job.point(&ctx,label,direction,click).await
                 }else if let Some(DirectTool::Research{mode})=direct{
                     self.lock.hands_off(ticket);
                     job.web_search(&ctx,goal,mode).await

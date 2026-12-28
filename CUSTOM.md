@@ -72,7 +72,7 @@ If a typed plan in Safety mode stops because focus changed before the next launc
 
 If a launch may already have happened, Hover offers no resume command. Check the result and name only the remaining apps. A generic “try again” cannot replay a partially dispatched plan.
 
-To reuse a fully verified plan, type “Save this workflow as Morning desk” after it completes. Later, type “Run my Morning desk workflow” in Safety mode. Hover asks before each saved launch and checks the actual window each time. Resuming a partial plan does not create a new workflow for just the remaining steps.
+To reuse a fully verified plan, type “Save this workflow as Morning desk” after it completes. Later, type or say “Run my Morning desk workflow” in Safety mode. Use the exact saved name. Hover asks before each saved launch and checks the actual window each time. Resuming a partial plan does not create a new workflow for just the remaining steps.
 
 ## Drafting a research brief in TextEdit
 
@@ -92,3 +92,17 @@ On macOS, quit TextEdit and select a short line in Notes. With Safety mode and d
 Hover reads the selection twice from the same window, opens TextEdit and checks for a blank Untitled document. Review the exact text before approving. Cancel leaves the document empty. Hover checks the destination again after approval, types once and verifies the resulting text. If verification fails, check the document before doing anything else. Hover leaves it unsaved.
 
 The transfer uses macOS Accessibility without the clipboard or a planning model. It accepts one line of letters, numbers, spaces and basic punctuation up to 120 UTF-8 bytes. Protected fields, missing protection information, inaccessible PDF selections, existing documents and MCP requests are unsupported. The text goes on the approval card and is excluded from the task result and history.
+
+## Finding controls and reviewing a click
+
+- “Point to the Next page button” looks in the active window without sending input.
+- “Scroll down to find the Next page button” searches in one direction and stops without clicking.
+- “Scroll down to find and click the Next page button” searches and asks you to review one click. Type this directly in Hover in Safety mode. You can also use “scroll up” or name a link instead of a button.
+
+The search stops after three scrolls, a repeated view, or a change of window or document pane. If local text recognition splits a label into up to six adjacent boxes on a single line, Hover checks their positions twice. A text match provides guidance only. Hover needs a unique button or link reported by the app before it can offer a click.
+
+After approval, Hover rechecks the target and surrounding view. If only the target’s position changed, Hover checks the new position a second time and asks for fresh approval. You can decline. If the position changes again or another control changes, Hover stops. A text match alone never authorizes a click.
+
+On macOS, Hover checks for a dialog or attached sheet before sending a scroll or click in this search. If the system cannot confirm the original window is clear, inspect it yourself before making a new request. Hover does not dismiss dialogs. A dialog after a click can mean the app needs your input. Check the app before trying again. Hover never repeats an uncertain click. A confirmed interface change alone cannot prove a downstream task completed.
+
+With recovery memory enabled, scroll searches use the app’s existing text recognition preference. An early scan adds a local check while preserving the normal checks before scrolling. Type `/recovery status` to see the scores, `/recovery prefer early Notes` to try earlier recognition, or `/recovery forget Notes` to reset that app. These preferences store no labels or coordinates.

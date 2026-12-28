@@ -118,17 +118,21 @@ pub(super) fn parse_point(goal: &str) -> Option<&str> {
     (!label.is_empty()).then_some(label)
 }
 
-pub(super) fn parse_seek(goal: &str) -> Option<(&str, bool)> {
+pub(super) fn parse_seek(goal: &str) -> Option<(&str, bool, bool)> {
     static SEEK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)^scroll (down|up) to find (?:the )?",
+            r"(?i)^scroll (down|up) to find (and click )?(?:the )?",
             r"([\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (?:button|link))$"
         ))
         .unwrap()
     });
     let text = crate::utterance::tail(crate::utterance::lead(goal));
     let m = SEEK.captures(text)?;
-    Some((m.get(2)?.as_str(), m[1].eq_ignore_ascii_case("down")))
+    Some((
+        m.get(3)?.as_str(),
+        m[1].eq_ignore_ascii_case("down"),
+        m.get(2).is_some(),
+    ))
 }
 
 fn position(window: Rect, target: Rect) -> &'static str {
@@ -140,6 +144,37 @@ fn position(window: Rect, target: Rect) -> &'static str {
         ["middle left", "center", "middle right"],
         ["bottom left", "bottom center", "bottom right"],
     ][row.min(2)][column.min(2)]
+}
+
+// This signal can only be raised before dispatch. Never infer a retry
+// from a general driver failure, which could follow a successful click.
+#[derive(Debug)]
+pub(super) struct Shifted(pub(super) Rect);
+impl std::fmt::Display for Shifted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The control moved. No click sent.")
+    }
+}
+impl std::error::Error for Shifted {}
+
+pub(super) fn shifted_control(before: &Frame, after: &Frame, original: &Target) -> Option<Rect> {
+    if before.window != after.window
+        || before.document != after.document
+        || after.controls_capped
+        || after.browser_alert
+        || after.source != before.source
+        || after.targets.iter().any(|t| t.protected)
+    {
+        return None;
+    }
+    let mut restored = after.clone();
+    let target = restored.targets.iter_mut().find(|t| t.id == original.id)?;
+    let rect = target.rect;
+    if rect == original.rect || !rect.valid() || !after.window.bounds.contains(rect.center()) {
+        return None;
+    }
+    target.rect = original.rect;
+    (restored.identity() == before.identity()).then_some(rect)
 }
 
 impl Run<'_> {
@@ -164,6 +199,7 @@ impl Run<'_> {
         c: &Session<'_>,
         label: &str,
         direction: Option<bool>,
+        click: bool,
     ) -> Result<Value> {
         ensure!(
             self.origin != Origin::Mcp,
@@ -181,6 +217,13 @@ impl Run<'_> {
             label.len() <= 320 && !label.chars().any(char::is_control),
             "Name one visible button or link."
         );
+        if click {
+            ensure!(
+                self.origin == Origin::Local && self.mode == Mode::Drive && direction.is_some(),
+                "Type the find-and-click request directly in Safety mode."
+            );
+            self.engine.device.require_control()?;
+        }
         let lower = label.to_ascii_lowercase();
         let button = lower.ends_with(" button");
         let link = lower.ends_with(" link");
@@ -206,6 +249,7 @@ impl Run<'_> {
         let mut visual = None;
         let mut learn = c.store.recovery_enabled().unwrap_or(false);
         let mut early = false;
+        let mut extra_scan = false;
         let mut seen = Vec::new();
         let mut before_scroll = None;
         let mut pane = None;
@@ -215,11 +259,15 @@ impl Run<'_> {
             self.check_drive_mode()?;
         }
         let mut waits = [100, 250].into_iter();
-        let f = loop {
+        let mut f = loop {
             self.ready().await?;
+            let extra = std::mem::take(&mut extra_scan);
             let f = match &pinned {
                 Some(window)
-                    if (visual.is_some() || waits.len() == 0 || (early && waits.len() == 1))
+                    if (extra
+                        || visual.is_some()
+                        || waits.len() == 0
+                        || (early && direction.is_none() && waits.len() == 1))
                         && self.engine.device.permissions().capture =>
                 {
                     self.point_scan(window.clone()).await?
@@ -245,7 +293,7 @@ impl Run<'_> {
                 && crate::store::RECOVERY_APPS.contains(&f.window.app.as_str());
             // A shortcut changes only the timing of a local read. Scroll searches
             // still need the ordinary second observation for pre-input checks.
-            if learn && pinned.is_none() && direction.is_none() {
+            if learn && pinned.is_none() {
                 let score = c
                     .store
                     .recovery_scores()
@@ -266,6 +314,12 @@ impl Run<'_> {
                 pinned.get_or_insert_with(|| f.window.clone()) == &f.window,
                 "The window changed while I was looking for the control. Nothing clicked."
             );
+            if click {
+                ensure!(
+                    f.window.id != 0 && !guard::sensitive_window(&f.window),
+                    "Cannot verify this window for a click."
+                );
+            }
             if direction.is_some() {
                 ensure!(
                     f.window.pid != 0 && !f.targets.iter().any(|t| t.protected),
@@ -291,6 +345,16 @@ impl Run<'_> {
                     && matches.next().is_none()
                     && f.window.pid != 0
             });
+            let split = if f.window.pid != 0 && wanted.contains(char::is_whitespace) {
+                visual_phrase::split_label(&f, &wanted)?
+            } else {
+                None
+            };
+            ensure!(
+                first.is_none() || split.is_none(),
+                "The label is ambiguous. Nothing clicked."
+            );
+            let pieces = split.or_else(|| word.map(|t| vec![t.rect]));
             if let Some((rect, ref role)) = confirming {
                 let candidates = step.click_candidates(&f)?;
                 let [target] = candidates.as_slice() else {
@@ -312,12 +376,19 @@ impl Run<'_> {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
-            if let Some(rect) = visual {
+            if let Some(ref previous) = visual {
                 ensure!(
-                    word.is_some_and(|t| t.rect == rect),
+                    pieces.as_ref() == Some(previous),
                     "The visual match changed. Nothing clicked."
                 );
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                let mut rect = previous[0];
+                for part in &previous[1..] {
+                    rect.w = part.x + part.w - rect.x;
+                    let bottom = (rect.y + rect.h).max(part.y + part.h);
+                    rect.y = rect.y.min(part.y);
+                    rect.h = bottom - rect.y;
+                }
                 let area = position(f.window.bounds, rect);
                 self.step = seen.len() + 1;
                 self.log(
@@ -341,8 +412,8 @@ impl Run<'_> {
                     "answer":format!("I found matching text at the {area} of the active window. I couldn’t confirm it’s a control. {status}")}),
                 );
             }
-            if let Some(target) = word {
-                visual = Some(target.rect);
+            if pieces.is_some() {
+                visual = pieces;
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -362,6 +433,18 @@ impl Run<'_> {
                     continue;
                 }
                 break f;
+            }
+            // Give visual-first apps one extra local look, without replacing
+            // either ordinary read before a scroll or authorizing a click.
+            if early
+                && learn
+                && direction.is_some()
+                && !extra
+                && waits.len() == 2
+                && self.engine.device.permissions().capture
+            {
+                extra_scan = true;
+                continue;
             }
             if let Some(delay) = waits.next() {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -394,6 +477,9 @@ impl Run<'_> {
             let pick = agent::window_pick(if down { "scroll_down" } else { "scroll_up" });
             let action = Action::resolve(&frame, &scroll, &pick)?;
             self.step = seen.len() + 1;
+            if click {
+                self.sequence_started = true;
+            }
             let mut checks = agent::ActionChecks::default();
             checks.seek = true;
             if let Some(preview) = self
@@ -431,6 +517,62 @@ impl Run<'_> {
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
         let area = position(f.window.bounds, target.rect);
         self.step = seen.len() + 1;
+        if click {
+            ensure!(
+                target.rect.valid() && f.window.bounds.contains(target.rect.center()),
+                "The control is outside the active window."
+            );
+            let pick = agent::window_pick(&target.id);
+            let mut corrected = false;
+            let action = loop {
+                let action = Action::resolve(&f, &step, &pick)?;
+                ensure!(
+                    matches!(action.gesture, Gesture::Click) && action.target.is_button_or_link(),
+                    "Only one button or link can be clicked."
+                );
+                self.sequence_started = true;
+                let mut checks = agent::ActionChecks::default();
+                checks.seek = true;
+                match self
+                    .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
+                    .await
+                {
+                    Ok(Some(preview)) => return Ok(preview),
+                    Ok(None) => break action,
+                    Err(err) => {
+                        let Some(Shifted(rect)) = err.downcast_ref::<Shifted>() else {
+                            return Err(err);
+                        };
+                        ensure!(!corrected, "The control moved again. Nothing clicked.");
+                        self.ready().await?;
+                        self.check_drive_mode()?;
+                        let latest = self
+                            .agent_observation(false, Some((f.window.pid, f.window.id)))
+                            .await?;
+                        ensure!(
+                            shifted_control(&f, &latest, &action.target) == Some(*rect),
+                            "The view changed while checking the new position. Nothing clicked."
+                        );
+                        self.engine.event("notice",json!({"message":"The control moved. Review its new position before clicking."}));
+                        f = latest;
+                        corrected = true;
+                    }
+                }
+            };
+            let (verified, _) = self
+                .verify_agent_action(c, &mut f, &action, &pick, None, true)
+                .await?;
+            ensure!(
+                verified,
+                "Clicked once. I couldn’t confirm a change and won’t repeat it."
+            );
+            if learn {
+                let _ = c.store.record_recovery(&f.window.app, false);
+            }
+            return Ok(
+                json!({"answer":"Clicked the reviewed control once and confirmed a change.","verified":true,"clicked":true,"repositioned":corrected || repositioned,"scrolls":seen.len()}),
+            );
+        }
         let answer = if repositioned {
             format!("The control moved. I confirmed it at the {area} of the active window. Nothing clicked.")
         } else if seen.is_empty() {

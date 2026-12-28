@@ -768,7 +768,7 @@ impl Run<'_> {
             self.execute_agent_action(c, &mut f, &step, &pick, &action, ActionChecks::default())
                 .await?;
             let (verified, after) = self
-                .verify_agent_action(c, &mut f, &action, &pick, None)
+                .verify_agent_action(c, &mut f, &action, &pick, None, false)
                 .await?;
             ensure!(
                 verified && after.window.pid == pid,
@@ -792,7 +792,7 @@ impl Run<'_> {
         self.execute_agent_action(c, &mut f, &step, &pick, &action, checks)
             .await?;
         let (verified, after) = self
-            .verify_agent_action(c, &mut f, &action, &pick, Some(&text))
+            .verify_agent_action(c, &mut f, &action, &pick, Some(&text), false)
             .await?;
         ensure!(
             verified && after.window.pid == pid && after.window.id == f.window.id,
@@ -1637,6 +1637,7 @@ impl Run<'_> {
                     &action,
                     &pick,
                     insertion.as_ref().map(|(text, _)| *text),
+                    false,
                 )
                 .await?;
             if let Some(target) = before_tabs {
@@ -1838,6 +1839,9 @@ impl Run<'_> {
             (Verdict::Confirm(why), Some(source)) => Verdict::Confirm(format!(
                 "{why}. Copy text from {source} to the blank TextEdit document?"
             )),
+            (Verdict::Allow, _) if seek && matches!(action.gesture, Gesture::Click) => {
+                Verdict::Confirm("Review the control found before clicking.".into())
+            }
             (Verdict::Allow, _) if joined => {
                 Verdict::Confirm("Check the text. Line breaks removed.".into())
             }
@@ -1915,13 +1919,18 @@ impl Run<'_> {
                     );
                 }
                 let same = if seek {
-                    latest.window == f.window
+                    let safe = latest.window == f.window
                         && latest.document == f.document
-                        && latest.content_identity() == f.content_identity()
                         && !latest.controls_capped
                         && !latest.browser_alert
                         && !latest.source.contains("(partial)")
-                        && !latest.targets.iter().any(|t| t.protected)
+                        && !latest.targets.iter().any(|t| t.protected);
+                    if safe && matches!(action.gesture, Gesture::Click) && deadline.is_some() {
+                        if let Some(rect) = explicit::shifted_control(f, latest, &action.target) {
+                            return Err(explicit::Shifted(rect).into());
+                        }
+                    }
+                    safe && latest.content_identity() == f.content_identity()
                 } else if action.target.role == "GrokComposer" {
                     // Feeds and counters can refresh independently of this form. The native
                     // write additionally verifies focus, origin and exact value before Enter.
@@ -2000,19 +2009,32 @@ impl Run<'_> {
             if let Some(expected) = tabs {
                 return dev.press_chrome_close(&latest.window, None, &expected, &lock, t);
             }
+            if seek {
+                let sequence = lock.sequence();
+                dev.check_dialog(&latest.window)?;
+                ensure!(
+                    lock.live(t) && lock.sequence() == sequence,
+                    "Stopped before input."
+                );
+                ensure!(
+                    deadline.is_none_or(|end| Instant::now() < end),
+                    "Approval expired. No click sent."
+                );
+            }
             dev.dispatch(&latest.window, &a, &lock, t)
         })
         .await??;
         f.clocks.dispatch = elapsed(start);
         Ok(None)
     }
-    async fn verify_agent_action(
+    pub(super) async fn verify_agent_action(
         &mut self,
         c: &Session<'_>,
         before: &mut Frame,
         action: &Action,
         pick: &Pick,
         literal: Option<&str>,
+        seek: bool,
     ) -> Result<(bool, Frame)> {
         let expected = literal.map(|text| signature([text]));
         let start = Instant::now();
@@ -2059,6 +2081,18 @@ impl Run<'_> {
             // A transient empty page or a field that reverts on validation
             // must not authorize the next input. Require a stable observation.
             if last.as_ref() == Some(&identity) {
+                if seek {
+                    ensure!(
+                        !after.browser_alert
+                            && !after.controls_capped
+                            && !after.targets.iter().any(|t| t.protected),
+                        "Clicked once. Check the changed window before continuing."
+                    );
+                    let dev = self.engine.device.clone();
+                    let window = after.window.clone();
+                    tokio::task::spawn_blocking(move||dev.check_dialog(&window)).await?
+                        .context("Clicked once. Check the window for a dialog or sheet before continuing.")?;
+                }
                 before.clocks.feedback = elapsed(start);
                 self.log(
                     if gone || typed { "verified" } else { "changed" },

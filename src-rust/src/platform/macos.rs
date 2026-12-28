@@ -32,6 +32,7 @@ extern "C" {
     fn rd_select_browser_tab_for_close(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_verify_selected_browser_tab(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_textedit_stopped() -> bool;
+    fn rd_check_dialog(pid: i32, wid: u32, app: *const c_char) -> bool;
     fn rd_selected_text(pid: i32, wid: u32, app: *const c_char) -> *mut c_char;
     fn rd_top() -> *mut c_char;
     fn rd_top_on(display: u32) -> *mut c_char;
@@ -950,6 +951,14 @@ impl DesktopDriver for Native {
     }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         top().ok().map(|w| (w.pid, w.id))
+    }
+    fn check_dialog(&self, window: &WindowInfo) -> Result<()> {
+        const BLOCKED: &str = "Close any dialog or sheet and focus the original window.";
+        let pid = i32::try_from(window.pid).context(BLOCKED)?;
+        let wid = u32::try_from(window.id).context(BLOCKED)?;
+        let app = CString::new(window.app.as_str()).context(BLOCKED)?;
+        ensure!(unsafe { rd_check_dialog(pid, wid, app.as_ptr()) }, BLOCKED);
+        Ok(())
     }
     fn visible_text_matches(&self, window: &WindowInfo, area: Rect, text: &str) -> bool {
         let _guard = SCAN.lock().unwrap();
