@@ -84,6 +84,24 @@ pub(super) fn new_textedit(goal: &str) -> Option<&str> {
     (quoted_literal(text) && !guard::injected(text)).then_some(text)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BriefRequest<'a> {
+    Latest,
+    Search(&'a str),
+}
+
+pub(super) fn brief_request(goal: &str) -> Option<BriefRequest<'_>> {
+    let text = crate::utterance::tail(goal);
+    if text.eq_ignore_ascii_case("draft the latest research in textedit") {
+        return Some(BriefRequest::Latest);
+    }
+    let lower = text.to_ascii_lowercase();
+    let query = lower
+        .strip_prefix("research ")?
+        .strip_suffix(" and draft a brief in textedit")?;
+    Some(BriefRequest::Search(text[9..9 + query.len()].trim()))
+}
+
 pub(super) fn transfer_source(goal: &str) -> Option<&'static str> {
     let lower = crate::utterance::tail(goal).to_ascii_lowercase();
     let command = lower.strip_prefix("please ").unwrap_or(&lower);
@@ -595,6 +613,76 @@ impl Run<'_> {
         }
         Ok(frame)
     }
+    pub(super) async fn research_brief(
+        &mut self,
+        c: &Session<'_>,
+        request: BriefRequest<'_>,
+    ) -> Result<Value> {
+        let first = match request {
+            BriefRequest::Latest => "Use the latest local search table",
+            BriefRequest::Search(topic) => {
+                ensure!(
+                    !topic.is_empty()
+                        && topic.len() <= 200
+                        && !topic.contains(char::is_control)
+                        && !guard::injected(topic)
+                        && !c.k.redactor.secret(topic),
+                    "Enter a short public research topic."
+                );
+                "Search with Firecrawl"
+            }
+        };
+        let steps = [
+            first,
+            "Prepare attributed excerpts",
+            "Review and verify an unsaved TextEdit draft",
+        ];
+        if matches!(self.mode, Mode::DryRun | Mode::Guide) {
+            return Ok(
+                json!({"message":format!("Preview · {}. No search or app launch.",steps.join(", then ")),"proposed":steps.join(", then "),"needs_drive":true}),
+            );
+        }
+        ensure!(
+            self.mode == Mode::Drive
+                && c.p.screen
+                && self.engine.device.supports().platform == "macos",
+            "Use Safety mode and desktop access on Mac to draft a brief."
+        );
+        self.check_drive_mode()?;
+        self.engine.device.require_control()?;
+        self.ready().await?;
+        self.engine
+            .event("plan", json!({"req_id":self.id,"steps":steps}));
+        let data = match request {
+            BriefRequest::Latest => self.engine.results.lock().unwrap().latest_search()?,
+            BriefRequest::Search(topic) => {
+                c.p.require_network()?;
+                c.k.need("firecrawl")?;
+                self.engine.event(
+                    "research_start",
+                    json!({"req_id":self.id,"provider":"firecrawl"}),
+                );
+                let api = Research {
+                    http: c.http,
+                    keys: c.k,
+                };
+                let pages = api.find_sources(topic, 5).await?;
+                self.ready().await?;
+                let (table, _) = api.sources_dataset(pages)?;
+                Arc::new(self.engine.publish_research(table, self.origin)?)
+            }
+        };
+        let text = brief::draft(&data, &c.k.redactor)?;
+        self.ready().await?;
+        self.check_drive_mode()?;
+        let dev = self.engine.device.clone();
+        ensure!(tokio::task::spawn_blocking(move ||dev.textedit_stopped()).await?,"Quit TextEdit and type ‘draft the latest research in TextEdit’ to use the latest search without searching again.");
+        self.via = "Research · Reviewed TextEdit brief".into();
+        self.engine
+            .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
+        self.write_document(c, "Research", text).await
+    }
+
     pub(super) async fn transfer_selection(
         &mut self,
         c: &Session<'_>,
@@ -654,6 +742,15 @@ impl Run<'_> {
                     .all(|ch| ch.is_alphanumeric() || " ,.!?'’:-".contains(ch)),
             "Select a short, single line of plain text without sensitive information."
         );
+        self.write_document(c, source, text).await
+    }
+
+    async fn write_document(
+        &mut self,
+        c: &Session<'_>,
+        source: &'static str,
+        text: String,
+    ) -> Result<Value> {
         self.ready().await?;
         self.check_drive_mode()?;
         self.sequence_started = true;
@@ -701,9 +798,23 @@ impl Run<'_> {
             verified && after.window.pid == pid && after.window.id == f.window.id,
             "Could not verify the transfer. I won’t repeat it."
         );
-        Ok(
-            json!({"answer":format!("Copied the selection from {source} into a new TextEdit document and verified it. The document is unsaved."),"steps":self.step,"verified":true}),
-        )
+        // The Accessibility readback above is required even when Vision agrees.
+        let mut answer=format!("Copied text from {source} into a new TextEdit document and verified it. The document is unsaved.");
+        let mut visual = None;
+        if c.p.pixels && self.engine.device.permissions().capture {
+            self.ready().await?;
+            self.check_drive_mode()?;
+            let dev = self.engine.device.clone();
+            let area = action.target.rect;
+            let window = after.window;
+            let matches =
+                tokio::task::spawn_blocking(move || dev.visible_text_matches(&window, area, &text))
+                    .await
+                    .unwrap_or(false);
+            visual = Some(matches);
+            answer.push_str(if matches {" The visible text also matched."}else{" Accessibility confirmed the text, but I couldn’t confirm it visually. Check the document."});
+        }
+        Ok(json!({"answer":answer,"steps":self.step,"verified":true,"visual_match":visual}))
     }
 
     // macOS and Windows may activate a process before the window server or UIA
@@ -1722,10 +1833,10 @@ impl Run<'_> {
         let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
         let verdict = match (verdict, transfer) {
             (Verdict::Allow, Some(source)) => Verdict::Confirm(format!(
-                "Copy the selection from {source} to the blank TextEdit document?"
+                "Copy text from {source} to the blank TextEdit document?"
             )),
             (Verdict::Confirm(why), Some(source)) => Verdict::Confirm(format!(
-                "{why}. Copy the selection from {source} to the blank TextEdit document?"
+                "{why}. Copy text from {source} to the blank TextEdit document?"
             )),
             (Verdict::Allow, _) if joined => {
                 Verdict::Confirm("Check the text. Line breaks removed.".into())

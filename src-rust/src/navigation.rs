@@ -90,14 +90,35 @@ impl Navigation {
     }
 }
 
-/// Only two explicit launch commands, with no generated names or extra actions.
-pub(crate) fn app_pair(goal: &str) -> Option<[&'static str; 2]> {
+/// An empty plan blocks fallback for an invalid explicit launch sequence.
+pub(crate) fn app_plan(goal: &str) -> Option<Vec<&'static str>> {
     let text = crate::utterance::tail(goal.trim()).to_ascii_lowercase();
     let text = text.strip_prefix("please ").unwrap_or(&text);
-    let (first, second) = text.strip_prefix("open ")?.split_once(" then open ")?;
-    let first = application(first.strip_suffix(',').unwrap_or(first))?;
-    let second = application(second)?;
-    (first != second).then_some([first, second])
+    if !text.starts_with("open ") || !(text.contains(" then open ") || text.ends_with(" then open"))
+    {
+        return None;
+    }
+
+    let mut commands = text.split(" then ").peekable();
+    let mut apps = Vec::new();
+    while let Some(command) = commands.next() {
+        let Some(raw) = command.strip_prefix("open ") else {
+            return Some(Vec::new());
+        };
+        let raw = if commands.peek().is_some() {
+            raw.strip_suffix(',').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let Some(app) = application(raw) else {
+            return Some(Vec::new());
+        };
+        if apps.len() == 5 || apps.contains(&app) {
+            return Some(Vec::new());
+        }
+        apps.push(app);
+    }
+    Some(apps)
 }
 
 pub(crate) fn application(raw: &str) -> Option<&'static str> {
@@ -826,25 +847,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordered_apps_require_two_distinct_known_destinations() {
+    fn app_plans_preserve_order_and_canonical_names() {
         assert_eq!(
-            app_pair("Please open Calculator, then open Apple Notes."),
-            Some(["Calculator", "Notes"])
+            app_plan("Please open Calculator, then open Apple Notes."),
+            Some(vec!["Calculator", "Notes"])
         );
         assert_eq!(
-            app_pair("Open Google Chrome then open Preview"),
-            Some(["Google Chrome", "Preview"])
+            app_plan("Open Google Chrome then open Preview"),
+            Some(vec!["Google Chrome", "Preview"])
         );
+        assert_eq!(
+            app_plan("Open Calculator, then open Notes, then open Calendar"),
+            Some(vec!["Calculator", "Notes", "Calendar"])
+        );
+        assert_eq!(
+            app_plan(
+                "Open Chrome then open Preview, then open Mail then open Notes then open Maps"
+            ),
+            Some(vec!["Google Chrome", "Preview", "Mail", "Notes", "Maps"])
+        );
+    }
+
+    #[test]
+    fn invalid_app_plans_block_fallback() {
         for goal in [
             "Open Notes then open Apple Notes",
-            "Never mind, open Notes then open Preview",
+            "Open Chrome then open Notes then open Google Chrome",
             "Open Notes then open https://example.com",
             "Open Calculator if ready then open Notes",
-            "Open Notes then open Preview then open Mail",
+            "Open Notes then open Unknown then open Mail",
             "Open Notes then open Mail and send a message",
             "Open Notes then open /tmp/app",
+            "Open Notes then open",
+            "Open then open Notes",
+            "Open Notes then open Mail then Calendar",
+            "Open Notes then open Mail then open Maps then open Clock then open Music then open Photos",
         ] {
-            assert!(app_pair(goal).is_none(), "{goal}");
+            assert_eq!(app_plan(goal), Some(vec![]), "{goal}");
+        }
+    }
+
+    #[test]
+    fn unrelated_requests_are_not_app_plans() {
+        for goal in [
+            "Open Notes",
+            "Never mind, open Notes then open Preview",
+            "Open Notes then type hello",
+            "Open Notes then reopen Mail",
+        ] {
+            assert_eq!(app_plan(goal), None, "{goal}");
         }
     }
 

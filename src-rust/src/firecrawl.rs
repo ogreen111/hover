@@ -51,6 +51,13 @@ impl Results {
         self.recent.truncate(5);
         Ok(value)
     }
+    pub(crate) fn latest_search(&self) -> Result<Arc<Value>> {
+        self.recent
+            .front()
+            .filter(|v| v["mode"] == "search" && v["origin"] == "local")
+            .cloned()
+            .context("The latest table must be a local web search. Run a new search first.")
+    }
     pub fn get(&self, id: &str) -> Result<Arc<Value>> {
         self.recent
             .iter()

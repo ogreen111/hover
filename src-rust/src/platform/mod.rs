@@ -502,6 +502,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
         lock: &Interlock,
         ticket: u64,
     ) -> Result<()>;
+    fn visible_text_matches(&self, _window: &WindowInfo, _area: Rect, _text: &str) -> bool {
+        false
+    }
     fn selected_text(&self, _window: &WindowInfo) -> Result<String> {
         anyhow::bail!("Selected text unavailable")
     }

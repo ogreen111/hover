@@ -48,6 +48,7 @@ mod chrome;
 mod codex_thread;
 mod discovery;
 pub(crate) use discovery::deep_research_topic;
+mod brief;
 pub mod displays;
 mod explicit;
 mod grok;
@@ -347,6 +348,7 @@ struct Run<'a> {
     workflow_steps: Vec<WorkflowStep>,
     workflow_uncertain: bool,
     sequence_started: bool,
+    paused_apps: Option<launch::AppPlan>,
     workflow_parent: Option<String>,
     /// The original request matched a shortcut without a rewrite or replay.
     literal_shortcut: bool,
@@ -1522,6 +1524,7 @@ pub(crate) struct Chat {
     /// The last request, so "try again" has something to try.
     last_goal: Option<String>,
     incomplete_sequence: bool,
+    paused_apps: Option<launch::AppPlan>,
     /// A request that is waiting for an answer to Hover's question.
     asked: Option<(String, String)>,
 }
@@ -2370,6 +2373,14 @@ impl Runtime {
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         let typed = goal.trim();
+        let resume_apps = launch::resume_request(typed);
+        let paused_apps = chat.and_then(|chat| chat.lock().unwrap().paused_apps.take());
+        if resume_apps {
+            ensure!(
+                origin == Origin::Local && direct.is_none() && paused_apps.is_some(),
+                "No paused app plan here. Request the remaining apps by name."
+            );
+        }
         // Keep learning controls and their results out of model routing and chat history.
         if explicit::recovery_command(typed) {
             ensure!(
@@ -2389,7 +2400,14 @@ impl Runtime {
             return explicit::recovery_status(&self.store, typed);
         }
         // Bind integrations to the original request before model routing or replay.
-        let direct = if typed.starts_with("/mcp ") || typed == "/mcp" {
+        let brief_request = agent::brief_request(typed);
+        let direct = if brief_request.is_some() {
+            ensure!(
+                origin == Origin::Local && direct.is_none(),
+                "Type the research brief request directly in Hover."
+            );
+            None
+        } else if typed.starts_with("/mcp ") || typed == "/mcp" {
             ensure!(
                 origin == Origin::Local && direct.is_none(),
                 "Type MCP reads locally"
@@ -2446,7 +2464,17 @@ impl Runtime {
         // guess can suppress the initial view or rewrite the task.
         let lane_bound =
             first_look.route.starts_with("lane.") && !first_look.route.starts_with("lane.desktop.");
-        let understood = if direct.is_none() && origin != Origin::Mcp && lane_bound {
+        let named_plan = (chat.is_some()
+            && direct.is_none()
+            && resumed.is_none()
+            && origin == Origin::Local
+            && lane_bound
+            && (typed.to_ascii_lowercase().contains("workflow")
+                || typed.to_ascii_lowercase().contains("routine")))
+        .then(|| workflow::named(typed, &self.store.workflows().unwrap_or_default()))
+        .flatten()
+        .is_some_and(|w| crate::navigation::app_plan(&w.request).is_some());
+        let understood = if direct.is_none() && origin != Origin::Mcp && lane_bound && !named_plan {
             let (keys, prefs) = (self.secrets(), self.preferences());
             let session = Session {
                 http: &self.http,
@@ -2527,6 +2555,15 @@ impl Runtime {
             .is_none()
             .then(|| agent::transfer_source(goal))
             .flatten();
+        let app_plan = if resume_apps {
+            paused_apps
+        } else {
+            direct
+                .is_none()
+                .then(|| crate::navigation::app_plan(goal))
+                .flatten()
+                .map(|apps| launch::AppPlan::new(apps, named_request.is_some()))
+        };
         let selected_workflow = if let Some(workflow::Command::Use { name, .. }) = &workflow_command
         {
             Some(
@@ -2537,6 +2574,8 @@ impl Runtime {
         } else if let Some(saved) = &named_request {
             Some(saved.clone())
         } else if chat.is_some()
+            && brief_request.is_none()
+            && app_plan.is_none()
             && transfer.is_none()
             && direct.is_none()
             && !workflow_control
@@ -2719,6 +2758,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             sequence_started: false,
+            paused_apps: None,
             workflow_parent: None,
             literal_shortcut: first_look.route == "shortcut"
                 && typed == goal
@@ -2736,16 +2776,13 @@ impl Runtime {
         // Resolve explicit desktop commands once, before the first UI event.
         // The shell can clear both surfaces in one pass instead of leaving the
         // console in front while a screen command waits for the router.
-        let pair = direct
-            .is_none()
-            .then(|| crate::navigation::app_pair(goal))
-            .flatten();
         let mut navigation = None;
         let mut ordered = None;
         let tab_cmd_present = direct.is_none() && tabs::parse(goal).is_some();
         if !page_scroll
             && transfer.is_none()
-            && pair.is_none()
+            && brief_request.is_none()
+            && app_plan.is_none()
             && !workflow_control
             && direct.is_none()
             && post_tabs.is_none()
@@ -2793,8 +2830,9 @@ impl Runtime {
             }
         }
         if origin == Origin::Local {
-            let desktop = transfer.is_some()
-                || pair.is_some()
+            let desktop = brief_request.is_some()
+                || transfer.is_some()
+                || app_plan.is_some()
                 || point_target.is_some()
                 || (!handled_explicit
                     && (page_scroll
@@ -2850,14 +2888,23 @@ impl Runtime {
                 if let Some(saved) = &selected_workflow {
                     job.log("workflow", &format!("Using saved workflow: {}", saved.name), "", None, None, None)?;
                 }
+                if let Some(request)=brief_request {
+                    ensure!(typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="research.brief","Type the research brief request directly in Hover.");
+                    return job.research_brief(&ctx,request).await;
+                }
                 if let Some(source)=transfer {
                     ensure!(origin!=Origin::Mcp && typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="transfer.textedit","Ask Hover directly to transfer a selection.");
                     return job.transfer_selection(&ctx,source).await;
                 }
-                if let Some(apps) = pair {
-                    ensure!(origin != Origin::Mcp && typed == goal && resumed.is_none() && first_look.route == "navigation.pair",
-                        "Ask Hover directly to open both apps.");
-                    return job.open_pair(&ctx, apps).await;
+                if let Some(plan) = app_plan {
+                    let saved = named_request.as_ref().is_some_and(|w|
+                        origin==Origin::Local && understood.is_none()
+                        && workflow::named(typed,std::slice::from_ref(w)).is_some()
+                        && plan.matches_workflow(w));
+                    ensure!(origin != Origin::Mcp && resumed.is_none() && (saved ||
+                        (typed == goal && selected_workflow.is_none() && matches!(first_look.route,"navigation.plan" | "navigation.resume"))),
+                        "Ask Hover directly to open the apps.");
+                    return job.open_plan(&ctx, plan).await;
                 }
                 if let Some(DirectTool::Forecast) = direct {
                     self.lock.hands_off(ticket);
@@ -2986,9 +3033,11 @@ impl Runtime {
         if let Some(chat) = chat.filter(|_| !workflow_control) {
             let mut chat = chat.lock().unwrap();
             chat.workflow_ready = false;
+            chat.paused_apps = job.paused_apps.take();
             chat.incomplete_sequence = job.sequence_started
                 && !output.as_ref().is_ok_and(|value| value["verified"] == true);
-            chat.last_goal = (!chat.incomplete_sequence).then(|| said.to_owned());
+            chat.last_goal = (!chat.incomplete_sequence && !resume_apps && brief_request.is_none())
+                .then(|| said.to_owned());
             if let Ok(value) = &mut output {
                 // A question about which display has its own follow-up.
                 if value["clarification"] == true && chat.pending_browser.is_none() {
@@ -3020,7 +3069,7 @@ impl Runtime {
                 }
                 let resumed_goal = resumed_post_request.map(post_tabs::Request::goal);
                 let completed_goal = resumed_goal.as_deref().unwrap_or(goal);
-                if transfer.is_none() {
+                if transfer.is_none() && brief_request.is_none() && !resume_apps {
                     job.capture_workflow_result(completed_goal, value, &mut chat, &k.redactor);
                 }
 

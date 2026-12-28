@@ -181,6 +181,54 @@ fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)
             .context("Couldn’t take a picture of that window. Try again.")?;
     Ok((data.check()?, elapsed(now)))
 }
+fn document_words_match(mut words: Vec<Target>, area: Rect, text: &str) -> bool {
+    words.retain(|word| word.rect.valid() && area.contains(word.rect.center()));
+    words.sort_by(|a, b| {
+        a.rect
+            .y
+            .total_cmp(&b.rect.y)
+            .then(a.rect.x.total_cmp(&b.rect.x))
+    });
+    words
+        .iter()
+        .flat_map(|word| word.label.split_whitespace())
+        .eq(text.split_whitespace())
+}
+
+#[test]
+fn document_ocr_requires_complete_text_inside_the_field() {
+    let area = Rect {
+        x: 0.,
+        y: 30.,
+        w: 200.,
+        h: 100.,
+    };
+    let words: Vec<_> = [("Title", 5.), ("second line", 60.), ("first line", 40.)]
+        .into_iter()
+        .map(|(label, y)| Target {
+            label: label.into(),
+            rect: Rect {
+                x: 5.,
+                y,
+                w: 60.,
+                h: 10.,
+            },
+            ..Default::default()
+        })
+        .collect();
+    assert!(document_words_match(
+        words.clone(),
+        area,
+        "first line second line"
+    ));
+    assert!(!document_words_match(words.clone(), area, "first line"));
+    assert!(!document_words_match(
+        words,
+        area,
+        "Title first line second line"
+    ));
+}
+
 fn tree(win: &WindowInfo) -> (Tree, f64) {
     let b = win.bounds;
     let now = Instant::now();
@@ -902,6 +950,19 @@ impl DesktopDriver for Native {
     }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         top().ok().map(|w| (w.pid, w.id))
+    }
+    fn visible_text_matches(&self, window: &WindowInfo, area: Rect, text: &str) -> bool {
+        let _guard = SCAN.lock().unwrap();
+        if window.app != "TextEdit" || private_window(window) || top().as_ref().ok() != Some(window)
+        {
+            return false;
+        }
+        let image = capture(window, true, false);
+        self.release_capture();
+        let Ok((picture, _)) = image else {
+            return false;
+        };
+        top().as_ref().ok() == Some(window) && document_words_match(picture.words, area, text)
     }
     fn selected_text(&self, window: &WindowInfo) -> Result<String> {
         const UNAVAILABLE: &str = "Selected text unavailable";

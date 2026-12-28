@@ -62,13 +62,28 @@ Workflow counts require desktop control mode, screen context and Accessibility. 
 - During “Scroll down to find the Export button,” a native control that moves once gets one more position check. Hover reports the settled position without clicking. A second move, ambiguous label, or changed window stops the check.
 - During a planned desktop task, Hover stops before repeating the same action on a view it left and returned to. This uses temporary fingerprints within the current run. Explicit repetitions and calculator keys retain their existing limits. A page whose contents keep changing may still reach the normal step limit.
 
-## Opening two apps in order
+## Opening apps in order
 
-Type or say “Open Calculator, then open Notes” directly in Hover. This local route accepts two distinct names from Hover’s built-in app list. Use Safety mode with desktop access enabled. Preview and Guide show both destinations without launching them.
+Type or say “Open Calculator, then open Notes, then open Calendar” directly in Hover. Name two to five distinct apps from the built-in list. Preview and Guide show the steps without opening apps. Use Safety mode with desktop access enabled to run the plan.
 
-Hover verifies the first app’s process and window, then checks both again immediately before opening the second app. If focus changed, it stops. Each app keeps its normal review rules. The result lists both apps only after Hover confirms the second window. A generic “try again” cannot repeat a partially dispatched pair. Check the active window and ask for the remaining app by name.
+Hover verifies each app’s process and window and checks them again immediately before opening the next app. Each launch keeps its normal review rules. This local route opens apps only. It does not click controls, transfer content, or accept requests from MCP clients.
 
-This route uses the system launcher. It does not transfer content between apps, click controls, or accept requests from MCP clients.
+If a typed plan in Safety mode stops because focus changed before the next launch, Hover names the last verified window and the remaining apps. Return to that window and type “resume app plan” as your next request in the same chat within two minutes of starting the plan. Hover checks the window again and launches only the remaining apps. The checkpoint stays in memory and expires when you make another request or quit.
+
+If a launch may already have happened, Hover offers no resume command. Check the result and name only the remaining apps. A generic “try again” cannot replay a partially dispatched plan.
+
+To reuse a fully verified plan, type “Save this workflow as Morning desk” after it completes. Later, type “Run my Morning desk workflow” in Safety mode. Hover asks before each saved launch and checks the actual window each time. Resuming a partial plan does not create a new workflow for just the remaining steps.
+
+## Drafting a research brief in TextEdit
+
+On macOS, quit TextEdit and use Safety mode with desktop access. Type one of these requests directly in Hover.
+
+- “Research electric vehicles and draft a brief in TextEdit.” Hover sends the topic to Firecrawl for up to five search results. This requires a configured key and network access and may use credits. Preview and Guide show the steps without searching.
+- “Draft the latest research in TextEdit.” Hover uses the most recent table only if it came from a local user’s web search. This works in Device only mode without another search. Check the Research tab first if you have run another query.
+
+The draft contains complete short excerpts attributed to up to two different domains. It skips unsuitable results and stops if none qualify. Check the original sources before relying on the excerpts. Review the exact text before approving. Hover types once in a new blank document, verifies the text and leaves the document unsaved. It does not save a reusable typing workflow.
+
+With **Include window images** enabled and Screen Recording available, Hover also uses local macOS text recognition after verifying a brief or selection transfer through Accessibility. It compares the visible text inside the field, ignoring differences in whitespace. A missed visual match produces a warning without a second typing attempt.
 
 ## Copying selected text into TextEdit
 

@@ -39,64 +39,129 @@ fn search_matches(terms: &str, document: &str) -> bool {
 enum Handoff {
     Single,
     First,
-    Second {
+    Next {
         app: &'static str,
         pid: u32,
         window: u64,
     },
 }
 
+#[derive(Debug)]
+struct FocusChanged;
+impl std::fmt::Display for FocusChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Focus changed before the next app. Stopped.")
+    }
+}
+impl std::error::Error for FocusChanged {}
+
+pub(super) struct AppPlan {
+    apps: Vec<&'static str>,
+    previous: Handoff,
+    created: Instant,
+    saved: bool,
+}
+impl AppPlan {
+    pub(super) fn matches_workflow(&self, workflow: &Workflow) -> bool {
+        self.saved
+            && workflow.follow_up.is_empty()
+            && workflow.steps.len() == self.apps.len()
+            && workflow.steps.iter().all(|step| step.tool == "open_app")
+    }
+
+    pub(super) fn new(apps: Vec<&'static str>, saved: bool) -> Self {
+        Self {
+            apps,
+            previous: Handoff::First,
+            created: Instant::now(),
+            saved,
+        }
+    }
+}
+pub(super) fn resume_request(goal: &str) -> bool {
+    crate::utterance::tail(goal).eq_ignore_ascii_case("resume app plan")
+}
+
 impl Run<'_> {
-    pub(super) async fn open_pair(
-        &mut self,
-        c: &Session<'_>,
-        apps: [&'static str; 2],
-    ) -> Result<Value> {
+    pub(super) async fn open_plan(&mut self, c: &Session<'_>, plan: AppPlan) -> Result<Value> {
+        let AppPlan {
+            apps,
+            mut previous,
+            created,
+            saved,
+        } = plan;
+        ensure!(
+            !apps.is_empty(),
+            "Name two to five different supported apps, separated by ‘then open’."
+        );
         ensure!(
             self.mode != Mode::Background,
             "Choose a desktop mode to open apps."
         );
-        let [first, second] = apps;
+        let steps: Vec<_> = apps.iter().map(|app| format!("Open {app}")).collect();
         if !self.mode.drives_desktop() {
-            let proposal = format!("Open {first}, then open {second}");
+            let proposal = steps.join(", then ");
             return Ok(
-                json!({"message":format!("Preview · {proposal}. No apps opened."), "proposed":proposal,
-                "remaining":2, "needs_drive":self.mode==Mode::DryRun}),
+                json!({"message":format!("Preview · {proposal}. No apps opened."),"proposed":proposal,"remaining":apps.len(),"needs_drive":self.mode==Mode::DryRun}),
             );
         }
         ensure!(
             c.p.screen,
-            "Enable desktop access to verify both app windows."
+            "Enable desktop access to verify the app windows."
         );
+        ensure!(
+            !saved || self.mode == Mode::Drive,
+            "Use Safety mode to review saved apps."
+        );
+        if matches!(previous, Handoff::Next { .. }) {
+            ensure!(
+                self.mode == Mode::Drive && created.elapsed() < Duration::from_secs(120),
+                "App plan expired or mode changed. Request the remaining apps by name."
+            );
+            self.sequence_started = true;
+        }
         self.via = "Direct · System launcher".into();
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
-        self.engine.event(
-            "plan",
-            json!({"req_id":self.id,"steps":apps.map(|app| format!("Open {app}"))}),
-        );
-        self.step = 1;
-        let start = self
-            .launch_from(c, Navigation::app(first), None, 0., true, Handoff::First)
-            .await?;
-        let pid = start.pid.filter(|_| start.window != 0).with_context(|| {
-            format!("I couldn’t verify the {first} window. I stopped before opening {second}.")
-        })?;
-        self.step = 2;
-        let previous = Handoff::Second {
-            app: first,
-            pid,
-            window: start.window,
-        };
-        let finish = self
-            .launch_from(c, Navigation::app(second), None, 0., true, previous)
-            .await?;
-        ensure!(
-            finish.pid.is_some() && finish.window != 0,
-            "I verified {first} but couldn’t verify the {second} window."
-        );
+        self.engine
+            .event("plan", json!({"req_id":self.id,"steps":steps}));
+        for (index, &app) in apps.iter().enumerate() {
+            self.step = index + 1;
+            let result = self
+                .launch_from(c, Navigation::app(app), None, 0., !saved, previous)
+                .await;
+            let receipt = match result {
+                Err(e)
+                    if e.downcast_ref::<FocusChanged>().is_some()
+                        && self.origin == Origin::Local
+                        && self.mode == Mode::Drive =>
+                {
+                    if let Handoff::Next { app: last, .. } = previous {
+                        self.paused_apps = Some(AppPlan {
+                            apps: apps[index..].to_vec(),
+                            previous,
+                            created,
+                            saved,
+                        });
+                        bail!("Focus changed. Return to the same {last} window and type ‘resume app plan’ to open {}.",apps[index..].join(", then "));
+                    }
+                    return Err(e);
+                }
+                other => other?,
+            };
+            let pid = receipt
+                .pid
+                .filter(|_| receipt.window != 0)
+                .with_context(|| format!("I couldn’t verify the {app} window. Stopped."))?;
+            previous = Handoff::Next {
+                app,
+                pid,
+                window: receipt.window,
+            };
+        }
+        let last = apps.last().unwrap();
         Ok(
-            json!({"answer":format!("Opened {first}, then {second}. {second} is in front."),"opened":apps,"verified":true,"steps":2}),
+            json!({"answer":format!("Opened {}. {last} is in front.",apps.join(", then ")),"opened":apps,"verified":true,"steps":apps.len()}),
         )
     }
 
@@ -367,7 +432,7 @@ impl Run<'_> {
         // Running on a blocking thread must not let a cancelled request launch later.
         let dispatch = tokio::task::spawn_blocking(move || {
             ensure!(lock.live(ticket), "Stopped before launch");
-            if let Handoff::Second {
+            if let Handoff::Next {
                 app: name,
                 pid,
                 window,
@@ -378,7 +443,7 @@ impl Run<'_> {
                     front.pid == pid
                         && u64::from(front.window) == window
                         && same_app(name, &front.app),
-                    "Focus changed before the second app. Stopped."
+                    FocusChanged
                 );
                 ensure!(lock.live(ticket), "Stopped before launch");
             }
