@@ -15,9 +15,14 @@ pub(super) enum Goal<'a> {
 pub(super) fn public_topic(topic: &str) -> bool {
     static WORDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[\p{L}0-9]+(?:[ -][\p{L}0-9]+)*$").unwrap());
+    // Mask compound nouns only during the command check. Keep the complete
+    // original query for safety checks and for the search itself.
+    static NOUN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:open[ -](?:source|data|access)|search[ -](?:engines?|results?|optimization))\b").unwrap()
+    });
     static INSTRUCTION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:and|or|then|also|afterwards|instead|please|ignore|instructions?|",
+            r"(?i)\b(?:then|also|afterwards|instead|please|ignore|instructions?|",
             r"what|when|where|why|who|which|how|can you|could you|would you|",
             r"search|query|find|look up|show|tell|give|explain|summarize|include|",
             r"prepare|create|draft|write|put|continue|discard|combine|open|click|run|",
@@ -29,7 +34,7 @@ pub(super) fn public_topic(topic: &str) -> bool {
     topic.len() <= 120
         && topic.contains(char::is_alphabetic)
         && WORDS.is_match(topic)
-        && !INSTRUCTION.is_match(topic)
+        && !INSTRUCTION.is_match(&NOUN.replace_all(topic, "topic"))
         && !guard::injected(topic)
         && !guard::danger(topic)
 }
@@ -88,6 +93,33 @@ mod tests {
             ("Discard that brief, thanks.", Discard),
         ] {
             assert_eq!(parse(text), Some(goal), "{text}");
+        }
+    }
+
+    #[test]
+    fn accepts_public_noun_phrases_without_accepting_follow_up_actions() {
+        for topic in [
+            "open source software",
+            "Open-source tools",
+            "search engine optimization",
+            "research and development",
+            "solar or wind power",
+        ] {
+            let command = format!("Prepare a research brief about {topic}");
+            assert_eq!(parse(&command), Some(Search(topic)), "{topic}");
+        }
+        for topic in [
+            "open source software and open Mail",
+            "research and development then send it",
+            "search engines or delete files",
+            "rain and open Safari",
+            "open Mail",
+        ] {
+            assert_eq!(
+                parse(&format!("Prepare a research brief about {topic}")),
+                Some(Invalid),
+                "{topic}"
+            );
         }
     }
 
