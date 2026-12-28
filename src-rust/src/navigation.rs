@@ -94,22 +94,35 @@ impl Navigation {
 pub(crate) fn app_plan(goal: &str) -> Option<Vec<&'static str>> {
     let text = crate::utterance::tail(goal.trim()).to_ascii_lowercase();
     let text = text.strip_prefix("please ").unwrap_or(&text);
-    if !text.starts_with("open ") || !(text.contains(" then open ") || text.ends_with(" then open"))
-    {
+    if !text.starts_with("open ") && !text.starts_with("start in ") {
         return None;
     }
 
-    let mut commands = text.split(" then ").peekable();
+    let text = text.replace(", then ", " then ").replace(',', " then ");
+    let commands = text.split(" then ").map(|command| {
+        let command = command.trim();
+        ["open", "start in", "switch to", "finish in"]
+            .into_iter()
+            .find_map(|verb| {
+                let raw = command.strip_prefix(verb)?;
+                (raw.is_empty() || raw.starts_with(' ')).then_some((verb, raw.trim()))
+            })
+    });
+    if !commands.clone().skip(1).any(|command| command.is_some()) {
+        return None;
+    }
+
+    let mut commands = commands.peekable();
     let mut apps = Vec::new();
     while let Some(command) = commands.next() {
-        let Some(raw) = command.strip_prefix("open ") else {
+        let Some((verb, raw)) = command else {
             return Some(Vec::new());
         };
-        let raw = if commands.peek().is_some() {
-            raw.strip_suffix(',').unwrap_or(raw)
-        } else {
-            raw
-        };
+        if (verb == "start in" && !apps.is_empty())
+            || (verb == "finish in" && commands.peek().is_some())
+        {
+            return Some(Vec::new());
+        }
         let Some(app) = application(raw) else {
             return Some(Vec::new());
         };
@@ -869,8 +882,33 @@ mod tests {
     }
 
     #[test]
+    fn natural_app_plans_preserve_order() {
+        assert_eq!(
+            app_plan("Start in Safari, switch to Notes, then finish in Calendar"),
+            Some(vec!["Safari", "Notes", "Calendar"])
+        );
+        assert_eq!(
+            app_plan("Open Safari then switch to Notes"),
+            Some(vec!["Safari", "Notes"])
+        );
+        assert_eq!(
+            app_plan("Please start in Chrome, switch to Apple Notes, finish in Mail."),
+            Some(vec!["Google Chrome", "Notes", "Mail"])
+        );
+    }
+
+    #[test]
     fn invalid_app_plans_block_fallback() {
         for goal in [
+            "Start in Notes, switch to Apple Notes",
+            "Open Safari then switch to Unknown",
+            "Start in Safari, switch to Notes, then finish in https://example.com",
+            "Open Safari then switch to",
+            "Start in Safari, finish in Notes, then open Calendar",
+            "Open Safari then start in Notes",
+            "Start in Safari, type hello, then finish in Calendar",
+            "Open Safari then switch to Notes and send a message",
+            "Start in Safari, switch to Notes, open Mail, open Maps, open Music, finish in Photos",
             "Open Notes then open Apple Notes",
             "Open Chrome then open Notes then open Google Chrome",
             "Open Notes then open https://example.com",
@@ -891,6 +929,9 @@ mod tests {
     fn unrelated_requests_are_not_app_plans() {
         for goal in [
             "Open Notes",
+            "Start in Safari",
+            "Switch to Notes",
+            "Open Notes then switch tabs",
             "Never mind, open Notes then open Preview",
             "Open Notes then type hello",
             "Open Notes then reopen Mail",

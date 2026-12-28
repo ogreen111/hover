@@ -2387,10 +2387,11 @@ impl Runtime {
             .map(|(_, plan)| plan);
         let command = crate::utterance::tail(typed);
         let save = command.eq_ignore_ascii_case("save remaining app plan");
-        if save || command.eq_ignore_ascii_case("discard saved app plan") {
+        let research = brief::Saved::parse(command);
+        if save || command.eq_ignore_ascii_case("discard saved app plan") || research.is_some() {
             ensure!(
                 origin == Origin::Local && direct.is_none(),
-                "Manage saved app plans directly in Hover."
+                "Manage saved checkpoints directly in Hover."
             );
             let _session = self.session()?;
             let mode = self.mode.lock().unwrap();
@@ -2406,13 +2407,18 @@ impl Runtime {
             }
             if matches!(*mode, Mode::DryRun | Mode::Guide) {
                 return Ok(
-                    json!({"proposed":command,"message":"Preview only. No changes to saved apps."}),
+                    json!({"proposed":command,"message":"Preview only. No changes to saved checkpoints."}),
                 );
             }
             ensure!(
                 *mode == Mode::Drive,
-                "Use Safety mode to manage saved app plans."
+                "Use Safety mode to manage saved checkpoints."
             );
+            if let Some(action) = research {
+                drop(recent);
+                drop(mode);
+                return action.apply(self);
+            }
             if save {
                 let mut state = self.chat.lock().unwrap();
                 let result = state

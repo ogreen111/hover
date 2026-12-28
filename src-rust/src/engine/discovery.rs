@@ -144,6 +144,10 @@ pub(crate) fn deep_research_topic(goal: &str) -> Option<&str> {
         )).unwrap()
     });
     let captures = CUE.captures(goal.trim())?;
+    // Keep delivery instructions out of an automatic voice search.
+    if tasks::parse(goal).is_some() {
+        return None;
+    }
     Some(captures.get(1).map_or("", |topic| {
         topic.as_str().trim().trim_end_matches(['.', '?', '!'])
     }))
@@ -673,6 +677,10 @@ mod tests {
         ] {
             assert_eq!(deep_research_topic(cue), Some(topic), "{cue}");
         }
+        assert!(
+            deep_research_topic("Research on transit and save three sources in Notes").is_none()
+        );
+        assert!(deep_research_topic("Research on transit and save six sources in Notes").is_none());
         assert!(deep_research_topic("What does deep research do?").is_none());
         assert_eq!(
             deep_research_topic("Research on transit in Montreal."),

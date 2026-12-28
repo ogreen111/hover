@@ -1,5 +1,5 @@
 use crate::{model::Receipt, settings::private_dir, workflow::Workflow};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
@@ -12,7 +12,9 @@ use std::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
+const EXPIRE_RESEARCH: &str =
+    "DELETE FROM saved_research WHERE saved_at NOT BETWEEN unixepoch()-86399 AND unixepoch()";
 pub(crate) const RECOVERY_APPS: &[&str] = &[
     "Safari",
     "Google Chrome",
@@ -181,7 +183,8 @@ impl Store {
                     )?;
                 }
             }
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS pending_launches(slot INTEGER PRIMARY KEY CHECK(slot=1), apps TEXT NOT NULL);
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS saved_research(chat_id INTEGER PRIMARY KEY, saved_at INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS pending_launches(slot INTEGER PRIMARY KEY CHECK(slot=1), apps TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS workflows(name TEXT PRIMARY KEY COLLATE NOCASE,payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS workflow_repetitions(signature TEXT PRIMARY KEY, runs INTEGER NOT NULL);")?;
             tx.execute_batch(
@@ -208,6 +211,7 @@ impl Store {
             tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
             tx.commit()?;
         }
+        c.execute(EXPIRE_RESEARCH, [])?;
         Ok(Self {
             conn: Mutex::new(c),
             dir: path.to_owned(),
@@ -359,6 +363,44 @@ impl Store {
         let log_path = self.dir.join("actions.jsonl");
         Ok(std::fs::read(&log_path).unwrap_or_default())
     }
+    pub(crate) fn save_research(&self, payload: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        let tx = c.unchecked_transaction()?;
+        tx.execute(EXPIRE_RESEARCH, [])?;
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO saved_research SELECT chat_id, unixepoch(), ? FROM active_chat",
+            [payload],
+        )?;
+        ensure!(
+            changed == 1,
+            "Restore or discard this chat’s saved research first."
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn saved_research(&self) -> Result<String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(EXPIRE_RESEARCH, [])?;
+        c.query_row(
+            "SELECT payload FROM saved_research JOIN active_chat USING(chat_id)",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("No saved research in this chat. Checkpoints expire after 24 hours.")
+    }
+
+    pub(crate) fn consume_research(&self, payload: &str) -> Result<()> {
+        let changed = self.conn.lock().unwrap().execute(
+            "DELETE FROM saved_research WHERE chat_id=(SELECT chat_id FROM active_chat)
+             AND payload=? AND saved_at BETWEEN unixepoch()-86399 AND unixepoch()",
+            [payload],
+        )?;
+        ensure!(changed == 1, "Saved research changed or expired.");
+        Ok(())
+    }
+
     pub(crate) fn save_launches(&self, apps: &[&str]) -> Result<()> {
         let changed = self.conn.lock().unwrap().execute(
             "INSERT OR IGNORE INTO pending_launches(slot, apps) VALUES(1, ?)",
@@ -611,13 +653,13 @@ impl Store {
         Ok(turns)
     }
     pub fn clear_conversation(&self) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .prepare_cached(
-                "DELETE FROM conversation WHERE chat_id=(SELECT chat_id FROM active_chat)",
-            )?
-            .execute([])?;
+        let c = self.conn.lock().unwrap();
+        let tx = c.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM conversation WHERE chat_id=(SELECT chat_id FROM active_chat);
+            DELETE FROM saved_research WHERE chat_id=(SELECT chat_id FROM active_chat);",
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn chat_index(&self) -> Result<Value> {
@@ -627,7 +669,7 @@ impl Store {
             .query_row([], |r| r.get(0))?;
         let mut q = c.prepare_cached("SELECT id,
              (SELECT substr(json_extract(payload,'$.goal'),1,90) FROM conversation WHERE chat_id=chats.id ORDER BY conversation.id LIMIT 1)
-             FROM chats WHERE id=? OR EXISTS(SELECT 1 FROM conversation WHERE chat_id=chats.id) ORDER BY id DESC")?;
+             FROM chats WHERE id=? OR EXISTS(SELECT 1 FROM saved_research WHERE chat_id=chats.id) OR EXISTS(SELECT 1 FROM conversation WHERE chat_id=chats.id) ORDER BY id DESC")?;
         let items = q.query_map([active], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
@@ -652,7 +694,7 @@ impl Store {
         };
         tx.prepare_cached("UPDATE active_chat SET chat_id=? WHERE slot=1")?
             .execute([target])?;
-        tx.prepare_cached("DELETE FROM chats WHERE id<>? AND NOT EXISTS(SELECT 1 FROM conversation WHERE chat_id=chats.id)")?
+        tx.prepare_cached("DELETE FROM chats WHERE id<>? AND NOT EXISTS(SELECT 1 FROM saved_research WHERE chat_id=chats.id) AND NOT EXISTS(SELECT 1 FROM conversation WHERE chat_id=chats.id)")?
             .execute([target])?;
         tx.commit()?;
         Ok(())
@@ -809,6 +851,42 @@ mod chat_tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn phase12_saved_research_migrates_and_is_scoped_to_one_chat() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE saved_research; PRAGMA user_version=6;")?;
+        drop(store);
+        let store = Store::open(dir.path())?;
+        store.save_research("first")?;
+        assert!(store.save_research("replacement").is_err());
+        store.switch_chat(None)?;
+        assert!(store.saved_research().is_err());
+        store.save_research("second")?;
+        store.clear_conversation()?;
+        assert!(store.saved_research().is_err());
+        store.switch_chat(Some(1))?;
+        drop(store);
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.saved_research()?, "first");
+        assert!(store.consume_research("wrong").is_err());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE saved_research SET saved_at=unixepoch()-86400")?;
+        assert!(store.consume_research("first").is_err());
+        assert!(store.saved_research().is_err());
+        store.save_research("new")?;
+        store.consume_research("new")?;
+        assert!(store.saved_research().is_err());
+        Ok(())
+    }
 
     #[test]
     fn phase10_app_checkpoint_survives_reopen_once() -> Result<()> {

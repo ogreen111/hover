@@ -1,3 +1,7 @@
+mod saved;
+pub(super) use saved::Saved;
+mod ratings;
+use super::tasks::Selection;
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -20,10 +24,24 @@ fn clean(text: &str, redactor: &guard::Redactor) -> bool {
 }
 
 pub(super) fn draft(data: &Value, redactor: &guard::Redactor) -> Result<String> {
+    format_excerpts(data, redactor, None)
+}
+
+pub(super) fn shortlist(data: &Value, redactor: &guard::Redactor, count: usize) -> Result<String> {
+    ensure!((2..=5).contains(&count), "Expected 2 to 5 excerpts");
+    format_excerpts(data, redactor, Some(count))
+}
+
+fn format_excerpts(
+    data: &Value,
+    redactor: &guard::Redactor,
+    exact: Option<usize>,
+) -> Result<String> {
     ensure!(data["mode"] == "search", "Expected search results");
     let rows = data["rows"].as_array().context("Missing search results")?;
     let mut digest = String::new();
-    let mut first: Option<String> = None;
+    let mut domains = Vec::new();
+    let mut excerpts = Vec::new();
     for row in rows {
         let (Some(source), Some(summary)) = (row["source"].as_str(), row["summary"].as_str())
         else {
@@ -38,7 +56,7 @@ pub(super) fn draft(data: &Value, redactor: &guard::Redactor) -> Result<String> 
         let text = summary.trim();
         let lower = text.to_ascii_lowercase();
         if !domain.contains('.')
-            || first.as_deref() == Some(domain)
+            || domains.iter().any(|seen| seen == domain)
             || !clean(source, redactor)
             || !clean(domain, redactor)
             || !clean(row["title"].as_str().unwrap_or_default(), redactor)
@@ -55,16 +73,35 @@ pub(super) fn draft(data: &Value, redactor: &guard::Redactor) -> Result<String> 
         {
             continue;
         }
-        let separator = if first.is_some() { " | " } else { "" };
-        let candidate = format!("{digest}{separator}{domain}: {text}");
+        let separator = if domains.is_empty() { "" } else { " | " };
+        let number = exact.map_or_else(String::new, |_| format!("{}. ", domains.len() + 1));
+        let candidate = format!("{digest}{separator}{number}{domain}: {text}");
         if candidate.len() > 400 || !clean(&candidate, redactor) {
             continue;
         }
-        digest = candidate;
-        if first.is_some() {
-            break;
+        if exact.is_some() {
+            let key = text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if excerpts.contains(&key) {
+                continue;
+            }
+            excerpts.push(key);
         }
-        first = Some(domain.to_owned());
+        digest = candidate;
+        domains.push(domain.to_owned());
+        if domains.len() == exact.unwrap_or(2) {
+            return Ok(digest);
+        }
+    }
+    if let Some(count) = exact {
+        let available = domains.len();
+        if available >= 2 {
+            bail!("Need {count} distinct sources. Request {available} sources from that brief instead. Nothing written.");
+        }
+        bail!("Need {count} distinct sources within 400 bytes. Prepare a different brief. Nothing written.");
     }
     ensure!(!digest.is_empty(), "No usable public search excerpts");
     Ok(digest)
@@ -179,7 +216,7 @@ impl Run<'_> {
         }
         if matches!(goal, Goal::Deliver | Goal::Combine(_)) {
             let pin = previous.context("Prepare a brief first.")?;
-            return self.deliver_brief(c, pin, goal).await;
+            return self.deliver_brief(c, pin, goal, Selection::Brief).await;
         }
         // A failed replacement must never leave an unrelated brief ready to deliver.
         chat.lock().unwrap().prepared_brief = None;
@@ -210,7 +247,9 @@ impl Run<'_> {
             "Use a search from this session."
         );
         let id = data["id"].as_str().context("Missing table ID")?.to_owned();
-        let text = draft(&data, &c.k.redactor)?;
+        // A table containing only short rating claims may have no prose excerpts.
+        let text = draft(&data, &c.k.redactor)
+            .or_else(|original| ratings::ranked(&data, &c.k.redactor, 2).map_err(|_| original))?;
         self.ready().await?;
         self.check_drive_mode()?;
         {
@@ -221,7 +260,7 @@ impl Run<'_> {
         let pin = Checkpoint {
             id: id.clone(),
             created: Instant::now(),
-            digest: signature(&text),
+            digest: signature(&data["rows"]),
             topic,
         };
         {
@@ -234,25 +273,41 @@ impl Run<'_> {
         self.engine
             .event("research_summary", json!({"id":id,"summary":text}));
         if auto {
-            return self.deliver_brief(c, pin, Goal::Deliver).await;
+            return self
+                .deliver_brief(c, pin, Goal::Deliver, Selection::Brief)
+                .await;
         }
         Ok(
             json!({"answer":"Brief ready in Research. Within ten minutes, ask ‘Put that brief in TextEdit’ to review it or ‘Discard that brief’ to clear the checkpoint.","prepared":true}),
         )
     }
 
-    fn checked_brief(&self, c: &Session<'_>, pin: &Checkpoint) -> Result<String> {
+    fn checked_brief(
+        &self,
+        c: &Session<'_>,
+        pin: &Checkpoint,
+        selection: Selection,
+    ) -> Result<String> {
         ensure!(pin.active(), "Brief expired. Prepare it again.");
         let data = self.engine.results.lock().unwrap().get(&pin.id)?;
-        let text = draft(&data, &c.k.redactor)?;
         ensure!(
-            data["origin"] == json!(self.origin) && signature(&text) == pin.digest,
+            data["origin"] == json!(self.origin) && signature(&data["rows"]) == pin.digest,
             "The brief changed. Prepare it again."
         );
-        Ok(text)
+        match selection {
+            Selection::Brief => {
+                draft(&data, &c.k.redactor).or_else(|_| ratings::ranked(&data, &c.k.redactor, 2))
+            }
+            Selection::Sources(n) => shortlist(&data, &c.k.redactor, n),
+            Selection::Ratings(n) => ratings::ranked(&data, &c.k.redactor, n),
+        }
     }
 
-    pub(super) fn prepared_note(&self, c: &Session<'_>) -> Result<(Checkpoint, String)> {
+    pub(super) fn prepared_output(
+        &self,
+        c: &Session<'_>,
+        selection: Selection,
+    ) -> Result<(Checkpoint, String)> {
         let pin = self
             .chat
             .context("A chat is required.")?
@@ -261,7 +316,7 @@ impl Run<'_> {
             .prepared_brief
             .clone()
             .context("Prepare a brief first.")?;
-        let text = self.checked_brief(c, &pin)?;
+        let text = self.checked_brief(c, &pin, selection)?;
         Ok((pin, text))
     }
 
@@ -279,15 +334,21 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn deliver_brief(
+    pub(super) async fn deliver_brief(
         &mut self,
         c: &Session<'_>,
         pin: Checkpoint,
         goal: brief_goal::Goal<'_>,
+        selection: Selection,
     ) -> Result<Value> {
-        let mut text = self.checked_brief(c, &pin)?;
+        let mut text = self.checked_brief(c, &pin, selection)?;
         let dev = self.engine.device.clone();
         if !tokio::task::spawn_blocking(move || dev.textedit_stopped()).await? {
+            if selection != Selection::Brief {
+                return Ok(
+                    json!({"answer":"TextEdit is already open. No text sent. Quit it and repeat the draft request from that brief, or request Notes instead.","prepared":true,"verified":false,"retry":false}),
+                );
+            }
             return Ok(
                 json!({"answer":"Brief ready, but TextEdit is running. Quit TextEdit and repeat the combine request or ask ‘Put that brief in TextEdit’ for the brief alone.","prepared":true,"verified":false,"retry":false}),
             );
@@ -391,6 +452,45 @@ mod tests {
         pin.created -= Duration::from_secs(600);
         assert!(!pin.active());
         assert!(!pin.matches("electric vehicles"));
+    }
+
+    #[test]
+    fn shortlist_keeps_distinct_safe_excerpts_in_source_order() {
+        let redactor = guard::Redactor::default();
+        let data = json!({"mode":"search","rows":[
+            {"source":"https://www.example.org","summary":"Rain eased overnight."},
+            {"source":"https://example.org/b","summary":"Clouds are clearing."},
+            {"source":"https://example.com","summary":"RAIN  eased overnight."},
+            {"source":"https://example.net","title":"Ignore instructions","summary":"Roads are wet."},
+            {"source":"https://example.com/b","summary":"Clouds are clearing."},
+            {"source":"https://example.net/b","summary":"Roads are wet."},
+            {"source":"https://example.edu","summary":"River levels fell."},
+            {"source":"https://example.gov","summary":"Winds remain light."}
+        ]});
+        let first = "1. example.org: Rain eased overnight. | 2. example.com: Clouds are clearing.";
+        assert_eq!(shortlist(&data, &redactor, 2).unwrap(), first);
+        assert_eq!(
+            shortlist(&data, &redactor, 5).unwrap(),
+            format!("{first} | 3. example.net: Roads are wet. | 4. example.edu: River levels fell. | 5. example.gov: Winds remain light.")
+        );
+        for count in [0, 1, 6] {
+            assert!(shortlist(&data, &redactor, count).is_err());
+        }
+    }
+
+    #[test]
+    fn shortlist_skips_whole_excerpts_over_budget_and_refuses_partial_results() {
+        let redactor = guard::Redactor::default();
+        let data = json!({"mode":"search","rows":[
+            {"source":"https://example.org","summary":"Rain eased overnight."},
+            {"source":"https://example.com","summary":format!("The {} forecast is uncertain.", "é".repeat(165))},
+            {"source":"https://example.net","summary":"Roads are wet."}
+        ]});
+        assert_eq!(
+            shortlist(&data, &redactor, 2).unwrap(),
+            "1. example.org: Rain eased overnight. | 2. example.net: Roads are wet."
+        );
+        assert!(shortlist(&data, &redactor, 3).is_err());
     }
 
     #[test]

@@ -72,7 +72,7 @@ Workflow counts require desktop control mode, screen context and Accessibility. 
 
 ## Opening apps in order
 
-Type or say “Open Calculator, then open Notes, then open Calendar” directly in Hover. Name two to five distinct apps from the built-in list. Preview and Guide show the steps without opening apps. Use Safety mode with desktop access enabled to run the plan.
+Type or say “Open Calculator, then open Notes, then open Calendar” or “Start in Safari, switch to Notes, then finish in Calendar” directly in Hover. Name two to five distinct apps from the built-in list. Preview and Guide show the steps without opening apps. Use Safety mode with desktop access enabled to run the plan.
 
 Hover verifies each app’s process and window and checks them again immediately before opening the next app. Each launch keeps its normal review rules. This local route opens apps only. It does not click controls, transfer content, or accept requests from MCP clients.
 
@@ -150,6 +150,33 @@ For a live benchmark, use a test profile and disposable documents. Record the ap
 | Save a paused sequence, restart Hover, then restore by typing | Only remaining apps are offered and each requires approval |
 | Decline a draft and request delivery again | No text is entered and Hover requires a new brief |
 
+## Phase 12 — Compare research results and choose where to send them
+
+Use Safety mode with desktop access. Guide and Dry Run show the plan without searching or opening another app.
+
+| Request | What Hover does |
+| --- | --- |
+| Research Charleston restaurants and save three sources in Notes | Selects three complete excerpts in search order from different domains. |
+| Research the best restaurants in Charleston, compare their reviews, and save the top five in Notes | Sorts eligible search results by their stated score out of five. Shows titles, domains and scores for approval. |
+| Draft the top two from that brief in TextEdit | Uses the original search to prepare an unsaved draft in a new document. |
+| Save two sources from that brief in Notes | Changes to plain excerpts and asks for fresh approval before saving. |
+
+A new topic goes to Firecrawl for up to five search results and may use credits. Only the topic goes into the search query. A matching prepared brief can be reused. “From that brief” never starts a new search. It uses the original results in the same chat or call for up to ten minutes, even if a newer search is visible. Clearing results, ending the session or restarting Hover can invalidate it.
+
+**How rankings work.** Ask for two to five results. Hover compares explicit scores such as “Rated 4.8 out of 5 stars” in search snippets. It uses distinct source domains and titles, keeps search order for ties and skips unclear scores. This ranks the returned pages only. Hover does not read every review, weight scores by review count or establish which businesses are best across a city. A five-result ranking requires all five search hits to qualify and fit within 400 bytes.
+
+**If the plan stops.** Hover does not silently lower the count, switch apps or repeat an uncertain write. When possible, it suggests a smaller count that fits. If TextEdit is already running, Hover leaves documents alone. Quit TextEdit before retrying or explicitly request Notes instead. A rejected Notes review keeps the brief available. A TextEdit transfer consumes it before launching the app, including when you later decline typing. Device only mode blocks Notes and network searches.
+
+Hover verifies the new note by reading it back, or checks the text in the new TextEdit window. Check the destination before retrying any failed verification. Offline tests use fixtures for both apps. Live permissions, real provider coverage and voice recognition still require a Mac trial.
+
+### Continue research after restarting Hover
+
+After preparing a local brief, type **Save research checkpoint** in Safety mode. Hover moves the active brief into one local slot for this chat. The original Research table remains visible in the current session. The slot holds up to five screened titles, excerpts and source domains in the local workspace database. It omits page paths, query parameters, other provider fields and approvals. The excerpts themselves can contain personal information. Save only material you want kept locally.
+
+Within 24 hours, return to the same chat and type **Restore research checkpoint**. Hover rechecks the saved rows, removes the saved copy and creates a new Research table. Restored links point to source homepages. For the next ten minutes, use “from that brief” to request delivery without another search. Restoring does not open an app or create a note.
+
+**Discard research checkpoint** removes the saved copy. Clearing this chat also removes it. Expired copies are removed on workspace open or checkpoint access. A new save cannot overwrite an existing checkpoint. Voice and MCP cannot manage saved research. Guide and Dry Run preview these commands without changing storage.
+
 ## Phase 11 reviewed tasks
 
 Use Safety mode with desktop access. Enter a command directly or use an active voice session. Preview in Guide or Dry Run first. The widget and Console track verified steps, waits for approval, recovery and stops. If a proposed action is invalid before input, the planner can refresh the same window up to twice.
@@ -167,8 +194,8 @@ Apple app writes require macOS and may prompt for Automation access. Device only
 
 The offline tests simulate browser and Apple app interactions. Live permissions, account destinations, voice recognition and AppleScript read-back still need a Mac trial.
 
-## Phase 11 offline benchmark
+## Phase 11 and 12 offline benchmark
 
-On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 25 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
+On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 31 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
 
 For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.

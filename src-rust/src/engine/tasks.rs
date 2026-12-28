@@ -4,9 +4,20 @@ use crate::{navigation, platform::OrganizerItem};
 use regex::Regex;
 use std::sync::LazyLock;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Selection {
+    Brief,
+    Sources(usize),
+    Ratings(usize),
+}
+
 pub(super) enum Task {
     Create(OrganizerItem),
-    SaveBrief(Option<String>),
+    SaveBrief {
+        topic: Option<String>,
+        selection: Selection,
+        textedit: bool,
+    },
     Search(Box<navigation::Navigation>, post_tabs::Request),
     Invalid(&'static str),
 }
@@ -14,7 +25,8 @@ pub(super) enum Task {
 impl Task {
     pub(super) fn label(&self) -> &'static str {
         match self {
-            Self::Create(OrganizerItem::Note(_)) | Self::SaveBrief(_) => "Create an Apple note",
+            Self::SaveBrief { textedit: true, .. } => "Draft research in TextEdit",
+            Self::Create(OrganizerItem::Note(_)) | Self::SaveBrief { .. } => "Create an Apple note",
             Self::Create(OrganizerItem::Reminder(_)) => "Create a reminder",
             Self::Create(OrganizerItem::Event { .. }) => "Create a calendar event",
             Self::Search(..) => "Search and open results",
@@ -57,26 +69,68 @@ fn event(text: &str) -> Option<OrganizerItem> {
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::lead(text);
     let lower = core.to_ascii_lowercase();
-    if matches!(
-        lower.trim_end_matches(['.', '!']),
-        "save that brief in notes" | "save that brief in apple notes"
-    ) {
-        return Some(Task::SaveBrief(None));
-    }
-    if let Some(rest) = lower.trim_end_matches(['.', '!']).strip_prefix("research ") {
-        for suffix in [
-            " and save a brief in notes",
-            " and create a summary in notes",
-        ] {
-            if let Some(topic) = rest.strip_suffix(suffix) {
-                let topic = &core["research ".len().."research ".len() + topic.len()];
-                return Some(if brief_goal::public_topic(topic) {
-                    Task::SaveBrief(Some(topic.to_owned()))
-                } else {
-                    Task::Invalid("Choose one short public research topic.")
-                });
-            }
+    static SAVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:research (?P<topic>.+?)(?P<compare>,? (?:and )?compare (?:their )?(?:reviews|ratings),?)? and )?",
+            r"(?P<verb>save|create|draft|put) (?:a brief|a summary|that brief|",
+            r"(?:(?:the )?top (?P<top>\w+)(?: by rating)?|(?P<sources>\w+) sources?)(?P<reuse> from that brief)?)",
+            r" in (?P<app>(?:apple )?notes|textedit)$"
+        )).unwrap()
+    });
+    if let Some(m) = SAVE.captures(crate::utterance::tail(core)) {
+        let topic = m.name("topic").map(|v| v.as_str());
+        let textedit = m["app"].eq_ignore_ascii_case("textedit");
+        let top = m.name("top");
+        let requested = top.or_else(|| m.name("sources"));
+        if m.name("compare").is_some() && top.is_none() {
+            return Some(Task::Invalid(
+                "Specify the top two to five results by rating.",
+            ));
         }
+        // Preserve the existing plain TextEdit brief route.
+        if textedit && requested.is_none() {
+            return None;
+        }
+        if requested.is_none() && topic.is_none() && !lower.starts_with("save that brief in ") {
+            return None;
+        }
+        if text.contains(char::is_control) || topic.is_some_and(|t| !brief_goal::public_topic(t)) {
+            return Some(Task::Invalid("Choose one short public research topic."));
+        }
+        if requested.is_some() && (topic.is_some() == m.name("reuse").is_some()) {
+            return Some(Task::Invalid(
+                "Name a research topic or ask for results from that brief.",
+            ));
+        }
+        let verb = m["verb"].to_ascii_lowercase();
+        if textedit != matches!(verb.as_str(), "draft" | "put") {
+            return Some(Task::Invalid("Save in Notes or draft in TextEdit."));
+        }
+        let selection = if let Some(word) = requested {
+            let n = match word.as_str().to_ascii_lowercase().as_str() {
+                "two" | "2" => 2,
+                "three" | "3" => 3,
+                "four" | "4" => 4,
+                "five" | "5" => 5,
+                _ => {
+                    return Some(Task::Invalid(
+                        "Ask for two to five sources or rated results.",
+                    ))
+                }
+            };
+            if top.is_some() {
+                Selection::Ratings(n)
+            } else {
+                Selection::Sources(n)
+            }
+        } else {
+            Selection::Brief
+        };
+        return Some(Task::SaveBrief {
+            topic: topic.map(str::to_owned),
+            selection,
+            textedit,
+        });
     }
     for (prefix, note) in [
         ("create a note saying ", true),
@@ -135,16 +189,41 @@ impl Run<'_> {
                 "Verify the Google search in the requested browser",
                 "Review and open matching result tabs",
             ]
-        } else if matches!(task, Task::SaveBrief(Some(_))) {
+        } else if matches!(task, Task::SaveBrief { topic: Some(_), .. }) {
             [
                 "Prepare attributed excerpts using Firecrawl or a matching brief",
                 "Review and save in Apple Notes",
             ]
-        } else if matches!(task, Task::SaveBrief(None)) {
+        } else if matches!(task, Task::SaveBrief { .. }) {
             ["Check the prepared brief", "Review and save in Apple Notes"]
         } else {
             ["Review the exact item", label]
         };
+        let (selection, textedit) = match &task {
+            Task::SaveBrief {
+                selection,
+                textedit,
+                ..
+            } => (*selection, *textedit),
+            _ => (Selection::Brief, false),
+        };
+        let mut steps = steps.to_vec();
+        if textedit {
+            steps[1] = "Review and verify an unsaved TextEdit draft";
+        }
+        let check = match selection {
+            Selection::Sources(n) => {
+                Some(format!("Check {n} excerpts from distinct source domains"))
+            }
+            Selection::Ratings(n) => {
+                Some(format!("Rank {n} results by explicit ratings out of five"))
+            }
+            Selection::Brief => None,
+        };
+        if let Some(detail) = &check {
+            steps.insert(1, detail);
+        }
+        let total = steps.len();
         if matches!(self.mode, Mode::DryRun | Mode::Guide) {
             return Ok(
                 json!({"message":format!("Preview · {}",steps.join(", then ")),"proposed":steps.join(", then ")}),
@@ -163,7 +242,7 @@ impl Run<'_> {
         self.check_drive_mode()?;
         self.engine
             .event("plan", json!({"req_id":self.id,"steps":steps}));
-        self.report(0, 2, "running", steps[0]);
+        self.report(0, total, "running", steps[0]);
         if let Task::Search(nav, batch) = task {
             return self.search_results(c, *nav, batch).await;
         }
@@ -172,13 +251,13 @@ impl Run<'_> {
             "Apple organizer actions require macOS."
         );
         ensure!(
-            !c.p.local_only,
+            textedit || !c.p.local_only,
             "Apple apps may sync items. Device only mode blocks this action."
         );
         let mut checkpoint = None;
         let item = match task {
             Task::Create(item) => item,
-            Task::SaveBrief(topic) => {
+            Task::SaveBrief { topic, .. } => {
                 if let Some(topic) = topic {
                     self.plan_brief(
                         c,
@@ -186,7 +265,19 @@ impl Run<'_> {
                     )
                     .await?;
                 }
-                let (pin, text) = self.prepared_note(c)?;
+                let (pin, text) = self.prepared_output(c, selection)?;
+                if check.is_some() {
+                    self.report(2, total, "running", steps[2]);
+                }
+                if textedit {
+                    let result = self
+                        .deliver_brief(c, pin, brief_goal::Goal::Deliver, selection)
+                        .await?;
+                    if result["verified"] == true {
+                        self.report(total, total, "running", "TextEdit draft verified");
+                    }
+                    return Ok(result);
+                }
                 checkpoint = Some(pin);
                 OrganizerItem::Note(text)
             }
@@ -243,9 +334,19 @@ impl Run<'_> {
         self.check_drive_mode()?;
         self.engine.device.require_control()?;
         if let Some(pin) = checkpoint {
+            let (current, text) = self.prepared_output(c, selection)?;
+            ensure!(
+                current == pin && text == details,
+                "The sources changed. Review the brief again."
+            );
             self.consume_brief(&pin)?;
         }
-        self.report(1, 2, "running", "Creating and checking the approved item");
+        self.report(
+            total - 1,
+            total,
+            "running",
+            "Creating and checking the approved item",
+        );
         self.sequence_started = true;
         ensure!(
             self.engine.lock.live(self.ticket) && Instant::now() < deadline,
@@ -254,9 +355,9 @@ impl Run<'_> {
         tokio::time::timeout_at(deadline.into(), self.engine.device.create_item(&item))
             .await
             .context("Approval expired. Check the destination before trying again.")??;
-        self.report(2, 2, "running", "Saved item verified");
+        self.report(total, total, "running", "Saved item verified");
         Ok(
-            json!({"verified":true,"steps":2,"answer":format!("Created and verified one item in {context}.")}),
+            json!({"verified":true,"steps":total,"answer":format!("Created and verified one item in {context}.")}),
         )
     }
 
@@ -319,5 +420,37 @@ impl Run<'_> {
             }
         }
         bail!("The search opened but no result headings appeared. No links opened.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranked_request_separates_public_topic_from_comparison_and_destination() {
+        let command = "Research the best restaurants in Charleston, compare their reviews, and save the top five in Notes.";
+        let Some(Task::SaveBrief {
+            topic: Some(topic),
+            selection: Selection::Ratings(5),
+            textedit: false,
+        }) = parse(command)
+        else {
+            panic!("missing ranked request")
+        };
+        assert_eq!(topic, "the best restaurants in Charleston");
+        for invalid in [
+            "Research my medical records and save the top five in Notes",
+            "Research museums and email Bob and save the top three in Notes",
+            "Research parks and save the top three from that brief in Notes",
+            "Research cafes and compare ratings and save two sources in Notes",
+            "Save the top six from that brief in Notes",
+            "Save the top two from that brief in TextEdit",
+        ] {
+            assert!(
+                matches!(parse(invalid), Some(Task::Invalid(_))),
+                "{invalid}"
+            );
+        }
     }
 }

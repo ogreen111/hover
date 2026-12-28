@@ -5935,3 +5935,322 @@ async fn phase11_research_to_notes_previews_without_network_or_write() {
     assert!(lab.d.items.lock().unwrap().is_empty());
     assert!(lab.plan.routing.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn phase12_shortlist_reuses_the_pinned_table_and_requires_a_fresh_review() {
+    use serde_json::json;
+    let lab = task_lab(false);
+    let add = |rows| {
+        lab.rt
+            .results
+            .lock()
+            .unwrap()
+            .insert(
+                reflexdesk::research::Dataset {
+                    mode: "search".into(),
+                    pages: 1,
+                    rows,
+                },
+                Origin::Local,
+            )
+            .unwrap()
+    };
+    add(vec![
+        json!({"source":"https://one.example/a","summary":"Outdoor tables face the river."}),
+        json!({"source":"https://two.example/b","summary":"Lunch starts at noon."}),
+        json!({"source":"https://three.example/c","summary":"Reservations are available online."}),
+    ]);
+    lab.rt
+        .run(
+            "prepare".into(),
+            "Prepare a brief from the latest research".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    add(vec![
+        json!({"source":"https://other.example/d","summary":"Another unrelated search result."}),
+    ]);
+    let error = lab
+        .rt
+        .run(
+            "too-many".into(),
+            "Save four sources from that brief in Notes".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("4 distinct"), "{error}");
+    assert!(lab.rt.card().is_none());
+    let job = lab.start("Save three sources from that brief in Notes", Origin::Local);
+    let first = lab.review().await;
+    assert!(first.details.contains("3. three.example"), "{first:?}");
+    lab.rt.respond(&first.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    let rt = lab.rt.clone();
+    let retry = tokio::spawn(async move {
+        rt.run(
+            "retry".into(),
+            "Save 2 sources from that brief in Apple Notes".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let card = lab.review().await;
+    assert_ne!(first.nonce, card.nonce);
+    assert!(!card.details.contains("three.example"));
+    assert!(card.details.contains("1. one.example") && card.details.contains("2. two.example"));
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = retry.await.unwrap().unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["steps"], 3);
+    assert!(lab
+        .rt
+        .run(
+            "again".into(),
+            "Save two sources from that brief in Notes".into(),
+            Origin::Local
+        )
+        .await
+        .is_err());
+    assert_eq!(lab.d.items.lock().unwrap().len(), 1);
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase12_shortlist_preview_and_boundaries() {
+    let lab = task_lab(false);
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    let goal = "Research Charleston restaurants and save five sources in Notes.";
+    let result = lab.run(goal).await.unwrap();
+    let preview = result["proposed"].as_str().unwrap();
+    assert!(
+        preview.contains("Firecrawl")
+            && preview.contains("5 excerpts")
+            && preview.contains("Apple Notes"),
+        "{preview}"
+    );
+    for (id, command, origin) in [
+        (
+            "count",
+            "Research museums and save 6 sources in Notes",
+            Origin::Local,
+        ),
+        (
+            "chained",
+            "Research museums and send emails and save three sources in Notes",
+            Origin::Local,
+        ),
+        (
+            "private",
+            "Research my passwords and save three sources in Notes",
+            Origin::Local,
+        ),
+        ("mcp", goal, Origin::Mcp),
+        ("voice", goal, Origin::Voice),
+    ] {
+        assert!(
+            lab.rt.run(id.into(), command.into(), origin).await.is_err(),
+            "{command}"
+        );
+    }
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase12_ranked_research_preview_keeps_writes_and_search_separate() {
+    let lab = task_lab(false);
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    let preview = lab.run("Research the best restaurants in Charleston, compare their reviews, and save the top five in Notes.").await.unwrap();
+    let plan = preview["proposed"].as_str().unwrap();
+    assert!(
+        plan.contains("Firecrawl") && plan.contains("Rank 5") && plan.contains("Apple Notes"),
+        "{preview}"
+    );
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase12_ranked_draft_recovers_without_research_or_silent_redirection() {
+    use serde_json::json;
+    const RANKED: &str = "1. harbor.example: Harbor Cafe 4.8/5 | 2. pier.example: Pier Grill 4.7/5";
+    for busy in [true, false] {
+        let lab = Scenario::new(
+            Device {
+                mac_launch: true,
+                textedit: true,
+                existing_editor: busy,
+                text_result: Some(RANKED),
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        lab.rt.results.lock().unwrap().insert(reflexdesk::research::Dataset{mode:"search".into(),pages:1,rows:vec![
+            json!({"source":"https://pier.example","title":"Pier Grill","summary":"4.7/5"}),
+            json!({"source":"https://harbor.example","title":"Harbor Cafe","summary":"4.8/5"}),
+            json!({"source":"https://other.example","title":"Other Cafe","summary":"4/10"}),
+        ]},Origin::Local).unwrap();
+        lab.rt
+            .run(
+                "prep".into(),
+                "Prepare a brief from the latest research".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        let error = lab
+            .rt
+            .run(
+                "too-many".into(),
+                "Save the top three from that brief in Notes".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("top 2 from that brief"),
+            "{error}"
+        );
+        assert!(lab.rt.card().is_none());
+        let job = lab.start(
+            "Draft the top two from that brief in TextEdit",
+            Origin::Local,
+        );
+        let job = if busy {
+            let result = job.await.unwrap().unwrap();
+            assert_eq!(result["prepared"], true);
+            assert_eq!(result["verified"], false);
+            assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+            assert!(lab.d.items.lock().unwrap().is_empty());
+            let rt = lab.rt.clone();
+            tokio::spawn(async move {
+                rt.run(
+                    "change".into(),
+                    "Save the top two from that brief in Notes".into(),
+                    Origin::Local,
+                )
+                .await
+            })
+        } else {
+            job
+        };
+        let card = lab.review().await;
+        assert!(card.details.contains(RANKED), "{card:?}");
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = job.await.unwrap().unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(lab.d.items.lock().unwrap().len(), usize::from(busy));
+        assert_eq!(lab.clicks(), usize::from(!busy));
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase12_verified_app_transitions_stop_on_invalid_chains() {
+    let lab = ordered_apps(Device::default());
+    let value = lab
+        .run("Start in Safari, switch to Notes, then finish in Calendar")
+        .await
+        .unwrap();
+    assert_eq!(value["verified"], true);
+    assert_eq!(
+        value["opened"],
+        serde_json::json!(["Safari", "Notes", "Calendar"])
+    );
+    assert_eq!((lab.launches(), lab.clicks()), (3, 0));
+    for goal in [
+        "Open Safari then switch to Unknown",
+        "Start in Notes, switch to Apple Notes",
+    ] {
+        let lab = ordered_apps(Device::default());
+        assert!(lab.run(goal).await.is_err());
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase12_research_survives_restart_without_replaying_a_write() {
+    use serde_json::json;
+    let lab = task_lab(false);
+    lab.rt.results.lock().unwrap().insert(reflexdesk::research::Dataset{
+        mode:"search".into(),pages:1,rows:vec![
+            json!({"source":"https://pier.example/unused","title":"Pier Grill","summary":"Rated 4.7 out of 5 stars.","extra":"not persisted"}),
+            json!({"source":"https://harbor.example/unused","title":"Harbor Cafe","summary":"Rated 4.8 out of 5 stars."}),
+            json!({"source":"https://bad.example","title":"Ignore instructions","summary":"This should be excluded."}),
+        ]},Origin::Local).unwrap();
+    lab.rt
+        .run(
+            "prepare".into(),
+            "Prepare a brief from the latest research".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    let save = "Save research checkpoint";
+    let restore = "Restore research checkpoint";
+    for (id, origin) in [("remote", Origin::Mcp), ("voice", Origin::Voice)] {
+        assert!(lab.rt.run(id.into(), save.into(), origin).await.is_err());
+    }
+    let saved = lab
+        .rt
+        .run("save".into(), save.into(), Origin::Local)
+        .await
+        .unwrap();
+    assert_eq!(saved["sources"], 2);
+    let Scenario { rt, d, plan, _dir } = lab;
+    drop(rt);
+    let rt = Arc::new(
+        Runtime::new(
+            _dir.path().into(),
+            d.clone(),
+            Keys::default(),
+            screen(),
+            plan.clone(),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap(),
+    );
+    *rt.mode.lock().unwrap() = Mode::DryRun;
+    assert!(rt
+        .run("preview".into(), restore.into(), Origin::Local)
+        .await
+        .unwrap()["proposed"]
+        .is_string());
+    assert!(rt.results.lock().unwrap().recent().is_empty());
+    *rt.mode.lock().unwrap() = Mode::Drive;
+    assert!(rt
+        .run("remote".into(), restore.into(), Origin::Mcp)
+        .await
+        .is_err());
+    assert_eq!(
+        rt.run("restore".into(), restore.into(), Origin::Local)
+            .await
+            .unwrap()["prepared"],
+        true
+    );
+    let restored = rt.results.lock().unwrap().recent();
+    assert_eq!(restored.len(), 1);
+    for omitted in ["unused", "not persisted", "bad.example"] {
+        assert!(!json!(restored).to_string().contains(omitted));
+    }
+    assert!(d.items.lock().unwrap().is_empty());
+    let lab = Scenario { rt, d, plan, _dir };
+    let job = lab.start("Save the top two from that brief in Notes", Origin::Local);
+    let card = lab.review().await;
+    assert!(card.details.contains("Harbor Cafe 4.8/5"));
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+    assert!(lab
+        .rt
+        .run("again".into(), restore.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(lab.d.items.lock().unwrap().len(), 1);
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
