@@ -26,7 +26,11 @@ pub(crate) fn needs(p: &Prefs, k: &Keys) -> String {
         } else if k.blocked(service) {
             format!("Hover could not read the saved {name} key. Allow access in your system credential store, then press Refresh in Connections")
         } else {
-            let article = if name == "Google" { "a" } else { "an" };
+            let article = if matches!(name, "Google" | "TrustedRouter") {
+                "a"
+            } else {
+                "an"
+            };
             format!("Add {article} {name} API key, or choose another model in Connections")
         }
     };
@@ -41,12 +45,14 @@ pub(crate) fn needs(p: &Prefs, k: &Keys) -> String {
         Vessel::Claude if missing("claude") => {
             "Install Claude Code, or choose another model in Connections".into()
         }
-        // Another gateway may not ask for a key. OpenRouter always does.
-        Vessel::Compatible
-            if settings::api_base(&p.compatible_url, false, p.compatible_protocol)
-                .is_ok_and(|b| b == settings::ROUTER_BASE && k.compatible_key(&b).is_none()) =>
-        {
-            key("compatible", "OpenRouter")
+        // Another gateway may not ask for a key. These routers always do.
+        Vessel::Compatible => {
+            match settings::api_base(&p.compatible_url, false, p.compatible_protocol) {
+                Ok(b) if k.compatible_key(&b).is_some() => String::new(),
+                Ok(b) if b == settings::ROUTER_BASE => key("compatible", "OpenRouter"),
+                Ok(b) if b == settings::TRUSTEDROUTER_BASE => key("compatible", "TrustedRouter"),
+                _ => String::new(),
+            }
         }
         Vessel::Local
             if settings::api_base(&p.local_url, true, p.local_protocol)
@@ -633,6 +639,12 @@ mod tests {
         };
         assert!(needs(&router, &Keys::default()).contains("OpenRouter"));
         assert_eq!(needs(&router, &Keys::with("openrouter")), "");
+        let trusted = Prefs {
+            compatible_url: settings::TRUSTEDROUTER_BASE.into(),
+            ..router
+        };
+        assert!(needs(&trusted, &Keys::with("openrouter")).starts_with("Add a TrustedRouter API"));
+        assert_eq!(needs(&trusted, &Keys::with("trustedrouter")), "");
         let gemini = Prefs::default();
         assert!(needs(&gemini, &Keys::default()).starts_with("Add a Google API key"));
         assert!(needs(&gemini, &Keys::with_blocked("google")).contains("could not read"));

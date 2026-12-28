@@ -182,6 +182,12 @@ pub enum Protocol {
 }
 
 pub const ROUTER_BASE: &str = "https://openrouter.ai/api/v1";
+pub const TRUSTEDROUTER_BASE: &str = "https://api.trustedrouter.com/v1";
+/// A router's own key goes only to its address.
+const ROUTERS: [(&str, &str); 2] = [
+    (ROUTER_BASE, "openrouter"),
+    (TRUSTEDROUTER_BASE, "trustedrouter"),
+];
 pub const LOCAL_BASE: &str = "http://127.0.0.1:11434/v1";
 
 /// Normalize a pasted root or request URL before choosing its credential.
@@ -837,6 +843,7 @@ impl Keys {
             ("compatible", &["COMPATIBLE_API_KEY"]),
             ("local", &["LOCAL_API_KEY"]),
             ("openrouter", &["OPENROUTER_API_KEY"]),
+            ("trustedrouter", &["TRUSTEDROUTER_API_KEY"]),
             ("firecrawl", &["FIRECRAWL_API_KEY"]),
             ("claude", &["CLAUDE_CODE_OAUTH_TOKEN"]),
         ] {
@@ -976,9 +983,8 @@ impl Keys {
             .then(|| self.need("compatible").ok())
             .flatten()
             .or_else(|| {
-                (base == ROUTER_BASE)
-                    .then(|| self.need("openrouter").ok())
-                    .flatten()
+                let (_, router) = ROUTERS.iter().find(|(address, _)| *address == base)?;
+                self.need(router).ok()
             })
     }
     pub fn need(&self, n: &str) -> Result<&str> {
@@ -991,6 +997,7 @@ impl Keys {
             "compatible" => "a Compatible API",
             "local" => "a local server",
             "openrouter" => "an OpenRouter",
+            "trustedrouter" => "a TrustedRouter",
             "claude" => "a Claude OAuth",
             _ => n,
         };
@@ -1316,6 +1323,7 @@ mod tests {
         let mut values = HashMap::new();
         values.insert("compatible".into(), "fixture-a".into());
         values.insert("openrouter".into(), "fixture-b".into());
+        values.insert("trustedrouter".into(), "fixture-c".into());
         let k = Keys {
             compatible_base: Arc::from(base),
             values: Arc::new(values),
@@ -1323,11 +1331,21 @@ mod tests {
         };
         assert_eq!(k.compatible_key(base), Some("fixture-a"));
         assert_eq!(k.compatible_key(ROUTER_BASE), Some("fixture-b"));
+        assert_eq!(k.compatible_key(TRUSTEDROUTER_BASE), Some("fixture-c"));
+        assert!(Keys::with("openrouter")
+            .compatible_key(TRUSTEDROUTER_BASE)
+            .is_none());
+        assert!(Keys::with("trustedrouter")
+            .compatible_key(ROUTER_BASE)
+            .is_none());
         for changed in [
             "https://gateway.example.test/other/v1",
             "https://gateway.example.test/work/v2",
             "https://openrouter.ai/api",
             "https://openrouter.ai.example.org/api/v1",
+            "https://api.trustedrouter.com.example.org/v1",
+            "https://api.trustedrouter.com:8443/v1",
+            "https://api.trustedrouter.com/v2",
             "https://gateway.example.test:8443/work/v1",
         ] {
             assert!(k.compatible_key(changed).is_none());
@@ -1613,6 +1631,9 @@ mod tests {
                 assert_eq!(prefs.compatible_url, ROUTER_BASE);
             }
         }
+        // A shared home environment must not opt the user into a new gateway.
+        let prefs = load_prefs(dir.path(), &Keys::with("trustedrouter"));
+        assert_ne!(prefs.compatible_url, TRUSTEDROUTER_BASE);
         let mut fish_only = HashMap::new();
         fish_only.insert("fish".into(), "test-fish".into());
         let fish_prefs = load_prefs(

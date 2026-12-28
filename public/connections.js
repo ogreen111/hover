@@ -3,7 +3,7 @@ import { MicCheck } from './mic-check.js'
 import { geminiSettings, catalogDialog, catalog } from './voice-catalog.js'
 import { phoneForm, phonePanel } from './phone-panel.js'
 import { bridgeForm, bridgePanel } from './bridge.js'
-import { providerForm, providerPanel, pendingLogin } from './providers.js'
+import { providerForm, providerPanel, pendingLogin, compatibleKey } from './providers.js'
 import { $, all, icon, safe, option, select, sw, header, voices, googleVoice, fireIcon } from './layout.js'
 
 const services = {
@@ -352,8 +352,9 @@ export function connections({ send, save, refresh, current, notify, protect }) {
       $('#key-' + name).textContent = s.keys[name] ? source[s.sources?.[name]] || 'Key available' : 'No key'
     $('#bound-key').textContent =
       'Compatible API keys are bound to the saved address ' + s.prefs.compatible_url
-    if (s.router_key && !s.keys.compatible)
-      $('#key-compatible').textContent = 'OpenRouter key · Default endpoint only'
+    const router = compatibleKey(s, s.prefs.compatible_url, s.prefs.compatible_protocol)
+    if (router && !s.keys.compatible)
+      $('#key-compatible').textContent = router + ' key · Saved endpoint only'
     if (s.keys.local)
       $('#key-local').textContent = s.local_key_tested
         ? 'Tested this session for ' + s.prefs.local_url
@@ -396,6 +397,8 @@ export function connections({ send, save, refresh, current, notify, protect }) {
       s.supports?.platform !== 'macos' ||
       (s.permissions.accessibility && s.permissions.monitor)
     if (!force && dirty) {
+      // Refresh the key for the draft endpoint without resetting model discovery.
+      provider.updateKey()
       if (version && s.settings_id !== version) {
         // Take over what changed elsewhere, such as the mode or a newly connected
         // model. Only a field that was edited here as well is a conflict.

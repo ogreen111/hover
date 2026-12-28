@@ -1536,6 +1536,32 @@ const run = async (engine) => {
         const keyCountBeforeReset = (await calls('key')).length
         assert.equal(await page.isVisible('#compatible-edits'), false)
         await page.selectOption('#planner', 'compatible')
+        await page.evaluate(() => {
+          lab.state.router_key = true
+          lab.fire('settings', lab.state)
+        })
+        await click('[data-preset=router]')
+        assert.match(await page.innerText('#planner-key'), /Available/)
+        await click('[data-preset=trustedrouter]')
+        assert.equal(await page.inputValue('#compatible_url'), 'https://api.trustedrouter.com/v1')
+        assert.equal(await page.inputValue('#compatible_protocol'), 'chat')
+        assert.match(await page.innerText('#planner-key'), /Add API key/)
+        await page.evaluate(() => {
+          lab.state.trustedrouter_key = true
+          lab.fire('settings', lab.state)
+        })
+        await page.waitForFunction(() => document.querySelector('#planner-key').textContent.includes('Available'))
+        await action('models')
+        await page.waitForSelector('#discovered-models')
+        assert.equal((await calls('list_models')).at(-1).data.draft.compatible_url, 'https://api.trustedrouter.com/v1')
+        await snap('providers-trustedrouter')
+        await page.fill('#compatible_url', 'https://api.trustedrouter.com.example.org/v1')
+        assert.match(await page.innerText('#planner-key'), /Add API key/)
+        await page.evaluate(() => {
+          delete lab.state.router_key
+          delete lab.state.trustedrouter_key
+          lab.fire('settings', lab.state)
+        })
         await page.fill('#compatible_url', 'https://127.0.0.1:11434')
         await page.fill('#compatible_model', 'unfinished')
         await page.selectOption('#compatible_protocol', 'responses')
