@@ -164,7 +164,8 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         }
     }
     if lower.starts_with("fill ") && lower.contains(" field") {
-        let rest = crate::utterance::tail(core);
+        // Final words such as “Now” can be part of a literal field value.
+        let rest = core.trim_end_matches(['.', '!', '?']).trim_end();
         let mut entries = Vec::new();
         let mut offset = 0;
         for command in rest.to_ascii_lowercase().split(" then ") {
@@ -215,7 +216,7 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         }
         return Some(Task::Fill(entries));
     }
-    let command = crate::utterance::tail(&lower);
+    let command = lower.trim_end_matches(['.', '!', '?']).trim_end();
     fn find_target(s: &str) -> Option<&str> {
         ["find ", "show me ", "take me to "]
             .into_iter()
@@ -255,7 +256,7 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         };
         let labels: Vec<_> = labels
             .into_iter()
-            .map(|part| part.trim_end_matches(',').trim().to_owned())
+            .map(|part| part.trim_end_matches(',').trim().to_lowercase())
             .collect();
         if labels.len() > 3
             || (discover
@@ -995,5 +996,19 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn phase13_literal_field_value() {
+        assert!(matches!(parse("Fill the Topic field with Democracy Now."),
+            Some(Task::Fill(entries)) if entries[0].1 == "Democracy Now"));
+    }
+
+    #[test]
+    fn phase13_literal_link_labels() {
+        assert!(
+            matches!(parse("On this site open Über uns then Democracy Now."),
+            Some(Task::Site { labels, .. }) if labels == ["über uns", "democracy now"])
+        );
     }
 }
