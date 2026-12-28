@@ -1572,9 +1572,9 @@ impl DesktopDriver for Native {
             ensure!(clear, "Target covered");
             Ok(())
         };
-        check()?;
+        check().map_err(crate::platform::BeforeInput)?;
         if rules::needs_pointer(&a.gesture) {
-            hit(a.target.rect, Some(&a.target.label))?;
+            hit(a.target.rect, Some(&a.target.label)).map_err(crate::platform::BeforeInput)?;
         }
         let (x, y) = a.target.rect.center();
         let (button_down, button_up) =

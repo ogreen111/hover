@@ -2415,7 +2415,7 @@ impl Runtime {
         {
             let mut chat = chat.lock().unwrap();
             ensure!(!chat.incomplete_sequence || !Chat::retry_request(typed),
-                "I already sent input for that sequence. Check the window and request just the remaining step.");
+                "That sequence may have already sent input. Check the window and request just the remaining step.");
             chat.resume(typed)
         } else {
             None
@@ -4646,8 +4646,19 @@ impl Run<'_> {
                 let t = self.ticket;
                 let a = action.clone();
                 let start = Instant::now();
-                tokio::task::spawn_blocking(move || dev.dispatch(&raw, &a, &lock, t)).await??;
+                // Cancellation or a failed release can follow a successful press.
+                // Only a definite rejection before input can restore retry eligibility.
+                let started_before = self.sequence_started;
                 self.sequence_started |= steps.len() > 1;
+                let dispatch =
+                    tokio::task::spawn_blocking(move || dev.dispatch(&raw, &a, &lock, t)).await?;
+                if dispatch
+                    .as_ref()
+                    .is_err_and(|e| e.is::<platform::BeforeInput>())
+                {
+                    self.sequence_started = started_before;
+                }
+                dispatch?;
                 f.clocks.dispatch = elapsed(start);
                 let start = Instant::now();
                 let mut feedback = None;

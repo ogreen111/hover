@@ -1144,8 +1144,8 @@ impl DesktopDriver for Native {
             );
             Ok(())
         };
-        check()?;
-        hit(a.target.rect)?;
+        check().map_err(crate::platform::BeforeInput)?;
+        hit(a.target.rect).map_err(crate::platform::BeforeInput)?;
         let (x, y) = a.target.rect.center();
         with_input(|input| {
             // Right before a press: the task and listener are live, the window

@@ -40,6 +40,7 @@ struct TestWindow {
     followup_delay: usize,
     hold_first: usize,
     reject_once: AtomicBool,
+    partial_dispatch: bool,
     revert_followup: bool,
     /// A running clock: no two reads are the same.
     ticking: bool,
@@ -263,13 +264,16 @@ impl DesktopDriver for TestWindow {
         Ok(if self.stale { vec![7, 18] } else { vec![7, 32] })
     }
     fn dispatch(&self, _: &WindowInfo, _: &Action, l: &Interlock, t: u64) -> Result<()> {
-        ensure!(
-            !self.reject_once.swap(false, SeqCst),
-            "Focus changed before dispatch"
-        );
+        if self.reject_once.swap(false, SeqCst) {
+            return Err(reflexdesk::platform::BeforeInput(anyhow::anyhow!(
+                "Focus changed before dispatch"
+            ))
+            .into());
+        }
         ensure!(!self.chrome, "No generic input for a named tab");
         ensure!(l.live(t), "Stopped");
         self.writes.fetch_add(1, SeqCst);
+        ensure!(!self.partial_dispatch, "Release failed");
         Ok(())
     }
 }
@@ -2350,4 +2354,33 @@ async fn rejected_first_click_does_not_mark_a_sequence_as_sent() {
         .unwrap();
     assert_eq!(result["verified"], true);
     assert_eq!(lab.count(), 2);
+}
+
+#[tokio::test]
+async fn partial_first_click_blocks_replay() {
+    let lab = Lab::new(
+        TestWindow {
+            partial_dispatch: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let err = lab
+        .rt
+        .run(
+            "partial".into(),
+            "Click Refresh Metrics, then click Preview.".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Release failed"));
+    let retry = lab
+        .rt
+        .run("retry".into(), "try again".into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(retry.to_string().contains("remaining step"));
+    assert_eq!(lab.count(), 1);
 }

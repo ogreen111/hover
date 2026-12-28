@@ -443,6 +443,17 @@ pub struct ChromeClose {
     pub rect: Rect,
 }
 
+/// Only for a dispatch check that failed before the driver attempted any input.
+#[derive(Debug)]
+pub struct BeforeInput(pub anyhow::Error);
+
+impl std::fmt::Display for BeforeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for BeforeInput {}
+
 pub trait DesktopDriver: Send + Sync + 'static {
     /// What this driver can do. Test drivers override it to model another host.
     fn supports(&self) -> Capabilities {

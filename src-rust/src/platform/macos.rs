@@ -1390,7 +1390,7 @@ impl DesktopDriver for Native {
             ensure!(lock.live(t), "Input stopped");
             Ok(())
         };
-        check()?;
+        check().map_err(crate::platform::BeforeInput)?;
         match &action.gesture {
             Gesture::OpenUrl { url } => return self.open_url(url),
             Gesture::OpenApp { app } => return self.open_app(app),
@@ -1399,9 +1399,9 @@ impl DesktopDriver for Native {
         let (x, y) = action.target.rect.center();
 
         if needs_pointer(&action.gesture) {
-            check_hit(win, x, y)?;
+            check_hit(win, x, y).map_err(crate::platform::BeforeInput)?;
         } else {
-            check_keys(win)?;
+            check_keys(win).map_err(crate::platform::BeforeInput)?;
         }
         let mouse = |kind, x, y, n| -> Result<()> {
             if kind != 1 {
