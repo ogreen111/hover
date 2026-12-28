@@ -15,6 +15,8 @@ Other US places are looked up locally using the [2026 Census National Places Gaz
 
 The direct route sends coordinates to api.weather.gov for Fahrenheit forecasts of up to 14 daily and nightly periods. It needs no Firecrawl key. Unrecognized wording and locations can follow ordinary research routing. A voice provider can still rephrase a question or answer without calling a tool.
 
+If the daily forecast retry ends with HTTP 500, 502, 503 or 504 and no Retry-After header, Hover makes one hourly request for the same National Weather Service grid. It reuses the location lookup and identifies the fallback in its reply. It reports the range of hourly temperatures in Fahrenheit for each requested day, starting with the remaining hours for today. It requires continuous coverage from the current hour through the end of the requested day in the forecast location. Missing coverage, a different grid, or an unsuccessful fallback ends the lookup. No other provider receives the request.
+
 ## Local MCP reads
 
 Only configure a server you trust. Set HOVER_READONLY_MCP_URL to http://127.0.0.1:PORT/mcp and HOVER_READONLY_MCP_TOOLS to a comma-separated list of tool names. Type `/mcp lookup {"n":1}` for an allowed tool named lookup. This is a local text command. It does not let a voice model, phone or connected MCP client choose a tool. Never include secrets in arguments. The server can log or forward requests. Read-only annotations are self-reported. Results are untrusted text.

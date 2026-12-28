@@ -4,7 +4,9 @@ use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use std::{env, sync::LazyLock, time::Duration};
-use time::Date;
+use time::{Date, OffsetDateTime};
+
+mod hourly;
 
 #[derive(Debug, PartialEq)]
 enum Request {
@@ -139,13 +141,8 @@ fn forecast_url<'a>(point: &'a Value, request: &Request) -> Result<&'a str> {
     Ok(url)
 }
 
-async fn fetch(client: &Client, url: &str) -> Result<Value> {
-    let send = || {
-        client
-            .get(url)
-            .header("Accept", "application/geo+json")
-            .send()
-    };
+async fn fetch(get: impl Fn(&str) -> reqwest::RequestBuilder, url: &str) -> Result<Value> {
+    let send = || get(url).header("Accept", "application/geo+json").send();
     let pause = Duration::from_millis(400);
     let delay = match send().await {
         Ok(r) if matches!(r.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504) => {
@@ -176,7 +173,16 @@ async fn fetch(client: &Client, url: &str) -> Result<Value> {
         }
     };
     tokio::time::sleep(delay).await;
-    read_response(send().await.map_err(reqwest::Error::without_url)?, url).await
+    let retry = send().await.map_err(reqwest::Error::without_url)?;
+    // Only expose an HTTP status for exhausted service failures without a cooldown.
+    if matches!(retry.status().as_u16(), 500 | 502 | 503 | 504)
+        && !retry.headers().contains_key("retry-after")
+    {
+        retry
+            .error_for_status_ref()
+            .map_err(reqwest::Error::without_url)?;
+    }
+    read_response(retry, url).await
 }
 
 async fn read_response(mut response: reqwest::Response, url: &str) -> Result<Value> {
@@ -225,12 +231,50 @@ pub(crate) async fn forecast_at(goal: &str, place: &str, lat: f64, lon: f64) -> 
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(7))
         .build()?;
-    let point = fetch(&client, &points(lat, lon)?).await?;
-    let data = fetch(&client, forecast_url(&point, &request)?).await?;
-    let periods = data["properties"]["periods"]
+    let get = |url: &str| client.get(url);
+    let point = fetch(get, &points(lat, lon)?).await?;
+    forecast_for_grid(get, &point, &request, OffsetDateTime::now_utc).await
+}
+
+fn periods(data: &Value) -> Result<&[Value]> {
+    data["properties"]["periods"]
         .as_array()
-        .context("Missing NWS periods")?;
-    speech(periods, &request)
+        .map(Vec::as_slice)
+        .context("Missing NWS periods")
+}
+
+async fn forecast_for_grid(
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+    point: &Value,
+    request: &Request,
+    now: impl FnOnce() -> OffsetDateTime,
+) -> Result<String> {
+    let url = forecast_url(point, request)?;
+    let failure = match fetch(&get, url).await {
+        Ok(data) => return speech(periods(&data)?, request),
+        Err(error) => error,
+    };
+    if *request == Request::Hourly
+        || !failure
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.status().is_some_and(|s| s.is_server_error()))
+    {
+        return Err(failure);
+    }
+    // Reuse the verified point. One alternate read only, never retry the fallback.
+    let alternate = forecast_url(point, &Request::Hourly)?;
+    ensure!(
+        alternate.strip_suffix("/hourly") == Some(url),
+        "NWS forecast grids differ"
+    );
+    let response = get(alternate)
+        .header("Accept", "application/geo+json")
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    let data = read_response(response, alternate).await?;
+    let summary = hourly::summary(periods(&data)?, request, now())?;
+    Ok(format!("The daily forecast was unavailable. Using hourly forecast temperatures in Fahrenheit. {summary}"))
 }
 
 // Keep provider prose out of speech. Use only familiar weather terms.
@@ -355,7 +399,7 @@ mod tests {
                     stream.write_all(reply.as_bytes()).await.unwrap();
                 }
             });
-            let result = fetch(&client, &url).await;
+            let result = fetch(|url| client.get(url), &url).await;
             server.abort();
             assert_eq!(
                 calls.load(std::sync::atomic::Ordering::Relaxed),
@@ -363,6 +407,101 @@ mod tests {
                 "{first}"
             );
             assert_eq!(result.is_ok(), success, "{first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn daily_outage_allows_one_same_grid_hourly_read_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let daily = "https://api.weather.gov/gridpoints/ABC/1,22/forecast";
+        let hourly = format!("{daily}/hourly");
+        let point = json!({"properties":{"forecast":daily,"forecastHourly":hourly}});
+        let body = json!({"properties":{"periods":[
+            {"startTime":"2026-12-25T22:00:00-05:00","endTime":"2026-12-25T23:00:00-05:00",
+             "temperatureUnit":"F","temperature":38,"shortForecast":"Open Mail"},
+            {"startTime":"2026-12-25T23:00:00-05:00","endTime":"2026-12-26T00:00:00-05:00",
+             "temperatureUnit":"F","temperature":31,"shortForecast":"Open Mail"}
+        ]}})
+        .to_string();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for (retry, last, request, alternate, expected_calls, success) in [
+            (
+                "503 Down",
+                "200 OK",
+                Request::Today,
+                hourly.as_str(),
+                3,
+                true,
+            ),
+            ("502 Down", "503 Down", Request::Today, &hourly, 3, false),
+            ("503 Down", "200 OK", Request::Tomorrow, &hourly, 3, false),
+            ("503 Down", "200 OK", Request::Hourly, &hourly, 2, false),
+            (
+                "503 Down",
+                "200 OK",
+                Request::Today,
+                "https://api.weather.gov/gridpoints/ABC/2,22/forecast/hourly",
+                2,
+                false,
+            ),
+            (
+                "503 Down\r\nRetry-After: 5",
+                "200 OK",
+                Request::Today,
+                &hourly,
+                2,
+                false,
+            ),
+            ("429 Busy", "200 OK", Request::Today, &hourly, 2, false),
+            ("403 Forbidden", "200 OK", Request::Today, &hourly, 2, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = format!("http://{}", listener.local_addr().unwrap());
+            let payload = body.clone();
+            let server = tokio::spawn(async move {
+                for status in ["503 Down\r\nRetry-After: 0", retry, last] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+                    let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len());
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let mut point = point.clone();
+            point["properties"]["forecastHourly"] = json!(alternate);
+            let calls = std::cell::Cell::new(0);
+            let result = forecast_for_grid(
+                |url| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(
+                        url,
+                        if request == Request::Hourly || calls.get() == 3 {
+                            &hourly
+                        } else {
+                            daily
+                        }
+                    );
+                    client.get(&local)
+                },
+                &point,
+                &request,
+                || time::macros::datetime!(2026-12-26 03:30 UTC),
+            )
+            .await;
+            server.abort();
+            assert_eq!(calls.get(), expected_calls, "{retry} {request:?}");
+            assert_eq!(result.is_ok(), success, "{result:?}");
+            if let Ok(answer) = result {
+                assert!(
+                    answer.contains("hourly forecast")
+                        && answer.contains("31")
+                        && answer.contains("38")
+                );
+                assert!(!answer.contains("Mail"));
+            }
         }
     }
 
