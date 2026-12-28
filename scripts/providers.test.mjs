@@ -26,4 +26,10 @@ test('router indicators reject lookalikes, invalid URLs and unavailable keys', (
   assert.equal(compatibleKey({ ...state, router_key: false }, url, 'chat'), '')
   const saved = { ...state, keys: { compatible: true }, prefs: { compatible_url: url, compatible_protocol: 'chat' } }
   assert.equal(compatibleKey(saved, url, 'chat'), 'Compatible API')
+  assert.equal(compatibleKey(saved, url + '/', 'responses'), 'Compatible API')
+  saved.prefs.compatible_url = url + '/chat/completions'
+  assert.equal(compatibleKey(saved, url, 'messages'), 'Compatible API')
+  assert.equal(compatibleKey(saved, url + '/other', 'chat'), '')
+  assert.equal(compatibleKey(saved, 'https://api.trustedrouter.com/v1', 'chat'), 'TrustedRouter')
+  assert.equal(compatibleKey(saved, 'invalid', 'chat'), '')
 })

@@ -4,10 +4,8 @@ const router = 'https://openrouter.ai/api/v1'
 const trustedRouter = 'https://api.trustedrouter.com/v1'
 
 // This label is informational. Rust binds the credential to the normalized API base.
-export function compatibleKey(state, url, protocol) {
-  if (state.keys.compatible && url === state.prefs.compatible_url && protocol === state.prefs.compatible_protocol)
-    return 'Compatible API'
-  if (!url || protocol === 'ollama' || /[\\@?#\s\p{Cc}]/u.test(url) || new TextEncoder().encode(url).length > 1024)
+function compatibleBase(url, protocol) {
+  if (!url || /[\\@?#\s\p{Cc}]/u.test(url) || new TextEncoder().encode(url).length > 1024)
     return ''
   let endpoint
   try {
@@ -18,7 +16,15 @@ export function compatibleKey(state, url, protocol) {
   if (endpoint.protocol !== 'https:') return ''
   // Match settings::api_base, including pasted operation URLs and the default /v1 path.
   const path = endpoint.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|responses|messages|models|api\/chat|api\/tags)$/, '')
-  const base = endpoint.origin + (path || '/v1')
+  if (protocol === 'ollama') return endpoint.origin + path.replace(/\/(v1|api)$/, '')
+  return endpoint.origin + (path || '/v1')
+}
+
+export function compatibleKey(state, url, protocol) {
+  const base = compatibleBase(url, protocol)
+  if (!base) return ''
+  if (state.keys.compatible && base === compatibleBase(state.prefs.compatible_url, state.prefs.compatible_protocol))
+    return 'Compatible API'
   if (base === router && state.router_key) return 'OpenRouter'
   if (base === trustedRouter && state.trustedrouter_key) return 'TrustedRouter'
   return ''
