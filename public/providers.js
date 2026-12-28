@@ -7,8 +7,18 @@ const trustedRouter = 'https://api.trustedrouter.com/v1'
 export function compatibleKey(state, url, protocol) {
   if (state.keys.compatible && url === state.prefs.compatible_url && protocol === state.prefs.compatible_protocol)
     return 'Compatible API'
-  if (!url || protocol === 'ollama') return ''
-  const base = url.replace(/\/+$/, '')
+  if (!url || protocol === 'ollama' || /[\\@?#\s\p{Cc}]/u.test(url) || new TextEncoder().encode(url).length > 1024)
+    return ''
+  let endpoint
+  try {
+    endpoint = new URL(url)
+  } catch {
+    return ''
+  }
+  if (endpoint.protocol !== 'https:') return ''
+  // Match settings::api_base, including pasted operation URLs and the default /v1 path.
+  const path = endpoint.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|responses|messages|models|api\/chat|api\/tags)$/, '')
+  const base = endpoint.origin + (path || '/v1')
   if (base === router && state.router_key) return 'OpenRouter'
   if (base === trustedRouter && state.trustedrouter_key) return 'TrustedRouter'
   return ''
