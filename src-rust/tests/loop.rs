@@ -39,6 +39,7 @@ struct TestWindow {
     loading_frame: bool,
     followup_delay: usize,
     hold_first: usize,
+    reject_once: AtomicBool,
     revert_followup: bool,
     /// A running clock: no two reads are the same.
     ticking: bool,
@@ -262,6 +263,10 @@ impl DesktopDriver for TestWindow {
         Ok(if self.stale { vec![7, 18] } else { vec![7, 32] })
     }
     fn dispatch(&self, _: &WindowInfo, _: &Action, l: &Interlock, t: u64) -> Result<()> {
+        ensure!(
+            !self.reject_once.swap(false, SeqCst),
+            "Focus changed before dispatch"
+        );
         ensure!(!self.chrome, "No generic input for a named tab");
         ensure!(l.live(t), "Stopped");
         self.writes.fetch_add(1, SeqCst);
@@ -2314,4 +2319,35 @@ async fn phase6_late_transition_does_not_skip_approval_or_stop() {
         assert_eq!(lab.count(), 1);
         assert!(lab.rt.card().is_none());
     }
+}
+
+#[tokio::test]
+async fn rejected_first_click_does_not_mark_a_sequence_as_sent() {
+    let lab = Lab::new(
+        TestWindow {
+            reject_once: true.into(),
+            followup: Some("Preview"),
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let err = lab
+        .rt
+        .run(
+            "rejected".into(),
+            "Click Refresh Metrics, then click Preview.".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("before dispatch"));
+    assert_eq!(lab.count(), 0);
+    let result = lab
+        .rt
+        .run("retry".into(), "try again".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(lab.count(), 2);
 }

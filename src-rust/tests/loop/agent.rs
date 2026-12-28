@@ -2241,10 +2241,12 @@ async fn planner_cycle_stops_only_the_replayed_scroll_on_the_original_view() {
 }
 
 #[tokio::test]
-async fn planner_cycle_allows_counted_tabs_across_returning_views() {
-    let lab = returning_view(vec![hotkey("tab"), hotkey("tab"), hotkey("tab"), done()]);
-    lab.run("Press Tab three times").await.unwrap();
-    assert_eq!(lab.clicks(), 3);
+async fn planner_cycle_allows_requested_tabs_across_returning_views() {
+    for goal in ["Press Tab three times", "Press Tab repeatedly"] {
+        let lab = returning_view(vec![hotkey("tab"), hotkey("tab"), hotkey("tab"), done()]);
+        lab.run(goal).await.unwrap();
+        assert_eq!(lab.clicks(), 3);
+    }
 }
 
 #[tokio::test]

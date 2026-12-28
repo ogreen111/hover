@@ -1337,8 +1337,8 @@ impl Run<'_> {
             // Ignore consecutive inputs on one view. Only a return after acting
             // elsewhere can be a cycle, including otherwise unlimited scrolls.
             let view = f.content_identity();
-            let counted = minimum > 1 && allowed == repeats;
-            if !counted && !calculator_key {
+            let requested = repeats > 1 && allowed == repeats;
+            if !requested && !calculator_key {
                 ensure!(
                     !visits
                         .iter()

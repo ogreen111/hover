@@ -4646,8 +4646,8 @@ impl Run<'_> {
                 let t = self.ticket;
                 let a = action.clone();
                 let start = Instant::now();
-                self.sequence_started |= steps.len() > 1;
                 tokio::task::spawn_blocking(move || dev.dispatch(&raw, &a, &lock, t)).await??;
+                self.sequence_started |= steps.len() > 1;
                 f.clocks.dispatch = elapsed(start);
                 let start = Instant::now();
                 let mut feedback = None;
