@@ -60,6 +60,7 @@ pub(super) struct AppPlan {
     previous: Handoff,
     created: Instant,
     saved: bool,
+    restored: Option<String>,
 }
 impl AppPlan {
     pub(super) fn matches_workflow(&self, workflow: &Workflow) -> bool {
@@ -75,8 +76,44 @@ impl AppPlan {
             previous: Handoff::First,
             created: Instant::now(),
             saved,
+            restored: None,
         }
     }
+
+    pub(super) fn save_remaining(&self, store: &crate::store::Store) -> Result<Value> {
+        ensure!(
+            self.created.elapsed() < Duration::from_secs(120),
+            "The paused plan expired."
+        );
+        store.save_launches(&self.apps)?;
+        Ok(
+            json!({"answer":format!("Saved the remaining apps on this Mac. Type ‘Restore saved app plan’ to review {}.",self.apps.join(", then "))}),
+        )
+    }
+
+    pub(super) fn restore(store: &crate::store::Store) -> Result<Self> {
+        let raw = store.pending_launches()?.context("No saved app plan.")?;
+        let names: Vec<String> = serde_json::from_str(&raw)?;
+        ensure!((1..=4).contains(&names.len()), "Invalid saved app plan.");
+        let mut apps = Vec::new();
+        for name in names {
+            let app =
+                crate::navigation::application(if name == "zoom.us" { "zoom" } else { &name })
+                    .context("Unsupported saved app.")?;
+            ensure!(
+                app == name && !apps.contains(&app),
+                "Invalid saved app plan."
+            );
+            apps.push(app);
+        }
+        Ok(Self {
+            restored: Some(raw),
+            ..Self::new(apps, true)
+        })
+    }
+}
+pub(super) fn restore_request(goal: &str) -> bool {
+    crate::utterance::tail(goal).eq_ignore_ascii_case("restore saved app plan")
 }
 pub(super) fn resume_request(goal: &str) -> bool {
     crate::utterance::tail(goal).eq_ignore_ascii_case("resume app plan")
@@ -89,6 +126,7 @@ impl Run<'_> {
             mut previous,
             created,
             saved,
+            restored,
         } = plan;
         ensure!(
             !apps.is_empty(),
@@ -120,6 +158,11 @@ impl Run<'_> {
             );
             self.sequence_started = true;
         }
+        if let Some(raw) = restored {
+            self.ready().await?;
+            self.check_drive_mode()?;
+            self.engine.store.consume_launches(&raw)?;
+        }
         self.via = "Direct · System launcher".into();
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
@@ -142,6 +185,7 @@ impl Run<'_> {
                             previous,
                             created,
                             saved,
+                            restored: None,
                         });
                         bail!("Focus changed. Return to the same {last} window and type ‘resume app plan’ to open {}.",apps[index..].join(", then "));
                     }

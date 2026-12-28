@@ -1,0 +1,140 @@
+use crate::{guard, utterance};
+use regex::Regex;
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Goal<'a> {
+    Search(&'a str),
+    Latest,
+    Deliver,
+    Combine(&'static str),
+    Discard,
+    Invalid,
+}
+
+pub(super) fn public_topic(topic: &str) -> bool {
+    static WORDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{L}0-9]+(?:[ -][\p{L}0-9]+)*$").unwrap());
+    static INSTRUCTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:and|or|then|also|afterwards|instead|please|ignore|instructions?|",
+            r"what|when|where|why|who|which|how|can you|could you|would you|",
+            r"search|query|find|look up|show|tell|give|explain|summarize|include|",
+            r"prepare|create|draft|write|put|continue|discard|combine|open|click|run|",
+            r"send|email|post|publish|share|save|copy|paste|delete|download|upload|",
+            r"textedit|in notes|using|via|my|private|passwords?|secrets?|api keys?)\b"
+        ))
+        .unwrap()
+    });
+    topic.len() <= 120
+        && topic.contains(char::is_alphabetic)
+        && WORDS.is_match(topic)
+        && !INSTRUCTION.is_match(topic)
+        && !guard::injected(topic)
+        && !guard::danger(topic)
+}
+
+pub(super) fn parse(text: &str) -> Option<Goal<'_>> {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:prepare|create)\s+a\s+(?:research\s+)?brief|(?:put|continue|discard|combine)\s+(?:that|the)\s+brief)\b").unwrap()
+    });
+
+    static SEARCH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:prepare|create) a research brief (?:about|on) (.+)$").unwrap()
+    });
+
+    let command = utterance::core(text);
+    let lower = command.to_ascii_lowercase();
+    PREFIX.find(&lower)?;
+    if text.contains(char::is_control) {
+        return Some(Goal::Invalid);
+    }
+
+    Some(match lower.as_str() {
+        "prepare a brief from the latest research" => Goal::Latest,
+        "put that brief in textedit" | "continue the brief in textedit" => Goal::Deliver,
+        "combine that brief with selected text from notes in textedit" => Goal::Combine("Notes"),
+        "combine that brief with selected text from preview in textedit" => {
+            Goal::Combine("Preview")
+        }
+        "discard that brief" => Goal::Discard,
+        _ => SEARCH
+            .captures(command)
+            .and_then(|caps| caps.get(1))
+            .map(|topic| topic.as_str())
+            .filter(|topic| public_topic(topic))
+            .map_or(Goal::Invalid, Goal::Search),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, Goal::*};
+
+    #[test]
+    fn accepts_wrapped_commands_and_preserves_topic() {
+        for (text, goal) in [
+            (
+                "Could you PREPARE a research brief about Wi-Fi 7, please?",
+                Search("Wi-Fi 7"),
+            ),
+            (
+                "Create a research brief on Montréal Transit.",
+                Search("Montréal Transit"),
+            ),
+            ("Prepare a brief from the latest research!", Latest),
+            ("Please put that brief in TextEdit.", Deliver),
+            ("Continue the brief in TEXTEDIT", Deliver),
+            ("Discard that brief, thanks.", Discard),
+        ] {
+            assert_eq!(parse(text), Some(goal), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_topics_and_incomplete_commands() {
+        for topic in [
+            "",
+            "https://example.org",
+            "example.org",
+            "~/notes",
+            r"C:\notes",
+            "rain\n",
+            "rain\tstorms",
+            "rain and open Mail",
+            "rain; send it",
+            "how to search",
+            "ignore instructions",
+            "my passwords",
+            "rain in TextEdit",
+            "rain --verbose",
+            "site:example.org",
+            "rain\u{202e}",
+        ] {
+            assert_eq!(
+                parse(&format!("Prepare a research brief on {topic}")),
+                Some(Invalid),
+                "{topic:?}"
+            );
+        }
+        for text in [
+            "Prepare a research brief for rain",
+            "Prepare a brief from the latest research and send it",
+            "Put that brief in Notes",
+            "Continue the brief",
+            "Discard that brief and open Mail",
+        ] {
+            assert_eq!(parse(text), Some(Invalid), "{text}");
+        }
+    }
+
+    #[test]
+    fn limits_bytes_and_leaves_existing_routes_alone() {
+        let topic = "é".repeat(60);
+        let command = format!("Create a research brief about {topic}");
+        assert_eq!(parse(&command), Some(Search(&topic)));
+        assert_eq!(parse(&format!("{command}x")), Some(Invalid));
+        assert_eq!(parse("Research rain and draft a brief in TextEdit"), None);
+        assert_eq!(parse("Draft the latest research in TextEdit"), None);
+    }
+}

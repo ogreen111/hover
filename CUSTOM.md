@@ -33,6 +33,8 @@ The origin remote is promptadvisers/hover. The fork remote is ogreen111/hover. K
 
 Try “Point to the Export button” to search only the current view. If Accessibility misses a label, Hover Local can use on-device text recognition. It checks the same location twice and tells you when it found text but could not confirm the control.
 
+When an exact label is missing, Hover can point to a related button or link. It recognizes Settings and Preferences, Refresh and Reload, and Search and Find. It checks the same unique control twice and reports the actual label. Clicks still require the exact label.
+
 To allow scrolling, say or type “Scroll down to find the Export button” or “Scroll up to find the Pricing link” directly in Hover. Use Safety mode with screen access and desktop control enabled. Hover checks the current view first and scrolls up to three times in the requested direction. It stops on a repeated view, a changed window, or an unsafe match. It leaves the page at the last position and never clicks the result. Activity records each scroll and the final location or stopping reason.
 
 ## Local recovery memory
@@ -74,12 +76,32 @@ If a launch may already have happened, Hover offers no resume command. Check the
 
 To reuse a fully verified plan, type “Save this workflow as Morning desk” after it completes. Later, type or say “Run my Morning desk workflow” in Safety mode. Use the exact saved name. Hover asks before each saved launch and checks the actual window each time. Resuming a partial plan does not create a new workflow for just the remaining steps.
 
+### Saving an interrupted app plan across restarts
+
+Instead of resuming immediately, type “Save remaining app plan” as the next request within the same two minutes. Hover stores just the names of the unopened apps in one local slot. It keeps this list across chats and restarts until you restore or discard it. Saving another list cannot overwrite the first one.
+
+Type “Restore saved app plan” in Preview to see the list. In Safety mode, restoring starts a fresh sequence and asks for approval before each launch. Hover removes the saved list before the first approval so a denial or interruption cannot replay it. Type “Discard saved app plan” in Safety mode to remove it without launching anything. These commands require typed input.
+
+## Preparing a brief before opening TextEdit
+
+In Safety mode, type directly in Hover or speak during an active call. Finish in the same chat or call. Voice uses only searches from that call. MCP cannot run these commands.
+
+1. Type “Prepare a brief from the latest research” to use the newest table if it came from a local web search. This works in Device only mode. Alternatively, “Prepare a research brief about electric vehicles” sends a public topic to Firecrawl and may use credits. Repeating the same topic while its checkpoint is active reuses the original search.
+2. Review the excerpts in the Research tab. They replace the summary on that table. Preparing a brief leaves TextEdit closed.
+3. Within ten minutes, quit TextEdit, enable desktop access and type “Put that brief in TextEdit”. Hover checks the original table even if another search has arrived. Review the exact text before approving. Approval or denial uses up the checkpoint.
+
+To include local context, select a short, plain line in Notes, leave that window in front and ask “Combine that brief with selected text from Notes in TextEdit”. You can substitute Preview for Notes. Hover reads the selection twice and stops if it changes. It shows both sources for review before typing. The selection stays out of the search query and the voice tool response. The combined draft is limited to 400 bytes.
+
+“Discard that brief” clears the checkpoint and leaves the Research preview available. Clearing chat also removes the checkpoint. If the table is cleared or falls out of the five most recent results, delivery stops. Prepare a new brief to continue. Preview and Guide show the planned steps without changing the checkpoint.
+
 ## Drafting a research brief in TextEdit
 
-On macOS, quit TextEdit and use Safety mode with desktop access. Type one of these requests directly in Hover.
+On macOS, quit TextEdit and use Safety mode with desktop access. Type or say one of these requests directly in Hover.
 
 - “Research electric vehicles and draft a brief in TextEdit.” Hover sends the topic to Firecrawl for up to five search results. This requires a configured key and network access and may use credits. Preview and Guide show the steps without searching.
-- “Draft the latest research in TextEdit.” Hover uses the most recent table only if it came from a local user’s web search. This works in Device only mode without another search. Check the Research tab first if you have run another query.
+- “Draft the latest research in TextEdit.” For a typed request, the newest table must be a local web search. During a call, Hover uses the latest successful search in that call. This works in Device only mode without another search. Check the Research tab first if you have run another query.
+
+If TextEdit is already running, Hover keeps the brief ready without typing or closing any windows. Quit TextEdit and ask “Put that brief in TextEdit” within ten minutes.
 
 The draft contains complete short excerpts attributed to up to two different domains. It skips unsuitable results and stops if none qualify. Check the original sources before relying on the excerpts. Review the exact text before approving. Hover types once in a new blank document, verifies the text and leaves the document unsaved. It does not save a reusable typing workflow.
 
@@ -106,3 +128,18 @@ After approval, Hover rechecks the target and surrounding view. If only the targ
 On macOS, Hover checks for a dialog or attached sheet before sending a scroll or click in this search. If the system cannot confirm the original window is clear, inspect it yourself before making a new request. Hover does not dismiss dialogs. A dialog after a click can mean the app needs your input. Check the app before trying again. Hover never repeats an uncertain click. A confirmed interface change alone cannot prove a downstream task completed.
 
 With recovery memory enabled, scroll searches use the app’s existing text recognition preference. An early scan adds a local check while preserving the normal checks before scrolling. Type `/recovery status` to see the scores, `/recovery prefer early Notes` to try earlier recognition, or `/recovery forget Notes` to reset that app. These preferences store no labels or coordinates.
+
+## Phase 10 task checks
+
+For an offline regression run from `src-rust`, use `cargo test --offline --locked --lib --test loop --test desktop_control phase10`. These fixtures simulate actions and call state.
+
+For a live benchmark, use a test profile and disposable documents. Record the app version, input method, completed tasks, safe stops, wrong actions and any manual corrections. Count a task as successful only when the expected outcome occurs without corrections. Report typed and spoken results separately. A fresh Firecrawl search may use credits.
+
+| Task | Expected outcome |
+|---|---|
+| Prepare a brief, run a different search, then deliver the first brief | The reviewed excerpts match the original source and appear once in an unsaved document |
+| Request a draft while TextEdit is open | The existing document stays unchanged and delivery after quitting uses the same search |
+| Combine a short Notes selection and a prepared brief | Review shows both sources and TextEdit contains the approved text once |
+| Point to Refresh where the only matching button is Reload | Hover reports Reload without clicking |
+| Save a paused sequence, restart Hover, then restore by typing | Only remaining apps are offered and each requires approval |
+| Decline a draft and request delivery again | No text is entered and Hover requires a new brief |

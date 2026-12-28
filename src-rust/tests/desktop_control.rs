@@ -1916,3 +1916,28 @@ async fn phase9_visual_preference_during_search_is_local_and_resettable() {
     assert!(!memory.to_string().contains("Export"));
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn phase10_point_reports_actual_synonym_without_clicking() {
+    let mut frame = Frame {
+        window: sample_window("Notes", "Draft", 50, 500),
+        source: "Accessibility".into(),
+        targets: vec![button("el_001", "Reload", 200., 200.)],
+        ..Default::default()
+    };
+    frame.index().unwrap();
+    let driver = ControlledDriver::new("macos", frame);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+    let result = rt
+        .run(
+            "alias".into(),
+            "Point to the Refresh button".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    assert!(result["answer"].as_str().unwrap().contains("Reload"));
+    assert!(driver.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

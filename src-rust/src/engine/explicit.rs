@@ -135,6 +135,43 @@ pub(super) fn parse_seek(goal: &str) -> Option<(&str, bool, bool)> {
     ))
 }
 
+// Only consulted after exact control and visual reads have been exhausted.
+fn point_synonym<'a>(
+    f: &'a Frame,
+    wanted: &str,
+    button: bool,
+    link: bool,
+) -> Result<Option<&'a Target>> {
+    let alias = match wanted {
+        "settings" => "preferences",
+        "preferences" => "settings",
+        "refresh" => "reload",
+        "reload" => "refresh",
+        "search" => "find",
+        "find" => "search",
+        _ => return Ok(None),
+    };
+    let mut matches = f
+        .targets
+        .iter()
+        .filter(|t| t.label.trim().eq_ignore_ascii_case(alias));
+    let Some(target) = matches.next() else {
+        return Ok(None);
+    };
+    let is_link =
+        target.role.eq_ignore_ascii_case("link") || target.role.eq_ignore_ascii_case("AXLink");
+    ensure!(
+        matches.next().is_none()
+            && target.is_button_or_link()
+            && (!button || !is_link)
+            && (!link || is_link)
+            && target.rect.valid()
+            && f.window.bounds.contains(target.rect.center()),
+        "I couldn’t confirm one visible matching control. Nothing clicked."
+    );
+    Ok(Some(target))
+}
+
 fn position(window: Rect, target: Rect) -> &'static str {
     let (x, y) = target.center();
     let column = ((x - window.x) * 3. / window.w.max(1.)) as usize;
@@ -254,6 +291,7 @@ impl Run<'_> {
         let mut before_scroll = None;
         let mut pane = None;
         let mut confirming = None;
+        let mut synonym: Option<(Target, Option<Rect>, String)> = None;
         let mut repositioned = false;
         if direction.is_some() {
             self.check_drive_mode()?;
@@ -355,6 +393,10 @@ impl Run<'_> {
                 "The label is ambiguous. Nothing clicked."
             );
             let pieces = split.or_else(|| word.map(|t| vec![t.rect]));
+            ensure!(
+                synonym.is_none() || (first.is_none() && pieces.is_none()),
+                "The matching control changed. Nothing clicked."
+            );
             if let Some((rect, ref role)) = confirming {
                 let candidates = step.click_candidates(&f)?;
                 let [target] = candidates.as_slice() else {
@@ -449,6 +491,45 @@ impl Run<'_> {
             if let Some(delay) = waits.next() {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 continue;
+            }
+            // Keep aliases out of the click binding and all action resolution.
+            if !click {
+                let candidate = point_synonym(&f, &wanted, button, link)?;
+                if let Some((previous, document, source)) = &synonym {
+                    ensure!(
+                        candidate == Some(previous)
+                            && f.document == *document
+                            && f.source == *source,
+                        "The matching control changed. Nothing clicked."
+                    );
+                    ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                    let area = position(f.window.bounds, previous.rect);
+                    self.step = seen.len() + 1;
+                    self.log(
+                        "point",
+                        "Located a related control",
+                        area,
+                        None,
+                        None,
+                        Some(previous.rect),
+                    )?;
+                    let status = if seen.is_empty() {
+                        "No input sent."
+                    } else {
+                        "Nothing clicked."
+                    };
+                    let answer = format!(
+                        "I found “{}” at the {area} of the active window. {status}",
+                        previous.label.trim()
+                    );
+                    return Ok(json!({"answer":answer,"located":true,"verified":true,
+                        "visual":false,"scrolls":seen.len(),"repositioned":false}));
+                }
+                if let Some(target) = candidate {
+                    synonym = Some((target.clone(), f.document, f.source.clone()));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             }
             let Some(down) = direction else {
                 if learn && f.source.contains(" + Vision") {
@@ -753,5 +834,75 @@ impl Run<'_> {
             result["speech_summary"] = json!(summary);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod point_synonym_tests {
+    use super::*;
+
+    #[test]
+    fn only_whole_allowlisted_labels_with_the_requested_role_match() {
+        let mut f = Frame::default();
+        f.window.bounds = Rect {
+            w: 100.,
+            h: 100.,
+            ..Rect::default()
+        };
+        f.targets.push(Target {
+            label: "Preferences".into(),
+            role: "AXLink".into(),
+            rect: f.window.bounds,
+            ..Target::default()
+        });
+        assert_eq!(
+            point_synonym(&f, "settings", false, true).unwrap(),
+            Some(&f.targets[0])
+        );
+        assert!(point_synonym(&f, "settings", true, false).is_err());
+        assert!(point_synonym(&f, "delete", false, false).unwrap().is_none());
+        f.targets[0].label = "Preferences and privacy".into();
+        assert!(point_synonym(&f, "settings", false, false)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn ambiguous_or_unsafe_aliases_stop_the_search() {
+        let mut f = Frame::default();
+        f.window.bounds = Rect {
+            w: 100.,
+            h: 100.,
+            ..Rect::default()
+        };
+        let target = Target {
+            label: "Reload".into(),
+            role: "button".into(),
+            rect: f.window.bounds,
+            ..Target::default()
+        };
+        f.targets = vec![target.clone(), target.clone()];
+        assert!(point_synonym(&f, "refresh", true, false).is_err());
+        for unsafe_target in [
+            Target {
+                protected: true,
+                ..target.clone()
+            },
+            Target {
+                editable: true,
+                ..target.clone()
+            },
+            Target {
+                role: "ocr".into(),
+                ..target.clone()
+            },
+            Target {
+                rect: Rect::default(),
+                ..target
+            },
+        ] {
+            f.targets = vec![unsafe_target];
+            assert!(point_synonym(&f, "refresh", true, false).is_err());
+        }
     }
 }

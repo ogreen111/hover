@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 pub(crate) const RECOVERY_APPS: &[&str] = &[
     "Safari",
     "Google Chrome",
@@ -181,7 +181,8 @@ impl Store {
                     )?;
                 }
             }
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS workflows(name TEXT PRIMARY KEY COLLATE NOCASE,payload TEXT NOT NULL);
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS pending_launches(slot INTEGER PRIMARY KEY CHECK(slot=1), apps TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS workflows(name TEXT PRIMARY KEY COLLATE NOCASE,payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS workflow_repetitions(signature TEXT PRIMARY KEY, runs INTEGER NOT NULL);")?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS recovery_opt_in(slot INTEGER PRIMARY KEY CHECK(slot=1));
@@ -358,6 +359,40 @@ impl Store {
         let log_path = self.dir.join("actions.jsonl");
         Ok(std::fs::read(&log_path).unwrap_or_default())
     }
+    pub(crate) fn save_launches(&self, apps: &[&str]) -> Result<()> {
+        let changed = self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO pending_launches(slot, apps) VALUES(1, ?)",
+            [serde_json::to_string(apps)?],
+        )?;
+        ensure!(
+            changed == 1,
+            "A saved app plan already exists. Restore or discard it first."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn pending_launches(&self) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT apps FROM pending_launches WHERE slot=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn consume_launches(&self, apps: &str) -> Result<()> {
+        let changed = self.conn.lock().unwrap().execute(
+            "DELETE FROM pending_launches WHERE slot=1 AND apps=?",
+            [apps],
+        )?;
+        ensure!(changed == 1, "The saved app plan changed. No apps opened.");
+        Ok(())
+    }
+
     pub(crate) fn recovery_enabled(&self) -> Result<bool> {
         let c = self.conn.lock().unwrap();
         Ok(
@@ -774,6 +809,29 @@ mod chat_tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn phase10_app_checkpoint_survives_reopen_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE pending_launches; PRAGMA user_version=5;")?;
+        drop(store);
+        let store = Store::open(dir.path())?;
+        store.save_launches(&["Calendar", "Preview"])?;
+        assert!(store.save_launches(&["Notes"]).is_err());
+        drop(store);
+        let store = Store::open(dir.path())?;
+        let saved = store.pending_launches()?.unwrap();
+        assert_eq!(saved, r#"["Calendar","Preview"]"#);
+        assert!(store.consume_launches("wrong").is_err());
+        store.consume_launches(&saved)?;
+        assert!(store.pending_launches()?.is_none());
+        Ok(())
+    }
 
     fn example_workflow() -> Workflow {
         Workflow {

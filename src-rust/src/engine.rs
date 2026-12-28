@@ -49,6 +49,7 @@ mod codex_thread;
 mod discovery;
 pub(crate) use discovery::deep_research_topic;
 mod brief;
+mod brief_goal;
 pub mod displays;
 mod explicit;
 mod grok;
@@ -1525,6 +1526,8 @@ pub(crate) struct Chat {
     /// The last request, so "try again" has something to try.
     last_goal: Option<String>,
     incomplete_sequence: bool,
+    prepared_brief: Option<brief::Checkpoint>,
+    call_search: Option<String>,
     paused_apps: Option<launch::AppPlan>,
     /// A request that is waiting for an answer to Hover's question.
     asked: Option<(String, String)>,
@@ -2374,8 +2377,62 @@ impl Runtime {
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         let typed = goal.trim();
-        let resume_apps = launch::resume_request(typed);
-        let paused_apps = chat.and_then(|chat| chat.lock().unwrap().paused_apps.take());
+        let command = crate::utterance::tail(typed);
+        let save = command.eq_ignore_ascii_case("save remaining app plan");
+        if save || command.eq_ignore_ascii_case("discard saved app plan") {
+            ensure!(
+                origin == Origin::Local && direct.is_none(),
+                "Manage saved app plans directly in Hover."
+            );
+            let _session = self.session()?;
+            let mode = self.mode.lock().unwrap();
+            let mut recent = self.recent.lock().unwrap();
+            ensure!(!recent.contains(&id), "Duplicate request");
+            ensure!(
+                self.active.lock().unwrap().is_none(),
+                "Finish or stop your current task first"
+            );
+            recent.push_back(id);
+            if recent.len() > 256 {
+                recent.pop_front();
+            }
+            if matches!(*mode, Mode::DryRun | Mode::Guide) {
+                return Ok(
+                    json!({"proposed":command,"message":"Preview only. No changes to saved apps."}),
+                );
+            }
+            ensure!(
+                *mode == Mode::Drive,
+                "Use Safety mode to manage saved app plans."
+            );
+            if save {
+                let mut state = self.chat.lock().unwrap();
+                let result = state
+                    .paused_apps
+                    .as_ref()
+                    .context("No paused app plan.")?
+                    .save_remaining(&self.store)?;
+                state.paused_apps = None;
+                return Ok(result);
+            }
+            let raw = self
+                .store
+                .pending_launches()?
+                .context("No saved app plan.")?;
+            self.store.consume_launches(&raw)?;
+            return Ok(json!({"answer":"Discarded the saved app plan."}));
+        }
+        let restore = launch::restore_request(typed);
+        let resume_apps = launch::resume_request(typed) || restore;
+        let paused_apps = if restore {
+            ensure!(
+                origin == Origin::Local && direct.is_none(),
+                "Restore the saved app plan directly in Hover."
+            );
+            Some(launch::AppPlan::restore(&self.store)?)
+        } else {
+            chat.and_then(|chat| chat.lock().unwrap().paused_apps.take())
+        };
         if resume_apps {
             ensure!(
                 origin == Origin::Local && direct.is_none() && paused_apps.is_some(),
@@ -2404,8 +2461,10 @@ impl Runtime {
         let brief_request = agent::brief_request(typed);
         let direct = if brief_request.is_some() {
             ensure!(
-                origin == Origin::Local && direct.is_none(),
-                "Type the research brief request directly in Hover."
+                direct.is_none()
+                    && (origin == Origin::Local
+                        || (origin == Origin::Voice && call_chat.is_some())),
+                "Request the brief directly in Hover or in an active call."
             );
             None
         } else if typed.starts_with("/mcp ") || typed == "/mcp" {
@@ -2834,7 +2893,7 @@ impl Runtime {
             }
         }
         if origin == Origin::Local {
-            let desktop = brief_request.is_some()
+            let desktop = brief_request.is_some_and(|r| r.needs_desktop())
                 || transfer.is_some()
                 || app_plan.is_some()
                 || point_target.is_some()
@@ -2894,7 +2953,7 @@ impl Runtime {
                 }
                 if let Some(request)=brief_request {
                     ensure!(typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="research.brief","Type the research brief request directly in Hover.");
-                    return job.research_brief(&ctx,request).await;
+                    return job.plan_brief(&ctx,request).await;
                 }
                 if let Some(source)=transfer {
                     ensure!(origin!=Origin::Mcp && typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="transfer.textedit","Ask Hover directly to transfer a selection.");
@@ -2996,6 +3055,11 @@ impl Runtime {
             );
         }
         if let (Origin::Voice, Ok(value)) = (origin, &mut output) {
+            if value["mode"] == "search" && value["origin"] == "voice" {
+                if let Some(call) = call_chat {
+                    call.lock().unwrap().call_search = value["id"].as_str().map(str::to_owned);
+                }
+            }
             // Return only a small receipt to the speech service. The generated
             // bytes stay in the local webviews, including when Studio is busy.
             if let Some(event) = voice_asset(value) {

@@ -86,11 +86,26 @@ pub(super) fn new_textedit(goal: &str) -> Option<&str> {
 
 #[derive(Clone, Copy)]
 pub(super) enum BriefRequest<'a> {
+    Goal(brief_goal::Goal<'a>),
     Latest,
     Search(&'a str),
 }
 
+impl BriefRequest<'_> {
+    pub(super) fn needs_desktop(self) -> bool {
+        matches!(
+            self,
+            Self::Latest
+                | Self::Search(_)
+                | Self::Goal(brief_goal::Goal::Deliver | brief_goal::Goal::Combine(_))
+        )
+    }
+}
+
 pub(super) fn brief_request(goal: &str) -> Option<BriefRequest<'_>> {
+    if let Some(request) = brief_goal::parse(goal) {
+        return Some(BriefRequest::Goal(request));
+    }
     let text = crate::utterance::tail(goal);
     if text.eq_ignore_ascii_case("draft the latest research in textedit") {
         return Some(BriefRequest::Latest);
@@ -613,74 +628,36 @@ impl Run<'_> {
         }
         Ok(frame)
     }
-    pub(super) async fn research_brief(
+    pub(super) async fn search_brief(
         &mut self,
         c: &Session<'_>,
-        request: BriefRequest<'_>,
-    ) -> Result<Value> {
-        let first = match request {
-            BriefRequest::Latest => "Use the latest local search table",
-            BriefRequest::Search(topic) => {
-                ensure!(
-                    !topic.is_empty()
-                        && topic.len() <= 200
-                        && !topic.contains(char::is_control)
-                        && !guard::injected(topic)
-                        && !c.k.redactor.secret(topic),
-                    "Enter a short public research topic."
-                );
-                "Search with Firecrawl"
-            }
-        };
-        let steps = [
-            first,
-            "Prepare attributed excerpts",
-            "Review and verify an unsaved TextEdit draft",
-        ];
-        if matches!(self.mode, Mode::DryRun | Mode::Guide) {
-            return Ok(
-                json!({"message":format!("Preview · {}. No search or app launch.",steps.join(", then ")),"proposed":steps.join(", then "),"needs_drive":true}),
-            );
-        }
-        ensure!(
-            self.mode == Mode::Drive
-                && c.p.screen
-                && self.engine.device.supports().platform == "macos",
-            "Use Safety mode and desktop access on Mac to draft a brief."
+        topic: &str,
+    ) -> Result<Arc<Value>> {
+        c.p.require_network()?;
+        c.k.need("firecrawl")?;
+        self.engine.event(
+            "research_start",
+            json!({"req_id":self.id,"provider":"firecrawl"}),
         );
-        self.check_drive_mode()?;
-        self.engine.device.require_control()?;
-        self.ready().await?;
-        self.engine
-            .event("plan", json!({"req_id":self.id,"steps":steps}));
-        let data = match request {
-            BriefRequest::Latest => self.engine.results.lock().unwrap().latest_search()?,
-            BriefRequest::Search(topic) => {
-                c.p.require_network()?;
-                c.k.need("firecrawl")?;
-                self.engine.event(
-                    "research_start",
-                    json!({"req_id":self.id,"provider":"firecrawl"}),
-                );
-                let api = Research {
-                    http: c.http,
-                    keys: c.k,
-                };
-                let pages = api.find_sources(topic, 5).await?;
-                self.ready().await?;
-                let (table, _) = api.sources_dataset(pages)?;
-                Arc::new(self.engine.publish_research(table, self.origin)?)
-            }
+        let api = Research {
+            http: c.http,
+            keys: c.k,
         };
-        let text = brief::draft(&data, &c.k.redactor)?;
+        let pages = api.find_sources(topic, 5).await?;
         self.ready().await?;
-        self.check_drive_mode()?;
-        let dev = self.engine.device.clone();
-        ensure!(tokio::task::spawn_blocking(move ||dev.textedit_stopped()).await?,"Quit TextEdit and type ‘draft the latest research in TextEdit’ to use the latest search without searching again.");
+        let (table, _) = api.sources_dataset(pages)?;
+        Ok(Arc::new(self.engine.publish_research(table, self.origin)?))
+    }
+    pub(super) async fn send_brief(
+        &mut self,
+        c: &Session<'_>,
+        source: &'static str,
+        text: String,
+    ) -> Result<Value> {
         self.via = "Research · Reviewed TextEdit brief".into();
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
-        self.write_document(c, "Research", text).await
+        self.write_document(c, source, text).await
     }
 
     pub(super) async fn transfer_selection(
@@ -705,6 +682,15 @@ impl Run<'_> {
         self.via = "Direct · Selection transfer".into();
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
+        let text = self.read_selection(c, source).await?;
+        self.write_document(c, source, text).await
+    }
+
+    pub(super) async fn read_selection(
+        &mut self,
+        c: &Session<'_>,
+        source: &'static str,
+    ) -> Result<String> {
         let frame = self.agent_observation(false, None).await?;
         ensure!(
             frame.window.app == source
@@ -742,7 +728,7 @@ impl Run<'_> {
                     .all(|ch| ch.is_alphanumeric() || " ,.!?'’:-".contains(ch)),
             "Select a short, single line of plain text without sensitive information."
         );
-        self.write_document(c, source, text).await
+        Ok(text)
     }
 
     async fn write_document(

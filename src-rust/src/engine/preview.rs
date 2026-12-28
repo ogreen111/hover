@@ -42,10 +42,17 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if explicit::recovery_command(request) {
         return fixed("recovery.settings", "");
     }
-    if agent::brief_request(request).is_some() {
+    if let Some(brief) = agent::brief_request(request) {
         return Preview {
-            reads_screen: true,
-            ..fixed("research.brief", "Review a TextEdit brief")
+            reads_screen: brief.needs_desktop(),
+            ..fixed(
+                "research.brief",
+                if brief.needs_desktop() {
+                    "Review a TextEdit brief"
+                } else {
+                    "Manage a research brief"
+                },
+            )
         };
     }
     if context.fish_voice {
@@ -146,7 +153,7 @@ pub fn preview(request: &str, context: Context) -> Preview {
             ..fixed("transfer.textedit", source)
         };
     }
-    if launch::resume_request(goal) {
+    if launch::resume_request(goal) || launch::restore_request(goal) {
         return fixed("navigation.resume", "remaining apps");
     }
     if let Some(apps) = crate::navigation::app_plan(goal) {

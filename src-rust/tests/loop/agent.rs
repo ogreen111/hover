@@ -5211,12 +5211,23 @@ const LATEST_BRIEF: &str = "Draft the latest research in TextEdit";
 const SEARCH_BRIEF: &str = "Research electric vehicles and draft a brief in TextEdit.";
 #[cfg(target_os = "macos")]
 fn brief_lab(origin: Origin, summary: &str) -> Scenario {
+    brief_device(
+        origin,
+        summary,
+        Device {
+            text_result: Some("example.com: Rain eased across the valley."),
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn brief_device(origin: Origin, summary: &str, device: Device) -> Scenario {
     let lab = Scenario::new(
         Device {
             mac_launch: true,
             textedit: true,
-            text_result: Some("example.com: Rain eased across the valley."),
-            ..Default::default()
+            ..device
         },
         vec![],
         Prefs {
@@ -5409,4 +5420,228 @@ async fn phase9_spoken_saved_plan_keeps_each_launch_review() {
     assert!(task.await.unwrap().is_err());
     assert_eq!(lab.launches(), 3);
     assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+mod prepared_briefs {
+    use super::*;
+    const PREPARE: &str = "Prepare a brief from the latest research";
+    const DELIVER: &str = "Put that brief in TextEdit";
+    const SEARCH: &str = "Prepare a research brief about electric vehicles";
+    const RAIN: &str = "Rain eased across the valley.";
+
+    #[tokio::test]
+    async fn brief_delivery_pins_original_search_and_consumes_review_once() {
+        for accept in [true, false] {
+            let lab = brief_lab(Origin::Local, RAIN);
+            let prepared = lab
+                .rt
+                .run("prepare".into(), PREPARE.into(), Origin::Local)
+                .await
+                .unwrap();
+            assert_eq!(prepared["prepared"], true);
+            assert!(!prepared.to_string().contains(RAIN));
+            assert_eq!(lab.launches(), 0);
+            {
+                let mut results = lab.rt.results.lock().unwrap();
+                assert_eq!(
+                    results.recent()[0]["summary"],
+                    "example.com: Rain eased across the valley."
+                );
+                results.insert(reflexdesk::research::Dataset{mode:"search".into(),pages:1,rows:vec![serde_json::json!({"source":"https://example.org/b","summary":"Sunny skies across the valley."})]},Origin::Local).unwrap();
+            }
+            let job = lab.start(DELIVER, Origin::Local);
+            let card = lab.review().await;
+            assert!(card.details.contains(RAIN) && !card.details.contains("Sunny"));
+            lab.rt.respond(&card.nonce, accept).unwrap();
+            let result = job.await.unwrap();
+            if accept {
+                assert_eq!(result.unwrap()["verified"], true);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(lab
+                .rt
+                .run("again".into(), DELIVER.into(), Origin::Local)
+                .await
+                .is_err());
+            assert_eq!((lab.launches(), lab.clicks()), (1, usize::from(accept)));
+            assert!(!serde_json::to_string(&lab.rt.store.history().unwrap())
+                .unwrap()
+                .contains(RAIN));
+            assert!(lab.plan.routing.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn brief_checkpoint_fails_closed_without_fallback() {
+        for action in ["discard", "clear", "expire", "replace"] {
+            let lab = brief_lab(Origin::Local, RAIN);
+            lab.rt
+                .run("prepare".into(), PREPARE.into(), Origin::Local)
+                .await
+                .unwrap();
+            match action {
+                "discard" => {
+                    lab.rt
+                        .run("discard".into(), "Discard that brief".into(), Origin::Local)
+                        .await
+                        .unwrap();
+                }
+                "clear" => lab.rt.clear_chat(),
+                "expire" => {
+                    lab.rt.results.lock().unwrap().clear();
+                }
+                _ => assert!(lab
+                    .rt
+                    .run("replace".into(), SEARCH.into(), Origin::Local)
+                    .await
+                    .is_err()),
+            }
+            assert!(lab.run(DELIVER).await.is_err());
+            assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+            assert!(lab.plan.routing.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn brief_preview_and_origin_boundaries() {
+        let lab = brief_lab(Origin::Local, RAIN);
+        *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+        let preview = lab.run(SEARCH).await.unwrap();
+        assert!(preview["proposed"].as_str().unwrap().contains("Firecrawl"));
+        for (origin, requester) in [
+            (Origin::Mcp, Origin::Local),
+            (Origin::Local, Origin::Voice),
+            (Origin::Local, Origin::Mcp),
+        ] {
+            let lab = brief_lab(origin, RAIN);
+            assert!(lab
+                .rt
+                .run("prepare".into(), PREPARE.into(), requester)
+                .await
+                .is_err());
+            assert!(lab.run(DELIVER).await.is_err());
+            assert_eq!(lab.launches(), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase10_combined_brief_reviews_both_sources_and_verifies_once() {
+    for changed in [false, true] {
+        let lab = brief_device(
+            Origin::Local,
+            "Rain eased across the valley.",
+            Device {
+                selection: Some("Valley report"),
+                change_selection: changed,
+                text_result: Some(
+                    "Notes: Valley report | example.com: Rain eased across the valley.",
+                ),
+                ..Default::default()
+            },
+        );
+        lab.rt
+            .run(
+                "prepare".into(),
+                "Prepare a brief from the latest research".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        let job = lab.start(
+            "Combine that brief with selected text from Notes in TextEdit",
+            Origin::Local,
+        );
+        if changed {
+            assert!(job.await.unwrap().is_err());
+            assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+        } else {
+            let card = lab.review().await;
+            assert!(card.details.contains("Valley report") && card.details.contains("Rain eased"));
+            lab.rt.respond(&card.nonce, true).unwrap();
+            assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+            assert_eq!((lab.launches(), lab.clicks()), (1, 1));
+        }
+        assert!(!serde_json::to_string(&lab.rt.store.history().unwrap())
+            .unwrap()
+            .contains("Valley report"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase10_busy_editor_keeps_brief_without_dispatch() {
+    let lab = brief_device(
+        Origin::Local,
+        "Rain eased across the valley.",
+        Device {
+            existing_editor: true,
+            ..Default::default()
+        },
+    );
+    for (id, goal) in [
+        ("first", LATEST_BRIEF),
+        ("second", "Put that brief in TextEdit"),
+    ] {
+        let result = lab
+            .rt
+            .run(id.into(), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(result["prepared"], true);
+        assert_eq!(result["verified"], false);
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn phase10_restore_reviews_only_unopened_apps_once() {
+    let lab = ordered_apps(Device {
+        interrupt_check: Some(3),
+        ..Default::default()
+    });
+    lab.rt
+        .run("initial".into(), FOUR_APPS.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    lab.rt
+        .run(
+            "save".into(),
+            "Save remaining app plan".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    lab.rt.clear_chat();
+    let restore = "Restore saved app plan";
+    assert!(lab
+        .rt
+        .run("remote".into(), restore.into(), Origin::Mcp)
+        .await
+        .is_err());
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    let preview = lab
+        .rt
+        .run("preview".into(), restore.into(), Origin::Local)
+        .await
+        .unwrap();
+    assert_eq!(preview["remaining"], 2);
+    *lab.rt.mode.lock().unwrap() = Mode::Drive;
+    let job = lab.start(restore, Origin::Local);
+    for (i, app) in ["Calendar", "Preview"].iter().enumerate() {
+        let card = lab.review().await;
+        assert!(card.label.contains(app));
+        assert_eq!(lab.launches(), 2 + i);
+        lab.rt.respond(&card.nonce, true).unwrap();
+    }
+    assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+    assert!(lab
+        .rt
+        .run("again".into(), restore.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(lab.launches(), 4);
 }
