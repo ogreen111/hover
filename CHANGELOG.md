@@ -2,6 +2,11 @@
 
 All notable changes to Hover are documented here.
 
+## [0.9.18] - 2026-12-27
+
+- Added an opt-in TrustedRouter preset under Compatible API. The dedicated environment key works only at its own API address. Thanks to @jperla for #41.
+- Fixed the key indicator when switching between compatible endpoints. A key for one router no longer makes a different router appear ready.
+
 ## [0.9.17] - 2026-12-27
 
 - Tile a resizable Windows app to the left or right half of its current monitor with a typed or spoken command. Hover uses the monitor work area, accounts for invisible window borders, and checks placement before reporting success (#40).

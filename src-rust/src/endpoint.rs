@@ -313,6 +313,8 @@ impl<'a> Target<'a> {
             "Anthropic API"
         } else if self.base == crate::settings::ROUTER_BASE {
             "OpenRouter"
+        } else if self.base == crate::settings::TRUSTEDROUTER_BASE {
+            "TrustedRouter"
         } else {
             "Compatible API"
         }
@@ -703,6 +705,7 @@ mod tests {
             };
             let req = target.authorize(client.get(&target.base)).build().unwrap();
             assert!(req.url().query().is_none());
+            assert!(!req.headers().contains_key("x-title"));
             assert_eq!(
                 req.headers().contains_key("authorization"),
                 protocol != Protocol::Messages
@@ -725,5 +728,34 @@ mod tests {
                     && !req.headers().contains_key("x-api-key")
             );
         }
+    }
+    #[test]
+    fn trustedrouter_uses_its_bound_key_without_app_attribution() {
+        let prefs = Prefs {
+            vessel: Vessel::Compatible,
+            compatible_url: crate::settings::TRUSTEDROUTER_BASE.into(),
+            ..Default::default()
+        };
+        let keys = Keys::with("trustedrouter");
+        let target = Target::new(&prefs, &keys).unwrap();
+        assert_eq!(target.provider_label(), "TrustedRouter");
+        let req = target
+            .authorize(crate::settings::http().get(target.directory()))
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://api.trustedrouter.com/v1/models"
+        );
+        assert_eq!(req.headers()["authorization"], "Bearer fixture");
+        assert!(!req.headers().contains_key("x-title"));
+        assert!(!req.headers().contains_key("http-referer"));
+        let (path, body) = target.encode("fixture", None, true);
+        assert_eq!(path, "chat/completions");
+        assert_eq!(body["messages"][0]["content"], "fixture");
+        assert!(!body.to_string().contains("Bearer"));
+        assert!(!Target::new(&prefs, &Keys::with("openrouter"))
+            .unwrap()
+            .sends_key());
     }
 }

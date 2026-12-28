@@ -74,6 +74,7 @@ pub async fn report() -> Value {
     };
     let mut keys_present = keys.status();
     keys_present.insert("openrouter", keys.present("openrouter"));
+    keys_present.insert("trustedrouter", keys.present("trustedrouter"));
     keys_present.insert("claude", keys.present("claude"));
     let mut report = json!({
         "version": env!("CARGO_PKG_VERSION"),

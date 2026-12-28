@@ -1804,7 +1804,7 @@ impl Runtime {
         } else {
             crate::connections::needs(&p, &k)
         };
-        json!({"prefs":p,"settings_recovery":p.recovery,"keychain_wait":keychain_wait,"executor":p.executor(),"settings_id":signature(&p),"keys":k.status(),"sources":k.sources(),"router_key":k.present("openrouter"),"local_key_tested":k.tested_local_key(&p).is_some(),"mode":*self.mode.lock().unwrap(),"state":self.lock.state(),
+        json!({"prefs":p,"settings_recovery":p.recovery,"keychain_wait":keychain_wait,"executor":p.executor(),"settings_id":signature(&p),"keys":k.status(),"sources":k.sources(),"router_key":k.present("openrouter"),"trustedrouter_key":k.present("trustedrouter"),"local_key_tested":k.tested_local_key(&p).is_some(),"mode":*self.mode.lock().unwrap(),"state":self.lock.state(),
                "permissions":self.device.permissions(),"cost":self.store.today().unwrap_or_default(),"claude_token":k.present("claude"),"needs":needs,"appearance":crate::theme::appearance(&p)})
     }
     pub async fn interruptible<T>(

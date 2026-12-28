@@ -3,15 +3,17 @@
 //! a wrong credential. It reads no screen and sends no input.
 //!
 //! cargo run --example provider_check -- openrouter [model]
+//! cargo run --example provider_check -- trustedrouter [model]
 //! cargo run --example provider_check -- local [model] [base url]
 //! cargo run --example provider_check -- compatible <base url> <model>
 //!
-//! Keys come from the environment or ~/.env (OPENROUTER_API_KEY, or
-//! COMPATIBLE_BASE_URL with COMPATIBLE_API_KEY). A local server needs none.
+//! Keys come from the environment or ~/.env (OPENROUTER_API_KEY,
+//! TRUSTEDROUTER_API_KEY, or COMPATIBLE_BASE_URL with COMPATIBLE_API_KEY). A
+//! local server needs none.
 use anyhow::{Context, Result};
 use reflexdesk::{
     providers,
-    settings::{http, Keys, Prefs, Vessel, ROUTER_BASE},
+    settings::{http, Keys, Prefs, Vessel, ROUTER_BASE, TRUSTEDROUTER_BASE},
 };
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -45,9 +47,14 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
     match kind {
-        "openrouter" => {
+        "openrouter" | "trustedrouter" => {
             prefs.vessel = Vessel::Compatible;
-            prefs.compatible_url = ROUTER_BASE.into();
+            prefs.compatible_url = if kind == "openrouter" {
+                ROUTER_BASE
+            } else {
+                TRUSTEDROUTER_BASE
+            }
+            .into();
             if let Some(model) = args.get(1) {
                 prefs.compatible_model = model.clone();
             }
@@ -128,6 +135,7 @@ async fn main() -> Result<()> {
         // A wrong key must fail with advice and without echoing the key.
         let wrong = "sk-or-v1-0000000000000000000000000000000000000000000000000000000000000000";
         std::env::set_var("OPENROUTER_API_KEY", wrong);
+        std::env::set_var("TRUSTEDROUTER_API_KEY", wrong);
         std::env::set_var("COMPATIBLE_API_KEY", wrong);
         std::env::set_var(
             "HOVER_DATA_DIR",

@@ -409,6 +409,7 @@ Connect your main model and voice service separately. You can type with voice tu
 | OpenAI, Anthropic | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | |
 | Google Gemini | `GOOGLE_API_KEY` | Also enables Decision 2, Gemini voice, Studio images and embeddings |
 | OpenRouter or any compatible endpoint | `OPENROUTER_API_KEY`, or `COMPATIBLE_BASE_URL` with `COMPATIBLE_API_KEY` | Checked against four OpenRouter models `V13` |
+| [TrustedRouter](https://trustedrouter.com/docs) | `TRUSTEDROUTER_API_KEY` | Choose **Connections > Execution > Compatible API > TrustedRouter**, then **List models**, select a model, **Test** and **Save settings**. Opt-in only. Authenticated generation is unverified. `V45` |
 | Local (Ollama, LM Studio) | A loopback address such as `http://127.0.0.1:11434` | Checked with `qwen3:0.6b` `V14`. Small models plan poorly: expect to help them |
 
 For Ollama, choose **Connections > Execution > Local model > Ollama**. Press **List models**, select an installed model and press **Test**. If you pasted the local address into Compatible API first, choose **Undo Compatible API edits** to keep your local settings and discard only the remote edits. Then press **Save settings**. [Setup checks `V36`](docs/VERIFICATION.md#records)
