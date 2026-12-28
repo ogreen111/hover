@@ -604,6 +604,7 @@ impl Run<'_> {
         &mut self,
         c: &Session<'_>,
         request: Request,
+        search: Option<BrowserPage>,
     ) -> Result<Option<Value>> {
         let Request {
             scope,
@@ -646,7 +647,11 @@ impl Run<'_> {
             None
         };
         let dev = engine.device.clone();
+        let from_search = search.is_some();
         let (page, selected, widget_display) = tokio::task::spawn_blocking(move || {
+            if let Some(page) = search {
+                return Ok((Some(page), None, None));
+            }
             let matching = |page: Option<BrowserPage>| {
                 page.filter(|page| {
                     site.is_none_or(|(_, wanted)| {
@@ -834,7 +839,8 @@ impl Run<'_> {
             ..Default::default()
         };
         let pick = agent::window_pick("open_url");
-        let mut review = None;
+        let mut review =
+            from_search.then(|| "Check the result addresses before opening them.".to_owned());
         for url in &urls {
             let step = navigation::Navigation::web(url, None).step();
             match guard::judge_with(
@@ -860,13 +866,17 @@ impl Run<'_> {
                 label: proposal.clone(),
                 context: page.window.app.clone(),
                 reason,
-                details: match destination {
-                    Destination::Tab => {
-                        "Open links from the current page in the original browser window."
+                details: if from_search {
+                    format!("Open results · {}", urls.join("\n"))
+                } else {
+                    match destination {
+                        Destination::Tab => {
+                            "Open links from the current page in the original browser window."
+                        }
+                        Destination::Window => "Open each link in its own new browser window.",
                     }
-                    Destination::Window => "Open each link in its own new browser window.",
-                }
-                .into(),
+                    .into()
+                },
                 probability: 0.,
                 rect: frame.window.bounds,
                 expires: review_expiry(),
@@ -937,6 +947,10 @@ impl Run<'_> {
             destination == Destination::Window,
         );
         let mut result = json!({"answer":answer,"message":answer,"opened":total,"verified":true});
+        if from_search && short_by {
+            result["verified"] = json!(false);
+            result["partial"] = json!(true);
+        }
         if self.origin == Origin::Voice
             && self.chat.is_some_and(|scope| {
                 scope

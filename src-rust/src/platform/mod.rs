@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod organizer;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "macos")]
@@ -454,6 +456,21 @@ impl std::fmt::Display for BeforeInput {
 }
 impl std::error::Error for BeforeInput {}
 
+#[derive(Debug, PartialEq)]
+pub enum OrganizerItem {
+    Note(String),
+    Reminder(String),
+    Event {
+        title: String,
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        duration: u16,
+    },
+}
+
 pub trait DesktopDriver: Send + Sync + 'static {
     /// What this driver can do. Test drivers override it to model another host.
     fn supports(&self) -> Capabilities {
@@ -663,6 +680,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn launch_info_auto(&self) -> Result<LaunchInfo> {
         self.launch_info(None)
+    }
+    fn create_item(&self, _item: &OrganizerItem) -> Result<()> {
+        anyhow::bail!("Native organizer actions require macOS.")
     }
     fn open_app(&self, _app: &str) -> Result<()> {
         anyhow::bail!("Opening applications is unavailable on this driver")

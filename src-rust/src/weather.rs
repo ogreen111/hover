@@ -9,7 +9,7 @@ use time::{Date, OffsetDateTime};
 mod hourly;
 
 #[derive(Debug, PartialEq)]
-enum Request {
+pub(crate) enum Request {
     Today,
     Tomorrow,
     Day(String),
@@ -17,18 +17,11 @@ enum Request {
     Hourly,
 }
 
-fn parse(goal: &str, place: &str) -> Option<Request> {
+pub(crate) fn parse(goal: &str, place: &str) -> Option<Request> {
     static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^(?:please )?(?:(?:look up|check|get|show me|what is|what['’]s) )?",
             r"(?:the )?(hourly )?(?:weather(?: forecast)?|forecast)(?: (.+))?$"
-        ))
-        .unwrap()
-    });
-    static WHEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"^(?:(through) |for |on )?(?:this )?",
-            r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)$"
         ))
         .unwrap()
     });
@@ -75,12 +68,25 @@ fn parse(goal: &str, place: &str) -> Option<Request> {
             break;
         }
     }
+    if when.is_empty() && goal.starts_with("what") && !hourly {
+        return Some(Request::Today);
+    }
+    period(when, hourly)
+}
+
+fn period(when: &str, hourly: bool) -> Option<Request> {
+    static WHEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(through) |for |on )?(?:this )?",
+            r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)$"
+        ))
+        .unwrap()
+    });
     match when.strip_prefix("for ").unwrap_or(when) {
         "next six hours" | "next 6 hours" | "the next six hours" | "the next 6 hours" => {
             Some(Request::Hourly)
         }
         "" if hourly => Some(Request::Hourly),
-        "" if goal.starts_with("what") => Some(Request::Today),
         _ if hourly => None,
         "today" => Some(Request::Today),
         "tomorrow" => Some(Request::Tomorrow),
@@ -96,13 +102,93 @@ fn parse(goal: &str, place: &str) -> Option<Request> {
     }
 }
 
-pub(crate) fn matches_place(goal: &str, place: &str) -> bool {
-    parse(goal, place).is_some()
+enum Location {
+    Configured,
+    City(crate::places::Place),
+    Clarify(Option<String>),
 }
 
-pub fn matches(goal: &str) -> bool {
-    env::var("HOVER_WEATHER_PLACE")
-        .is_ok_and(|place| matches_place(goal, &place) || crate::places::lookup(goal).is_some())
+pub(crate) struct Plan {
+    request: Request,
+    location: Location,
+}
+
+impl Plan {
+    fn explicit(goal: &str, home: &str) -> Option<Self> {
+        if let Some(request) = parse(goal, home) {
+            return Some(Self {
+                request,
+                location: Location::Configured,
+            });
+        }
+        match crate::places::lookup(goal)? {
+            Ok(city) => Some(Self {
+                request: parse(goal, &city.name)?,
+                location: Location::City(city),
+            }),
+            Err((request, city)) => Some(Self {
+                request,
+                location: Location::Clarify(Some(city)),
+            }),
+        }
+    }
+
+    fn resolve(goal: &str, home: &str, prior: Option<Self>) -> Option<Self> {
+        if let Some(plan) = Self::explicit(goal, home) {
+            return Some(plan);
+        }
+        let prior = prior?;
+        if goal.len() > 256 || goal.contains(char::is_control) {
+            return None;
+        }
+        // Preserve postal abbreviations such as OK, even at the end of a turn.
+        let text = goal
+            .trim_end_matches(['.', '?', '!'])
+            .trim_end()
+            .to_ascii_lowercase();
+        let same = text
+            .strip_prefix("do the same thing for ")
+            .or_else(|| text.strip_prefix("do the same for "));
+        let about = text
+            .strip_prefix("what about ")
+            .or_else(|| text.strip_prefix("how about "));
+        if let Some(time) = about
+            .or_else(|| text.strip_prefix("and "))
+            .and_then(|s| period(s, false))
+        {
+            return Some(Self {
+                request: time,
+                ..prior
+            });
+        }
+        // A state name can itself be a city. Bind a bare state to the pending
+        // city first and never substitute a different city on a failed match.
+        if let Location::Clarify(Some(city)) = &prior.location {
+            if crate::places::is_state(&text) {
+                let location = Self::explicit(&format!("weather in {city}, {text}"), home)
+                    .map_or(prior.location, |next| next.location);
+                return Some(Self { location, ..prior });
+            }
+        }
+        let place = same
+            .or(about)
+            .or_else(|| matches!(prior.location, Location::Clarify(_)).then_some(text.as_str()))?;
+        let Some(mut next) = Self::explicit(&format!("weather in {place}"), home) else {
+            // An explicit repeat with an unknown city must not launch a generic task.
+            return same.map(|_| Self {
+                location: Location::Clarify(None),
+                ..prior
+            });
+        };
+        if next.request == Request::Today && !place.ends_with(" today") {
+            next.request = prior.request;
+        }
+        Some(next)
+    }
+
+    pub(crate) fn route(goal: &str, prior: Option<Self>) -> Option<Self> {
+        Self::resolve(goal, &env::var("HOVER_WEATHER_PLACE").ok()?, prior)
+    }
 }
 
 fn points(lat: f64, lon: f64) -> Result<String> {
@@ -208,22 +294,17 @@ async fn read_response(mut response: reqwest::Response, url: &str) -> Result<Val
     Ok(serde_json::from_slice(&body)?)
 }
 
-pub async fn forecast(goal: &str) -> Result<String> {
-    let place = env::var("HOVER_WEATHER_PLACE")?;
-    if !matches_place(goal, &place) {
-        let Some(Ok(city)) = crate::places::lookup(goal) else {
-            return Ok("Which location? Please include the city and state.".into());
-        };
-        return forecast_at(goal, &city.name, city.lat, city.lon).await;
-    }
-    let lat = env::var("HOVER_WEATHER_LAT")?.trim().parse()?;
-    let lon = env::var("HOVER_WEATHER_LON")?.trim().parse()?;
-    forecast_at(goal, &place, lat, lon).await
-}
-
-pub(crate) async fn forecast_at(goal: &str, place: &str, lat: f64, lon: f64) -> Result<String> {
-    let request =
-        parse(goal, place).context("Expected a weather request for the configured place")?;
+pub(crate) async fn forecast(plan: &Plan) -> Result<String> {
+    let (lat, lon) = match &plan.location {
+        Location::Clarify(_) => {
+            return Ok("Which location? Please include the city and state.".into())
+        }
+        Location::City(city) => (city.lat, city.lon),
+        Location::Configured => (
+            env::var("HOVER_WEATHER_LAT")?.trim().parse()?,
+            env::var("HOVER_WEATHER_LON")?.trim().parse()?,
+        ),
+    };
     let client = Client::builder()
         .user_agent(concat!("Hover/", env!("CARGO_PKG_VERSION")))
         .no_proxy()
@@ -233,7 +314,7 @@ pub(crate) async fn forecast_at(goal: &str, place: &str, lat: f64, lon: f64) -> 
         .build()?;
     let get = |url: &str| client.get(url);
     let point = fetch(get, &points(lat, lon)?).await?;
-    forecast_for_grid(get, &point, &request, OffsetDateTime::now_utc).await
+    forecast_for_grid(get, &point, &plan.request, OffsetDateTime::now_utc).await
 }
 
 fn periods(data: &Value) -> Result<&[Value]> {
@@ -362,6 +443,66 @@ fn speech(periods: &[Value], request: &Request) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn phase11_weather_followups_preserve_range_and_resolve_ambiguity() {
+        let home = "Example Town, New York";
+        let first = Plan::resolve(
+            "Look up the weather for New Hartford, New York through this Saturday",
+            home,
+            None,
+        )
+        .unwrap();
+        let chicago = Plan::resolve("Do the same thing for Chicago.", home, Some(first)).unwrap();
+        assert_eq!(chicago.request, Request::Through("saturday".into()));
+        assert!(matches!(&chicago.location,Location::City(city) if city.name=="chicago, il"));
+        let next = Plan::resolve("What about tomorrow?", home, Some(chicago)).unwrap();
+        assert_eq!(next.request, Request::Tomorrow);
+        assert!(matches!(next.location,Location::City(city) if city.name=="chicago, il"));
+        let unclear = Plan::resolve("Hourly weather in Springfield", home, None).unwrap();
+        assert!(matches!(unclear.location, Location::Clarify(_)));
+        let fixed = Plan::resolve("Springfield, Illinois", home, Some(unclear)).unwrap();
+        assert_eq!(fixed.request, Request::Hourly);
+        assert!(
+            matches!(fixed.location,Location::City(city) if city.name=="springfield, illinois")
+        );
+    }
+
+    #[test]
+    fn phase11_state_only_answers_keep_the_city_and_date() {
+        let home = "Example Town, New York";
+        for state in ["New York", "NY"] {
+            let pending = Plan::resolve("Weather in New Hartford tomorrow", home, None).unwrap();
+            let fixed = Plan::resolve(state, home, Some(pending)).unwrap();
+            assert_eq!(fixed.request, Request::Tomorrow);
+            assert!(
+                matches!(fixed.location,Location::City(city) if city.name.starts_with("new hartford,") && city.lon < -75. && city.lon > -76.)
+            );
+        }
+        let pending = Plan::resolve("Weather in New Hartford tomorrow", home, None).unwrap();
+        let unresolved = Plan::resolve("California", home, Some(pending)).unwrap();
+        assert!(matches!(unresolved.location, Location::Clarify(_)));
+    }
+
+    #[test]
+    fn phase11_weather_context_does_not_rewrite_unrelated_actions() {
+        let home = "Example Town, New York";
+        for goal in [
+            "Chicago",
+            "Open Notes",
+            "Click tomorrow",
+            "What about my calendar?",
+            "Send it to Chicago",
+        ] {
+            let prior = Plan::resolve("Weather in Boston MA tomorrow", home, None).unwrap();
+            assert!(Plan::resolve(goal, home, Some(prior)).is_none(), "{goal}");
+        }
+        assert!(Plan::resolve("Do the same thing for Chicago", home, None).is_none());
+        let prior = Plan::resolve("Weather in Boston MA tomorrow", home, None).unwrap();
+        let next =
+            Plan::resolve("Do the same for Chicago and open Mail", home, Some(prior)).unwrap();
+        assert!(matches!(next.location, Location::Clarify(_)));
+    }
 
     #[tokio::test]
     async fn retry_only_transient_weather_failures_once() {
@@ -564,7 +705,7 @@ mod tests {
         ] {
             assert_eq!(parse(goal, place), Some(request), "{goal}");
         }
-        assert!(!matches_place("weather tomorrow", ""));
+        assert!(parse("weather tomorrow", "").is_none());
     }
 
     #[test]

@@ -12,6 +12,12 @@ use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Default)]
 struct Device {
+    items: Mutex<Vec<String>>,
+    progress: Mutex<Vec<Value>>,
+    uncertain_item: bool,
+    search_page: bool,
+    search_reads: AtomicUsize,
+
     selection: Option<&'static str>,
     selection_reads: AtomicUsize,
     change_selection: bool,
@@ -80,6 +86,12 @@ struct Device {
     private_toolbar_after_review: bool,
 }
 impl DesktopDriver for Device {
+    fn create_item(&self, item: &reflexdesk::platform::OrganizerItem) -> Result<()> {
+        self.items.lock().unwrap().push(format!("{item:?}"));
+        ensure!(!self.uncertain_item, "Could not verify creation");
+        Ok(())
+    }
+
     fn supports(&self) -> reflexdesk::platform::Capabilities {
         reflexdesk::platform::Capabilities {
             platform: if self.mac_launch { "macos" } else { "fixture" },
@@ -420,7 +432,7 @@ impl DesktopDriver for Device {
                 app: "Google Chrome".into(),
                 ..Default::default()
             },
-            document: if opened.is_empty() {
+            document: if opened.is_empty() || (self.search_page && opened.len() == 1) {
                 (*source).into()
             } else {
                 if self.new_windows.load(SeqCst) {
@@ -431,7 +443,13 @@ impl DesktopDriver for Device {
             },
             tabs: tab_ids.len(),
             tab_ids,
-            links: read_links.then(|| links.clone()),
+            links: read_links.then(|| {
+                if self.search_page && self.search_reads.fetch_add(1, SeqCst) == 0 {
+                    vec![]
+                } else {
+                    links.clone()
+                }
+            }),
             restricted: false,
         }))
     }
@@ -790,6 +808,7 @@ impl Scenario {
             routing: Mutex::new(vec![]),
             route_views: Mutex::new(vec![]),
         });
+        let observer = d.clone();
         let rt = Arc::new(
             Runtime::new(
                 dir.path().into(),
@@ -797,7 +816,11 @@ impl Scenario {
                 Keys::default(),
                 p,
                 plan.clone(),
-                Arc::new(|_, _| {}),
+                Arc::new(move |kind, payload| {
+                    if kind == "plan_progress" {
+                        observer.progress.lock().unwrap().push(payload)
+                    }
+                }),
             )
             .unwrap(),
         );
@@ -2283,6 +2306,8 @@ async fn a_shared_label_is_chosen_again_by_row_and_sent_once() {
         .to_string();
     assert!(e.contains("share that label"), "{e}");
     assert_eq!(lab.clicks(), 0);
+    // The initial view and both retries must each observe the window.
+    assert_eq!(lab.d.observations.load(SeqCst), 3);
 }
 
 #[tokio::test]
@@ -5644,4 +5669,230 @@ async fn phase10_restore_reviews_only_unopened_apps_once() {
         .await
         .is_err());
     assert_eq!(lab.launches(), 4);
+}
+
+fn task_lab(uncertain_item: bool) -> Scenario {
+    Scenario::new(
+        Device {
+            mac_launch: true,
+            uncertain_item,
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    )
+}
+
+#[tokio::test]
+async fn phase11_organizer_review_and_verification() {
+    for (command, kind, title) in [
+        (
+            "Create a note saying Check the garden",
+            "Note",
+            "Check the garden",
+        ),
+        (
+            "Create a reminder to Water the garden",
+            "Reminder",
+            "Water the garden",
+        ),
+        (
+            "Create a calendar event Garden tour on 2030-02-28 at 14:05 for 30 minutes",
+            "Event",
+            "Garden tour",
+        ),
+    ] {
+        let lab = task_lab(false);
+        let job = lab.start(command, Origin::Local);
+        let card = lab.review().await;
+        assert!(card.details.contains(title), "{card:?}");
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = job.await.unwrap().unwrap();
+        assert_eq!(result["verified"], true);
+        assert!(!result.to_string().contains(title));
+        let created = lab.d.items.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        assert!(created[0].contains(kind) && created[0].contains(title));
+        if kind == "Event" {
+            assert!(created[0].contains("minute: 5"));
+        }
+        assert_eq!(lab.launches(), 0);
+        let events = lab.d.progress.lock().unwrap();
+        assert!(events.iter().any(|e| e["status"] == "paused"));
+        assert_eq!(events.last().unwrap()["status"], "complete");
+        assert!(!serde_json::to_string(&*events).unwrap().contains(title));
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase11_denied_or_uncertain_creation_never_replays() {
+    for accept in [true, false] {
+        let lab = task_lab(true);
+        let job = lab.start("Create a reminder to Water plants", Origin::Local);
+        let card = lab.review().await;
+        lab.rt.respond(&card.nonce, accept).unwrap();
+        assert!(job.await.unwrap().is_err());
+        assert!(lab.rt.respond(&card.nonce, true).is_err());
+        assert_eq!(lab.d.items.lock().unwrap().len(), usize::from(accept));
+        assert_eq!(
+            lab.d.progress.lock().unwrap().last().unwrap()["status"],
+            "stopped"
+        );
+    }
+}
+
+#[tokio::test]
+async fn phase11_organizer_boundaries() {
+    let lab = task_lab(false);
+    for (id, goal, origin) in [
+        (
+            "1",
+            "Create a calendar event Picnic on 2030-02-29 at 14:00 for 20 minutes",
+            Origin::Local,
+        ),
+        (
+            "2",
+            "Create a calendar event Picnic on 2030-02-28 at 24:00 for 20 minutes",
+            Origin::Local,
+        ),
+        ("3", "Create a reminder to Water plants", Origin::Mcp),
+        ("4", "Create a note saying Hello", Origin::Voice),
+        ("5", "Save that brief in Notes", Origin::Local),
+        (
+            "6",
+            "Create a note saying Check\u{202e}garden",
+            Origin::Local,
+        ),
+    ] {
+        assert!(
+            lab.rt.run(id.into(), goal.into(), origin).await.is_err(),
+            "{goal}"
+        );
+    }
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    assert!(lab.run("Create a note saying Hello").await.unwrap()["proposed"].is_string());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase11_search_waits_for_matching_headings_and_never_repeats() {
+    for (changed, count) in [(false, "two"), (true, "two"), (false, "three")] {
+        let source = if changed {
+            "https://www.google.com/search?q=baseball"
+        } else {
+            "https://www.google.com/search?q=football"
+        };
+        let lab = Scenario::new(
+            Device {
+                expected_launch_window: 1,
+                search_page: true,
+                browser_fixture: Some((
+                    source,
+                    vec![
+                        browser_link("https://board.example/a", "A", 0, true),
+                        browser_link("https://board.example/b", "B", 0, true),
+                    ],
+                )),
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        let job = lab.start(
+            &format!("Open Chrome and search for football then open the first {count} results in new tabs"),
+            Origin::Local,
+        );
+        if !changed {
+            let card = lab.review().await;
+            assert!(
+                card.details.contains("board.example/a")
+                    && card.details.contains("board.example/b"),
+                "{card:?}"
+            );
+            assert_eq!(lab.launches(), 1);
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let result = job.await.unwrap();
+        if changed {
+            assert!(result.is_err());
+            assert_eq!(lab.launches(), 1);
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result["opened"], 2);
+            assert_eq!(result["verified"], count == "two");
+            if count == "three" {
+                assert_eq!(result["partial"], true);
+                assert_eq!(
+                    lab.d.progress.lock().unwrap().last().unwrap()["status"],
+                    "stopped"
+                );
+            }
+            assert_eq!(lab.launches(), 3);
+            assert!(lab
+                .d
+                .progress
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["status"] == "recovering"));
+        }
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase11_save_brief_checks_the_original_table_after_review() {
+    for expire in [false, true] {
+        let lab = task_lab(false);
+        lab.rt.results.lock().unwrap().insert(reflexdesk::research::Dataset{
+            mode:"search".into(),pages:1,
+            rows:vec![serde_json::json!({"source":"https://example.org/a","summary":"Rain eased across the valley."})],
+        },Origin::Local).unwrap();
+        lab.rt
+            .run(
+                "prepare".into(),
+                "Prepare a brief from the latest research".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        let job = lab.start("Save that brief in Notes", Origin::Local);
+        let card = lab.review().await;
+        assert!(card
+            .details
+            .contains("example.org: Rain eased across the valley."));
+        if expire {
+            lab.rt.results.lock().unwrap().clear();
+        }
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = job.await.unwrap();
+        assert_eq!(result.is_ok(), !expire);
+        assert_eq!(lab.d.items.lock().unwrap().len(), usize::from(!expire));
+        assert!(lab
+            .rt
+            .run(
+                "repeat".into(),
+                "Save that brief in Notes".into(),
+                Origin::Local
+            )
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn phase11_research_to_notes_previews_without_network_or_write() {
+    let lab = task_lab(false);
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    let value = lab
+        .run("Research electric vehicles and create a summary in Notes")
+        .await
+        .unwrap();
+    let preview = value["proposed"].as_str().unwrap();
+    assert!(preview.contains("Firecrawl") && preview.contains("Apple Notes"));
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
 }

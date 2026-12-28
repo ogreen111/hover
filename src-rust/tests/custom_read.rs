@@ -133,6 +133,20 @@ async fn only_local_explicit_reads() {
                 .as_str()
                 .unwrap()
                 .contains("city and state"));
+            for (id, goal) in [
+                ("initial", "Hourly weather in Springfield"),
+                ("city", "Do the same thing for Portland"),
+                ("time", "What about tomorrow?"),
+            ] {
+                let pending = rt.run(id.into(), goal.into(), Origin::Local).await.unwrap();
+                assert!(
+                    pending["answer"]
+                        .as_str()
+                        .unwrap()
+                        .contains("city and state"),
+                    "{pending}"
+                );
+            }
             assert_eq!(clock.unwrap()["answer"], "It’s 09:04 AM EST.");
             let voice = reflexdesk::tools::client_tool(
                 &rt,

@@ -25,8 +25,15 @@ static CITIES: LazyLock<Index> = LazyLock::new(|| {
     cities
 });
 
-// None means unrelated or unrecognized. An empty result needs clarification.
-pub fn lookup(goal: &str) -> Option<Result<Place, ()>> {
+pub(crate) fn is_state(text: &str) -> bool {
+    STATES
+        .split('|')
+        .filter_map(|s| s.split_once(' '))
+        .any(|(code, name)| text == code || text == name)
+}
+
+// An ambiguous place keeps its city and time range for a state clarification.
+pub fn lookup(goal: &str) -> Option<Result<Place, (crate::weather::Request, String)>> {
     if goal.len() > 512 {
         return None;
     }
@@ -56,11 +63,11 @@ pub fn lookup(goal: &str) -> Option<Result<Place, ()>> {
                     state
                 };
                 let name = format!("{city}, {suffix}");
-                if !crate::weather::matches_place(goal, &name) {
+                let Some(request) = crate::weather::parse(goal, &name) else {
                     continue;
-                }
+                };
                 if found.is_some() {
-                    return Some(Err(()));
+                    return Some(Err((request, city)));
                 }
                 found = Some(Ok(Place { name, lat, lon }));
             }

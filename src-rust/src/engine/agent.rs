@@ -1467,7 +1467,7 @@ impl Run<'_> {
                 .await;
             let (pick, action) = match prepared {
                 // Nothing was sent. Say what was wrong and let the planner
-                // choose again from the same view.
+                // choose again after refreshing the same window.
                 Err(error) if replans < 2 && error.is::<Replan>() => {
                     replans += 1;
                     if let Some(note) = error.downcast_ref::<Replan>() {
@@ -1482,7 +1482,7 @@ impl Run<'_> {
                         history.push(note.hint.clone());
                     }
                     expected = Some((f.window.pid, f.window.id));
-                    cached_after = Some(f);
+                    cached_after = None;
                     continue;
                 }
                 prepared => prepared?,

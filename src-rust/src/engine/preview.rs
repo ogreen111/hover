@@ -42,6 +42,12 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if explicit::recovery_command(request) {
         return fixed("recovery.settings", "");
     }
+    if let Some(task) = tasks::parse(request) {
+        return Preview {
+            reads_screen: task.browser(),
+            ..fixed("desktop.task", task.label())
+        };
+    }
     if let Some(brief) = agent::brief_request(request) {
         return Preview {
             reads_screen: brief.needs_desktop(),

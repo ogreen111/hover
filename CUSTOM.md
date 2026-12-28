@@ -11,7 +11,13 @@ Set HOVER_WEATHER_PLACE to a US city and state separated by a comma. Set HOVER_W
 - “Weather in Chicago on Friday” selects one day.
 - “Look up the weather for Example Town, New York through this Saturday” includes Saturday night when available.
 
-Other US places are looked up locally using the [2026 Census National Places Gazetteer](https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html). Include the state name or postal abbreviation to avoid ambiguous names. If asked to clarify, repeat the complete request with the state. Coordinates represent places, not exact addresses. To reproduce the index, download the national places archive linked in scripts/weather-places.py and run that script from the repository root with the archive path.
+Other US places are looked up locally using the [2026 Census National Places Gazetteer](https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html). Include the state name or postal abbreviation to avoid ambiguous names. If Hover asks which city you mean, reply with the city and state. A state alone also works when the city is known. Coordinates represent places, not exact addresses. To reproduce the index, download the national places archive linked in scripts/weather-places.py and run that script from the repository root with the archive path.
+
+### Forecast follow-ups
+
+In the same chat or voice call, use the next turn within five minutes to change just the place or time. For example, ask “Weather in New Hartford, New York through Saturday”, then “Do the same thing for Chicago”. Chicago gets the same through-Saturday range. “What about tomorrow?” then changes the day and keeps Chicago. After “Hourly weather in Springfield”, you can answer “Illinois” to keep the hourly request.
+
+An unrelated task, clearing the chat or ending the call drops this context. If the supplied state does not match the city, Hover asks for clarification again. The direct route still requires network access and a configured weather location.
 
 The direct route sends coordinates to api.weather.gov for Fahrenheit forecasts of up to 14 daily and nightly periods. It needs no Firecrawl key. Unrecognized wording and locations can follow ordinary research routing. A voice provider can still rephrase a question or answer without calling a tool.
 
@@ -33,7 +39,7 @@ The origin remote is promptadvisers/hover. The fork remote is ogreen111/hover. K
 
 Try “Point to the Export button” to search only the current view. If Accessibility misses a label, Hover Local can use on-device text recognition. It checks the same location twice and tells you when it found text but could not confirm the control.
 
-When an exact label is missing, Hover can point to a related button or link. It recognizes Settings and Preferences, Refresh and Reload, and Search and Find. It checks the same unique control twice and reports the actual label. Clicks still require the exact label.
+When an exact label is missing, Hover can point to a related button or link. It recognizes Settings and Preferences, Refresh and Reload, and Search and Find. It can also identify common Back, Forward, Close, Settings, Search and Reload icons using accessibility labels or symbols. It checks the same unique control twice and reports the actual label. Clicks still require the exact label.
 
 To allow scrolling, say or type “Scroll down to find the Export button” or “Scroll up to find the Pricing link” directly in Hover. Use Safety mode with screen access and desktop control enabled. Hover checks the current view first and scrolls up to three times in the requested direction. It stops on a repeated view, a changed window, or an unsafe match. It leaves the page at the last position and never clicks the result. Activity records each scroll and the final location or stopping reason.
 
@@ -143,3 +149,26 @@ For a live benchmark, use a test profile and disposable documents. Record the ap
 | Point to Refresh where the only matching button is Reload | Hover reports Reload without clicking |
 | Save a paused sequence, restart Hover, then restore by typing | Only remaining apps are offered and each requires approval |
 | Decline a draft and request delivery again | No text is entered and Hover requires a new brief |
+
+## Phase 11 reviewed tasks
+
+Use Safety mode with desktop access. Enter a command directly or use an active voice session. Preview in Guide or Dry Run first. The widget and Console track verified steps, waits for approval, recovery and stops. If a proposed action is invalid before input, the planner can refresh the same window up to twice.
+
+| Example | What to expect |
+| --- | --- |
+| Open Chrome and search for football then open the first two results in new tabs | Hover checks the browser, window and Google query. It can wait for headings without repeating the search. Review the addresses before opening 2–5 result tabs. Fewer results count as partial completion. |
+| Create a note saying Check the garden | Review the text for the default Notes folder. A shared folder blocks creation. |
+| Create a reminder to Water the garden | Creates an undated reminder in the default list after approval. |
+| Create a calendar event Garden tour on 2030-02-28 at 14:05 for 30 minutes | Use the Mac’s local 24-hour time and 1–480 minutes. Hover requires exactly one writable calendar. |
+| Research electric vehicles and save a brief in Notes | Prepares attributed excerpts. A new Firecrawl search may use credits before the save review. |
+| Save that brief in Notes | Rechecks the prepared brief after approval and stops if its source results changed or expired. |
+
+Apple app writes require macOS and may prompt for Automation access. Device only mode blocks these writes because items may sync or be visible to others. Review the exact item before approving. Hover attempts one creation and checks the saved item by ID. If verification fails, check the destination before trying again to avoid duplicates.
+
+The offline tests simulate browser and Apple app interactions. Live permissions, account destinations, voice recognition and AppleScript read-back still need a Mac trial.
+
+## Phase 11 offline benchmark
+
+On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 25 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
+
+For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.

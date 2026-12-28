@@ -1324,6 +1324,9 @@ impl DesktopDriver for Native {
     fn launch_info_auto(&self) -> Result<LaunchInfo> {
         Ok(decode(unsafe { rd_launch_info(u32::MAX) }).unwrap_or_default())
     }
+    fn create_item(&self, item: &OrganizerItem) -> Result<()> {
+        organizer::create(item)
+    }
     fn open_app(&self, app: &str) -> Result<()> {
         if let Ok(c_app) = CString::new(app) {
             if unsafe { rd_open_app(c_app.as_ptr()) } {

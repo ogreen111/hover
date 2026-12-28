@@ -142,31 +142,40 @@ fn point_synonym<'a>(
     button: bool,
     link: bool,
 ) -> Result<Option<&'a Target>> {
-    let alias = match wanted {
-        "settings" => "preferences",
-        "preferences" => "settings",
-        "refresh" => "reload",
-        "reload" => "refresh",
-        "search" => "find",
-        "find" => "search",
+    let aliases: &[&str] = match wanted {
+        "back" => &["go back", "←", "‹"],
+        "forward" => &["go forward", "→", "›"],
+        "close" => &["close window", "×", "✕", "✖"],
+        "settings" => &["preferences", "open settings", "⚙", "⚙️"],
+        "preferences" => &["settings"],
+        "refresh" => &["reload", "reload page", "↻", "⟳"],
+        "reload" => &["refresh", "reload page", "↻", "⟳"],
+        "search" => &["find", "🔍", "🔎"],
+        "find" => &["search"],
         _ => return Ok(None),
     };
-    let mut matches = f
-        .targets
-        .iter()
-        .filter(|t| t.label.trim().eq_ignore_ascii_case(alias));
+    let mut matches = f.targets.iter().filter(|t| {
+        aliases
+            .iter()
+            .any(|alias| t.label.trim().eq_ignore_ascii_case(alias))
+    });
     let Some(target) = matches.next() else {
         return Ok(None);
     };
     let is_link =
         target.role.eq_ignore_ascii_case("link") || target.role.eq_ignore_ascii_case("AXLink");
+    let bounds = f.window.bounds;
     ensure!(
         matches.next().is_none()
+            && !guard::sensitive_window(&f.window)
+            && !f.targets.iter().any(|t| t.protected)
             && target.is_button_or_link()
             && (!button || !is_link)
             && (!link || is_link)
             && target.rect.valid()
-            && f.window.bounds.contains(target.rect.center()),
+            && bounds.contains((target.rect.x, target.rect.y))
+            && target.rect.x + target.rect.w <= bounds.x + bounds.w
+            && target.rect.y + target.rect.h <= bounds.y + bounds.h,
         "I couldn’t confirm one visible matching control. Nothing clicked."
     );
     Ok(Some(target))
@@ -865,6 +874,56 @@ mod point_synonym_tests {
         assert!(point_synonym(&f, "settings", false, false)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn icon_aliases_require_one_whole_visible_control_in_a_safe_window() {
+        let mut f = Frame::default();
+        f.window.bounds = Rect {
+            w: 100.,
+            h: 100.,
+            ..Rect::default()
+        };
+        f.targets.push(Target {
+            role: "AXButton".into(),
+            rect: f.window.bounds,
+            ..Target::default()
+        });
+        for (wanted, label) in [
+            ("back", " Go Back "),
+            ("forward", "→"),
+            ("close", "×"),
+            ("settings", "⚙️"),
+            ("refresh", "↻"),
+            ("search", "🔍"),
+        ] {
+            f.targets[0].label = label.into();
+            assert_eq!(
+                point_synonym(&f, wanted, true, false).unwrap(),
+                Some(&f.targets[0])
+            );
+        }
+        for label in ["X", "Close account", "× Delete"] {
+            f.targets[0].label = label.into();
+            assert!(point_synonym(&f, "close", true, false).unwrap().is_none());
+        }
+        f.targets[0].label = "←".into();
+        f.targets.push(Target {
+            label: "Go back".into(),
+            ..f.targets[0].clone()
+        });
+        assert!(point_synonym(&f, "back", true, false).is_err());
+        f.targets[1].label = "Password".into();
+        f.targets[1].protected = true;
+        assert!(point_synonym(&f, "back", true, false).is_err());
+        f.targets.pop();
+        for x in [-1., 1.] {
+            f.targets[0].rect.x = x;
+            assert!(point_synonym(&f, "back", true, false).is_err());
+        }
+        f.targets[0].rect.x = 0.;
+        f.window.app = "Terminal".into();
+        assert!(point_synonym(&f, "back", true, false).is_err());
     }
 
     #[test]

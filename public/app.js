@@ -25,6 +25,7 @@ import {
 } from './layout.js'
 import { Conversation } from './audio.js'
 import { voiceLine, reviseSpeech, finishSpeech } from './voice-receipts.js'
+import { planProgress } from './plan-progress.js'
 import { consoleUI } from './console.js'
 import { renderMarkdown } from './markdown.js'
 import { applyTheme, startTheme } from './theme.js'
@@ -42,6 +43,7 @@ const main = surface === 'console',
 startTheme()
 document.body.dataset.surface = surface
 $('#app').innerHTML = surfaces[surface]()
+const plan = planProgress($('#plan'))
 const send = (op, data = {}) => invoke('control', { op, data })
 if (!main && !floating) send('appearance').then(applyTheme, () => {})
 let noticeTimer,
@@ -704,7 +706,7 @@ function renderStatus() {
             : setupStatus || (state?.needs ? 'Set up a model' : 'Ready'),
       review: 'Review action',
       paused: 'Paused by input',
-      running: statusStep || 'Working',
+      running: plan.summary() || statusStep || 'Working',
     }[status] || 'Ready'
   const compact = floating && widgetView === 'compact'
   const showResult = compact && status === 'idle' && !live && !!compactResult
@@ -1075,6 +1077,7 @@ async function toggleVoice(want) {
 }
 function started({ req_id: id, goal, desktop, widget }) {
   if (!id || seenResults.has(id) || seen(seenPrompts, id)) return
+  plan.start(id)
   clearTimeout(noticeTimer)
   $('#notice').hidden = true
   if (floating) {
@@ -1102,6 +1105,7 @@ function started({ req_id: id, goal, desktop, widget }) {
 }
 function failed(id, message) {
   if (seen(seenResults, id)) return
+  if (plan.finish(id)) renderStatus()
   if (plain(message) === 'Stopped') {
     if (floating) pushFeed({ kind: 'step', phase: 'stopped', text: 'Stopped', id })
     else if (editButton(id)) ui.answer('Stopped', { errorId: id, fixes: editButton(id) })
@@ -1131,6 +1135,7 @@ const productPage = (url) =>
 function answer(payload) {
   const id = payload?.req_id
   if (seen(seenResults, id)) return
+  if (plan.finish(id)) renderStatus()
   if (lastRequest?.id === id) {
     pendingPreview =
       payload.needs_drive && state.mode === 'dry_run' && !/\[(?:private|address)\]/.test(lastRequest.goal)
@@ -1309,9 +1314,9 @@ function displayReview(card) {
   const snapshot =
     card.rect?.w === 0 && card.rect?.h === 0 && card.context === 'Window snapshot' &&
     card.label === 'Share this window?'
-  expand(!!card.details && (question || snapshot || /^(Type in |Drag )/.test(card.details)))
+  expand(!!card.details && (question || snapshot || /^(Type in |Drag |Create item · |Open results · )/.test(card.details)))
   $('#reason').textContent = plain(card.reason)
-  $('#risk-score').textContent = snapshot ? 'Screen read' : question ? 'External request' : Math.round(card.probability * 100) + '% risk'
+  $('#risk-score').textContent = snapshot ? 'Screen read' : question ? 'External request' : card.details?.startsWith('Create item · ') ? 'Saved item' : Math.round(card.probability * 100) + '% risk'
   clearInterval(reviewTimer)
   function tick() {
     const remaining = Math.ceil((card.expires - Date.now()) / 1000)
@@ -1435,15 +1440,20 @@ function event(kind, payload) {
       }
       break
     case 'plan':
-      ui?.plan(payload)
+    case 'plan_progress':
+      if (plan.update(kind, payload)) renderStatus()
       break
     case 'settled':
       ui?.settle(payload.req_id)
       if (fireTask === payload.req_id) fireTask = ''
-      statusStep = ''
+      if (plan.finish(payload.req_id) || lastRequest?.id === payload.req_id) {
+        statusStep = ''
+        renderStatus()
+      }
       protect(null, refresh)
       break
     case 'halt':
+      plan.start(null)
       fireTask = ''
       if (lastRequest?.id && !seenResults.has(lastRequest.id)) failed(lastRequest.id, 'Stopped')
       currentReq = ''
@@ -1569,6 +1579,7 @@ function event(kind, payload) {
       void protect(null, refreshChats)
       break
     case 'chat_changed':
+      plan.start(null)
       feedVersion++
       if (main) ui.resetConversation()
       lastRequest = null

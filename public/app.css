@@ -1157,6 +1157,16 @@ body[data-status='review'] .led {
 #plan {
   padding: 9px 16px;
 }
+#plan section {
+  overflow-wrap: anywhere;
+}
+#plan progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin: 6px 0;
+  accent-color: var(--accent);
+}
 #plan div {
   display: flex;
   align-items: baseline;

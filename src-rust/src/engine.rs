@@ -63,6 +63,7 @@ mod ranking;
 mod retail;
 mod shopping;
 pub mod tabs;
+mod tasks;
 mod visual_phrase;
 
 pub(crate) fn is_browser_link_batch(goal: &str) -> bool {
@@ -311,6 +312,7 @@ struct Pending {
 }
 #[derive(Clone, Copy)]
 enum DirectTool<'a> {
+    Task,
     Forecast,
     LocalRead,
     Clock(&'static str),
@@ -350,6 +352,7 @@ struct Run<'a> {
     workflow_steps: Vec<WorkflowStep>,
     workflow_uncertain: bool,
     sequence_started: bool,
+    progress: Option<(usize, usize)>,
     paused_apps: Option<launch::AppPlan>,
     workflow_parent: Option<String>,
     /// The original request matched a shortcut without a rewrite or replay.
@@ -1528,6 +1531,7 @@ pub(crate) struct Chat {
     incomplete_sequence: bool,
     prepared_brief: Option<brief::Checkpoint>,
     call_search: Option<String>,
+    forecast: Option<(Instant, crate::weather::Plan)>,
     paused_apps: Option<launch::AppPlan>,
     /// A request that is waiting for an answer to Hover's question.
     asked: Option<(String, String)>,
@@ -2377,6 +2381,10 @@ impl Runtime {
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         let typed = goal.trim();
+        let previous_forecast = chat
+            .and_then(|chat| chat.lock().unwrap().forecast.take())
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+            .map(|(_, plan)| plan);
         let command = crate::utterance::tail(typed);
         let save = command.eq_ignore_ascii_case("save remaining app plan");
         if save || command.eq_ignore_ascii_case("discard saved app plan") {
@@ -2459,7 +2467,23 @@ impl Runtime {
         }
         // Bind integrations to the original request before model routing or replay.
         let brief_request = agent::brief_request(typed);
-        let direct = if brief_request.is_some() {
+        let forecast = if origin != Origin::Mcp
+            && matches!(direct, None | Some(DirectTool::Research { .. }))
+        {
+            crate::weather::Plan::route(typed, previous_forecast)
+        } else {
+            None
+        };
+        let task = tasks::parse(typed);
+        let direct = if task.is_some() {
+            ensure!(
+                direct.is_none()
+                    && (origin == Origin::Local
+                        || (origin == Origin::Voice && call_chat.is_some())),
+                "Request this task directly in Hover."
+            );
+            Some(DirectTool::Task)
+        } else if brief_request.is_some() {
             ensure!(
                 direct.is_none()
                     && (origin == Origin::Local
@@ -2473,10 +2497,7 @@ impl Runtime {
                 "Type MCP reads locally"
             );
             Some(DirectTool::LocalRead)
-        } else if origin != Origin::Mcp
-            && matches!(direct, None | Some(DirectTool::Research { .. }))
-            && crate::weather::matches(typed)
-        {
+        } else if forecast.is_some() {
             Some(DirectTool::Forecast)
         } else if origin != Origin::Mcp
             && matches!(direct, None | Some(DirectTool::Research { .. }))
@@ -2821,6 +2842,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             sequence_started: false,
+            progress: None,
             paused_apps: None,
             workflow_parent: None,
             literal_shortcut: first_look.route == "shortcut"
@@ -2893,7 +2915,8 @@ impl Runtime {
             }
         }
         if origin == Origin::Local {
-            let desktop = brief_request.is_some_and(|r| r.needs_desktop())
+            let desktop = task.is_some()
+                || brief_request.is_some_and(|r| r.needs_desktop())
                 || transfer.is_some()
                 || app_plan.is_some()
                 || point_target.is_some()
@@ -2914,7 +2937,7 @@ impl Runtime {
                         || screen_question(goal)));
             self.event(
                 "request",
-                json!({"req_id":job.id,"goal":k.redactor.display(if resumed.is_some() { typed } else { goal }),"desktop":desktop,"widget":widget}),
+                json!({"req_id":job.id,"goal":k.redactor.display(if let Some(t)=task.as_ref(){t.label()}else if resumed.is_some() { typed } else { goal }),"desktop":desktop,"widget":widget}),
             );
         }
         let seen = preview::preview(
@@ -2951,6 +2974,10 @@ impl Runtime {
                 if let Some(saved) = &selected_workflow {
                     job.log("workflow", &format!("Using saved workflow: {}", saved.name), "", None, None, None)?;
                 }
+                if let Some(task)=task {
+                    ensure!(typed==goal && selected_workflow.is_none() && resumed.is_none() && first_look.route=="desktop.task","Ask for this task directly.");
+                    return job.run_task(&ctx,task).await;
+                }
                 if let Some(request)=brief_request {
                     ensure!(typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="research.brief","Type the research brief request directly in Hover.");
                     return job.plan_brief(&ctx,request).await;
@@ -2973,7 +3000,7 @@ impl Runtime {
                     self.lock.hands_off(ticket);
                     p.require_network()?;
                     job.via = "National Weather Service".into();
-                    let answer = crate::weather::forecast(typed).await
+                    let answer = crate::weather::forecast(forecast.as_ref().context("Missing forecast plan")?).await
                         .map_err(|_| anyhow::anyhow!("The National Weather Service forecast is unavailable for that location or time."))?;
                     Ok(json!({"answer":answer,"speech_summary":answer}))
                 }else if let Some(DirectTool::Clock(zone)) = direct {
@@ -3024,6 +3051,19 @@ impl Runtime {
                 }
             }=>result
         }})).await;
+        if let Some((done, total)) = job.progress {
+            let complete = done == total && output.as_ref().is_ok_and(|v| v["verified"] == true);
+            job.report(
+                done,
+                total,
+                if complete { "complete" } else { "stopped" },
+                if complete {
+                    "Result verified"
+                } else {
+                    "Check Activity for details"
+                },
+            );
+        }
         // The badge reports the models that actually answered, not the ones
         // that were configured.
         let record = trace.summary();
@@ -3102,11 +3142,17 @@ impl Runtime {
         if let Some(chat) = chat.filter(|_| !workflow_control) {
             let mut chat = chat.lock().unwrap();
             chat.workflow_ready = false;
+            if matches!(direct, Some(DirectTool::Forecast)) && output.is_ok() {
+                chat.forecast = forecast.map(|plan| (Instant::now(), plan));
+            }
             chat.paused_apps = job.paused_apps.take();
             chat.incomplete_sequence = job.sequence_started
                 && !output.as_ref().is_ok_and(|value| value["verified"] == true);
-            chat.last_goal = (!chat.incomplete_sequence && !resume_apps && brief_request.is_none())
-                .then(|| said.to_owned());
+            chat.last_goal = (!chat.incomplete_sequence
+                && !resume_apps
+                && brief_request.is_none()
+                && !matches!(direct, Some(DirectTool::Forecast | DirectTool::Task)))
+            .then(|| said.to_owned());
             if let Ok(value) = &mut output {
                 // A question about which display has its own follow-up.
                 if value["clarification"] == true && chat.pending_browser.is_none() {
@@ -3137,8 +3183,16 @@ impl Runtime {
                     }
                 }
                 let resumed_goal = resumed_post_request.map(post_tabs::Request::goal);
-                let completed_goal = resumed_goal.as_deref().unwrap_or(goal);
-                if transfer.is_none() && brief_request.is_none() && !resume_apps {
+                let completed_goal = if matches!(direct, Some(DirectTool::Task)) {
+                    "Reviewed local task"
+                } else {
+                    resumed_goal.as_deref().unwrap_or(goal)
+                };
+                if transfer.is_none()
+                    && brief_request.is_none()
+                    && !resume_apps
+                    && !matches!(direct, Some(DirectTool::Task))
+                {
                     job.capture_workflow_result(completed_goal, value, &mut chat, &k.redactor);
                 }
 
@@ -3175,7 +3229,10 @@ impl Runtime {
             }
         }
         if origin == Origin::Local
-            && !matches!(direct, Some(DirectTool::LocalRead | DirectTool::Clock(_)))
+            && !matches!(
+                direct,
+                Some(DirectTool::LocalRead | DirectTool::Clock(_) | DirectTool::Task)
+            )
         {
             let text = match &mut output {
                 Ok(v) => {
@@ -3787,6 +3844,7 @@ impl Run<'_> {
                 break;
             }
         }
+        self.update_progress("paused", "Waiting for approval");
         let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
         let (tx, rx) = oneshot::channel();
         card.expires = review_expiry();
@@ -3804,6 +3862,7 @@ impl Run<'_> {
         tokio::time::timeout_at(deadline.into(), self.ready())
             .await
             .context("Approval expired. Repeat the task.")??;
+        self.update_progress("running", "Approval received");
         Ok(deadline)
     }
     async fn process(
@@ -3849,7 +3908,7 @@ impl Run<'_> {
         }
         if self.origin != Origin::Mcp {
             if let Some(scope) = post_tabs {
-                if let Some(result) = self.open_post_tabs(c, scope).await? {
+                if let Some(result) = self.open_post_tabs(c, scope, None).await? {
                     return Ok(result);
                 }
             }
@@ -4519,6 +4578,9 @@ impl Run<'_> {
         };
         let engine = self.engine;
         let mut previous: Option<String> = None;
+        if self.mode.drives_desktop() && steps.len() > 1 {
+            self.report(0, steps.len(), "running", "Checking the first control");
+        }
         let mut verified_steps = 0;
         let mut recovered_steps = Vec::new();
         let mut owner = None;
@@ -4769,6 +4831,10 @@ impl Run<'_> {
                 let latest = match ready {
                     Err(error) if relooks < 3 && error.is::<Moved>() => {
                         relooks += 1;
+                        self.update_progress(
+                            "recovering",
+                            "Control moved. Checking the same window again",
+                        );
                         tries -= 1;
                         self.log(
                             "observed",
@@ -4944,6 +5010,14 @@ impl Run<'_> {
                 }
                 if verified {
                     verified_steps += 1;
+                    if self.progress.is_some() && verified_steps == index + 1 {
+                        self.report(
+                            verified_steps,
+                            steps.len(),
+                            "running",
+                            "Control change verified",
+                        );
+                    }
                 }
                 if last && !verified {
                     self.log(

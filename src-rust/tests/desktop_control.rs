@@ -1941,3 +1941,48 @@ async fn phase10_point_reports_actual_synonym_without_clicking() {
     assert!(driver.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn point_rechecks_icon_labels_and_never_binds_them_to_clicks() {
+    for case in ["stable", "changed", "click"] {
+        let mut frame = phase9_frame();
+        frame.targets[0].label = "←".into();
+        let driver = ControlledDriver::new("macos", frame.clone());
+        if case == "changed" {
+            // Two ordinary reads and the first point scan see the same icon.
+            for _ in 0..3 {
+                driver
+                    .observe_queue
+                    .lock()
+                    .unwrap()
+                    .push_back(Ok(frame.clone()));
+            }
+            driver.steady_frame.lock().unwrap().targets[0].label = "Go back".into();
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let command = if case == "click" {
+            "Scroll down to find and click the Back button"
+        } else {
+            "Point to the Back button"
+        };
+        let result = rt.run(case.into(), command.into(), Origin::Local).await;
+        assert_eq!(brain.call_count(), 0);
+        let actions = driver.actions();
+        if case == "click" {
+            assert_eq!(result.unwrap()["located"], false);
+            assert_eq!(actions.len(), 1);
+            assert!(matches!(actions[0].gesture, Gesture::Scroll { .. }));
+        } else {
+            assert!(actions.is_empty());
+            assert_eq!(driver.point_scans.load(SeqCst), 2);
+            if case == "stable" {
+                let reply = result.unwrap();
+                assert_eq!(reply["verified"], true);
+                assert!(reply["answer"].as_str().unwrap().contains("←"));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+}

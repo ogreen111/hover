@@ -470,10 +470,7 @@ export function consoleUI(ctx) {
     entries = entries.slice(0, 120)
     showList()
     if (clockTotal(e.clocks) || !selected || e.phase === 'routing' || e.phase === 'blocked') inspect(e)
-    if (e.phase === 'routing') {
-      answer('')
-      $('#plan').hidden = true
-    }
+    if (e.phase === 'routing') answer('')
   }
   async function history() {
     const [saved] = await Promise.all([send('history'), results.restore(), restoreTurns()])
@@ -482,13 +479,6 @@ export function consoleUI(ctx) {
     ].slice(0, 120)
     showList()
     inspect(entries.find((e) => clockTotal(e.clocks) > 0) || entries[0])
-  }
-  function plan(e) {
-    const box = $('#plan')
-    box.innerHTML = e.steps
-      .map((s, i) => `<div><b>${String(i + 1).padStart(2, '0')}</b>${safe(s)}</div>`)
-      .join('')
-    box.hidden = !e.steps.length
   }
   const presentResult = (name) => {
     if (active !== 'voice') tab(name)
@@ -817,7 +807,6 @@ export function consoleUI(ctx) {
     callState,
     speech,
     answer,
-    plan,
     dataset: results.receive,
     researchSummary: results.summarize,
     startImage(payload) {

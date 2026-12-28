@@ -160,8 +160,10 @@ impl Run<'_> {
         );
         self.ready().await?;
         self.check_drive_mode()?;
-        self.engine
-            .event("plan", json!({"req_id":self.id,"steps":steps}));
+        if self.progress.is_none() {
+            self.engine
+                .event("plan", json!({"req_id":self.id,"steps":steps}));
+        }
         if goal == Goal::Discard {
             chat.lock().unwrap().prepared_brief = None;
             return Ok(
@@ -177,7 +179,7 @@ impl Run<'_> {
         }
         if matches!(goal, Goal::Deliver | Goal::Combine(_)) {
             let pin = previous.context("Prepare a brief first.")?;
-            return self.deliver_brief(c, chat, pin, goal).await;
+            return self.deliver_brief(c, pin, goal).await;
         }
         // A failed replacement must never leave an unrelated brief ready to deliver.
         chat.lock().unwrap().prepared_brief = None;
@@ -232,27 +234,58 @@ impl Run<'_> {
         self.engine
             .event("research_summary", json!({"id":id,"summary":text}));
         if auto {
-            return self.deliver_brief(c, chat, pin, Goal::Deliver).await;
+            return self.deliver_brief(c, pin, Goal::Deliver).await;
         }
         Ok(
             json!({"answer":"Brief ready in Research. Within ten minutes, ask ‘Put that brief in TextEdit’ to review it or ‘Discard that brief’ to clear the checkpoint.","prepared":true}),
         )
     }
 
-    async fn deliver_brief(
-        &mut self,
-        c: &Session<'_>,
-        chat: &Mutex<Chat>,
-        pin: Checkpoint,
-        goal: brief_goal::Goal<'_>,
-    ) -> Result<Value> {
+    fn checked_brief(&self, c: &Session<'_>, pin: &Checkpoint) -> Result<String> {
         ensure!(pin.active(), "Brief expired. Prepare it again.");
         let data = self.engine.results.lock().unwrap().get(&pin.id)?;
-        let mut text = draft(&data, &c.k.redactor)?;
+        let text = draft(&data, &c.k.redactor)?;
         ensure!(
             data["origin"] == json!(self.origin) && signature(&text) == pin.digest,
             "The brief changed. Prepare it again."
         );
+        Ok(text)
+    }
+
+    pub(super) fn prepared_note(&self, c: &Session<'_>) -> Result<(Checkpoint, String)> {
+        let pin = self
+            .chat
+            .context("A chat is required.")?
+            .lock()
+            .unwrap()
+            .prepared_brief
+            .clone()
+            .context("Prepare a brief first.")?;
+        let text = self.checked_brief(c, &pin)?;
+        Ok((pin, text))
+    }
+
+    pub(super) fn consume_brief(&self, pin: &Checkpoint) -> Result<()> {
+        let chat = self.chat.context("A chat is required.")?;
+        self.engine.results.lock().unwrap().get(&pin.id)?;
+        {
+            let mut state = chat.lock().unwrap();
+            ensure!(
+                pin.active() && state.prepared_brief.as_ref() == Some(pin),
+                "Prepare the brief again."
+            );
+            state.prepared_brief = None;
+        }
+        Ok(())
+    }
+
+    async fn deliver_brief(
+        &mut self,
+        c: &Session<'_>,
+        pin: Checkpoint,
+        goal: brief_goal::Goal<'_>,
+    ) -> Result<Value> {
+        let mut text = self.checked_brief(c, &pin)?;
         let dev = self.engine.device.clone();
         if !tokio::task::spawn_blocking(move || dev.textedit_stopped()).await? {
             return Ok(
@@ -276,15 +309,7 @@ impl Run<'_> {
         };
         self.ready().await?;
         self.check_drive_mode()?;
-        self.engine.results.lock().unwrap().get(&pin.id)?;
-        {
-            let mut state = chat.lock().unwrap();
-            ensure!(
-                pin.active() && state.prepared_brief.as_ref() == Some(&pin),
-                "Prepare the brief again."
-            );
-            state.prepared_brief = None;
-        }
+        self.consume_brief(&pin)?;
         self.send_brief(c, source, text).await
     }
 }

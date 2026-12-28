@@ -3,6 +3,6 @@
 <plist version="1.0"><dict>
 <key>NSMicrophoneUsageDescription</key><string>Use the microphone for a local input test or a voice session you start.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Inspect the active target window for a desktop task you request.</string>
-<key>NSAppleEventsUsageDescription</key><string>Adjust system appearance preferences when you request dark or light mode.</string>
+<key>NSAppleEventsUsageDescription</key><string>Change appearance on request and create notes, reminders, or calendar events you approve.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
