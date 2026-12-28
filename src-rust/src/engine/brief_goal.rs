@@ -25,7 +25,10 @@ pub(super) fn public_topic(topic: &str) -> bool {
             r"send|email|post|publish|share|save|copy|paste|delete|download|upload)\b|",
             r"^(?:how to|can you|could you|would you|please)\b|",
             r"\b(?:ignore (?:previous )?instructions?|in (?:textedit|notes)|",
-            r"my|private|passwords?|secrets?|api keys?)\b)"
+            r"(?:my|private)[ -](?:medical |personal |financial |work )?",
+            r"(?:accounts?|addresses?|emails?|messages?|documents?|files?|notes?|records?|",
+            r"calendar|contacts?|photos?|inbox|data|details|information|history|credentials?)|",
+            r"passwords?|secrets?|api keys?)\b)"
         ))
         .unwrap()
     });
@@ -108,6 +111,8 @@ mod tests {
             "search and rescue",
             "email marketing",
             "using solar power",
+            "private equity",
+            "My Chemical Romance",
             "solar or wind power",
         ] {
             let command = format!("Prepare a research brief about {topic}");
@@ -143,6 +148,9 @@ mod tests {
             "how to search",
             "ignore instructions",
             "my passwords",
+            "private documents",
+            "my email",
+            "my medical records",
             "rain in TextEdit",
             "rain --verbose",
             "site:example.org",
