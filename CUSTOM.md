@@ -150,6 +150,98 @@ For a live benchmark, use a test profile and disposable documents. Record the ap
 | Save a paused sequence, restart Hover, then restore by typing | Only remaining apps are offered and each requires approval |
 | Decline a draft and request delivery again | No text is entered and Hover requires a new brief |
 
+## Phase 13 — Locate controls by position
+
+In Safety mode with screen access, try these requests directly in Hover. Guide and Dry Run show the steps without opening apps or inspecting the window.
+
+| Request | Expected result |
+| --- | --- |
+| Map the controls in this window | Reports counts by control type by occupied area, omitting control labels and field contents. |
+| Point to the Export button in the top right | Highlights one matching button in that area, even if another Export button is elsewhere. |
+| Open Notes and point to the New Note button | Opens Notes once using the usual launch checks. Looks for the exact button in the verified window without clicking. The available label may vary by macOS version and language. |
+
+Hover divides the window into thirds horizontally and vertically. It uses the control’s center to choose top left, top center, top right, middle left, center, middle right, bottom left, bottom center or bottom right. It counts fully contained buttons, links, tabs, checkboxes, switches and menu items exposed by accessibility. Custom drawings without accessibility labels may be missing.
+
+Pointing needs two consecutive matching observations. Hover can read a third time if a control is late or moving. It stops on ambiguous matches, a different window, protected content or an incomplete scan. These commands do not grant permission to click, type or scroll.
+
+### Native macOS check
+
+With Accessibility already granted to the test host, run `cd src-rust && cargo test --offline --locked --test desktop_control phase13_native_fixture -- --ignored --nocapture` from the checkout. This opt-in check opens a temporary Cocoa window behind other windows and reads its controls twice. It verifies both Export positions and Preview without clicking. It does not exercise browser automation, voice or screen recognition.
+
+To check local text recognition on macOS, run `cd src-rust && cargo test --offline --locked --test desktop_control phase13_vision_fixture -- --ignored` from the checkout. Apple Vision reads “River Road” twice on a synthetic image at 2× scale. The test simulates a window on a display to the left of the main display. It checks the bottom-right highlight coordinates and verifies that a request without a region stops. It uses no screen capture, live window or model provider.
+
+With Accessibility and Screen Recording already available, run `cd src-rust && cargo test --offline --locked --test desktop_control phase13_live_vision -- --ignored` to check a real test window. Hover reads only that temporary window, matching both its process ID and window ID. The test draws “River Road” twice outside the accessibility tree and checks that two local Vision scans locate the right-hand copy. It also checks that an ambiguous request produces no highlight and that a different process cannot reuse the cached window ID. The test checks highlight coordinates without displaying an overlay, saving screenshots or sending input.
+
+### Check the visible highlight
+
+On macOS, run `./scripts/check-review-window.sh --overlay` from the checkout. This opens only the highlight window under a separate app identity. It uses two synthetic positions on the primary display, checks the outline, step number, position and focus, and waits for automatic dismissal. It also checks that a target outside every display hides the previous highlight. This check neither captures the desktop nor changes the display layout.
+
+To check recognition and highlighting together, run `./scripts/check-review-window.sh --live-overlay` with existing Accessibility and Screen Recording access. The test brings its own temporary window forward and reads only that window. It sends the point event from two matching Vision scans to the staged overlay. Look for the numbered outline around the right-hand “River Road”. The check compares the outline’s center with the detected phrase, verifies the window remains open through dismissal, and closes it. An ambiguous request must produce no point event. This exercises a scripted request without a microphone or model provider.
+
+### Check Chrome and active-call commands
+
+Run `cd src-rust && cargo test --offline --locked --test desktop_control chrome::phase13_chrome_practice -- --ignored --exact` with Chrome, Accessibility and Screen Recording available. Leave the temporary Chrome window in front. The test loads the local practice page offline, takes two native observations and checks the map, both Export positions, the exposed Review roles and the repeated River Road text. A role that Chrome omits must produce no highlight. No page control should change.
+
+Run `cd src-rust && cargo test --offline --locked --lib phase13_active_call` to check the active-call tool with simulated commands. It verifies mapping, pointing and refusal of spoken form entry. It does not test audio transcription or a provider connection.
+
+### Try the local practice page
+
+Open [the practice page](scripts/phase13-window.html) in a large browser window and keep it in front. The page uses no scripts or network resources. Try each request by typing and by voice, recording correct highlights, safe stops and wrong highlights separately.
+
+- “Point to the Export button in the top right” should distinguish the two buttons.
+- “Point to the Review checkbox” should distinguish controls with the same name. Repeat with “tab”, “switch” and “menu item”. Browser accessibility roles vary. If the exact role is missing, Hover should stop. No checkbox should change.
+- “Point to the text Orchard in the bottom left” uses local screen recognition. The footer text is hidden from accessibility for this test. “Point to the text Orchard” without a region should stop if both words are detected.
+- “Point to the text River Road in the bottom right” should highlight both words together on the right. Without the region, Hover should stop if it detects both copies.
+
+Text searches need screen recording access and two matching local scans. They can match adjacent words on one line. For a phrase such as “Orchard Road”, Hover uses the center of the entire phrase to decide its region. A second copy elsewhere is fine when you specify a region. Two matches in that region stop the request. Hover highlights matching text without treating it as a verified control. Words covered by accessibility targets can be absent from the text scan. Use the control’s role for those requests. This feature does not identify arbitrary unlabeled graphics.
+
+### Check and fill up to three browser fields on macOS
+
+To check compatibility without entering text, focus the first empty field on a public HTTPS page. In Safety mode, type “Check the City field”, “Check the City and Destination fields” or “Check the City, Destination and Topic fields”. Hover checks the original controls twice and reports only the requested names. It stops if it cannot verify that each one is still empty and editable. No approval card appears and nothing is submitted. A successful check grants no permission to fill fields later.
+
+On a public HTTPS page, focus an empty plain text field labeled City and type “Fill the City field with Charleston” directly in Hover. Safety mode, desktop access and network access are required. Guide and Dry Run preview the steps without inspecting the page. Voice, remote tools and saved workflows cannot authorize this command.
+
+For two fields, focus City and type “Fill the City field with Charleston then fill the Destination field with Boston”. Separate up to three distinct requests with “then”. Each later field must be a uniquely named text field in the same direct accessibility group as the first. Keep all requested fields in view and focus the first one. Hover rejects fields outside the window and one-point strips that Chrome can report after scrolling. A browser may expose visually adjacent fields in separate groups.
+
+Hover locates all requested fields, then rechecks the page and every field before the first approval. If the site has already filled a field, Hover stops without showing a card. Review each entry separately. The Form entry card opens with the exact site, field and proposed text. Select Summary to check the browser name. Before and after each write, Hover checks that earlier entries still match and later fields are still empty. After every entry, including the last one, Hover checks the original browser window, address and tab list again. If these checks fail, it stops and asks you to inspect the form. It leaves any entries in place. If entering City fills Destination automatically, Hover stops before requesting approval for Destination. If a value changes or the original control disappears, it stops without retrying or restoring values. Check the form before continuing. These checks are snapshots. The website can still change values after the last check.
+
+Supported labels are City, Destination, Topic, Keyword and Product. Use a short public name of up to 60 UTF-8 bytes without numbers, punctuation other than hyphens, or follow-up commands. Check the site origin, field name and text before approving. **The page can receive or act on the value immediately**, including through autosave.
+
+After each approval, Hover checks the original page, returns focus to the original browser window and checks the page and controls again. If another app takes over or focus cannot be restored, Hover stops before that entry. It sets each approved field’s accessibility value once, reads it back and sends no keystrokes or submit action. A blocked entry means Hover never attempted that write. If Hover attempted an entry but could not verify it, inspect the field before trying again. Browsers that do not expose the label, empty value, protection status, document ancestry or writable accessibility value are unsupported. These checks cannot detect every overlay or partially hidden control.
+
+To exercise the native adapter with real Chrome, run `cd src-rust && cargo test --offline --locked --test desktop_control phase13_chrome_fields -- --ignored --nocapture` from the checkout on a Mac with Google Chrome and Accessibility already available. This opt-in test brings a temporary Chrome profile to the foreground. Leave it focused until the test finishes. It opens a local page, checks that duplicate, occupied and read-only fields are rejected, and verifies two synthetic entries. It also checks expired approval and overwrite refusal. This test uses the native adapter directly. Normal Hover commands still require public HTTPS.
+
+To test the approval workflow, run `cd src-rust && cargo test --offline --locked --test desktop_control phase13_chrome_approvals -- --ignored --nocapture` separately. This uses the checkout’s Playwright dependency and a temporary Chrome profile. Playwright supplies the HTTPS page offline. Hover reads the native controls. A second, headless Chrome instance renders the built approval interface at 424 × 226 with a simulated Tauri bridge. The test clicks the displayed buttons and passes their decisions back to the runtime, then checks the form values. It covers a long link, scrolling a field out of view, refusal, a replaced field, a same-address reload, autofill of Topic during City review, and two-field and three-field requests. This test does not contact a real website or exercise the native window.
+
+Run `./scripts/check-review-window.sh` from the checkout on macOS to test the native floating approval window separately. The script stages fresh assets under a separate app identity. A 424 × 226 window briefly takes focus and closes automatically. The check uses synthetic cards to verify expanded details, Cancel focus, button layout, rejection of scripted clicks, expiry and a fresh scrollable link card. It does not open a browser form, accept real approvals or load Hover settings.
+
+Run `./scripts/check-review-window.sh --chrome` with Chrome and Accessibility available to also check focus transfer. Leave the Mac untouched while the native window takes focus from a temporary Chrome profile. Hover returns focus to Chrome and checks that the original City field remains focused and empty on the offline test page. A real approval on a live website remains untested.
+
+### Follow links on one website
+
+Start on a public HTTPS page in a supported browser. In Safety mode, ask Hover directly.
+
+- “On this site open Support then FAQ” follows one to three exact link labels in order. Separate labels with “then”.
+- “On this site find FAQ” checks for FAQ, FAQs or Frequently Asked Questions on each page. If none appears, Hover can try up to two intermediate pages labeled Help, Help Center, Support or Customer Support. It skips previously visited intermediate pages and stops if multiple eligible destinations remain.
+- “On this site find Warranty via Products then Resources” checks for Warranty before each step. If Products already has a Warranty link, Hover skips Resources. You can name up to two optional intermediate links. Naming them replaces the automatic Help and Support suggestions.
+- Find also recognizes Contact and Contact Us, Shipping and Shipping Information or Shipping Policy, and Returns and Return Policy or Returns Policy. If matching labels lead to different addresses, use “open” with one exact label.
+- “Find the warranty policy on this site and save the link in Notes” asks separately before saving the final HTTPS address to the default Apple Notes folder on macOS. Only the URL goes into the note. Declining or changing the destination during review leaves the opened tabs in place and creates no note.
+- “Find the warranty policy on this site” prefers an exact match. If there is no exact label or recognized alternative, Hover looks for the requested phrase of at least two words, in order, with up to two extra words. “Product Warranty Policy” qualifies. “Warranty Policyholder Guide” does not. Hover checks for risky wording and stops if the phrase leads to multiple addresses.
+- “Show me the warranty policy under Products on this site” checks the current page first and can use Products as an intermediate link. “Take me to the warranty policy via Products on this site” works the same way. The review shows the matched label and address. Check both before approving. A match identifies a link. Hover does not verify the contents of its destination.
+- Guide and Dry Run preview the request without reading the browser.
+
+Each step requires review of the address and opens one new tab. The New tab card shows the address by default. Scroll the details to inspect a long address. Hover checks the page and link again after approval. It waits briefly for missing links or a blank tab without repeating the open action. The final address must match the approved URL. A redirect can load before Hover detects it. Hover stops on a mismatch and leaves opened tabs in place.
+
+Targets must share the starting page’s HTTPS origin and have no query string or fragment. This route follows named links exposed by browser accessibility. It cannot operate arbitrary menus, submit forms or sign in.
+
+### Save search links in Apple Notes
+
+Try “Open Chrome and search for football then save the first two result links in Notes.” Choose two to five links. Use Guide or Dry Run to preview the steps offline.
+
+In Safety mode the search goes to Google in the named browser before the Notes approval. Hover checks the browser window and query, then reads the results up to three times without repeating the search. It selects distinct HTTPS headings in page order, skipping navigation, private hosts, Google redirects, query strings and fragments. Filtering can leave fewer eligible links than the page shows. Hover stops if it cannot verify the full requested count or the note exceeds 400 bytes.
+
+Review the exact URLs before approving. Hover checks the window, page address and ordered selection again. A change cancels the write. Approval creates one note in the default folder, which may sync. The note contains only links separated by middle dots. Hover does not visit those destinations or evaluate their content. Device only mode blocks the workflow.
+
 ## Phase 12 — Compare research results and choose where to send them
 
 Use Safety mode with desktop access. Guide and Dry Run show the plan without searching or opening another app.
@@ -194,8 +286,8 @@ Apple app writes require macOS and may prompt for Automation access. Device only
 
 The offline tests simulate browser and Apple app interactions. Live permissions, account destinations, voice recognition and AppleScript read-back still need a Mac trial.
 
-## Phase 11 and 12 offline benchmark
+## Phase 11–13 offline benchmark
 
-On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 31 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
+On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 92 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
 
 For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.

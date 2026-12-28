@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Hover navigation practice</title>
+<style>
+  body {margin: 0; padding: 5vh 6vw; min-height: 90vh; display: grid;
+        align-content: space-between; background: #f6f8fa; color: #19334a; font: 18px system-ui}
+  header, footer, section {display: flex; justify-content: space-between; gap: 1rem}
+  main {text-align: center}
+  section {justify-content: center; flex-wrap: wrap}
+  button, label {font: inherit; padding: .65em 1em; background: white; color: inherit;
+                 border: 1px solid #8394a3; border-radius: 8px}
+  footer {font-size: 32px; font-weight: bold}
+</style>
+<header><button>Export</button><button>Export</button></header>
+<main>
+  <h1>Hover navigation practice</h1>
+  <p>Ask Hover to point to a control. Check that the boxes stay unchecked.</p>
+  <section>
+    <button role="tab" aria-selected="true">Review</button>
+    <label><input type="checkbox"> Review</label>
+    <label><input type="checkbox" role="switch"> Review</label>
+    <span role="menu"><button role="menuitem">Review</button></span>
+  </section>
+</main>
+<footer aria-hidden="true"><span>River Road<br>Orchard</span><span>River Road<br>Orchard</span></footer>
+</html>

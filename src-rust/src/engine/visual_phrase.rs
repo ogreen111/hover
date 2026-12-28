@@ -13,6 +13,14 @@ fn same_row(a: Rect, b: Rect) -> bool {
 }
 
 pub(super) fn split_label(f: &Frame, wanted: &str) -> Result<Option<Vec<Rect>>> {
+    split_label_where(f, wanted, |_| true)
+}
+
+pub(super) fn split_label_where(
+    f: &Frame,
+    wanted: &str,
+    in_area: impl Fn(&[Rect]) -> bool,
+) -> Result<Option<Vec<Rect>>> {
     const MAX_PARTS: usize = 6;
     let wanted = normalized(wanted);
     if !wanted.contains(' ') || !f.window.bounds.valid() {
@@ -67,6 +75,11 @@ pub(super) fn split_label(f: &Frame, wanted: &str) -> Result<Option<Vec<Rect>>> 
             };
             pieces.push(r);
             if tail.is_empty() {
+                // Match the complete phrase before applying a region. Individual words
+                // can straddle its boundary, and skipped words must still block gaps.
+                if !in_area(&pieces) {
+                    break;
+                }
                 // Another box at either edge could give a second reading of this phrase.
                 let overlaps = words.iter().enumerate().any(|(i, (t, _))| {
                     !(start..=index).contains(&i)

@@ -18,6 +18,7 @@ struct Device {
     pending_item: Option<Arc<tokio::sync::Notify>>,
     search_page: bool,
     search_reads: AtomicUsize,
+    reorder_results: AtomicBool,
 
     selection: Option<&'static str>,
     selection_reads: AtomicUsize,
@@ -70,6 +71,19 @@ struct Device {
     /// A linked post that never loads.
     missing_post: Option<&'static str>,
     browser_fixture: Option<(&'static str, Vec<BrowserLink>)>,
+    blank_site_tab: AtomicBool,
+    site_pages: Mutex<Vec<(&'static str, Vec<BrowserLink>)>>,
+    field_prepares: AtomicUsize,
+    focus_calls: AtomicUsize,
+    refuse_focus_at: AtomicUsize,
+    field_error: Option<&'static str>,
+    field_writes: Arc<AtomicUsize>,
+    field_readback_failed: bool,
+    change_tab_after_write: AtomicBool,
+    field_contents: Arc<Mutex<[String; 3]>>,
+    reset_city_on_destination: Arc<AtomicBool>,
+    autofill_destination: Arc<AtomicBool>,
+    tab_opens: AtomicUsize,
     new_windows: AtomicBool,
     closed_tabs: Mutex<Vec<u64>>,
     extra_tabs: Mutex<Vec<u64>>,
@@ -419,11 +433,16 @@ impl DesktopDriver for Device {
                 ..Default::default()
             }));
         }
-        let Some((source, links)) = self.browser_fixture.as_ref() else {
+        let opened = self.destinations.lock().unwrap();
+        let pages = self.site_pages.lock().unwrap();
+        let Some((source, links)) = pages.get(opened.len()).or(self.browser_fixture.as_ref())
+        else {
             return Ok(None);
         };
-        let opened = self.destinations.lock().unwrap();
         let mut tab_ids = vec![1];
+        if self.change_tab_after_write.load(SeqCst) && self.field_writes.load(SeqCst) > 0 {
+            tab_ids[0] = 99;
+        }
         if !self.new_windows.load(SeqCst) {
             tab_ids.extend((0..opened.len()).map(|index| index as u64 + 2));
             tab_ids.extend(self.extra_tabs.lock().unwrap().iter().copied());
@@ -435,6 +454,8 @@ impl DesktopDriver for Device {
                     1 + opened.len() as u64
                 } else if self.wrong_window && !opened.is_empty() {
                     2
+                } else if self.mac_launch && self.search_page {
+                    6
                 } else {
                     1
                 },
@@ -442,7 +463,12 @@ impl DesktopDriver for Device {
                 app: "Google Chrome".into(),
                 ..Default::default()
             },
-            document: if opened.is_empty() || (self.search_page && opened.len() == 1) {
+            document: if !opened.is_empty() && self.blank_site_tab.swap(false, SeqCst) {
+                "about:blank".into()
+            } else if !pages.is_empty()
+                || opened.is_empty()
+                || (self.search_page && opened.len() == 1)
+            {
                 (*source).into()
             } else {
                 if self.new_windows.load(SeqCst) {
@@ -456,11 +482,54 @@ impl DesktopDriver for Device {
             links: read_links.then(|| {
                 if self.search_page && self.search_reads.fetch_add(1, SeqCst) == 0 {
                     vec![]
+                } else if self.reorder_results.load(SeqCst) {
+                    links.iter().rev().cloned().collect()
                 } else {
                     links.clone()
                 }
             }),
             restricted: false,
+        }))
+    }
+    fn focus(&self, window: &WindowInfo) -> Result<()> {
+        let call = self.focus_calls.fetch_add(1, SeqCst) + 1;
+        if self.field_prepares.load(SeqCst) > 0 {
+            assert_eq!(
+                (window.pid, window.id, window.app.as_str()),
+                (17, 1, "Google Chrome")
+            );
+            assert_eq!(self.field_writes.load(SeqCst), call - 1);
+        }
+        ensure!(call != self.refuse_focus_at.load(SeqCst), "Focus refused");
+        Ok(())
+    }
+    fn prepare_field(
+        &self,
+        page: &BrowserPage,
+        label: &str,
+        anchor: &str,
+    ) -> Result<Box<dyn reflexdesk::platform::PreparedField>> {
+        self.field_prepares.fetch_add(1, SeqCst);
+        assert_eq!(page.document, PHASE13_FORM_PAGE);
+        assert_eq!(anchor, "City");
+        let (index, expected_value) = match label {
+            "City" => (0, "Charleston"),
+            "Destination" => (1, "Boston"),
+            "Topic" => (2, "Air Travel"),
+            "Product" => anyhow::bail!("Field already occupied"),
+            _ => panic!("Unexpected field {label}"),
+        };
+        if let Some(error) = self.field_error {
+            anyhow::bail!("{error}");
+        }
+        Ok(Box::new(MockField {
+            index,
+            contents: self.field_contents.clone(),
+            reset_city_on_destination: self.reset_city_on_destination.clone(),
+            autofill_destination: self.autofill_destination.clone(),
+            expected_value,
+            writes: self.field_writes.clone(),
+            readback_failed: self.field_readback_failed,
         }))
     }
     fn open_browser_tab(
@@ -476,6 +545,7 @@ impl DesktopDriver for Device {
         if pin_document {
             assert_eq!(expected.document, current.document);
         }
+        self.tab_opens.fetch_add(1, SeqCst);
         self.open_url_in(url, Some("Google Chrome"))
     }
     fn close_browser_tab(
@@ -6253,4 +6323,1320 @@ async fn phase12_research_survives_restart_without_replaying_a_write() {
         .is_err());
     assert_eq!(lab.d.items.lock().unwrap().len(), 1);
     assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+const PHASE13_GOAL: &str =
+    "Open Chrome and search for football then save the first two result links in Notes";
+const PHASE13_SEARCH: &str = "https://www.google.com/search?q=football";
+
+fn phase13_lab(source: &'static str, count: usize) -> Scenario {
+    let mut links = vec![
+        browser_link("https://board.example/a", "First headline", 0, true),
+        browser_link("https://board.example/b", "Second headline", 0, true),
+        browser_link("https://board.example/c", "Third headline", 0, true),
+    ];
+    links.truncate(count);
+    Scenario::new(
+        Device {
+            expected_launch_window: 1,
+            mac_launch: true,
+            search_page: true,
+            browser_fixture: Some((source, links)),
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    )
+}
+
+fn phase13_only_search(lab: &Scenario) {
+    assert_eq!(
+        lab.d.destinations.lock().unwrap().as_slice(),
+        &[(PHASE13_SEARCH.to_owned(), Some("Google Chrome".to_owned()))]
+    );
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase13_search_reviews_links_before_saving_one_note() {
+    for case in ["approve", "decline", "disappear", "reorder"] {
+        let lab = phase13_lab(PHASE13_SEARCH, 3);
+        let job = lab.start(PHASE13_GOAL, Origin::Local);
+        let card = lab.review().await;
+        assert_eq!(lab.d.search_reads.load(SeqCst), 2);
+        assert!(lab
+            .d
+            .progress
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["status"] == "recovering"));
+        assert!(card.details.contains("Notes"), "{card:?}");
+        assert!(!card.details.contains("headline"), "{card:?}");
+        assert_eq!(
+            card.details
+                .split_whitespace()
+                .filter(|s| s.starts_with("http"))
+                .collect::<Vec<_>>(),
+            ["https://board.example/a", "https://board.example/b"]
+        );
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        if case == "disappear" {
+            // Replay the fixture's empty first read during approval revalidation.
+            lab.d.search_reads.store(0, SeqCst);
+        }
+        lab.d.reorder_results.store(case == "reorder", SeqCst);
+        lab.rt.respond(&card.nonce, case != "decline").unwrap();
+        let result = job.await.unwrap();
+        phase13_only_search(&lab);
+        let items = lab.d.items.lock().unwrap();
+        if case == "approve" {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert_eq!(lab.d.search_reads.load(SeqCst), 3);
+            assert_eq!(
+                items.as_slice(),
+                [r#"Note("https://board.example/a · https://board.example/b")"#]
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(items.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase13_changed_query_or_insufficient_links_never_write() {
+    for (source, count) in [
+        ("https://www.google.com/search?q=baseball", 2),
+        (PHASE13_SEARCH, 1),
+        (PHASE13_SEARCH, 0),
+    ] {
+        let lab = phase13_lab(source, count);
+        let result = tokio::time::timeout(Duration::from_secs(3), lab.run(PHASE13_GOAL))
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        phase13_only_search(&lab);
+        let reads = lab.d.search_reads.load(SeqCst);
+        assert!(reads <= 3);
+        if count == 0 {
+            assert_eq!(reads, 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase13_link_preview_and_invalid_goals_never_search() {
+    let lab = phase13_lab(PHASE13_SEARCH, 3);
+    for goal in [
+        PHASE13_GOAL.replace("football", "my medical records"),
+        PHASE13_GOAL.replace("first two", "first six"),
+        PHASE13_GOAL.replace("football", "football and email Bob"),
+    ] {
+        assert!(
+            lab.rt
+                .run(goal.clone(), goal.clone(), Origin::Local)
+                .await
+                .is_err(),
+            "{goal}"
+        );
+    }
+    for mode in [Mode::Guide, Mode::DryRun] {
+        *lab.rt.mode.lock().unwrap() = mode;
+        let reply = lab
+            .rt
+            .run(
+                format!("preview-{mode:?}"),
+                PHASE13_GOAL.into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        let steps = reply["proposed"].as_str().unwrap();
+        assert!(steps.contains("2 distinct HTTPS") && steps.contains("Apple note"));
+    }
+    assert_eq!(lab.launches(), 0);
+    assert_eq!(lab.d.search_reads.load(SeqCst), 0);
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+const PHASE13_SITE: &str = "On this site open Support then FAQ";
+const PHASE13_SUPPORT: &str = "https://board.example/support";
+const PHASE13_FAQ: &str = "https://board.example/faq";
+
+fn phase13_site_lab() -> Scenario {
+    Scenario::new(
+        Device {
+            mac_launch: true,
+            site_pages: Mutex::new(vec![
+                (
+                    "https://board.example/",
+                    vec![browser_link(PHASE13_SUPPORT, "Support", 0, false)],
+                ),
+                (
+                    PHASE13_SUPPORT,
+                    vec![browser_link(PHASE13_FAQ, "FAQ", 0, false)],
+                ),
+                (PHASE13_FAQ, vec![]),
+            ]),
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    )
+}
+
+fn phase13_assert_tabs(lab: &Scenario, expected: &[&str]) {
+    assert_eq!(lab.d.tab_opens.load(SeqCst), expected.len());
+    assert_eq!(
+        *lab.d.destinations.lock().unwrap(),
+        expected
+            .iter()
+            .map(|url| (url.to_string(), Some("Google Chrome".to_owned())))
+            .collect::<Vec<_>>()
+    );
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+    assert!(lab.screens().is_empty());
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
+async fn phase13_site_reviews_and_verifies_each_new_tab() {
+    let urls = [PHASE13_SUPPORT, PHASE13_FAQ];
+    for (goal, count) in [("On this site open Support", 1), (PHASE13_SITE, 2)] {
+        let lab = phase13_site_lab();
+        let job = lab.start(goal, Origin::Local);
+        for i in 0..count {
+            let card = lab.review().await;
+            phase13_assert_tabs(&lab, &urls[..i]);
+            assert!(card.details.contains(urls[i]), "{card:?}");
+            if i == 0 {
+                assert!(!card.details.contains(PHASE13_FAQ), "{card:?}");
+            }
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(result["opened"], count);
+        phase13_assert_tabs(&lab, &urls[..count]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_stops_on_decline_changed_link_or_redirect() {
+    for case in ["decline", "changed", "redirect"] {
+        let lab = phase13_site_lab();
+        if case == "redirect" {
+            lab.d.site_pages.lock().unwrap()[1].0 = "https://board.example/elsewhere";
+        }
+        let job = lab.start(PHASE13_SITE, Origin::Local);
+        let first = lab.review().await;
+        assert!(first.details.contains(PHASE13_SUPPORT), "{first:?}");
+        phase13_assert_tabs(&lab, &[]);
+        lab.rt.respond(&first.nonce, true).unwrap();
+        if case != "redirect" {
+            let second = lab.review().await;
+            assert!(second.details.contains(PHASE13_FAQ), "{second:?}");
+            phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+            if case == "changed" {
+                lab.d.site_pages.lock().unwrap()[1].1[0].url = "https://board.example/new".into();
+            }
+            lab.rt.respond(&second.nonce, case != "decline").unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err(), "{case}: {result:?}");
+        phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_stops_before_review_for_ambiguous_or_off_site_links() {
+    for ambiguous in [true, false] {
+        let lab = phase13_site_lab();
+        {
+            let mut pages = lab.d.site_pages.lock().unwrap();
+            let links = &mut pages[0].1;
+            if ambiguous {
+                links.push(browser_link(
+                    "https://board.example/help",
+                    "Support",
+                    0,
+                    false,
+                ));
+            } else {
+                links[0].url = "https://other.example/support".into();
+            }
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), lab.run(PHASE13_SITE))
+            .await
+            .unwrap();
+        assert!(result.is_err(), "{result:?}");
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_prefers_direct_link_or_discovers_one_intermediate() {
+    for direct in [true, false] {
+        let lab = phase13_site_lab();
+        if direct {
+            let mut pages = lab.d.site_pages.lock().unwrap();
+            pages[0].1.push(browser_link(PHASE13_FAQ, "FAQ", 0, false));
+            pages.remove(1);
+        }
+        let job = lab.start("On this site find FAQ", Origin::Local);
+        if !direct {
+            let card = lab.review().await;
+            assert!(card.details.contains(PHASE13_SUPPORT));
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let card = lab.review().await;
+        assert!(card.details.contains(PHASE13_FAQ));
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = job.await.unwrap().unwrap();
+        let urls = [PHASE13_SUPPORT, PHASE13_FAQ];
+        let expected = &urls[usize::from(direct)..];
+        assert_eq!(result["opened"], expected.len());
+        phase13_assert_tabs(&lab, expected);
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_never_guesses_between_routes_or_follows_a_cycle() {
+    let lab = phase13_site_lab();
+    lab.d.site_pages.lock().unwrap()[0].1.push(browser_link(
+        "https://board.example/help",
+        "Help",
+        0,
+        false,
+    ));
+    assert!(lab.run("On this site find FAQ").await.is_err());
+    phase13_assert_tabs(&lab, &[]);
+    let lab = phase13_site_lab();
+    lab.d.site_pages.lock().unwrap()[1].1[0].url = "https://board.example/".into();
+    let job = lab.start(PHASE13_SITE, Origin::Local);
+    let first = lab.review().await;
+    lab.rt.respond(&first.nonce, true).unwrap();
+    assert!(job.await.unwrap().is_err());
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+}
+
+#[tokio::test]
+async fn phase13_site_preview_and_remote_requests_do_not_open_tabs() {
+    let lab = phase13_site_lab();
+    assert!(lab
+        .rt
+        .run("remote".into(), PHASE13_SITE.into(), Origin::Mcp)
+        .await
+        .is_err());
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    let result = lab.run("On this site find FAQ").await.unwrap();
+    assert!(result["proposed"].as_str().unwrap().contains("Support"));
+    let result = lab
+        .rt
+        .run(
+            "preview-save".into(),
+            "On this site find FAQ then save the link in Notes".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    assert!(result["proposed"].as_str().unwrap().contains("Apple Notes"));
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    assert!(result["proposed"].as_str().unwrap().contains("Support"));
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_site_waits_for_blank_tab_without_reopening() {
+    let lab = phase13_site_lab();
+    lab.d.blank_site_tab.store(true, SeqCst);
+    let job = lab.start("On this site open Support", Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+    assert!(lab
+        .d
+        .progress
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e["status"] == "recovering"));
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+}
+
+#[tokio::test]
+async fn phase13_site_stops_if_a_shorter_path_appears_during_review() {
+    let lab = phase13_site_lab();
+    let job = lab.start("On this site find FAQ", Origin::Local);
+    let card = lab.review().await;
+    lab.d.site_pages.lock().unwrap()[0]
+        .1
+        .push(browser_link(PHASE13_FAQ, "FAQ", 0, false));
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert!(job.await.unwrap().is_err());
+    phase13_assert_tabs(&lab, &[]);
+}
+
+const PHASE13_FORM: &str = "Fill the City field with Charleston";
+const PHASE13_FORM_PAGE: &str = "https://board.example/address";
+
+struct MockField {
+    index: usize,
+    contents: Arc<Mutex<[String; 3]>>,
+    reset_city_on_destination: Arc<AtomicBool>,
+    autofill_destination: Arc<AtomicBool>,
+    expected_value: &'static str,
+    writes: Arc<AtomicUsize>,
+    readback_failed: bool,
+}
+
+impl reflexdesk::platform::PreparedField for MockField {
+    fn fill(
+        &mut self,
+        value: &str,
+        lock: &Interlock,
+        ticket: u64,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        assert!(lock.live(ticket) && std::time::Instant::now() < deadline);
+        assert_eq!(value, self.expected_value);
+        let prior = self.writes.fetch_add(1, SeqCst);
+        assert_eq!(prior, self.index);
+        let mut contents = self.contents.lock().unwrap();
+        contents[self.index] = value.to_owned();
+        if self.index == 0 && self.autofill_destination.load(SeqCst) {
+            contents[1] = "Savannah".into();
+        }
+        if self.index == 1 && self.reset_city_on_destination.load(SeqCst) {
+            contents[0].clear();
+        }
+        ensure!(!self.readback_failed, "Field readback failed");
+        Ok(())
+    }
+
+    fn verify(&self, expected: &str) -> Result<()> {
+        assert_eq!(
+            expected,
+            if self.writes.load(SeqCst) <= self.index {
+                ""
+            } else {
+                self.expected_value
+            }
+        );
+        ensure!(
+            self.contents.lock().unwrap()[self.index] == expected,
+            "Previously filled field changed"
+        );
+        Ok(())
+    }
+}
+
+fn phase13_form_lab(error: Option<&'static str>, readback_failed: bool) -> Scenario {
+    Scenario::new(
+        Device {
+            mac_launch: true,
+            site_pages: Mutex::new(vec![(PHASE13_FORM_PAGE, vec![])]),
+            field_error: error,
+            field_readback_failed: readback_failed,
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    )
+}
+
+fn phase13_assert_form_read_only(lab: &Scenario, prepares: usize) {
+    assert_eq!(lab.d.field_prepares.load(SeqCst), prepares);
+    assert_eq!(lab.d.focus_calls.load(SeqCst), 0);
+    assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+    assert!(lab.rt.card().is_none());
+    assert!(!lab.d.typed.load(SeqCst));
+    assert!(lab.plan.window_prompts.lock().unwrap().is_empty());
+    phase13_assert_tabs(lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_form_check_read_only() {
+    for (goal, count) in [
+        ("Check the City field", 1),
+        ("Check the City and Destination fields", 2),
+        ("Check the City, Destination and Topic fields", 3),
+    ] {
+        let lab = phase13_form_lab(None, false);
+        let result = tokio::time::timeout(Duration::from_secs(3), lab.run(goal))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(result["checked"], count);
+        assert_eq!(result["filled"], 0);
+        assert_eq!(result["submitted"], false);
+        let answer = result["answer"].as_str().unwrap();
+        for private in ["Charleston", "Boston", "Air Travel", "board.example", "://"] {
+            assert!(!answer.contains(private), "{answer}");
+        }
+        phase13_assert_form_read_only(&lab, count);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_check_detects_autofill() {
+    let lab = phase13_form_lab(None, false);
+    // The mock prepares empty pins. Its readback sees the site's new value.
+    lab.d.field_contents.lock().unwrap()[1] = "Savannah".into();
+    let error = lab
+        .run("Check the City and Destination fields")
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("Destination"));
+    assert!(!message.contains("Savannah"));
+    phase13_assert_form_read_only(&lab, 2);
+}
+
+#[tokio::test]
+async fn phase13_form_check_refuses_unsafe() {
+    for (goal, prepares) in [
+        ("Check the City and Product fields", 2),
+        ("Check the Password field", 0),
+        ("Check the City and Password fields", 0),
+        ("Check the City and City fields", 0),
+        ("Check the City field and submit", 0),
+        ("Check the City field then press Enter", 0),
+        ("Check the City, Destination, Topic and Product fields", 0),
+    ] {
+        let lab = phase13_form_lab(None, false);
+        let result = tokio::time::timeout(Duration::from_secs(3), lab.run(goal))
+            .await
+            .unwrap();
+        assert!(result.is_err(), "{goal}: {result:?}");
+        phase13_assert_form_read_only(&lab, prepares);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_check_preview_and_remote() {
+    let goal = "Check the City field";
+    let lab = phase13_form_lab(None, false);
+    let remote = lab.rt.run("remote".into(), goal.into(), Origin::Mcp);
+    assert!(tokio::time::timeout(Duration::from_secs(3), remote)
+        .await
+        .unwrap()
+        .is_err());
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    let result = tokio::time::timeout(Duration::from_secs(3), lab.run(goal))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!result["proposed"].as_str().unwrap().trim().is_empty());
+    phase13_assert_form_read_only(&lab, 0);
+}
+
+#[tokio::test]
+async fn phase13_form_reviews_field_value_and_origin_then_verifies_one_write() {
+    let lab = phase13_form_lab(None, false);
+    let job = lab.start(PHASE13_FORM, Origin::Local);
+    let card = lab.review().await;
+    let review = format!(
+        "{} {} {} {}",
+        card.label, card.context, card.reason, card.details
+    );
+    for expected in ["City", "Charleston", "https://board.example"] {
+        assert!(review.contains(expected), "{card:?}");
+    }
+    assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = job.await.unwrap().unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(lab.d.field_writes.load(SeqCst), 1);
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_form_decline_or_changed_document_prevents_write() {
+    for case in ["decline", "changed document", "replaced tab"] {
+        let lab = phase13_form_lab(None, false);
+        let job = lab.start(PHASE13_FORM, Origin::Local);
+        let card = lab.review().await;
+        if case == "changed document" {
+            lab.d.site_pages.lock().unwrap()[0].0 = "https://board.example/other";
+        } else if case == "replaced tab" {
+            // Keep the same window, URL and tab count while replacing the original tab.
+            lab.d.closed_tabs.lock().unwrap().push(1);
+            lab.d.extra_tabs.lock().unwrap().push(99);
+        }
+        lab.rt.respond(&card.nonce, case != "decline").unwrap();
+        assert!(job.await.unwrap().is_err());
+        assert_eq!(lab.d.focus_calls.load(SeqCst), 0);
+        assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_rejects_nonempty_or_unsafe_fields_before_review() {
+    for error in ["Field is not empty", "Unsafe field"] {
+        let lab = phase13_form_lab(Some(error), false);
+        let result = tokio::time::timeout(Duration::from_secs(3), lab.run(PHASE13_FORM))
+            .await
+            .unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(lab.d.field_prepares.load(SeqCst), 1);
+        assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_failed_readback_never_retries() {
+    let lab = phase13_form_lab(None, true);
+    let job = lab.start(PHASE13_FORM, Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(lab.d.field_writes.load(SeqCst), 1);
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_form_preview_and_mcp_never_prepare_or_write() {
+    let lab = phase13_form_lab(None, false);
+    assert!(lab
+        .rt
+        .run("remote".into(), PHASE13_FORM.into(), Origin::Mcp)
+        .await
+        .is_err());
+    *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+    let result = lab.run(PHASE13_FORM).await.unwrap();
+    assert!(result["proposed"].is_string(), "{result:?}");
+    assert_eq!(lab.d.field_prepares.load(SeqCst), 0);
+    assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_form_blocks_sensitive_values_and_compound_commands() {
+    let lab = phase13_form_lab(None, false);
+    for (i, goal) in [
+        "Fill the Password field with Charleston",
+        "Fill the City field with 1234",
+        "Fill the City field with Charleston and submit",
+        "Fill the City field with Charleston then press Enter",
+        "Fill the City field with Charleston\nSubmit",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            lab.rt
+                .run(format!("blocked-{i}"), (*goal).into(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{goal}");
+    }
+    assert_eq!(lab.d.field_prepares.load(SeqCst), 0);
+    assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_form_focus_handoff() {
+    let goal = "Fill the City field with Charleston then fill the Destination field with Boston";
+    for refused in [0, 1, 2] {
+        let lab = phase13_form_lab(None, false);
+        lab.d.refuse_focus_at.store(refused, SeqCst);
+        let job = lab.start(goal, Origin::Local);
+        let approvals = if refused == 0 { 2 } else { refused };
+        for prior in 0..approvals {
+            let card = lab.review().await;
+            assert_eq!(lab.d.focus_calls.load(SeqCst), prior);
+            assert_eq!(lab.d.field_writes.load(SeqCst), prior);
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lab.d.focus_calls.load(SeqCst), approvals);
+        if refused == 0 {
+            assert_eq!(result.unwrap()["filled"], 2);
+            assert_eq!(lab.d.field_writes.load(SeqCst), 2);
+        } else {
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(lab.d.field_writes.load(SeqCst), refused - 1);
+        }
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_initial_recheck() {
+    let goal = "Fill the City field with Charleston then fill the Destination field with Boston";
+    let lab = phase13_form_lab(None, false);
+    // Preparation pins empty fields, but City has autofilled by the first readback.
+    lab.d.field_contents.lock().unwrap()[0] = "Savannah".into();
+    let error = tokio::time::timeout(Duration::from_secs(3), lab.run(goal))
+        .await
+        .expect("Expected the fill to stop before the first approval")
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("City"));
+    for value in ["Savannah", "Charleston", "Boston"] {
+        assert!(!message.contains(value));
+    }
+    phase13_assert_form_read_only(&lab, 2);
+}
+
+#[tokio::test]
+async fn phase13_form_prepares_both_fields_then_reviews_each_write() {
+    let goal = "Fill the City field with Charleston then fill the Destination field with Boston";
+    for outcome in ["approve", "decline", "changed"] {
+        let lab = phase13_form_lab(None, false);
+        let job = lab.start(goal, Origin::Local);
+        let first = lab.review().await;
+        assert_eq!(lab.d.field_prepares.load(SeqCst), 2);
+        assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+        assert!(first.details.contains("City") && first.details.contains("Charleston"));
+        lab.rt.respond(&first.nonce, true).unwrap();
+
+        let second = lab.review().await;
+        assert_ne!(first.nonce, second.nonce);
+        assert!(second.details.contains("Destination") && second.details.contains("Boston"));
+        assert_eq!(lab.d.field_writes.load(SeqCst), 1);
+        if outcome == "changed" {
+            lab.d.site_pages.lock().unwrap()[0].0 = "https://board.example/other";
+        }
+        lab.rt.respond(&second.nonce, outcome != "decline").unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        if outcome == "approve" {
+            let result = result.unwrap();
+            assert_eq!(result["verified"], true);
+            assert_eq!(result["filled"], 2);
+            assert_eq!(result["submitted"], false);
+            assert_eq!(lab.d.field_writes.load(SeqCst), 2);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Verified 1 of 2 fields"));
+            assert_eq!(lab.d.field_writes.load(SeqCst), 1);
+        }
+        assert_eq!(lab.d.field_prepares.load(SeqCst), 2);
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_stops_on_pending_autofill() {
+    let goal = "Fill the City field with Charleston then fill the Destination field with Boston then fill the Topic field with Air Travel";
+    for (before, changed) in [(0, 1), (0, 2), (1, 2)] {
+        let lab = phase13_form_lab(None, false);
+        let job = lab.start(goal, Origin::Local);
+        for _ in 0..before {
+            let card = lab.review().await;
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let card = lab.review().await;
+        lab.d.field_contents.lock().unwrap()[changed] = "Savannah".into();
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(2), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("Stopped before filling") && !message.contains("Savannah"));
+        assert_eq!(lab.d.field_writes.load(SeqCst), before);
+        assert_eq!(lab.d.field_contents.lock().unwrap()[changed], "Savannah");
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_stops_before_review_of_autofilled_field() {
+    let lab = phase13_form_lab(None, false);
+    lab.d.autofill_destination.store(true, SeqCst);
+    let job = lab.start(
+        "Fill the City field with Charleston then fill the Destination field with Boston",
+        Origin::Local,
+    );
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(2), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("This field was entered") && !message.contains("Savannah"));
+    assert_eq!(lab.d.field_writes.load(SeqCst), 1);
+    assert_eq!(lab.d.field_contents.lock().unwrap()[1], "Savannah");
+    assert!(lab.rt.card().is_none());
+}
+
+#[tokio::test]
+async fn phase13_form_changed_before_next_write() {
+    let goal = "Fill the City field with Charleston then fill the Destination field with Boston then fill the Topic field with Air Travel";
+    for (before, changed) in [(1, 0), (2, 0), (2, 1)] {
+        let lab = phase13_form_lab(None, false);
+        let job = lab.start(goal, Origin::Local);
+        for _ in 0..before {
+            let card = lab.review().await;
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let next = lab.review().await;
+        assert_eq!(lab.d.field_writes.load(SeqCst), before);
+        lab.d.field_contents.lock().unwrap()[changed] = "Savannah".into();
+        lab.rt.respond(&next.nonce, true).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("Stopped before filling"));
+        for private in ["Charleston", "Boston", "Savannah", "Air Travel"] {
+            assert!(!message.contains(private));
+        }
+        assert_eq!(lab.d.field_writes.load(SeqCst), before);
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_page_changed_after_write() {
+    for goal in [
+        PHASE13_FORM,
+        "Fill the City field with Charleston then fill the Destination field with Boston",
+    ] {
+        let lab = phase13_form_lab(None, false);
+        lab.d.change_tab_after_write.store(true, SeqCst);
+        let job = lab.start(goal, Origin::Local);
+        let card = lab.review().await;
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .expect("Expected the fill to stop before another review")
+            .unwrap()
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("Check the form"));
+        for private in ["Charleston", "Boston", "board.example", card.nonce.as_str()] {
+            assert!(!message.contains(private));
+        }
+        assert_eq!(lab.d.field_writes.load(SeqCst), 1);
+        assert!(lab.rt.card().is_none());
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_changed_after_later_write() {
+    let lab = phase13_form_lab(None, false);
+    lab.d.reset_city_on_destination.store(true, SeqCst);
+    let goal = "Fill the City field with Charleston then fill the Destination field with Boston";
+    let job = lab.start(goal, Origin::Local);
+    for label in ["City", "Destination"] {
+        let card = lab.review().await;
+        assert!(card.details.contains(label));
+        lab.rt.respond(&card.nonce, true).unwrap();
+    }
+
+    let err = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("This field was entered"));
+    assert!(!message.contains("Charleston") && !message.contains("Boston"));
+    assert_eq!(lab.d.field_writes.load(SeqCst), 2);
+    assert!(lab.d.field_contents.lock().unwrap()[0].is_empty());
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_form_rejects_duplicate_labels_or_invalid_later_values_before_prepare() {
+    for goal in [
+        "Fill the City field with Charleston then fill the City field with Boston",
+        "Fill the City field with Charleston then fill the Destination field with 1234",
+    ] {
+        let lab = phase13_form_lab(None, false);
+        let result = tokio::time::timeout(Duration::from_secs(2), lab.run(goal))
+            .await
+            .unwrap();
+        assert!(result.is_err(), "{goal}");
+        assert_eq!(lab.d.field_prepares.load(SeqCst), 0);
+        assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_form_checks_the_whole_group_before_writing() {
+    let goal = "Fill the City field with Charleston then fill the Destination field with Boston then fill the Topic field with Air Travel";
+    let lab = phase13_form_lab(None, false);
+    let job = lab.start(goal, Origin::Local);
+    for (i, name) in ["City", "Destination", "Topic"].iter().enumerate() {
+        let card = lab.review().await;
+        assert_eq!(lab.d.field_prepares.load(SeqCst), 3);
+        assert_eq!(lab.d.field_writes.load(SeqCst), i);
+        assert!(card.details.contains(name));
+        lab.rt.respond(&card.nonce, true).unwrap();
+    }
+    assert_eq!(job.await.unwrap().unwrap()["filled"], 3);
+    assert_eq!(lab.d.field_writes.load(SeqCst), 3);
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_form_unavailable_later_field_or_fourth_step_blocks_all_input() {
+    for (goal, prepares) in [
+        ("Fill the City field with Charleston then fill the Product field with Cameras", 2),
+        ("Fill the City field with Charleston then fill the Destination field with Boston then fill the Topic field with Air Travel then fill the Product field with Cameras", 0),
+    ] {
+        let lab = phase13_form_lab(None, false);
+        assert!(tokio::time::timeout(Duration::from_secs(2), lab.run(goal)).await.unwrap().is_err());
+        assert_eq!(lab.d.field_prepares.load(SeqCst), prepares);
+        assert_eq!(lab.d.field_writes.load(SeqCst), 0);
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+fn phase13_site_direct_alias_lab() -> Scenario {
+    let lab = phase13_site_lab();
+    {
+        let mut pages = lab.d.site_pages.lock().unwrap();
+        pages[0].1.push(browser_link(
+            PHASE13_FAQ,
+            "Frequently Asked Questions",
+            0,
+            false,
+        ));
+        pages.remove(1);
+    }
+    lab
+}
+
+#[tokio::test]
+async fn phase13_site_find_prefers_direct_faq_alias_over_support() {
+    let lab = phase13_site_direct_alias_lab();
+    let job = lab.start("On this site find FAQ", Origin::Local);
+    let card = lab.review().await;
+    phase13_assert_tabs(&lab, &[]);
+    assert!(card.details.contains(PHASE13_FAQ), "{card:?}");
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["opened"], 1);
+    phase13_assert_tabs(&lab, &[PHASE13_FAQ]);
+}
+
+const PHASE13_SITE_HELP: &str = "https://board.example/resources/42";
+const PHASE13_SITE_ANSWERS: &str = "https://board.example/articles/87";
+
+fn phase13_site_help_center_lab() -> Scenario {
+    let lab = phase13_site_lab();
+    {
+        let mut pages = lab.d.site_pages.lock().unwrap();
+        pages[1].1[0] = browser_link(PHASE13_SITE_HELP, "Help Center", 0, false);
+        pages[2] = (
+            PHASE13_SITE_HELP,
+            vec![browser_link(PHASE13_SITE_ANSWERS, "FAQs", 0, false)],
+        );
+        pages.push((PHASE13_SITE_ANSWERS, vec![]));
+    }
+    lab
+}
+
+#[tokio::test]
+async fn phase13_site_find_reviews_support_help_center_and_faqs_individually() {
+    let lab = phase13_site_help_center_lab();
+    let urls = [PHASE13_SUPPORT, PHASE13_SITE_HELP, PHASE13_SITE_ANSWERS];
+    let job = lab.start("On this site find FAQ", Origin::Local);
+    for (i, &url) in urls.iter().enumerate() {
+        let card = lab.review().await;
+        phase13_assert_tabs(&lab, &urls[..i]);
+        assert!(card.details.contains(url), "{card:?}");
+        for &later in &urls[i + 1..] {
+            assert!(!card.details.contains(later), "{card:?}");
+        }
+        lab.rt.respond(&card.nonce, true).unwrap();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["opened"], 3);
+    phase13_assert_tabs(&lab, &urls);
+}
+
+#[tokio::test]
+async fn phase13_site_find_rejects_conflicting_faq_aliases_before_review() {
+    let lab = phase13_site_direct_alias_lab();
+    lab.d.site_pages.lock().unwrap()[0].1.push(browser_link(
+        PHASE13_SITE_ANSWERS,
+        "FAQs",
+        0,
+        false,
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(3), lab.run("On this site find FAQ"))
+        .await
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert!(lab.rt.card().is_none());
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_site_find_stops_on_changed_route_after_second_review() {
+    let lab = phase13_site_help_center_lab();
+    let job = lab.start("On this site find FAQ", Origin::Local);
+    let first = lab.review().await;
+    assert!(first.details.contains(PHASE13_SUPPORT), "{first:?}");
+    lab.rt.respond(&first.nonce, true).unwrap();
+    let second = lab.review().await;
+    assert!(second.details.contains(PHASE13_SITE_HELP), "{second:?}");
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+    lab.d.site_pages.lock().unwrap()[1].1[0].url = "https://board.example/resources/99".into();
+    lab.rt.respond(&second.nonce, true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+}
+
+#[tokio::test]
+async fn phase13_site_open_faq_does_not_use_alias() {
+    let lab = phase13_site_direct_alias_lab();
+    let result = tokio::time::timeout(Duration::from_secs(3), lab.run("On this site open FAQ"))
+        .await
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert!(lab.rt.card().is_none());
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_site_named_route_skips_unneeded_steps() {
+    let urls = [PHASE13_SUPPORT, PHASE13_SITE_HELP, PHASE13_SITE_ANSWERS];
+    for count in 1..=3 {
+        let lab = phase13_site_help_center_lab();
+        {
+            let mut pages = lab.d.site_pages.lock().unwrap();
+            pages[0].1[0].label = "Products".into();
+            pages[1].1[0].label = "Resources".into();
+            pages[2].1[0].label = "Warranty".into();
+            let goal = pages[2].1[0].clone();
+            if count < 3 {
+                pages[count - 1].1.push(goal);
+                pages.drain(count..3);
+            }
+        }
+        let job = lab.start(
+            "On this site find Warranty via Products then Resources",
+            Origin::Local,
+        );
+        let expected = [&urls[..count - 1], &urls[2..]].concat();
+        for url in &expected {
+            let card = lab.review().await;
+            assert!(card.details.contains(url));
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        let result = job.await.unwrap().unwrap();
+        assert_eq!(result["opened"], count);
+        assert_eq!(result["verified"], true);
+        phase13_assert_tabs(&lab, &expected);
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_stops_before_a_third_detour() {
+    let lab = phase13_site_help_center_lab();
+    lab.d.site_pages.lock().unwrap()[2].1[0].label = "Customer Support".into();
+    let job = lab.start("On this site find FAQ", Origin::Local);
+    for url in [PHASE13_SUPPORT, PHASE13_SITE_HELP] {
+        let card = lab.review().await;
+        assert!(card.details.contains(url));
+        lab.rt.respond(&card.nonce, true).unwrap();
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT, PHASE13_SITE_HELP]);
+}
+
+#[tokio::test]
+async fn phase13_site_named_route_rejects_invalid_plans_offline() {
+    for goal in [
+        "On this site find Warranty via Products then Resources then Support",
+        "On this site find Warranty then Resources",
+        "On this site find Warranty via Products via Support",
+        "On this site find Warranty via https://board.example/",
+    ] {
+        let lab = phase13_site_lab();
+        *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+        assert!(lab.run(goal).await.is_err(), "{goal}");
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+const PHASE13_FIND_WARRANTY: &str = "Find the warranty policy on this site";
+const PHASE13_PRODUCT_POLICY: &str = "https://board.example/docs/31";
+const PHASE13_OTHER_POLICY: &str = "https://board.example/docs/32";
+
+fn phase13_site_warranty_lab() -> Scenario {
+    let lab = phase13_site_lab();
+    {
+        let mut pages = lab.d.site_pages.lock().unwrap();
+        pages[0].1 = vec![browser_link(
+            PHASE13_PRODUCT_POLICY,
+            "Product Warranty Policy",
+            0,
+            false,
+        )];
+        pages[1] = (PHASE13_PRODUCT_POLICY, vec![]);
+    }
+    lab
+}
+
+#[tokio::test]
+async fn phase13_site_find_reviews_unique_whole_word_warranty_match() {
+    let lab = phase13_site_warranty_lab();
+    lab.d.site_pages.lock().unwrap()[0].1.push(browser_link(
+        PHASE13_OTHER_POLICY,
+        "Warranty Policyholder Guide",
+        0,
+        false,
+    ));
+    let job = lab.start(PHASE13_FIND_WARRANTY, Origin::Local);
+    let card = lab.review().await;
+    phase13_assert_tabs(&lab, &[]);
+    assert!(
+        format!("{} {}", card.label, card.details)
+            .to_ascii_lowercase()
+            .contains("product warranty policy"),
+        "{card:?}"
+    );
+    assert!(card.details.contains(PHASE13_PRODUCT_POLICY), "{card:?}");
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    phase13_assert_tabs(&lab, &[PHASE13_PRODUCT_POLICY]);
+}
+
+#[tokio::test]
+async fn phase13_site_find_prefers_exact_warranty_policy() {
+    let lab = phase13_site_warranty_lab();
+    {
+        let mut pages = lab.d.site_pages.lock().unwrap();
+        pages[0].1.push(browser_link(
+            PHASE13_OTHER_POLICY,
+            "Warranty Policy",
+            0,
+            false,
+        ));
+        pages[1].0 = PHASE13_OTHER_POLICY;
+    }
+    let job = lab.start(PHASE13_FIND_WARRANTY, Origin::Local);
+    let card = lab.review().await;
+    phase13_assert_tabs(&lab, &[]);
+    assert!(card.details.contains(PHASE13_OTHER_POLICY), "{card:?}");
+    assert!(!card.details.contains(PHASE13_PRODUCT_POLICY), "{card:?}");
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    phase13_assert_tabs(&lab, &[PHASE13_OTHER_POLICY]);
+}
+
+#[tokio::test]
+async fn phase13_site_find_rejects_ambiguous_expanded_warranty_links() {
+    let lab = phase13_site_warranty_lab();
+    lab.d.site_pages.lock().unwrap()[0].1.push(browser_link(
+        PHASE13_OTHER_POLICY,
+        "Extended Warranty Policy",
+        0,
+        false,
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(3), lab.run(PHASE13_FIND_WARRANTY))
+        .await
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert!(lab.rt.card().is_none());
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_site_find_stops_on_warranty_relabel_at_same_url() {
+    let lab = phase13_site_warranty_lab();
+    let job = lab.start(PHASE13_FIND_WARRANTY, Origin::Local);
+    let card = lab.review().await;
+    assert!(card.details.contains(PHASE13_PRODUCT_POLICY), "{card:?}");
+    lab.d.site_pages.lock().unwrap()[0].1[0].label = "Extended Warranty Policy".into();
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_site_open_warranty_policy_stays_literal() {
+    let lab = phase13_site_warranty_lab();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        lab.run("On this site open Warranty Policy"),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert!(lab.rt.card().is_none());
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase13_site_conversational_navigation_reviews_each_observed_link() {
+    for goal in [
+        "Please show me the warranty policy under Products on this site.",
+        "Could you take me to the warranty policy via Products on this site?",
+        "On this site, find the warranty policy via Products",
+    ] {
+        let lab = phase13_site_lab();
+        {
+            let mut pages = lab.d.site_pages.lock().unwrap();
+            pages[0].1[0].label = "Products".into();
+            pages[1].1[0].label = "Product Warranty Policy".into();
+        }
+        let job = lab.start(goal, Origin::Local);
+        for (label, url) in [
+            ("products", PHASE13_SUPPORT),
+            ("product warranty policy", PHASE13_FAQ),
+        ] {
+            let card = lab.review().await;
+            assert!(
+                card.label.to_lowercase().contains(label) && card.details.contains(url),
+                "{goal}"
+            );
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        assert_eq!(job.await.unwrap().unwrap()["opened"], 2);
+        phase13_assert_tabs(&lab, &[PHASE13_SUPPORT, PHASE13_FAQ]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_phrase_never_uses_risky_or_external_links() {
+    for (label, url) in [
+        ("Download warranty policy", PHASE13_PRODUCT_POLICY),
+        ("Product warranty policy", "https://outside.example/policy"),
+        (
+            "Product warranty policy",
+            "https://board.example/docs?token=private",
+        ),
+    ] {
+        let lab = phase13_site_warranty_lab();
+        lab.d.site_pages.lock().unwrap()[0].1[0] = browser_link(url, label, 0, false);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), lab.run(PHASE13_FIND_WARRANTY))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        phase13_assert_tabs(&lab, &[]);
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_save_requires_separate_approval_and_stable_destination() {
+    for outcome in ["approve", "decline", "changed"] {
+        let lab = phase13_site_warranty_lab();
+        let job = lab.start(
+            "Find the warranty policy on this site and save the link in Notes",
+            Origin::Local,
+        );
+        let open = lab.review().await;
+        assert!(open.details.contains(PHASE13_PRODUCT_POLICY));
+        lab.rt.respond(&open.nonce, true).unwrap();
+        let note = lab.review().await;
+        assert!(note.context.contains("Notes"));
+        assert_eq!(note.details.lines().last(), Some(PHASE13_PRODUCT_POLICY));
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        if outcome == "changed" {
+            lab.d.site_pages.lock().unwrap()[1].0 = "https://board.example/changed";
+        }
+        lab.rt.respond(&note.nonce, outcome != "decline").unwrap();
+        let result = job.await.unwrap();
+        phase13_assert_tabs(&lab, &[PHASE13_PRODUCT_POLICY]);
+        if outcome == "approve" {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(
+                *lab.d.items.lock().unwrap(),
+                vec![format!("Note({PHASE13_PRODUCT_POLICY:?})")]
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(lab.d.items.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase13_site_save_after_detour() {
+    let lab = phase13_site_lab();
+    let job = lab.start(
+        "On this site find FAQ then save the link in Notes",
+        Origin::Local,
+    );
+    for url in [PHASE13_SUPPORT, PHASE13_FAQ, PHASE13_FAQ] {
+        let card = lab.review().await;
+        assert!(card.details.contains(url));
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        lab.rt.respond(&card.nonce, true).unwrap();
+    }
+    let result = job.await.unwrap().unwrap();
+    assert_eq!(result["opened"], 2);
+    assert_eq!(result["verified"], true);
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT, PHASE13_FAQ]);
+    assert_eq!(
+        *lab.d.items.lock().unwrap(),
+        vec![format!("Note({PHASE13_FAQ:?})")]
+    );
 }

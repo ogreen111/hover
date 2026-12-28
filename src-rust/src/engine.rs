@@ -2481,6 +2481,7 @@ impl Runtime {
             None
         };
         let task = tasks::parse(typed);
+        let filling_fields = matches!(&task, Some(tasks::Task::Fill(_)));
         let direct = if task.is_some() {
             ensure!(
                 direct.is_none()
@@ -3058,6 +3059,17 @@ impl Runtime {
             }=>result
         }})).await;
         if let Some((done, total)) = job.progress {
+            // Refusing a card can cancel the task future before it sees the refusal.
+            // The first completed step checks the group. Each subsequent step verifies one write.
+            if filling_fields && done > 1 && done < total {
+                output = output.map_err(|err| {
+                    anyhow::anyhow!(
+                        "Verified {} of {} fields before this step. Hover did not undo any entries. {err}",
+                        done - 1,
+                        total - 1
+                    )
+                });
+            }
             let complete = done == total && output.as_ref().is_ok_and(|v| v["verified"] == true);
             job.report(
                 done,

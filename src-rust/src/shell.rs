@@ -527,8 +527,8 @@ fn position(app: &AppHandle, win: &WebviewWindow, r: Rect, confirm: bool) -> Res
     let monitor = monitors
         .iter()
         .find(|m| logical(m).contains((x, y)))
-        .or_else(|| monitors.first())
-        .context("No display")?;
+        .or_else(|| if confirm { monitors.first() } else { None })
+        .context("No display for this target")?;
     let mut area = logical(monitor);
     let d = if cfg!(windows) {
         monitor.scale_factor()
@@ -814,28 +814,8 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             }
         }
         "step" | "target" if OVERLAY => {
-            if let (Ok(rect), Some(w)) = (
-                serde_json::from_value::<Rect>(payload["rect"].clone()),
-                app.get_webview_window("overlay"),
-            ) {
-                let phase = payload["phase"].as_str().unwrap_or("");
-                if phase != "preview" || payload["mode"] == "guide" {
-                    if matches!(phase, "target" | "review" | "preview" | "point") {
-                        let _ = uncover(app, rect);
-                    }
-                    if position(app, &w, rect, false).is_ok() {
-                        send(app, "overlay", "focus_target", &payload);
-                        let _ = w.show();
-                        retire_overlay(
-                            app,
-                            match phase {
-                                "review" => 46000,
-                                "blocked" | "preview" | "point" => 4700,
-                                _ => 850,
-                            },
-                        );
-                    }
-                }
+            if let Ok(rect) = serde_json::from_value::<Rect>(payload["rect"].clone()) {
+                show_target(app, rect, &payload);
             }
         }
         _ => {}
@@ -877,6 +857,33 @@ fn window_theme(app: &AppHandle, appearance: &Value) {
 /// the target highlight would open as an ordinary window. Review cards and
 /// the activity log still show every step.
 const OVERLAY: bool = cfg!(not(target_os = "linux"));
+pub fn show_target(app: &AppHandle, rect: Rect, payload: &Value) {
+    let Some(w) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let phase = payload["phase"].as_str().unwrap_or("");
+    if phase == "preview" && payload["mode"] != "guide" {
+        return;
+    }
+    if matches!(phase, "target" | "review" | "preview" | "point") {
+        let _ = uncover(app, rect);
+    }
+    if position(app, &w, rect, false).is_err() {
+        hide(app, "overlay");
+        return;
+    }
+    send(app, "overlay", "focus_target", payload);
+    let _ = w.show();
+    retire_overlay(
+        app,
+        match phase {
+            "review" => 46000,
+            "blocked" | "preview" | "point" => 4700,
+            _ => 850,
+        },
+    );
+}
+
 fn retire_overlay(app: &AppHandle, ms: u64) {
     let id = OVERLAY_ID.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
@@ -1863,65 +1870,78 @@ fn windows(app: &AppHandle) -> Result<()> {
     if protect_capture {
         let _ = main.set_content_protected(true);
     }
-    for (id, w, h) in [
-        ("widget", BAR.0, BAR.1),
-        ("overlay", 100., 82.),
-        ("confirm", 424., 226.),
-    ] {
-        let builder = WebviewWindowBuilder::new(
-            app,
-            id,
-            WebviewUrl::App(format!("index.html?surface={id}").into()),
-        )
-        .title(format!("Hover {id}"))
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(id == "widget" && wayland())
-        .skip_taskbar(true)
-        .always_on_top(true)
-        .visible_on_all_workspaces(true)
-        .focusable(id != "overlay")
-        .focused(false)
-        .visible(false)
-        .inner_size(w, h)
-        .content_protected(protect_capture)
-        .on_navigation(internal)
-        .on_permission_request(|view, kind| {
-            let local = view.url().ok().as_ref().is_some_and(internal);
-            if view.label() == "widget"
-                && local
-                && matches!(kind, PermissionKind::Microphone | PermissionKind::Autoplay)
-            {
-                PermissionResponse::Allow
-            } else {
-                PermissionResponse::Default
-            }
-        });
-        #[cfg(target_os = "macos")]
-        let builder = {
-            let builder = builder.accept_first_mouse(true);
-            // The widget owns the live call. WebKit may suspend its input
-            // clock when another window covers it. Only keep this webview
-            // awake. Explicit hide, stop and close still end the call.
-            if id == "widget" {
-                builder.background_throttling(
-                    tauri::utils::config::BackgroundThrottlingPolicy::Disabled,
-                )
-            } else {
-                builder
-            }
-        };
-        let win = builder.build()?;
-        // The overlay only draws target highlights during desktop control.
-        // GTK aborts when a window that has never been shown is made
-        // click-through, and a host without desktop control never shows it.
-        if id == "overlay" && OVERLAY && crate::platform::capabilities().desktop_control {
-            win.set_ignore_cursor_events(true)?;
-        }
-    }
+    floating_window(app, "widget", BAR.0, BAR.1, protect_capture)?;
+    create_overlay_window(app, protect_capture)?;
+    create_review_window(app, protect_capture)?;
     Ok(())
 }
+
+pub fn create_overlay_window(app: &AppHandle, protect_capture: bool) -> Result<WebviewWindow> {
+    let win = floating_window(app, "overlay", 100., 82., protect_capture)?;
+    // GTK aborts when a window that has never been shown is made click-through.
+    if OVERLAY && crate::platform::capabilities().desktop_control {
+        win.set_ignore_cursor_events(true)?;
+    }
+    Ok(win)
+}
+
+pub fn create_review_window(app: &AppHandle, protect_capture: bool) -> Result<WebviewWindow> {
+    floating_window(app, "confirm", 424., 226., protect_capture)
+}
+
+fn floating_window(
+    app: &AppHandle,
+    id: &'static str,
+    w: f64,
+    h: f64,
+    protect_capture: bool,
+) -> Result<WebviewWindow> {
+    let builder = WebviewWindowBuilder::new(
+        app,
+        id,
+        WebviewUrl::App(format!("index.html?surface={id}").into()),
+    )
+    .title(format!("Hover {id}"))
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .resizable(id == "widget" && wayland())
+    .skip_taskbar(true)
+    .always_on_top(true)
+    .visible_on_all_workspaces(true)
+    .focusable(id != "overlay")
+    .focused(false)
+    .visible(false)
+    .inner_size(w, h)
+    .content_protected(protect_capture)
+    .on_navigation(internal)
+    .on_permission_request(|view, kind| {
+        let local = view.url().ok().as_ref().is_some_and(internal);
+        if view.label() == "widget"
+            && local
+            && matches!(kind, PermissionKind::Microphone | PermissionKind::Autoplay)
+        {
+            PermissionResponse::Allow
+        } else {
+            PermissionResponse::Default
+        }
+    });
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let builder = builder.accept_first_mouse(true);
+        // The widget owns the live call. WebKit may suspend its input
+        // clock when another window covers it. Only keep this webview
+        // awake. Explicit hide, stop and close still end the call.
+        if id == "widget" {
+            builder
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+        } else {
+            builder
+        }
+    };
+    Ok(builder.build()?)
+}
+
 fn startup(app: &AppHandle) -> Result<()> {
     let dir = settings::data_dir();
     let vault = settings::use_vault();

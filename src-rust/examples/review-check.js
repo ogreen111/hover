@@ -1,0 +1,59 @@
+(async (card) => {
+  const $ = (selector) => document.querySelector(selector)
+  const data = { nonce: card.nonce, ok: false }
+  let message = 'Approval card did not appear'
+  function check(ok, failure) {
+    if (!ok) {
+      message = failure
+      throw new Error(failure)
+    }
+  }
+  function visible(element) {
+    const r = element.getBoundingClientRect()
+    const style = getComputedStyle(element)
+    return r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 &&
+      r.right <= innerWidth && r.bottom <= innerHeight &&
+      style.visibility === 'visible' && style.opacity !== '0'
+  }
+  try {
+    const deadline = performance.now() + 3000
+    while ($('#action-title')?.textContent !== card.label || $('#review-context')?.textContent !== card.details) {
+      check(performance.now() < deadline, 'Timed out waiting for exact title and details')
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    message = 'Missing approval control'
+    const context = $('#review-context')
+    const details = $('[data-action="details"]')
+    const cancel = $('[data-action="cancel"]')
+    const approve = $('[data-action="approve"]')
+    const field = card.req_id === 'field'
+    check(innerWidth === 424 && innerHeight === 226, 'Unexpected approval window size')
+    check(visible($('#action-title')) && visible(context) && context.classList.contains('expanded') &&
+      details.getAttribute('aria-expanded') === 'true', 'Approval details are not expanded and visible')
+    check(visible($('#risk-score')) && $('#risk-score').textContent === (field ? 'Form entry' : 'New tab'),
+      'Incorrect approval badge')
+    check(document.activeElement === cancel, 'Cancel is not focused')
+    for (const button of [details, cancel, approve]) {
+      check(!button.disabled && visible(button) && button.scrollWidth <= button.clientWidth &&
+        button.scrollHeight <= button.clientHeight, 'Approval button disabled, hidden or clipped')
+    }
+    if (!field) {
+      check(context.scrollHeight > context.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(context).overflowY),
+        'Long link is not scrollable')
+    }
+    approve.click()
+    check(!approve.disabled && !cancel.disabled && document.activeElement === cancel,
+      'Untrusted approval click changed the controls')
+    if (field) {
+      while ($('.timer').textContent !== 'Expired') {
+        check(performance.now() < deadline, 'Countdown did not expire')
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      }
+      check(approve.disabled && cancel.disabled, 'Expired decision is still enabled')
+    }
+    data.ok = true
+  } catch {
+    data.message = message
+  }
+  await window.__TAURI_INTERNALS__.invoke('control', { op: 'probe', data })
+})

@@ -45,7 +45,10 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if let Some(task) = tasks::parse(request) {
         return Preview {
             reads_screen: task.browser()
-                || matches!(task, tasks::Task::SaveBrief { textedit: true, .. }),
+                || matches!(
+                    task,
+                    tasks::Task::Guide(_) | tasks::Task::SaveBrief { textedit: true, .. }
+                ),
             ..fixed("desktop.task", task.label())
         };
     }

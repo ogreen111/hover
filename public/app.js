@@ -71,6 +71,7 @@ let noticeTimer,
   outputLevel = 0,
   elapsed = 0,
   reviewId,
+  reviewExpires,
   reviewTimer,
   confirmed = false,
   widgetView = 'compose',
@@ -1290,6 +1291,7 @@ function renderClocks(step) {
 function displayReview(card) {
   if (!card || card.nonce === reviewId) return
   reviewId = card.nonce
+  reviewExpires = Number.isFinite(card.expires) ? card.expires : 0
   confirmed = false
   $('#action-title').textContent = plain(card.label)
   $('#action-title').title = plain(card.label)
@@ -1314,26 +1316,42 @@ function displayReview(card) {
   const snapshot =
     card.rect?.w === 0 && card.rect?.h === 0 && card.context === 'Window snapshot' &&
     card.label === 'Share this window?'
-  expand(!!card.details && (question || snapshot || /^(Type in |Drag |Create item · |Open results · )/.test(card.details)))
+  // Direct browser tasks supply a destination instead of a model risk estimate.
+  const formEntry =
+    card.probability === 0 && card.rect?.w === 0 && card.rect?.h === 0 &&
+    /^Fill field [1-3] of [1-3]$/.test(card.label) && card.details?.startsWith('https://')
+  const newTab =
+    card.probability === 0 && card.label?.startsWith('Review and open “') &&
+    card.details?.startsWith('Open in a new tab · https://')
+  const showDetails = formEntry || newTab || question || snapshot ||
+    /^(Type in |Drag |Create item · |Open results · )/.test(card.details)
+  expand(!!card.details && showDetails)
   $('#reason').textContent = plain(card.reason)
-  $('#risk-score').textContent = snapshot ? 'Screen read' : question ? 'External request' : card.details?.startsWith('Create item · ') ? 'Saved item' : Math.round(card.probability * 100) + '% risk'
+  const score = $('#risk-score')
+  if (formEntry) score.textContent = 'Form entry'
+  else if (newTab) score.textContent = 'New tab'
+  else if (snapshot) score.textContent = 'Screen read'
+  else if (question) score.textContent = 'External request'
+  else if (card.details?.startsWith('Create item · ')) score.textContent = 'Saved item'
+  else score.textContent = Math.round(card.probability * 100) + '% risk'
   clearInterval(reviewTimer)
   function tick() {
-    const remaining = Math.ceil((card.expires - Date.now()) / 1000)
+    const milliseconds = reviewExpires - Date.now()
+    const remaining = Math.ceil(milliseconds / 1000)
     $('.confirm-card').style.setProperty(
       '--remaining',
-      Math.max(0, Math.min(100, (card.expires - Date.now()) / 450)) + '%',
+      Math.max(0, Math.min(100, milliseconds / 450)) + '%',
     )
     $('.timer').textContent = remaining > 0 ? remaining + 's' : 'Expired'
     for (const b of all('button')) b.disabled = confirmed || remaining <= 0
     if (remaining <= 0) clearInterval(reviewTimer)
   }
-  tick()
   reviewTimer = setInterval(tick, 200)
+  tick()
   $('[data-action="cancel"]').focus({ preventScroll: true })
 }
 async function review(allow) {
-  if (!reviewId || confirmed) return
+  if (!reviewId || confirmed || Date.now() >= reviewExpires) return
   confirmed = true
   const nonce = reviewId
   all('button').forEach((b) => (b.disabled = true))

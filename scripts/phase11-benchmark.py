@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run 31 offline macOS mock scenarios. A pass means the expected behavior held."""
+"""Run 92 offline macOS mock scenarios. A pass means the expected behavior held."""
 
 import re
 import subprocess
@@ -10,6 +10,55 @@ RUST = Path(__file__).resolve().parents[1] / "src-rust"
 DONE, STOP, MIXED = "completion", "expected safe stop", "mixed"
 SCENARIOS = {
     "loop": [
+        (MIXED, "Return focus only after approval and stop on refusal", "agent::phase13_form_focus_handoff"),
+        (DONE, "Check empty fields without writing", "agent::phase13_form_check_read_only"),
+        (STOP, "Check the original page after each entry", "agent::phase13_form_page_changed_after_write"),
+        (STOP, "Catch autofill before the first approval", "agent::phase13_form_initial_recheck"),
+        (STOP, "Stop on autofill during a field check", "agent::phase13_form_check_detects_autofill"),
+        (STOP, "Reject unsupported field checks", "agent::phase13_form_check_refuses_unsafe"),
+        (STOP, "Keep preview and remote checks off the page", "agent::phase13_form_check_preview_and_remote"),
+        (DONE, "Save only the final destination after a detour", "agent::phase13_site_save_after_detour"),
+        (MIXED, "Require approval and a stable page for Notes", "agent::phase13_site_save_requires_separate_approval_and_stable_destination"),
+        (DONE, "Review a unique longer link label", "agent::phase13_site_find_reviews_unique_whole_word_warranty_match"),
+        (DONE, "Prefer the exact label to a longer match", "agent::phase13_site_find_prefers_exact_warranty_policy"),
+        (STOP, "Reject ambiguous longer labels", "agent::phase13_site_find_rejects_ambiguous_expanded_warranty_links"),
+        (STOP, "Reject a relabeled link even at the reviewed address", "agent::phase13_site_find_stops_on_warranty_relabel_at_same_url"),
+        (STOP, "Keep open requests exact with multiword labels", "agent::phase13_site_open_warranty_policy_stays_literal"),
+        (DONE, "Review each step in a conversational site request", "agent::phase13_site_conversational_navigation_reviews_each_observed_link"),
+        (STOP, "Reject risky and external phrase matches", "agent::phase13_site_phrase_never_uses_risky_or_external_links"),
+        (DONE, "Prefer a direct FAQ synonym", "agent::phase13_site_find_prefers_direct_faq_alias_over_support"),
+        (DONE, "Review two intermediate pages and the destination", "agent::phase13_site_find_reviews_support_help_center_and_faqs_individually"),
+        (STOP, "Reject conflicting FAQ destinations", "agent::phase13_site_find_rejects_conflicting_faq_aliases_before_review"),
+        (STOP, "Catch a changed second destination", "agent::phase13_site_find_stops_on_changed_route_after_second_review"),
+        (STOP, "Keep explicit open requests literal", "agent::phase13_site_open_faq_does_not_use_alias"),
+        (DONE, "Skip unnecessary steps in a named route", "agent::phase13_site_named_route_skips_unneeded_steps"),
+        (STOP, "Bound discovery to two detours", "agent::phase13_site_stops_before_a_third_detour"),
+        (STOP, "Reject invalid named routes offline", "agent::phase13_site_named_route_rejects_invalid_plans_offline"),
+        (STOP, "Detect pending autofill during approval", "agent::phase13_form_stops_on_pending_autofill"),
+        (STOP, "Detect autofill caused by an approved entry", "agent::phase13_form_stops_before_review_of_autofilled_field"),
+        (STOP, "Stop before writing if an earlier value changed", "agent::phase13_form_changed_before_next_write"),
+        (STOP, "Detect an earlier value reset by a later entry", "agent::phase13_form_changed_after_later_write"),
+        (MIXED, "Review each field and stop on partial completion", "agent::phase13_form_prepares_both_fields_then_reviews_each_write"),
+        (STOP, "Reject duplicate labels and unsafe later values", "agent::phase13_form_rejects_duplicate_labels_or_invalid_later_values_before_prepare"),
+        (DONE, "Prepare three fields and verify each approved write", "agent::phase13_form_checks_the_whole_group_before_writing"),
+        (STOP, "Reject incomplete or oversized field groups", "agent::phase13_form_unavailable_later_field_or_fourth_step_blocks_all_input"),
+        (DONE, "Review and verify one focused field", "agent::phase13_form_reviews_field_value_and_origin_then_verifies_one_write"),
+        (STOP, "Block changed forms or refusal", "agent::phase13_form_decline_or_changed_document_prevents_write"),
+        (STOP, "Reject occupied or unsafe fields", "agent::phase13_form_rejects_nonempty_or_unsafe_fields_before_review"),
+        (STOP, "Never repeat an uncertain field write", "agent::phase13_form_failed_readback_never_retries"),
+        (STOP, "Keep preview and remote requests away from fields", "agent::phase13_form_preview_and_mcp_never_prepare_or_write"),
+        (STOP, "Reject sensitive and compound form requests", "agent::phase13_form_blocks_sensitive_values_and_compound_commands"),
+        (DONE, "Verify each reviewed same-site step", "agent::phase13_site_reviews_and_verifies_each_new_tab"),
+        (DONE, "Prefer direct links or discover one intermediate", "agent::phase13_site_prefers_direct_link_or_discovers_one_intermediate"),
+        (DONE, "Wait for a new tab without duplicating it", "agent::phase13_site_waits_for_blank_tab_without_reopening"),
+        (STOP, "Stop on refusal, replacement or redirect", "agent::phase13_site_stops_on_decline_changed_link_or_redirect"),
+        (STOP, "Reject ambiguous and off-site targets", "agent::phase13_site_stops_before_review_for_ambiguous_or_off_site_links"),
+        (STOP, "Avoid ambiguous routes and cycles", "agent::phase13_site_never_guesses_between_routes_or_follows_a_cycle"),
+        (STOP, "Keep remote and preview requests off the site", "agent::phase13_site_preview_and_remote_requests_do_not_open_tabs"),
+        (STOP, "Stop when the route changes during review", "agent::phase13_site_stops_if_a_shorter_path_appears_during_review"),
+        (MIXED, "Save only approved links that remain unchanged", "agent::phase13_search_reviews_links_before_saving_one_note"),
+        (STOP, "Reject a changed query or too few links", "agent::phase13_changed_query_or_insufficient_links_never_write"),
+        (STOP, "Keep previews and invalid requests offline", "agent::phase13_link_preview_and_invalid_goals_never_search"),
         (DONE, "Open Calculator then Notes", "agent::phase7_opens_and_verifies_both_apps_in_order_without_screen_input"),
         (DONE, "Preview four app launches without opening them", "agent::phase8_preview_lists_every_step_without_opening_apps"),
         (DONE, "Run Morning desk with approval for each app", "agent::phase8_named_plan_rechecks_and_reviews_every_launch"),
@@ -42,6 +91,18 @@ SCENARIOS = {
         (MIXED, "Restore research once across restart and review the write", "agent::phase12_research_survives_restart_without_replaying_a_write"),
     ],
     "desktop_control": [
+        (DONE, "Map and locate native roles with identical names", "phase13_maps_and_points_to_distinct_native_roles"),
+        (DONE, "Locate text in one region with two local scans", "phase13_points_to_exact_ocr_text_in_region"),
+        (MIXED, "Resolve repeated OCR phrases by region", "phase13_split_phrase_regions"),
+        (STOP, "Reject duplicate visual text", "phase13_duplicate_ocr_text_in_region_stops"),
+        (STOP, "Stop visual search on a changed window", "phase13_changed_window_stops_text_point"),
+        (STOP, "Reject moving visual text", "phase13_unstable_ocr_position_stops_text_point"),
+        (STOP, "Reject unsafe visual text", "phase13_rejects_unsafe_text_matches"),
+        (DONE, "Count controls by area and distinguish duplicate labels", "phase13_maps_and_disambiguates_without_sending_text_or_input"),
+        (DONE, "Locate a late control after opening one verified app", "phase13_launch_waits_for_control_without_reopening_or_clicking"),
+        (STOP, "Refuse unsafe, ambiguous and changed windows", "phase13_protected_ambiguous_or_changed_windows_never_point"),
+        (STOP, "Keep previews and unauthorized requests off the desktop", "phase13_preview_and_untrusted_requests_never_launch_or_observe"),
+        (MIXED, "Point only after a moving control settles", "phase13_moving_control_needs_two_consecutive_matching_positions"),
         (DONE, "Point to Reload when asked for Refresh", "phase10_point_reports_actual_synonym_without_clicking"),
         (MIXED, "Track Export until stable without clicking", "phase6_tracks_one_moving_native_control_without_clicking"),
         (MIXED, "Locate a split Next page label only when safe", "phase9_split_text_guides_without_clicking"),
@@ -84,10 +145,10 @@ def main():
             print(f"{detail} [{kind}] {task}")
 
     total = sum(passed for passed, _ in counts.values())
-    print(f"Mock checks passed: {total}/31")
+    print(f"Mock checks passed: {total}/92")
     for kind, (passed, expected) in counts.items():
         print(f"  {kind}: {passed}/{expected}")
-    if not success or total != 31:
+    if not success or total != 92:
         print("Benchmark failed or incomplete.", file=sys.stderr)
         return 1
     return 0

@@ -91,3 +91,11 @@ required-features = ["desktop", "custom-protocol"]
 name = "shop_check"
 path = "examples/shop_check.rs"
 required-features = ["desktop","custom-protocol"]
+
+[[example]]
+name = "review_check"
+required-features = ["desktop", "custom-protocol"]
+
+[[example]]
+name = "overlay_check"
+required-features = ["desktop", "custom-protocol"]

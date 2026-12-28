@@ -7,7 +7,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
-#import <Vision/Vision.h>
+#import "vision-words.h"
 #import <libproc.h>
 #import <os/lock.h>
 #import <signal.h>
@@ -49,11 +49,8 @@ void rd_reveal_widget(void *handle, bool focus) {
         [window orderFrontRegardless];
     });
 }
-void rd_track_widget(void *handle) {
-    NSWindow *window = (__bridge NSWindow *)handle;
+void rd_track_external_apps(void) {
     onMain(^{
-        hoverWidget = window;
-        configureWidget(window);
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
@@ -67,6 +64,14 @@ void rd_track_widget(void *handle) {
                     atomic_store(&lastExternalApp, app.processIdentifier);
             }];
         });
+    });
+}
+void rd_track_widget(void *handle) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    onMain(^{
+        hoverWidget = window;
+        configureWidget(window);
+        rd_track_external_apps();
     });
 }
 void rd_track_overlay(void *handle) {
@@ -256,9 +261,6 @@ bool rd_login_browser(const char *url) {
         NSURL *target = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
         return target && [NSWorkspace.sharedWorkspace openURL:target];
     }
-}
-static NSDictionary *box(CGRect r) {
-    return @{@"x" : @(r.origin.x), @"y" : @(r.origin.y), @"w" : @(r.size.width), @"h" : @(r.size.height)};
 }
 static NSArray *visibleWindows(void) {
     return CFBridgingRelease(CGWindowListCopyWindowInfo(
@@ -1181,17 +1183,7 @@ static id standardWindowForBounds(AXUIElementRef app, NSDictionary *front) {
     return uniqueWindowForBounds(app, front, YES);
 }
 
-// top() can fall back to a visible window when the active app has no candidate.
-static BOOL selectionMatches(AXUIElementRef app, pid_t pid, uint32_t wid, NSString *owner,
-                             id window, id field) {
-    pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-    if ((active == getpid() ? atomic_load(&lastExternalApp) : active) != pid) return NO;
-    NSDictionary *front = top();
-    if ([front[@"pid"] intValue] != pid || [front[@"id"] unsignedIntValue] != wid ||
-        ![front[@"app"] isEqual:owner] || ![attribute(app, @"AXFocusedWindow") isEqual:window] ||
-        ![standardWindowForBounds(app, front) isEqual:window] ||
-        ![attribute(app, @"AXFocusedUIElement") isEqual:field]) return NO;
-
+static BOOL plainTextField(pid_t pid, id window, id field) {
     AXUIElementRef control = (__bridge AXUIElementRef)field;
     pid_t actual = 0;
     if (AXUIElementGetPid((__bridge AXUIElementRef)window, &actual) != kAXErrorSuccess || actual != pid ||
@@ -1206,6 +1198,20 @@ static BOOL selectionMatches(AXUIElementRef app, pid_t pid, uint32_t wid, NSStri
     AXError status = AXUIElementCopyAttributeValue(control, kAXSubroleAttribute, &raw);
     if (raw) CFRelease(raw);
     return status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue;
+}
+
+// top() can fall back to a visible window when the active app has no candidate.
+static BOOL selectionMatches(AXUIElementRef app, pid_t pid, uint32_t wid, NSString *owner,
+                             id window, id field) {
+    pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if ((active == getpid() ? atomic_load(&lastExternalApp) : active) != pid) return NO;
+    NSDictionary *front = top();
+    if ([front[@"pid"] intValue] != pid || [front[@"id"] unsignedIntValue] != wid ||
+        ![front[@"app"] isEqual:owner] || ![attribute(app, @"AXFocusedWindow") isEqual:window] ||
+        ![standardWindowForBounds(app, front) isEqual:window] ||
+        ![attribute(app, @"AXFocusedUIElement") isEqual:field]) return NO;
+
+    return plainTextField(pid, window, field);
 }
 
 // Unsupported optional attributes are normal. A failed AX request is inconclusive.
@@ -1232,6 +1238,125 @@ static BOOL dialogAttributesClear(AXUIElementRef window) {
         }
     }
     return YES;
+}
+
+static BOOL fieldNamed(AXUIElementRef el, NSString *label) {
+    NSString *name = validText(attribute(el, @"AXTitle"));
+    if (!name.length) name = validText(attribute(el, @"AXDescription"));
+    return name.length && [name caseInsensitiveCompare:label] == NSOrderedSame;
+}
+
+// Chrome can expose a fully scrolled-out input as a one-point strip at the
+// viewport edge. It still has focus and accepts AXValue writes in that state.
+static BOOL fieldInWindow(AXUIElementRef field, AXUIElementRef window) {
+    CGRect rect = axBounds(field);
+    return rect.size.width > 1 && rect.size.height > 1 && CGRectContainsRect(axBounds(window), rect);
+}
+
+// Only directly adjacent controls in the same accessibility group qualify.
+// Never navigate to another group or change focus to find a later field.
+static id siblingField(id anchor, NSString *label, id window, pid_t pid) {
+    id group = attribute((__bridge AXUIElementRef)anchor, @"AXParent");
+    if (!group || CFGetTypeID((__bridge CFTypeRef)group) != AXUIElementGetTypeID()) return nil;
+    AXUIElementRef parent = (__bridge AXUIElementRef)group;
+    if (![attribute(parent, @"AXRole") isEqual:@"AXGroup"]) return nil;
+    NSArray *children = attribute(parent, @"AXChildren");
+    if (![children isKindOfClass:NSArray.class] || children.count > 64 || ![children containsObject:anchor])
+        return nil;
+    id match = nil;
+    for (id child in children) {
+        if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) return nil;
+        AXUIElementRef el = (__bridge AXUIElementRef)child;
+        NSString *role = validText(attribute(el, @"AXRole"));
+        if (!role.length) return nil;
+        if (![role isEqual:@"AXTextField"] || !fieldNamed(el, label)) continue;
+        if (match || !plainTextField(pid, window, child) || ![attribute(el, @"AXParent") isEqual:group] ||
+            !fieldInWindow(el, (__bridge AXUIElementRef)window)) return nil;
+        match = child;
+    }
+    return match;
+}
+
+// Retain the actual focused control across review. Never send keystrokes to
+// whatever happens to have focus after the approval card closes.
+static NSArray *checkedField(int pid, uint32_t wid, NSString *owner, NSString *address,
+                             NSString *label, NSString *anchorName, NSString *expected) {
+    if (!AXIsProcessTrusted() || !isBrowserBundle([NSRunningApplication
+            runningApplicationWithProcessIdentifier:pid].bundleIdentifier)) return nil;
+    id application = CFBridgingRelease(axApplication(pid, .1));
+    if (!application) return nil;
+    AXUIElementRef app = (__bridge AXUIElementRef)application;
+    id window = attribute(app, @"AXFocusedWindow"), field = attribute(app, @"AXFocusedUIElement");
+    if (!window || !field || CFGetTypeID((__bridge CFTypeRef)window) != AXUIElementGetTypeID() ||
+        CFGetTypeID((__bridge CFTypeRef)field) != AXUIElementGetTypeID()) return nil;
+    AXUIElementRef win = (__bridge AXUIElementRef)window, el = (__bridge AXUIElementRef)field;
+    if (!selectionMatches(app, pid, wid, owner, window, field) || browserWindowIsPrivate(win) ||
+        !dialogAttributesClear(win) || ![attribute(el, @"AXRole") isEqual:@"AXTextField"] ||
+        ![attribute(el, @"AXEnabled") isEqual:@YES]) return nil;
+    if (!fieldNamed(el, anchorName) || !fieldInWindow(el, win)) return nil;
+    id anchor = field;
+    if (![label isEqual:anchorName]) {
+        field = siblingField(anchor, label, window, pid);
+        if (!field) return nil;
+        el = (__bridge AXUIElementRef)field;
+        if (![attribute(el, @"AXEnabled") isEqual:@YES]) return nil;
+    }
+    Boolean writable = false;
+    if (!fieldNamed(el, label) ||
+        AXUIElementIsAttributeSettable(el, kAXValueAttribute, &writable) != kAXErrorSuccess || !writable)
+        return nil;
+    id node = field, document = nil;
+    for (int depth = 0; depth < 48 && ![node isEqual:window]; depth++) {
+        node = attribute((__bridge AXUIElementRef)node, @"AXParent");
+        if (!node || CFGetTypeID((__bridge CFTypeRef)node) != AXUIElementGetTypeID()) return nil;
+        AXUIElementRef parent = (__bridge AXUIElementRef)node;
+        NSString *role = validText(attribute(parent, @"AXRole"));
+        if (!role.length) return nil;
+        if ([role isEqual:@"AXWebArea"]) {
+            if (document || ![browserAddress(attribute(parent, @"AXURL")) isEqual:address]) return nil;
+            document = node;
+        }
+    }
+    if (!document || ![node isEqual:window] || !selectionMatches(app, pid, wid, owner, window, anchor) ||
+        ![attribute(el, @"AXValue") isEqual:expected]) return nil;
+    return @[window, document, field, anchor];
+}
+
+void *rd_prepare_field(int pid, uint32_t wid, const char *owner, const char *address, const char *label, const char *anchor) {
+    @autoreleasepool {
+        NSArray *pin = checkedField(pid, wid, @(owner), @(address), @(label), @(anchor), @"");
+        if (!pin) return NULL;
+        return (__bridge_retained void *)@[pin, @(pid), @(wid), @(owner), @(address), @(label), @(anchor)];
+    }
+}
+
+void rd_release_field(void *handle) {
+    CFRelease(handle);
+}
+
+static BOOL pinnedFieldMatches(NSArray *saved, NSString *expected) {
+    return [saved[0] isEqual:checkedField([saved[1] intValue], [saved[2] unsignedIntValue],
+                                         saved[3], saved[4], saved[5], saved[6], expected)];
+}
+
+bool rd_verify_field(void *handle, const char *expected) {
+    @autoreleasepool {
+        return pinnedFieldMatches((__bridge NSArray *)handle, @(expected));
+    }
+}
+
+bool rd_fill_field(void *handle, const char *value, bool (*live)(const void *), const void *context, bool *attempted) {
+    @autoreleasepool {
+        NSArray *saved = (__bridge NSArray *)handle;
+        NSArray *pin = saved[0];
+        NSString *text = @(value);
+        if (!pinnedFieldMatches(saved, @"") || !live(context)) return false;
+        *attempted = true;
+        AXUIElementRef el = (__bridge AXUIElementRef)pin[2];
+        if (AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFStringRef)text) != kAXErrorSuccess)
+            return false;
+        return pinnedFieldMatches(saved, text);
+    }
 }
 
 bool rd_check_dialog(int pid, uint32_t wid, const char *expectedApp) {
@@ -1857,6 +1982,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             if ([controls containsObject:role] && visible &&
                 !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
                 targets.count < 240) {
+                // Preserve explicit subroles. AXTabButton must not inherit AXTab click policy.
+                NSString *subrole = validText(v[1]);
+                if (([role isEqual:@"AXCheckBox"] && [subrole isEqual:@"AXSwitch"]) ||
+                    ([role isEqual:@"AXRadioButton"] && [subrole isEqual:@"AXTabButton"]))
+                    role = subrole;
                 [targets addObject:@{
                     @"role" : role,
                     @"label" : label.length ? label : @"Text field",
@@ -1907,6 +2037,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic, strong) id latest;
 @property(nonatomic, assign) CGWindowID windowID;
+@property(nonatomic, assign) pid_t ownerPID;
 @property(nonatomic, assign) size_t width;
 @property(nonatomic, assign) size_t height;
 @property(nonatomic, assign) BOOL stopped;
@@ -2008,7 +2139,7 @@ void rd_release_capture(void) {
         [old end];
     }
 }
-static id windowFrame(CGWindowID wid, SCContentFilter *filter, SCStreamConfiguration *config) {
+static id windowFrame(pid_t pid, CGWindowID wid, SCContentFilter *filter, SCStreamConfiguration *config) {
     static dispatch_queue_t screenQueue;
     static dispatch_once_t queueOnce;
     dispatch_once(&queueOnce, ^{
@@ -2016,13 +2147,15 @@ static id windowFrame(CGWindowID wid, SCContentFilter *filter, SCStreamConfigura
     });
     RDWindowStream *current = nil;
     @synchronized(RDWindowStream.class) {
-        if (feed && (feed.windowID != wid || feed.width != config.width || feed.height != config.height)) {
+        if (feed && (feed.ownerPID != pid || feed.windowID != wid ||
+                     feed.width != config.width || feed.height != config.height)) {
             [feed end];
             feed = nil;
         }
         if (!feed) {
             RDWindowStream *candidate = [RDWindowStream new];
             candidate.windowID = wid;
+            candidate.ownerPID = pid;
             candidate.width = config.width;
             candidate.height = config.height;
             config.capturesAudio = NO;
@@ -2065,11 +2198,12 @@ static id windowFrame(CGWindowID wid, SCContentFilter *filter, SCStreamConfigura
     return result;
 }
 
-static SCWindow *findWindow(CGWindowID wid) API_AVAILABLE(macos(14.0)) {
+static SCWindow *findWindow(pid_t pid, CGWindowID wid) API_AVAILABLE(macos(14.0)) {
     static SCWindow *cached;
     static CFAbsoluteTime stamp;
     @synchronized(SCWindow.class) {
-        if (cached.windowID == wid && CFAbsoluteTimeGetCurrent() - stamp < 2.)
+        if (cached.windowID == wid && cached.owningApplication.processID == pid &&
+            CFAbsoluteTimeGetCurrent() - stamp < 2.)
             return cached;
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
         __block SCWindow *found = nil;
@@ -2079,8 +2213,7 @@ static SCWindow *findWindow(CGWindowID wid) API_AVAILABLE(macos(14.0)) {
                                      completionHandler:^(SCShareableContent *c, NSError *err) {
                                        (void)err;
                                        for (SCWindow *win in c.windows) {
-                                           if (win.windowID == wid &&
-                                               win.owningApplication.processID != getpid()) {
+                                           if (win.windowID == wid && win.owningApplication.processID == pid) {
                                                found = win;
                                                break;
                                            }
@@ -2130,16 +2263,17 @@ static char *capturePayload(CGImageRef image, NSArray *words, bool ocr, bool nee
         return captureFailure(@"image");
     return encoded(@{@"jpeg" : [data base64EncodedStringWithOptions:0], @"digest" : digest, @"words" : words});
 }
-char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool ocr, bool needJpeg) {
+char *rd_capture(pid_t pid, unsigned int wid, double x, double y, double w, double h, bool ocr, bool needJpeg) {
     @autoreleasepool {
+        if (pid <= 0 || pid == getpid() || !wid) return captureFailure(@"window");
         BOOL active = NO;
         @synchronized(RDWindowStream.class) {
-            active = feed && feed.windowID == wid;
+            active = feed && feed.ownerPID == pid && feed.windowID == wid;
         }
         if (!active && !CGPreflightScreenCaptureAccess())
             return captureFailure(@"permission");
         if (@available(macOS 14.0, *)) {
-            SCWindow *window = findWindow(wid);
+            SCWindow *window = findWindow(pid, wid);
             if (!window)
                 return captureFailure(CGPreflightScreenCaptureAccess() ? @"window" : @"permission");
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
@@ -2153,7 +2287,7 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
             if (@available(macOS 14.2, *)) {
                 config.includeChildWindows = NO;
             }
-            __block id owner = ocr ? nil : windowFrame(wid, filter, config);
+            __block id owner = ocr ? nil : windowFrame(pid, wid, filter, config);
             if (!owner) {
                 dispatch_semaphore_t ready = dispatch_semaphore_create(0);
                 [SCScreenshotManager captureImageWithFilter:filter
@@ -2169,25 +2303,8 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
                     return captureFailure(CGPreflightScreenCaptureAccess() ? @"image" : @"permission");
             }
             CGImageRef image = (__bridge CGImageRef)owner;
-            NSMutableArray *words = [NSMutableArray new];
-            if (ocr) {
-                VNRecognizeTextRequest *req = [VNRecognizeTextRequest new];
-                req.recognitionLevel = VNRequestTextRecognitionLevelFast;
-                req.usesLanguageCorrection = NO;
-                VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image
-                                                                                        options:@{}];
-                if ([handler performRequests:@[ req ] error:nil]) {
-                    for (VNRecognizedTextObservation *v in req.results) {
-                        VNRecognizedText *text = [v topCandidates:1].firstObject;
-                        if (!text.string.length || text.confidence < .24)
-                            continue;
-                        CGRect b = v.boundingBox;
-                        CGRect r = CGRectMake(x + b.origin.x * w, y + (1 - CGRectGetMaxY(b)) * h,
-                                              b.size.width * w, b.size.height * h);
-                        [words addObject:@{@"role" : @"ocr", @"label" : text.string, @"rect" : box(r)}];
-                    }
-                }
-            }
+            NSArray *words = ocr ? visionWords(image, x, y, w, h) : @[];
+            if (!words) return captureFailure(@"ocr");
             return capturePayload(image, words, ocr, needJpeg);
         }
         return captureFailure(@"image");

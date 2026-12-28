@@ -471,6 +471,18 @@ pub enum OrganizerItem {
     },
 }
 
+/// One retained, empty field. Consuming it prevents an automatic second write.
+pub trait PreparedField: Send {
+    fn verify(&self, expected: &str) -> Result<()>;
+    fn fill(
+        &mut self,
+        value: &str,
+        lock: &Interlock,
+        ticket: u64,
+        deadline: std::time::Instant,
+    ) -> Result<()>;
+}
+
 pub trait DesktopDriver: Send + Sync + 'static {
     /// What this driver can do. Test drivers override it to model another host.
     fn supports(&self) -> Capabilities {
@@ -585,6 +597,14 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn open_url_in(&self, url: &str, browser: Option<&str>) -> Result<()> {
         ensure!(browser.is_none(), "The chosen browser is unavailable");
         self.open_url(url)
+    }
+    fn prepare_field(
+        &self,
+        _page: &BrowserPage,
+        _label: &str,
+        _anchor: &str,
+    ) -> Result<Box<dyn PreparedField>> {
+        anyhow::bail!("Reviewed field entry requires macOS.")
     }
     fn browser_page(&self, _read_links: bool) -> Result<Option<BrowserPage>> {
         Ok(None)

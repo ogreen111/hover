@@ -19,6 +19,7 @@ fn main() {
         println!("cargo:rerun-if-changed=native/desktop.m");
         println!("cargo:rerun-if-changed=native/studio-input.m");
         println!("cargo:rerun-if-changed=native/system-plane.h");
+        println!("cargo:rerun-if-changed=native/vision-words.h");
         cc::Build::new()
             .file("native/desktop.m")
             .file("native/studio-input.m")

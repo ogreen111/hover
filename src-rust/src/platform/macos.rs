@@ -3,13 +3,30 @@ use crate::guard::{incognito_shield_enabled, private_frame, private_window};
 use anyhow::{bail, Context};
 use serde::de::DeserializeOwned;
 use std::{
-    ffi::{c_char, CStr, CString},
+    ffi::{c_char, c_void, CStr, CString},
     sync::{Condvar, LazyLock, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
 extern "C" {
+    fn rd_prepare_field(
+        pid: i32,
+        wid: u32,
+        owner: *const c_char,
+        address: *const c_char,
+        label: *const c_char,
+        anchor: *const c_char,
+    ) -> *mut c_void;
+    fn rd_release_field(handle: *mut c_void);
+    fn rd_verify_field(handle: *mut c_void, expected: *const c_char) -> bool;
+    fn rd_fill_field(
+        handle: *mut c_void,
+        value: *const c_char,
+        live: extern "C" fn(*const c_void) -> bool,
+        context: *const c_void,
+        attempted: *mut bool,
+    ) -> bool;
     fn rd_release_capture();
     fn rd_launch_info(expected_browser: u32) -> *mut c_char;
     fn rd_browser_page(read_links: bool, display: u32) -> *mut c_char;
@@ -57,6 +74,7 @@ extern "C" {
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> i32;
     fn rd_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, expected: *const c_char) -> *mut c_char;
     fn rd_capture(
+        pid: i32,
         wid: u32,
         x: f64,
         y: f64,
@@ -164,6 +182,7 @@ impl Pixels {
     fn check(self) -> Result<Self> {
         match self.error.as_str() {
             "" => Ok(self),
+            "ocr" => bail!("Local text recognition failed. Try scanning the window again."),
             "permission" => {
                 bail!("Screen capture unavailable. Check Screen Recording permission.")
             }
@@ -177,9 +196,19 @@ impl Pixels {
 fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)> {
     let b = win.bounds;
     let now = Instant::now();
-    let data: Pixels =
-        decode(unsafe { rd_capture(win.id as u32, b.x, b.y, b.w, b.h, ocr, need_jpeg) })
-            .context("Couldn’t take a picture of that window. Try again.")?;
+    let data: Pixels = decode(unsafe {
+        rd_capture(
+            win.pid as i32,
+            win.id as u32,
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            ocr,
+            need_jpeg,
+        )
+    })
+    .context("Couldn’t take a picture of that window. Try again.")?;
     Ok((data.check()?, elapsed(now)))
 }
 fn document_words_match(mut words: Vec<Target>, area: Rect, text: &str) -> bool {
@@ -194,6 +223,21 @@ fn document_words_match(mut words: Vec<Target>, area: Rect, text: &str) -> bool 
         .iter()
         .flat_map(|word| word.label.split_whitespace())
         .eq(text.split_whitespace())
+}
+
+#[test]
+fn vision_failure_is_distinct_from_an_empty_scan() {
+    assert!(Pixels::default().check().unwrap().words.is_empty());
+    let failed = Pixels {
+        error: "ocr".into(),
+        ..Default::default()
+    };
+    assert!(failed
+        .check()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("recognition"));
 }
 
 #[test]
@@ -486,10 +530,15 @@ impl Native {
         frame.source.push_str(mark);
         if point {
             ensure!(
-                retry == Some(&frame.window)
-                    && !frame.restricted
-                    && !frame.controls_capped
-                    && !frame.source.contains("(partial)")
+                retry == Some(&frame.window),
+                "The target window changed before text recognition. No input sent."
+            );
+            ensure!(
+                !frame.controls_capped && !frame.source.contains("(partial)"),
+                "The control scan was incomplete. No input sent."
+            );
+            ensure!(
+                !frame.restricted
                     && !frame.targets.iter().any(|t| t.protected)
                     && crate::guard::injection_region(&frame).is_none(),
                 "The window changed or couldn't be checked safely. No input sent."
@@ -756,6 +805,64 @@ fn rescan_only_after_title_change_in_the_same_window() {
     ));
     end.bounds.x += 1.;
     assert!(!title_change_only(&before, &end));
+}
+
+struct FieldHandle(std::ptr::NonNull<c_void>);
+
+// The retained immutable AX references have one owner, transferred between blocking workers.
+unsafe impl Send for FieldHandle {}
+
+impl Drop for FieldHandle {
+    fn drop(&mut self) {
+        unsafe { rd_release_field(self.0.as_ptr()) }
+    }
+}
+
+impl PreparedField for FieldHandle {
+    fn verify(&self, expected: &str) -> Result<()> {
+        let text = CString::new(expected)?;
+        ensure!(
+            unsafe { rd_verify_field(self.0.as_ptr(), text.as_ptr()) },
+            "The field could not be verified."
+        );
+        Ok(())
+    }
+
+    fn fill(
+        &mut self,
+        value: &str,
+        lock: &Interlock,
+        ticket: u64,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        extern "C" fn live(context: *const c_void) -> bool {
+            // The native setter calls back synchronously just before the single write.
+            let (lock, ticket, deadline) =
+                unsafe { &*context.cast::<(&Interlock, u64, Instant)>() };
+            Instant::now() < *deadline && lock.live(*ticket)
+        }
+        let context = (lock, ticket, deadline);
+        let text = CString::new(value)?;
+        let mut attempted = false;
+        ensure!(
+            unsafe {
+                rd_fill_field(
+                    self.0.as_ptr(),
+                    text.as_ptr(),
+                    live,
+                    std::ptr::from_ref(&context).cast(),
+                    &mut attempted,
+                )
+            },
+            "{}",
+            if attempted {
+                "Entry attempted but not verified. Inspect the field before trying again."
+            } else {
+                "Entry blocked before typing. Check the field, focus and approval."
+            }
+        );
+        Ok(())
+    }
 }
 
 impl DesktopDriver for Native {
@@ -1112,6 +1219,30 @@ impl DesktopDriver for Native {
             "Could not open the page in {browser}. Check that it is installed."
         );
         Ok(())
+    }
+    fn prepare_field(
+        &self,
+        page: &BrowserPage,
+        label: &str,
+        anchor: &str,
+    ) -> Result<Box<dyn PreparedField>> {
+        let owner = CString::new(page.window.app.as_str())?;
+        let address = CString::new(page.document.as_str())?;
+        let name = CString::new(label)?;
+        let anchor = CString::new(anchor)?;
+        let raw = unsafe {
+            rd_prepare_field(
+                page.window.pid.try_into()?,
+                page.window.id.try_into()?,
+                owner.as_ptr(),
+                address.as_ptr(),
+                name.as_ptr(),
+                anchor.as_ptr(),
+            )
+        };
+        let handle = std::ptr::NonNull::new(raw)
+            .context("Focus an empty, editable field with the exact label on the current page.")?;
+        Ok(Box::new(FieldHandle(handle)))
     }
     fn browser_page(&self, read_links: bool) -> Result<Option<BrowserPage>> {
         let page: Option<BrowserPage> = decode(unsafe { rd_browser_page(read_links, 0) });

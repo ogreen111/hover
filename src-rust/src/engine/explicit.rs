@@ -1,4 +1,5 @@
 //! Explicit pointing and one-off questions, handled before any planner.
+pub(super) mod spatial;
 use super::*;
 use crate::settings::Vessel;
 use regex::Regex;

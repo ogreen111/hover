@@ -1692,19 +1692,20 @@ mod tests {
             "searched"
         );
     }
-    #[tokio::test]
-    async fn spoken_bulk_open_and_close_share_only_the_current_call() {
+    mod desktop_fixture {
+        use super::*;
         use crate::{
             guard::Interlock,
-            model::{Action, Frame, Mode, Origin, Permissions, WindowInfo},
+            model::{Action, Frame, Permissions, WindowInfo},
             platform::{BrowserLink, BrowserPage, DesktopDriver, Display, LaunchInfo},
         };
 
         use std::sync::atomic::{AtomicBool, Ordering};
-        struct Tabs {
-            ids: Mutex<Vec<u64>>,
-            background: AtomicBool,
-            widget_on_browser: AtomicBool,
+        pub(super) struct Tabs {
+            pub frame: Option<Frame>,
+            pub ids: Mutex<Vec<u64>>,
+            pub background: AtomicBool,
+            pub widget_on_browser: AtomicBool,
         }
         impl DesktopDriver for Tabs {
             fn supports(&self) -> crate::platform::Capabilities {
@@ -1720,8 +1721,11 @@ mod tests {
             fn permissions_page(&self, _: &str) -> Result<()> {
                 unreachable!()
             }
-            fn observe(&self, _: bool) -> Result<Frame> {
-                bail!("This task should use browser links directly")
+            fn observe(&self, pixels: bool) -> Result<Frame> {
+                assert!(!pixels);
+                self.frame
+                    .clone()
+                    .context("This task should use browser links directly")
             }
             fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
                 Ok(())
@@ -1836,8 +1840,106 @@ mod tests {
             }
         }
 
+        pub(super) fn active_call(voice: &Voice, rt: &Runtime) -> (String, mpsc::Receiver<Value>) {
+            let mut call = voice
+                .reserve(rt, Speech::FishRealtime, Uuid::new_v4())
+                .unwrap();
+            let mut state = voice.call.lock().unwrap();
+            let active = state.as_mut().unwrap();
+            active.ready = true;
+            let (send, rx) = mpsc::channel(1);
+            active.send = Some(send);
+            call.connected = true;
+            (call.id.clone(), rx)
+        }
+    }
+
+    use crate::model::{Mode, Origin};
+    use desktop_fixture::{active_call, Tabs};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn phase13_active_call_maps_and_points_but_cannot_fill_fields() {
+        use crate::model::{Frame, Rect, Target, WindowInfo};
+        let mut frame = Frame {
+            window: WindowInfo {
+                id: 17,
+                pid: 42,
+                app: "Google Chrome".into(),
+                title: "Draft".into(),
+                bounds: Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: 1200.,
+                    h: 800.,
+                },
+            },
+            source: "Accessibility".into(),
+            targets: [80., 1000.]
+                .into_iter()
+                .enumerate()
+                .map(|(i, x)| Target {
+                    id: format!("el_{:03}", i + 1),
+                    role: "AXButton".into(),
+                    label: "Export".into(),
+                    rect: Rect {
+                        x,
+                        y: 40.,
+                        w: 90.,
+                        h: 36.,
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        frame.index().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(
+            dir.path().into(),
+            Arc::new(Tabs {
+                frame: Some(frame),
+                ids: Mutex::new(vec![1, 2]),
+                background: AtomicBool::new(false),
+                widget_on_browser: AtomicBool::new(true),
+            }),
+            Keys::default(),
+            Prefs {
+                screen: true,
+                voice: Speech::FishRealtime,
+                ..Default::default()
+            },
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        *rt.mode.lock().unwrap() = Mode::Drive;
+        let voice = Voice::default();
+        let (call, _rx) = active_call(&voice, &rt);
+        let run = |id: &'static str, goal: &str| {
+            voice.tool(&rt, &call, id, "run_desktop_task", json!({"goal": goal}))
+        };
+        let map = run("map", "Map the controls in this window").await.unwrap();
+        let answer = map["answer"].as_str().unwrap();
+        assert!(answer.contains("top left") && answer.contains("top right"));
+        assert!(!map.to_string().contains("Export"));
+        let point = run("point", "Point to the Export button in the top right")
+            .await
+            .unwrap();
+        assert_eq!(point["located"], true);
+        assert_eq!(point["verified"], true);
+        assert_eq!(point["area"], "top right");
+        let error = run("fill", "Fill the City field with Charleston")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Type this request directly in Hover.");
+    }
+
+    #[tokio::test]
+    async fn spoken_bulk_open_and_close_share_only_the_current_call() {
         let dir = tempfile::tempdir().unwrap();
         let tabs = Arc::new(Tabs {
+            frame: None,
             ids: Mutex::new(vec![1, 2]),
             background: AtomicBool::new(true),
             widget_on_browser: AtomicBool::new(true),
@@ -1864,19 +1966,7 @@ mod tests {
         .unwrap();
         *rt.mode.lock().unwrap() = Mode::Yolo;
         let voice = Voice::default();
-        let fixture_call = || {
-            let mut call = voice
-                .reserve(&rt, Speech::FishRealtime, Uuid::new_v4())
-                .unwrap();
-            let mut state = voice.call.lock().unwrap();
-            let active = state.as_mut().unwrap();
-            active.ready = true;
-            let (send, rx) = mpsc::channel(1);
-            active.send = Some(send);
-            call.connected = true;
-            (call.id.clone(), rx)
-        };
-
+        let fixture_call = || active_call(&voice, &rt);
         let (call, _) = fixture_call();
         #[cfg(feature = "desktop")]
         {

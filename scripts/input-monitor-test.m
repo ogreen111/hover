@@ -275,9 +275,20 @@ static void checkVisualDigest(void) {
     assert(![look[@"jpeg"] length] && [check[@"jpeg"] length]);
     assert(![payload(changed, true, true)[@"digest"] isEqual:look[@"digest"]]);
     CGImageRelease(image); CGImageRelease(changed); CGContextRelease(canvas); CGColorSpaceRelease(space);
-    char *raw = rd_capture(1, 0, 0, 400, 300, true, true);
+    char *raw = rd_capture(getpid(), 1, 0, 0, 400, 300, true, true);
+    assert(raw && strstr(raw, "window"));
+    rd_free(raw);
+    raw = rd_capture(getppid(), 1, 0, 0, 400, 300, true, true);
     assert(raw && strstr(raw, "permission"));
     rd_free(raw);
+    // A stale stream with the same window number must not count as active.
+    feed = [RDWindowStream new];
+    feed.windowID = 1;
+    feed.ownerPID = getppid() + 1;
+    raw = rd_capture(getppid(), 1, 0, 0, 400, 300, true, true);
+    assert(raw && strstr(raw, "permission"));
+    rd_free(raw);
+    feed = nil;
 }
 static void checkTreeRequest(void) {
     pid_t pid = getpid();
@@ -337,6 +348,12 @@ static void checkScanLimits(void) {
     assert([scanned(items)[@"partial"] boolValue]); // Text was dropped past the 2400-span cap.
     NSDictionary *few = scanned(@[@{@"AXRole": @"AXButton", @"AXTitle": @"Go"}]);
     assert(![few[@"many_controls"] boolValue] && ![few[@"partial"] boolValue]);
+    for (NSArray *pair in @[@[@"AXCheckBox", @"AXSwitch"], @[@"AXRadioButton", @"AXTabButton"]]) {
+        NSDictionary *specific = scanned(@[@{@"AXRole": pair[0], @"AXSubrole": pair[1], @"AXTitle": @"Review"}]);
+        assert([specific[@"targets"][0][@"role"] isEqual:pair[1]]);
+        NSDictionary *ordinary = scanned(@[@{@"AXRole": pair[0], @"AXTitle": @"Review"}]);
+        assert([ordinary[@"targets"][0][@"role"] isEqual:pair[0]]);
+    }
     accessibilityGranted = false;
 }
 static void checkTypingField(void) {

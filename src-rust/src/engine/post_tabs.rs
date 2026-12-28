@@ -1,3 +1,4 @@
+mod site;
 use super::*;
 use crate::{
     navigation,
@@ -475,6 +476,42 @@ fn candidates(
     result
 }
 
+// Transfer only plain destinations. Page titles and snippets never become note text.
+pub(super) fn note_links(
+    page: &BrowserPage,
+    n: usize,
+    redactor: &guard::Redactor,
+) -> Option<String> {
+    let source = web_url(&page.document)?;
+    let mut urls = Vec::new();
+    for link in page
+        .links
+        .as_ref()?
+        .iter()
+        .filter(|l| l.heading && !l.navigation)
+    {
+        let Ok(url) = crate::firecrawl::public_url(&link.url) else {
+            continue;
+        };
+        if url.scheme() != "https"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url
+                .domain()
+                .is_some_and(|d| d == "google.com" || d.ends_with(".google.com"))
+            || !usable_link(&url, &source, redactor)
+            || urls.contains(&url)
+        {
+            continue;
+        }
+        urls.push(url);
+        if urls.len() == n {
+            return Some(urls.iter().map(Url::as_str).collect::<Vec<_>>().join(" · "));
+        }
+    }
+    None
+}
+
 fn article_headings(links: &[Candidate]) -> Option<Vec<usize>> {
     let mut groups = HashMap::new();
     for (index, candidate) in links.iter().enumerate() {
@@ -890,7 +927,7 @@ impl Run<'_> {
         for (opened, url) in urls.into_iter().enumerate() {
             self.step = opened + 1;
             let result = self
-                .open_and_verify_destination(page, url, destination, opened == 0)
+                .open_and_verify_destination(page, url, destination, opened == 0, None)
                 .await;
             page = match result {
                 Ok((next, tab)) => {
@@ -1112,6 +1149,7 @@ impl Run<'_> {
         url: String,
         destination: Destination,
         pin_document: bool,
+        deadline: Option<Instant>,
     ) -> Result<(BrowserPage, Option<u64>)> {
         self.ready().await?;
         self.check_drive_mode()?;
@@ -1120,6 +1158,10 @@ impl Run<'_> {
         let ticket = self.ticket;
         let target = url.clone();
         let (pinned, previous_windows) = tokio::task::spawn_blocking(move || {
+            ensure!(
+                deadline.is_none_or(|end| Instant::now() < end),
+                "Link approval expired."
+            );
             let previous_windows = match destination {
                 Destination::Tab => {
                     dev.open_browser_tab(&page, &url, pin_document, &lock, ticket)?;

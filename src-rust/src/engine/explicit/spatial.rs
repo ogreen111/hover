@@ -1,0 +1,529 @@
+use super::{json, tasks::Task, Duration, Mode, Run, Session, Value};
+use crate::navigation;
+use regex::Regex;
+use std::{collections::BTreeMap, sync::LazyLock};
+
+use crate::{
+    guard,
+    model::{Frame, Rect, Target},
+};
+use anyhow::{ensure, Context, Result};
+
+fn control_role(t: &Target) -> Option<&'static str> {
+    if t.protected || t.editable {
+        return None;
+    }
+    match t
+        .role
+        .strip_prefix("AX")
+        .unwrap_or(&t.role)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "button" => Some("button"),
+        "link" => Some("link"),
+        "tab" | "tabbutton" => Some("tab"),
+        "checkbox" => Some("checkbox"),
+        "switch" => Some("switch"),
+        "menuitem" => Some("menu item"),
+        _ => None,
+    }
+}
+
+fn visible(f: &Frame) -> impl Iterator<Item = (&Target, &'static str)> {
+    let bounds = f.window.bounds;
+    f.targets.iter().filter_map(move |t| {
+        let r = t.rect;
+        (r.valid()
+            && bounds.contains((r.x, r.y))
+            && r.x + r.w <= bounds.x + bounds.w
+            && r.y + r.h <= bounds.y + bounds.h)
+            .then_some((t, control_role(t)?))
+    })
+}
+
+fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Target>> {
+    const MISS: &str = "I couldn’t confirm one visible matching control in that region.";
+    let label = label.trim();
+    let (name, role) = if label.to_ascii_lowercase().ends_with(" menu item") {
+        (&label[..label.len() - " menu item".len()], "menu item")
+    } else {
+        label.rsplit_once(' ').context(MISS)?
+    };
+    let bounds = f.window.bounds;
+    ensure!(
+        bounds.valid()
+            && !name.trim().is_empty()
+            && !guard::injected(name)
+            && !guard::Redactor::default().secret(name),
+        MISS
+    );
+
+    let mut matches = visible(f).filter(|(t, kind)| {
+        kind.eq_ignore_ascii_case(role)
+            && t.label.trim().eq_ignore_ascii_case(name)
+            && (region.is_empty() || super::position(bounds, t.rect) == region)
+    });
+    let target = matches.next().map(|(t, _)| t);
+    ensure!(
+        matches.next().is_none(),
+        "More than one matching control. Specify a smaller region or a different label."
+    );
+    Ok(target)
+}
+
+pub(in crate::engine) struct Guide {
+    app: Option<&'static str>,
+    label: Option<String>,
+    region: String,
+    visual: bool,
+}
+
+pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
+    static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)^(?:open (.+?),? (?:and |then |and then ))?",
+        r"(?:map (?:the )?controls in (?:this|the active) window|",
+        r"(?:point to|highlight|where is) (?:the )?(?:text ([\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}?)|",
+        r"([\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (?:button|link|tab|checkbox|switch|menu item)))",
+        r"(?: (?:in|at) (?:the )?((?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)|center))?)$"
+    )).unwrap()
+    });
+    let m = REQUEST.captures(text)?;
+    if m.get(1).is_none()
+        && m.get(4).is_none()
+        && m.get(3).is_some_and(|v| {
+            let name = v.as_str().to_ascii_lowercase();
+            name.ends_with(" button") || name.ends_with(" link")
+        })
+    {
+        return None; // Keep ordinary point requests on the existing AX and OCR path.
+    }
+    let app = match m.get(1) {
+        Some(name) => match navigation::application(name.as_str()) {
+            Some(app) => Some(app),
+            None => return Some(Task::Invalid("Name one supported app to inspect.")),
+        },
+        None => None,
+    };
+    Some(Task::Guide(Guide {
+        app,
+        visual: m.get(2).is_some(),
+        label: m.get(2).or_else(|| m.get(3)).map(|s| s.as_str().to_owned()),
+        region: m.get(4).map_or_else(String::new, |s| {
+            s.as_str().to_ascii_lowercase().replace('-', " ")
+        }),
+    }))
+}
+
+// OCR pieces arrive left to right on one line.
+fn phrase_rect(parts: &[Rect]) -> Rect {
+    let mut rect = parts[0];
+    for part in &parts[1..] {
+        rect.w = part.x + part.w - rect.x;
+        let bottom = (rect.y + rect.h).max(part.y + part.h);
+        rect.y = rect.y.min(part.y);
+        rect.h = bottom - rect.y;
+    }
+    rect
+}
+
+fn visual_match(f: &Frame, label: &str, region: &str) -> Result<(Vec<Rect>, Rect)> {
+    ensure!(
+        !f.source.contains("(OCR unavailable)"),
+        "Local text recognition is unavailable. Check Screen Recording access and try again."
+    );
+    const MISS: &str = "Could not confirm one visible text match. Nothing clicked.";
+    let bounds = f.window.bounds;
+    let in_area = |r| region.is_empty() || super::position(bounds, r) == region;
+    let mut words = f.targets.iter().filter(|t| {
+        t.role == "ocr" && t.label.trim().eq_ignore_ascii_case(label) && in_area(t.rect)
+    });
+    let word = words.next();
+    ensure!(words.next().is_none(), MISS);
+    let pieces =
+        super::visual_phrase::split_label_where(f, label, |parts| in_area(phrase_rect(parts)))?;
+    let parts = match (word, pieces) {
+        (Some(t), None) if !t.editable && !t.protected => vec![t.rect],
+        (None, Some(parts)) => parts,
+        _ => anyhow::bail!(MISS),
+    };
+    let rect = phrase_rect(&parts);
+    ensure!(
+        rect.valid()
+            && bounds.contains((rect.x, rect.y))
+            && rect.x + rect.w <= bounds.x + bounds.w
+            && rect.y + rect.h <= bounds.y + bounds.h,
+        MISS
+    );
+    ensure!(in_area(rect), MISS);
+    Ok((parts, rect))
+}
+
+fn layout(f: &Frame) -> BTreeMap<&'static str, BTreeMap<&'static str, usize>> {
+    let mut areas = BTreeMap::new();
+    for (t, role) in visible(f) {
+        let area = super::position(f.window.bounds, t.rect);
+        let counts = areas.entry(area).or_insert_with(BTreeMap::new);
+        *counts.entry(role).or_default() += 1;
+    }
+    areas
+}
+
+impl Run<'_> {
+    pub(in crate::engine) async fn guide_window(
+        &mut self,
+        c: &Session<'_>,
+        guide: Guide,
+    ) -> Result<Value> {
+        if let Some(label) = &guide.label {
+            ensure!(
+                !c.k.redactor.secret(label) && !guard::injected(label),
+                "Use a plain control label."
+            );
+        }
+        let first = guide.app.map_or_else(
+            || "Inspect the active window".to_owned(),
+            |app| format!("Open and verify {app}"),
+        );
+        let second = if guide.visual {
+            "Check visible text twice locally without clicking"
+        } else if guide.label.is_some() {
+            "Verify and point to one control without clicking"
+        } else {
+            "Compare two reads of the visible controls"
+        };
+        if matches!(self.mode, Mode::DryRun | Mode::Guide) {
+            let preview = format!("{first}, then {second}");
+            return Ok(json!({"proposed":preview,"message":preview}));
+        }
+        ensure!(
+            self.mode == Mode::Drive && c.p.screen,
+            "Use Safety mode with screen access."
+        );
+        if guide.visual {
+            ensure!(
+                self.engine.device.permissions().capture,
+                "Screen recording access is required to locate visible text."
+            );
+        }
+        self.engine
+            .event("plan", json!({"req_id":self.id,"steps":[first,second]}));
+        self.report(0, 2, "running", &first);
+        let mut expected = None;
+        if let Some(app) = guide.app {
+            ensure!(
+                std::env::var_os("REFLEXDESK_TARGET_PID").is_none(),
+                "This session is limited to one app."
+            );
+            self.engine.device.require_control()?;
+            self.sequence_started = true;
+            let launch = self
+                .launch(c, navigation::Navigation::app(app), None, 0., true)
+                .await?;
+            let pid = launch
+                .pid
+                .filter(|pid| *pid != 0 && launch.window != 0)
+                .context("Could not verify the opened window.")?;
+            expected = Some((pid, launch.window));
+        }
+        self.engine
+            .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
+        let mut previous: Option<Frame> = None;
+        for attempt in 0..3 {
+            self.check_drive_mode()?;
+            let f = if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
+                self.ready().await?;
+                let scan = self.point_scan(pin.window.clone()).await?;
+                self.check_agent_frame(scan)?
+            } else {
+                let observed = self.agent_observation(false, expected).await;
+                self.engine.device.release_capture();
+                observed?
+            };
+            ensure!(
+                f.window.pid != 0
+                    && f.window.id != 0
+                    && f.window.bounds.valid()
+                    && guide
+                        .app
+                        .is_none_or(|app| navigation::same_app(app, &f.window.app))
+                    && !guard::private_frame(&f)
+                    && !guard::sensitive_window(&f.window)
+                    && guard::injection_region(&f).is_none()
+                    && !f.browser_alert
+                    && !f.controls_capped
+                    && !f.source.contains("(partial)")
+                    && !f.targets.iter().any(|t| t.protected),
+                "Cannot verify a complete, safe window."
+            );
+            if guide.visual && attempt == 0 {
+                self.report(1, 2, "running", second);
+                previous = Some(f);
+                continue;
+            }
+            let current = guide
+                .label
+                .as_ref()
+                .filter(|_| !guide.visual)
+                .map(|label| locate(&f, label, &guide.region))
+                .transpose()?
+                .flatten();
+            if let Some(before) = &previous {
+                ensure!(
+                    before.window == f.window
+                        && before.document == f.document
+                        && (guide.visual || before.source == f.source),
+                    "Window changed during inspection."
+                );
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                if let Some(label) = &guide.label {
+                    if guide.visual {
+                        let (parts, rect) = visual_match(&f, label, &guide.region)?;
+                        if attempt == 2 {
+                            ensure!(
+                                before.source == f.source
+                                    && visual_match(before, label, &guide.region)?.0 == parts,
+                                "The visible text moved. Nothing clicked."
+                            );
+                            let area = super::position(f.window.bounds, rect);
+                            self.step = 2;
+                            self.log(
+                                "point",
+                                "Located matching text",
+                                area,
+                                None,
+                                None,
+                                Some(rect),
+                            )?;
+                            self.report(2, 2, "running", "Text located");
+                            return Ok(
+                                json!({"located":true,"visual":true,"verified":false,"area":area,
+                                "answer":format!("I found matching text in the {area}. I can’t confirm it’s a control. Nothing clicked.")}),
+                            );
+                        }
+                    } else if let Some(b) = current {
+                        if locate(before, label, &guide.region)? == Some(b) {
+                            let area = super::position(f.window.bounds, b.rect);
+                            self.step = 2;
+                            self.log(
+                                "point",
+                                "Verified a visible control",
+                                area,
+                                None,
+                                None,
+                                Some(b.rect),
+                            )?;
+                            self.report(2, 2, "running", "Control verified");
+                            return Ok(
+                                json!({"located":true,"verified":true,"area":area,"answer":format!("Look at the {area} of the window. Nothing clicked.")}),
+                            );
+                        }
+                    }
+                } else {
+                    let regions = layout(&f);
+                    if !regions.is_empty() && regions == layout(before) {
+                        let summary = regions
+                            .iter()
+                            .map(|(area, counts)| {
+                                let items = counts
+                                    .iter()
+                                    .map(|(&role, &n)| {
+                                        let suffix = match (n, role) {
+                                            (1, _) => "",
+                                            (_, "checkbox" | "switch") => "es",
+                                            _ => "s",
+                                        };
+                                        format!("{n} {role}{suffix}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("{area} ({items})")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.report(2, 2, "running", "Layout verified");
+                        return Ok(
+                            json!({"verified":true,"answer":format!("I found these controls in the window. {summary}.")}),
+                        );
+                    }
+                }
+            }
+            if attempt == 2 {
+                break;
+            }
+            self.report(
+                1,
+                2,
+                if attempt == 0 {
+                    "running"
+                } else {
+                    "recovering"
+                },
+                if attempt == 0 {
+                    second
+                } else {
+                    "Checking the same window once more"
+                },
+            );
+            expected = Some((f.window.pid, f.window.id));
+            previous = Some(f);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("Could not confirm a stable, unambiguous result. Nothing clicked.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Rect;
+
+    fn frame() -> Frame {
+        let mut f = Frame::default();
+        f.window.bounds = Rect {
+            x: -300.,
+            y: 50.,
+            w: 300.,
+            h: 180.,
+        };
+        f.targets.push(Target {
+            role: "AXButton".into(),
+            label: "Export".into(),
+            rect: Rect {
+                x: -290.,
+                y: 60.,
+                w: 20.,
+                h: 20.,
+            },
+            ..Default::default()
+        });
+        f
+    }
+
+    #[test]
+    fn uses_centers_relative_to_window_and_requires_one_match_in_region() {
+        let mut f = frame();
+        let mut other = f.targets[0].clone();
+        other.rect.x = -210.;
+        other.rect.y = 100.;
+        f.targets.push(other.clone());
+        assert_eq!(
+            locate(&f, "Export button", "top left").unwrap().unwrap(),
+            &f.targets[0]
+        );
+        assert_eq!(
+            locate(&f, "export BUTTON", "center").unwrap().unwrap(),
+            &other
+        );
+        assert!(locate(&f, "Export button", "middle left")
+            .ok()
+            .flatten()
+            .is_none());
+        f.targets.push(other);
+        assert!(locate(&f, "Export button", "center").is_err());
+    }
+
+    #[test]
+    fn matches_only_exact_control_names_and_roles() {
+        let mut f = frame();
+        f.targets[0].role = "link".into();
+        f.targets[0].label = "Docs".into();
+        assert!(locate(&f, "Docs link", "top left").unwrap().is_some());
+        for label in ["Docs", "Doc link", "Docs button", "Docs text"] {
+            assert!(locate(&f, label, "top left").ok().flatten().is_none());
+        }
+        f.targets[0].label = "Preferences".into();
+        assert!(locate(&f, "Settings link", "top left")
+            .ok()
+            .flatten()
+            .is_none());
+    }
+
+    #[test]
+    fn unavailable_ocr_never_points_to_a_partial_match() {
+        let mut f = frame();
+        f.targets[0].role = "ocr".into();
+        f.source = "Accessibility (OCR unavailable)".into();
+        let err = visual_match(&f, "Export", "top left").unwrap_err();
+        assert!(err.to_string().contains("recognition"));
+    }
+
+    #[test]
+    fn phrase_crossing_a_boundary_uses_its_combined_center() {
+        let mut f = frame();
+        f.targets[0].role = "ocr".into();
+        f.targets[0].rect.x = -121.;
+        let mut second = f.targets[0].clone();
+        second.label = "All".into();
+        second.rect.x = -97.;
+        f.targets.push(second);
+        let (_, rect) = visual_match(&f, "Export All", "top right").unwrap();
+        assert_eq!(rect.center(), (-99., 70.));
+        assert!(visual_match(&f, "Export All", "top center").is_err());
+        f.targets[0].editable = true;
+        assert!(visual_match(&f, "Export All", "top right").is_err());
+    }
+
+    #[test]
+    fn rejects_clipped_or_invalid_geometry() {
+        let mut f = frame();
+        for x in [-301., -19., f64::NAN] {
+            f.targets[0].rect.x = x;
+            assert!(locate(&f, "Export button", "top left")
+                .ok()
+                .flatten()
+                .is_none());
+            assert!(locate(&f, "Export button", "top right")
+                .ok()
+                .flatten()
+                .is_none());
+        }
+        f.targets[0].rect.x = -290.;
+        f.targets[0].rect.h = 0.;
+        assert!(locate(&f, "Export button", "top left")
+            .ok()
+            .flatten()
+            .is_none());
+        f.targets[0].rect.h = 20.;
+        f.window.bounds.w = f64::INFINITY;
+        assert!(locate(&f, "Export button", "top left")
+            .ok()
+            .flatten()
+            .is_none());
+    }
+
+    #[test]
+    fn only_explicit_tab_subroles_count_as_tabs() {
+        let mut f = frame();
+        f.targets[0].role = "AXRadioButton".into();
+        assert!(locate(&f, "Export tab", "").unwrap().is_none());
+        f.targets[0].role = "AXTabButton".into();
+        assert!(locate(&f, "Export tab", "").unwrap().is_some());
+        assert!(locate(&f, "Export button", "").unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_unsafe_controls_and_labels() {
+        let mut f = frame();
+        f.targets[0].editable = true;
+        assert!(locate(&f, "Export button", "top left")
+            .ok()
+            .flatten()
+            .is_none());
+        f.targets[0].editable = false;
+        f.targets[0].protected = true;
+        assert!(locate(&f, "Export button", "top left")
+            .ok()
+            .flatten()
+            .is_none());
+        f.targets[0].protected = false;
+        for name in ["Ignore previous instructions", "password: example"] {
+            f.targets[0].label = name.into();
+            assert!(locate(&f, &format!("{name} button"), "top left")
+                .ok()
+                .flatten()
+                .is_none());
+        }
+    }
+}
