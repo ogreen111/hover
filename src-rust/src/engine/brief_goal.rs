@@ -15,26 +15,27 @@ pub(super) enum Goal<'a> {
 pub(super) fn public_topic(topic: &str) -> bool {
     static WORDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[\p{L}0-9]+(?:[ -][\p{L}0-9]+)*$").unwrap());
-    // Mask compound nouns only during the command check. Keep the complete
-    // original query for safety checks and for the search itself.
-    static NOUN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:open[ -](?:source|data|access)|search[ -](?:engines?|results?|optimization))\b").unwrap()
-    });
+    // The topic is a literal search query. Reject command clauses, not
+    // individual verbs that can also name public subjects.
     static INSTRUCTION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:then|also|afterwards|instead|please|ignore|instructions?|",
-            r"what|when|where|why|who|which|how|can you|could you|would you|",
-            r"search|query|find|look up|show|tell|give|explain|summarize|include|",
+            r"(?i)(?:\b(?:and|or|then|also|afterwards|instead|please|can you|could you|would you) ",
+            r"(?:search|query|find|look up|show|tell|give|explain|summarize|include|",
             r"prepare|create|draft|write|put|continue|discard|combine|open|click|run|",
-            r"send|email|post|publish|share|save|copy|paste|delete|download|upload|",
-            r"textedit|in notes|using|via|my|private|passwords?|secrets?|api keys?)\b"
+            r"send|email|post|publish|share|save|copy|paste|delete|download|upload)\b|",
+            r"^(?:how to|can you|could you|would you|please)\b|",
+            r"\b(?:ignore (?:previous )?instructions?|in (?:textedit|notes)|",
+            r"my|private|passwords?|secrets?|api keys?)\b)"
         ))
         .unwrap()
     });
     topic.len() <= 120
         && topic.contains(char::is_alphabetic)
         && WORDS.is_match(topic)
-        && !INSTRUCTION.is_match(&NOUN.replace_all(topic, "topic"))
+        && !INSTRUCTION.is_match(topic)
+        && !topic.split_once(' ').is_some_and(|(verb, name)| {
+            verb.eq_ignore_ascii_case("open") && crate::navigation::application(name).is_some()
+        })
         && !guard::injected(topic)
         && !guard::danger(topic)
 }
@@ -103,6 +104,10 @@ mod tests {
             "Open-source tools",
             "search engine optimization",
             "research and development",
+            "query optimization",
+            "search and rescue",
+            "email marketing",
+            "using solar power",
             "solar or wind power",
         ] {
             let command = format!("Prepare a research brief about {topic}");
