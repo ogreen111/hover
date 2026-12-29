@@ -199,6 +199,7 @@ impl Run<'_> {
             }
         }
         self.report(1, 3, "running", "Reading up to three distinct sites");
+        let mut pages = Vec::new();
         for (i, url) in targets(&rows) {
             self.ready().await?;
             self.check_drive_mode()?;
@@ -208,11 +209,15 @@ impl Run<'_> {
             if let Ok(Ok(body)) =
                 tokio::time::timeout(Duration::from_secs(7), api.report_page(&url)).await
             {
-                let snippet = rows[i]["summary"].as_str().unwrap_or_default();
-                rows[i]["summary"] = json!(format!("{snippet}\n\n{body}"));
+                let mut page = rows[i].clone();
+                page["summary"] = json!(body);
+                pages.push(page);
             }
         }
-        Ok(rows)
+        // Prefer the full page. Keep its snippet as separate fallback evidence
+        // so unrelated prose cannot change attribution within the page.
+        pages.extend(rows);
+        Ok(pages)
     }
 
     pub(super) async fn research_report(&mut self, c: &Session<'_>, req: Request) -> Result<Value> {

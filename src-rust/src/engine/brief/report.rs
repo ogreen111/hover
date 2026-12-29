@@ -475,7 +475,7 @@ pub(in crate::engine) fn enough(rows: &[Value], count: usize, redactor: &Redacto
 }
 
 pub(in crate::engine) fn valid_topic(topic: &str, r: &Redactor) -> bool {
-    topic.len() <= 200 && plain(topic, r) && !r.secret(topic) && r.display(topic) == topic
+    crate::engine::brief_goal::public_topic(topic) && !r.secret(topic) && r.display(topic) == topic
 }
 
 pub(in crate::engine) fn render(
