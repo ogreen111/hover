@@ -47,6 +47,25 @@ class BackgroundTasks(unittest.TestCase):
         desktop_tick(self.folder)
         run.assert_called_once()
 
+    def test_cancel_during_handoff_and_no_replay(self):
+        request = self.request()
+        unlink = Path.unlink
+
+        def observe(path, *args, **kwargs):
+            if path == request:
+                self.assertTrue(path.with_suffix(".json").is_file())
+                path.with_suffix(".cancel").touch()
+            return unlink(path, *args, **kwargs)
+
+        with patch("briefing_tasks.run_task", side_effect=self.fail), patch.object(Path, "unlink", observe):
+            desktop_tick(self.folder)
+        record = request.with_suffix(".json")
+        self.assertEqual(json.loads(record.read_text())["state"], "cancelled")
+        request.touch()
+        with patch("briefing_tasks.run_task", side_effect=self.fail):
+            desktop_tick(self.folder)
+        self.assertFalse(request.exists())
+
     def test_delivery_history_is_bounded_and_private(self):
         for _ in range(35):
             with Task(self.folder, "weather") as task:

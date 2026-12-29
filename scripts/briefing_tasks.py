@@ -1,4 +1,7 @@
 """Public data tasks shared by the desktop companion and private listener."""
+from contextlib import ExitStack
+import fcntl
+import os
 from http.client import HTTPSConnection, HTTPException
 import json
 import time
@@ -81,12 +84,23 @@ def desktop_tick(folder):
     for request in jobs.glob("*.request"):
         if not request.stem.isalnum() or len(request.stem) != 32 or request.is_symlink():
             continue
-        try:
-            queued = int(request.stat().st_mtime)
-            request.unlink()
-        except FileNotFoundError:
-            continue
-        with Task(folder, "briefing", "desktop", request.stem) as task:
+        # Match Hover's directory lock. Publish before removing the queue entry
+        # so even lock-free status and cancellation can always find this ID.
+        with ExitStack() as stack:
+            fd = os.open(jobs, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                if not request.is_file() or request.is_symlink():
+                    continue
+                if request.with_suffix(".json").exists():
+                    request.unlink()  # Interrupted after publishing. Never replay.
+                    continue
+                queued = int(request.stat().st_mtime)
+                task = stack.enter_context(Task(folder, "briefing", "desktop", request.stem))
+                request.unlink()
+            finally:
+                os.close(fd)
+
             def cancelled():
                 return task.cancelled() or not news_allowed(folder)
 
