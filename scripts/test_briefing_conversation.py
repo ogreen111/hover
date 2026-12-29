@@ -36,7 +36,7 @@ class ConversationTests(unittest.TestCase):
                                     draft=True))
 
     def test_country_with_conjunction(self):
-        for name in ("Mata-Utu, Wallis and Futuna", "Leh, Jammu and Kashmir"):
+        for name in ("Brighton and Hove, United Kingdom", "Brighton and Hove", "Mata-Utu, Wallis and Futuna", "Leh, Jammu and Kashmir"):
             self.assertEqual(Conversation().parse("Weather in " + name).cities, (name,))
         city = "Port of Spain, Trinidad and Tobago"
         self.assertEqual(Conversation().parse("Weather in " + city).cities, (city,))

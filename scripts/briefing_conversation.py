@@ -115,12 +115,11 @@ class Conversation:
             cities = self.last.cities
         else:
             protected = REGION.sub(lambda m: m[0].replace(" ", "\t"), places)
-            # A single qualified place can have an arbitrary compound region.
-            # Require an explicit comparison or a second qualifier to split it.
-            region = protected.partition(",")[2]
-            single = (protected.count(",") == 1 and re.search(r" and ", region, re.I)
-                      and not re.match(r"compare |.*? between ", text, re.I))
-            separator = r" (?:vs\.?|versus) " if single else r" (?:and|vs\.?|versus) "
+            # A conjunction alone is ambiguous in both city and region names.
+            compare = re.match(r"compare |.*? between ", text, re.I) or protected.count(",") == 2
+            if not compare and protected.lower().count(" and ") > 1:
+                return None
+            separator = r" (?:and|vs\.?|versus) " if compare else r" (?:vs\.?|versus) "
             cities = tuple(c.replace("\t", " ") for c in re.split(separator, protected, flags=re.I))
         if mode == "compare" and len(cities) != 2:
             return None
