@@ -53,3 +53,11 @@ test('answer health preserves newest-first observations and renders only escaped
   assert.match(html, /Helium[\s\S]*Neon · &lt;error&gt;/)
   assert.doesNotMatch(html, /private|<b>|<error>/)
 })
+
+test('answer health shows the third attempt and only active recovery pauses', () => {
+  const row = { model: 'Local', status: 'ok', kind: 'rescue', latency_ms: 30, age_secs: 1, attempts: 1, failures: 0 }
+  assert.match(answerHealth([row]), /rescue · 30 ms/)
+  for (const cooldown_secs of [0, undefined])
+    assert.doesNotMatch(answerHealth([{ ...row, cooldown_secs }]), /skips this model/)
+  assert.match(answerHealth([{ ...row, model: 'Helium', kind: 'primary', status: '429', cooldown_secs: 42 }]), /If enabled, Helium with local recovery skips this model for 42 s/)
+})

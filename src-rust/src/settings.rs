@@ -80,6 +80,23 @@ pub async fn request(req: RequestBuilder, provider: &str) -> Result<Value> {
         .send()
         .await
         .map_err(|e| {
+            // Retain only the refusal kind. The original error may contain a private URL.
+            if provider == "Local model" && e.is_connect() && !e.is_timeout() {
+                let mut source = std::error::Error::source(&e);
+                while let Some(err) = source {
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+                    {
+                        return std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            format!("{provider} could not connect"),
+                        )
+                        .into();
+                    }
+                    source = err.source();
+                }
+            }
             anyhow!(
                 "{provider} {}",
                 if e.is_timeout() {
@@ -331,6 +348,7 @@ pub enum AnswerRoute {
     Retry,
     Helium,
     LocalFallback,
+    Rescue,
     Local,
 }
 
@@ -506,7 +524,7 @@ impl Prefs {
         if self.local_only
             || matches!(
                 self.answer_route,
-                AnswerRoute::Local | AnswerRoute::LocalFallback
+                AnswerRoute::Local | AnswerRoute::LocalFallback | AnswerRoute::Rescue
             )
         {
             ensure!(

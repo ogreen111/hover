@@ -1661,16 +1661,29 @@ const run = async (engine) => {
         assert.match(await page.innerText('#route-detail'), /Native Gemini/)
         await page.selectOption('#answer_route', 'helium')
         assert.match(await page.innerText('#route-detail'), /Codex.*Google.*Helium/)
+        await page.selectOption('#answer_route', 'rescue')
+        assert.equal(await page.innerText('#answer_route option:checked'), 'Helium with local recovery')
+        const recovery = await page.innerText('#route-detail')
+        assert.match(recovery, /Neon or Carbon.*Helium.*configured local server.*Helium alone falls back to local/)
+        assert.match(recovery, /Codex selected.*Helium.*local.*Codex.*Without a Google key.*Codex runs directly/)
+        assert.match(recovery, /refused local connection.*Codex.*forward requests.*60 seconds.*Test bypasses/)
+        assert.match(await page.innerText('#route-scope'), /standalone.*Voice and Decision.*three distinct attempts.*two cloud attempts.*429, 500, 502, 503 or 504 without Retry-After/)
         await page.evaluate(() => {
           lab.state.answer_health = [
-            { model: 'Helium', status: 'ok', kind: 'test', latency_ms: 240, age_secs: 3, attempts: 2, failures: 1 },
+            { model: 'Local', status: 'ok', kind: 'rescue', latency_ms: 90, age_secs: 1, attempts: 1, failures: 0, cooldown_secs: 0 },
+            { model: 'Neon', status: '429', kind: 'primary', latency_ms: 70, age_secs: 2, attempts: 1, failures: 1, cooldown_secs: 58 },
+            { model: 'Helium', status: 'ok', kind: 'test', latency_ms: 240, age_secs: 3, attempts: 2, failures: 1, cooldown_secs: 0 },
           ]
         })
         await action('refresh')
         await page.waitForSelector('#answer-health .provider-line')
         assert.match(await page.innerText('#answer-health'), /Helium · ok\s+test · 240 ms · 3 s ago · Attempts 2 · Failures 1/)
+        assert.match(await page.innerText('#answer-health'), /Local · ok\s+rescue[\s\S]*Neon · 429[\s\S]*skips this model for 58 s/)
+        await page.evaluate(() => { lab.state.answer_health[1].cooldown_secs = 0 })
+        await action('refresh')
+        await page.waitForFunction(() => !document.querySelector('#answer-health').innerText.includes('skips this model'))
         assert.equal((await calls('test_provider')).length, testsBeforeRefresh)
-        assert.equal(await page.inputValue('#answer_route'), 'helium')
+        assert.equal(await page.inputValue('#answer_route'), 'rescue')
         await click('#local_only + .switch')
         assert.equal(await page.isDisabled('#answer_route'), true)
         assert.match(await page.innerText('#route-detail'), /Device only overrides/)
@@ -1720,6 +1733,11 @@ const run = async (engine) => {
         assert.equal(await page.evaluate(() => lab.state.prefs.answer_route), 'local')
         assert.equal(await page.evaluate(() => lab.state.prefs.vessel), 'claude')
         await page.waitForSelector('#discard-settings', { state: 'hidden' })
+        await page.selectOption('#answer_route', 'rescue')
+        await click('.save-bar .primary')
+        await page.waitForFunction(() => lab.state.prefs.answer_route === 'rescue')
+        await page.waitForSelector('#discard-settings', { state: 'hidden' })
+        assert.equal(await page.inputValue('#answer_route'), 'rescue')
         await page.selectOption('#planner', 'codex')
         await page.selectOption('#codex_preset','standard')
         await page.fill('#codex_model', 'example-model')

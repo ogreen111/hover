@@ -371,3 +371,18 @@ Recovery waits one second after HTTP 429, 500, 502, 503 or 504. A Retry-After he
 Follow-ups with chat history, screen context, code proposals, workflows, desktop actions and tool calls keep their existing routes. Recovery never restarts a task or repeats a save. **Answer health** shows the latest observation and counts per provider since launch. Refresh updates the display without probing providers. The health record excludes prompts, keys, endpoint addresses and response bodies.
 
 Run the offline regression with `cargo test --offline --locked --manifest-path src-rust/Cargo.toml --no-default-features --test answer_routes`.
+
+## Phase 19 recovery across multiple providers
+
+In **Connections → Answer routing**, choose **Helium with local recovery** and save to opt in. Existing **Use Gemini Helium** settings keep their two-attempt policy. Check that the Local model and server are set up first. A loopback server can forward requests to other services.
+
+For a standalone answer, Hover follows the order below and stops at the first success.
+
+- With Neon or Carbon selected, Hover tries that model, then Helium, then the local server.
+- With Helium selected, Hover tries Helium and then the local server.
+- With Codex selected, Hover tries Helium, then the local server, then Codex. Without a Google key, Hover goes directly to Codex.
+- Other executors keep their selected model. Device only always stays local.
+
+The same transient HTTP rules as Phase 18 apply. A refused connection to the local server also allows the final Codex attempt. An uncertain timeout, authentication failure, invalid response or Retry-After header stops recovery. Hover tries each model at most once per question, up to three attempts total, including at most two direct cloud requests. Voice and Decision run separately. Each service may charge for its requests.
+
+After a qualifying Gemini answer failure, this policy skips the affected model for 60 seconds. **Refresh** in Connections updates the time remaining under **Answer health**. **Test connection** checks the selected model even while paused. A successful probe clears its pause. A failed probe leaves the original deadline unchanged. Pauses are held in memory for this session. No desktop actions or tools are retried.

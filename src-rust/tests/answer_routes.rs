@@ -47,6 +47,8 @@ const QUESTION: &str = "Why is the sky blue?";
 struct Fixture {
     calls: Vec<String>,
     neon: StatusCode,
+    outage: bool,
+    local_down: bool,
 }
 
 async fn generate(
@@ -57,6 +59,9 @@ async fn generate(
     let mut fixture = state.lock().unwrap();
     fixture.calls.push(uri.path().into());
     if uri.path() == "/api/chat" {
+        if fixture.local_down {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         assert_eq!(body["model"], "fixture");
         assert!(body["messages"][0]["content"]
             .as_str()
@@ -69,6 +74,10 @@ async fn generate(
         .unwrap()
         .starts_with("A connection test.")
     {
+        if fixture.outage && uri.path() == HELIUM {
+            return Json(json!({"candidates":[{"content":{"parts":[{"text":"READY"}]}}]}))
+                .into_response();
+        }
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
     }
     assert!(body["contents"][0]["parts"][0]["text"]
@@ -77,6 +86,8 @@ async fn generate(
         .contains(QUESTION));
     let error = Json(json!({"error":{"message":"private-upstream-detail"}}));
     match uri.path() {
+        NEON if fixture.outage => (StatusCode::TOO_MANY_REQUESTS, error).into_response(),
+        HELIUM if fixture.outage => (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
         HELIUM => {
             Json(json!({"candidates":[{"content":{"parts":[{"text":"Rayleigh scattering."}]}}]}))
                 .into_response()
@@ -102,6 +113,8 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
     let fixture = Arc::new(Mutex::new(Fixture {
         calls: vec![],
         neon: StatusCode::SERVICE_UNAVAILABLE,
+        outage: false,
+        local_down: false,
     }));
     let app = Router::new()
         .route("/models/{model}", post(generate))
@@ -110,8 +123,7 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
     tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
 
     let runtime = |route: &str| {
-        let dir = profile.path().join(route);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = tempfile::tempdir_in(profile.path()).unwrap().keep();
         let mut prefs: Prefs = serde_json::from_value(json!({"answer_route":route})).unwrap();
         prefs.local_model = "fixture".into();
         prefs.local_protocol = reflexdesk::settings::Protocol::Ollama;
@@ -247,5 +259,129 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
     assert!(ask("followup").await.is_err());
     assert_eq!(fixture.lock().unwrap().calls, [HELIUM, NEON]);
 
+    // Reproduce the live 429 then 503 without using a real model or account.
+    let rescue = runtime("rescue");
+    fixture.lock().unwrap().outage = true;
+    fixture.lock().unwrap().calls.clear();
+    let question = |id: &str| rescue.run(id.into(), QUESTION.into(), Origin::Local);
+    assert_eq!(question("double").await.unwrap()["answer"], "Local answer.");
+    assert!(question("double").await.is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [NEON, HELIUM, "/api/chat"]);
+    assert_eq!(rescue.store.conversation().unwrap().len(), 1);
+    let rows = rescue.snapshot()["answer_health"].clone();
+    assert_eq!(rows[0]["kind"], "rescue");
+    assert_eq!(rows[0]["cooldown_secs"], 0);
+    assert_eq!(rows[1]["status"], "HTTP 503");
+    assert_eq!(rows[2]["status"], "HTTP 429");
+    for row in [&rows[1], &rows[2]] {
+        assert!((1..=60).contains(&row["cooldown_secs"].as_u64().unwrap()));
+    }
+    fixture.lock().unwrap().calls.clear();
+    rescue.clear_chat();
+    assert_eq!(
+        question("cooldown").await.unwrap()["answer"],
+        "Local answer."
+    );
+    assert_eq!(fixture.lock().unwrap().calls, ["/api/chat"]);
+
+    // A successful explicit probe restores only that model.
+    let mut draft = rescue.preferences();
+    draft.vessel = reflexdesk::settings::Vessel::Helium;
+    connections
+        .handle(&rescue, "test_provider", json!({"draft":draft}))
+        .await
+        .unwrap();
+    assert_eq!(rescue.snapshot()["answer_health"][0]["cooldown_secs"], 0);
+    fixture.lock().unwrap().outage = false;
+    fixture.lock().unwrap().calls.clear();
+    rescue.clear_chat();
+    assert_eq!(
+        question("restored").await.unwrap()["answer"],
+        "Rayleigh scattering."
+    );
+    assert_eq!(fixture.lock().unwrap().calls, [HELIUM]);
+
+    // Exhaustion stops after the local attempt, even when every service returns a transient error.
+    let exhausted = runtime("rescue");
+    {
+        let mut state = fixture.lock().unwrap();
+        state.outage = true;
+        state.local_down = true;
+        state.calls.clear();
+    }
+    assert!(exhausted
+        .run("all".into(), QUESTION.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [NEON, HELIUM, "/api/chat"]);
+    assert_eq!(
+        exhausted.snapshot()["answer_health"][0]["status"],
+        "HTTP 503"
+    );
+    assert!(exhausted
+        .run("all".into(), QUESTION.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(fixture.lock().unwrap().calls.len(), 3);
+
+    let stopped = runtime("rescue");
+    fixture.lock().unwrap().calls.clear();
+    let cancel = async {
+        while stopped.snapshot()["answer_health"][0]["status"] != "HTTP 503" {
+            sleep(Duration::from_millis(10)).await;
+        }
+        stopped.stop();
+    };
+    let request = stopped.run("stop-final".into(), QUESTION.into(), Origin::Local);
+    let (result, ()) = timeout(Duration::from_secs(4), async {
+        tokio::join!(request, cancel)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [NEON, HELIUM]);
+    #[cfg(unix)]
+    {
+        // Verify the subscription leg without consulting the real CLI or its account.
+        use std::os::unix::fs::PermissionsExt;
+        std::env::set_var("HOME", profile.path());
+        let bin = profile.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cli = bin.join("codex");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+case "$1" in
+  login) echo "Logged in using ChatGPT" ;;
+  exec) cat >/dev/null; echo "Subscription fixture." ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        reflexdesk::providers::clear_executable_cache();
+        assert_eq!(reflexdesk::providers::executable("codex"), Some(cli));
+        let codex = runtime("rescue");
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        {
+            let mut prefs = codex.prefs.write().unwrap();
+            prefs.vessel = reflexdesk::settings::Vessel::Codex;
+            prefs.local_url = format!("http://{}", socket.local_addr().unwrap());
+        }
+        drop(socket);
+        fixture.lock().unwrap().calls.clear();
+        let answer = codex
+            .run("refused".into(), QUESTION.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(answer["answer"], "Subscription fixture.");
+        assert_eq!(fixture.lock().unwrap().calls, [HELIUM]);
+        let rows = codex.snapshot()["answer_health"].clone();
+        assert_eq!(rows[0]["model"], "Codex");
+        assert_eq!(rows[0]["kind"], "rescue");
+        assert_eq!(rows[1]["model"], "Local");
+        assert_eq!(rows[2]["status"], "HTTP 503");
+    }
     assert_eq!(json!(Prefs::default())["answer_route"], "off");
 }

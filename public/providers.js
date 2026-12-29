@@ -104,6 +104,7 @@ const answerRoutes = {
   off: 'Off · Use selected model',
   retry: 'Retry Gemini once',
   helium: 'Use Gemini Helium',
+  rescue: 'Helium with local recovery',
   local_fallback: 'Gemini with local fallback',
   local: 'Local answers only',
 }
@@ -111,15 +112,17 @@ const routeDetails = {
   off: 'The selected model answers directly.',
   retry: 'Native Gemini text requests retry once on a temporary error. Other models are unchanged.',
   helium: 'With Codex selected, Google receives the question first through Gemini Helium. On a temporary error, Codex gets the same question. Without a Google key, Hover uses Codex directly. Neon and Carbon fall back to Helium on temporary errors. Helium retries once. Other models are unchanged.',
+  rescue: 'Neon or Carbon runs first, followed by Helium and then the configured local server. Helium alone falls back to local. With Codex selected, Hover tries Gemini Helium, then local, then Codex. Without a Google key, Codex runs directly. A refused local connection also allows fallback to Codex. Other models are unchanged. Local servers may forward requests. This route skips Gemini models for 60 seconds after a temporary answer failure. Test bypasses the pause and clears it on success.',
   local_fallback: 'If Neon, Carbon or Helium has a temporary error, the configured local server gets the same question once. Check that it runs locally and does not forward requests. Other models are unchanged.',
   local: 'Only the configured local server (for example, Ollama) produces the final answer. There is no cloud fallback. Check that the server does not forward requests. Decision and voice may still send data to cloud services.',
 }
 
 export function answerHealth(rows = []) {
   if (!rows.length) return '<p class="hint">No answers or model tests yet this session.</p>'
-  return rows.map(({ model, status, kind, latency_ms, age_secs, attempts, failures }) =>
+  return rows.map(({ model, status, kind, latency_ms, age_secs, attempts, failures, cooldown_secs }) =>
     `<div class="provider-line"><span><strong>${safe(model)} · ${safe(status)}</strong>
-      <small>${safe(kind)} · ${safe(latency_ms)} ms · ${safe(age_secs)} s ago · Attempts ${safe(attempts)} · Failures ${safe(failures)}</small></span></div>`,
+      <small>${safe(kind)} · ${safe(latency_ms)} ms · ${safe(age_secs)} s ago · Attempts ${safe(attempts)} · Failures ${safe(failures)}</small>
+      ${cooldown_secs > 0 ? `<small>If enabled, Helium with local recovery skips this model for ${safe(cooldown_secs)} s</small>` : ''}</span></div>`,
   ).join('')
 }
 
@@ -169,12 +172,12 @@ export const providerForm = () => `<div class="group planner-settings">
 <div class="group">
   <label>Answer routing${select('answer_route', answerRoutes, 'Answer routing')}</label>
   <p class="hint" id="route-detail" role="status"></p>
-  <p class="hint" id="route-scope">Only for standalone plain text answers without prior conversation, screen context, tools or code. Retries and fallbacks can send your question to providers up to twice. Both attempts may be billed. No free tier is guaranteed. Recovery applies only to HTTP 429, 500, 502, 503 or 504 without Retry-After. Timeouts stop the request.</p>
+  <p class="hint" id="route-scope">Only for standalone plain text answers without prior conversation, screen context, tools or code. Voice and Decision are separate. Helium with local recovery allows up to three distinct attempts per question, including up to two cloud attempts. Other routes make at most two attempts. Each attempt may be billed. No free tier is guaranteed. Recovery from HTTP errors requires 429, 500, 502, 503 or 504 without Retry-After. Timeouts stop the request.</p>
 </div>
 <div class="group">
   <h2>Answer health</h2>
   <p class="hint">Latest standalone answer or connection test by provider this session. Refresh updates these figures without testing models.</p>
-  <div id="answer-health"></div>
+  <div id="answer-health" aria-live="polite"></div>
 </div>`
 
 export function providerPanel({ current, send, notify, values, changed, probe, protect, commit, edited }) {
