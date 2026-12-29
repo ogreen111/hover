@@ -24,10 +24,8 @@ fn score(summary: &str, named: bool) -> Option<&str> {
     let captures = SCORE.captures(summary.trim())?;
     if let Some(prose) = captures.get(5) {
         // Descriptive tails need a matching title before the score.
-        let description = prose
-            .as_str()
-            .strip_prefix("Known for ")
-            .unwrap_or(prose.as_str());
+        let prose = prose.as_str().to_ascii_lowercase();
+        let description = prose.strip_prefix("known for ").unwrap_or(&prose);
         if !named
             || (captures.get(1).is_none() && captures.get(3).is_none() && captures.get(4).is_none())
             || CLAIM.is_match(description)
@@ -196,7 +194,7 @@ mod tests {
     fn ranks_attributed_snippets_and_checks_the_whole_summary() {
         let mut data = json!({"mode":"search","rows":[
             {"source":"https://example.org","title":"Harbor Cafe",
-             "summary":"Harbor Cafe is rated 4.8 out of 5 stars based on 1,234 reviews. Known for fresh bread."},
+             "summary":"Harbor Cafe is rated 4.8 out of 5 stars based on 1,234 reviews. known for fresh bread."},
             {"source":"https://example.net","title":"Pier Grill",
              "summary":"Pier Grill — Rating: 4.9/5 (2,345 reviews) · Waterfront dining."},
             {"source":"https://example.com","title":"Lake Cafe",

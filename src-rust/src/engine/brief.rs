@@ -137,7 +137,7 @@ fn format_excerpts(
             };
             text
         };
-        let candidate = format!("{prefix}{text}");
+        let candidate = format!("{prefix}{text}").replace(['–', '—'], "-");
         if candidate.len() > 400 || !clean(&candidate, redactor) {
             continue;
         }
@@ -527,6 +527,11 @@ mod tests {
     fn phase16_preserves_whole_paragraphs_and_rejects_unsafe_pages() {
         let r = guard::Redactor::new(vec!["hiddenfixture".into()]);
         let page = |text: &str| json!({"mode":"search","rows":[{"source":"https://fort.example","title":"Fort Sumter","summary":text}]});
+        let titled = json!({"mode":"search","rows":[{"source":"https://fort.example","title":"Fort Sumter — History","summary":"# Fort Sumter"}]});
+        assert_eq!(
+            format_excerpts(&titled, &r, None, true).unwrap(),
+            "Reading list - fort.example: Fort Sumter - History"
+        );
         assert!(draft(&page("# Fort Sumter History and Facts."), &r).is_err());
         for text in [
             "The fort stands in Charleston Harbor.\n",
