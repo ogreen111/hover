@@ -58,16 +58,16 @@ pub(super) fn parse(text: &str) -> Option<Task> {
     } else {
         topic
     };
-    // Check command words outside the verified place and the lodging noun phrase.
-    let subject = subject.replace("bed and breakfast", "lodging");
+    // public_topic rejects command clauses while allowing conjunctions within a topic.
     if text.contains(char::is_control)
         || !brief_goal::public_topic(topic)
         || subject.split([' ', '-']).any(|word| {
             matches!(
                 word,
-                "and"
-                    | "then"
-                    | "or"
+                "then"
+                    | "book"
+                    | "purchase"
+                    | "reserve"
                     | "also"
                     | "compare"
                     | "my"
@@ -169,6 +169,7 @@ mod tests {
     fn public_subjects_and_state_codes_are_not_commands() {
         for subject in [
             "cafes near Portland OR",
+            "fish and chips restaurants",
             "cafes near Portland, ME",
             "bed and breakfasts near Portland, Oregon",
         ] {

@@ -7826,7 +7826,7 @@ async fn phase15_place_reply_keeps_ranking_and_destination() {
         .rt
         .run(
             "area".into(),
-            "Charleston, South Carolina.".into(),
+            "Okay, Charleston, South Carolina.".into(),
             Origin::Local,
         )
         .await
@@ -7896,7 +7896,7 @@ async fn phase15_smaller_list_needs_explicit_review_and_writes_once() {
         let job = tokio::spawn(async move {
             rt.run(
                 "smaller".into(),
-                "Use the smaller list".into(),
+                "Okay, use the smaller list.".into(),
                 Origin::Local,
             )
             .await

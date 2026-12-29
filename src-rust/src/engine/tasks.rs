@@ -96,9 +96,13 @@ impl PendingResearch {
         {
             return None;
         }
+        let lower = reply.to_lowercase();
+        if stop_request(reply) || lower.contains("never mind") || lower.contains("nevermind") {
+            return None;
+        }
         let topic = match self.next {
             Next::Alternative(pin, phrase) => {
-                if !crate::utterance::tail(reply).eq_ignore_ascii_case(phrase) {
+                if !crate::utterance::core(reply).eq_ignore_ascii_case(phrase) {
                     return None;
                 }
                 if chat.lock().unwrap().prepared_brief.as_ref() != Some(&pin) {
@@ -112,15 +116,21 @@ impl PendingResearch {
             }
             Next::Area(topic) => topic,
         };
-        if stop_request(reply) {
-            return None;
-        }
-        let area = crate::utterance::tail(reply).to_lowercase();
-        let area = area.strip_prefix("near ").unwrap_or(&area);
-        let Some(city) = crate::places::lookup(&format!("weather in {area}"))
-            .and_then(Result::ok)
-            .filter(|city| city.name == area || city.name.replace(", ", " ") == area)
-        else {
+        // Try the intact place first so “Great Falls” and the OK state code survive.
+        let city = [
+            lower.as_str(),
+            crate::utterance::lead(&lower),
+            crate::utterance::core(&lower),
+        ]
+        .into_iter()
+        .find_map(|area| {
+            let area = area.trim().trim_end_matches(['.', '!', '?']);
+            let area = area.strip_prefix("near ").unwrap_or(area);
+            crate::places::lookup(&format!("weather in {area}"))
+                .and_then(Result::ok)
+                .filter(|city| city.name == area || city.name.replace(", ", " ") == area)
+        });
+        let Some(city) = city else {
             return Some(Task::Invalid("No search started. Repeat the request with a US city and state instead of a private address."));
         };
         let query = format!("{topic} near {}", city.name.replace(", ", " "));
