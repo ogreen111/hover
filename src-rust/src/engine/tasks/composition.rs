@@ -41,24 +41,28 @@ pub(super) fn parse(text: &str) -> Option<Task> {
     // Remove dictation punctuation only for a recognized public city/state pair.
     let normalized;
     let lower = topic.to_lowercase();
-    let topic = if let Some((subject, area)) = lower
+    let mut subject = lower.as_str();
+    let topic = if let Some((prefix, area)) = lower
         .rsplit_once(" near ")
-        .filter(|(_, area)| area.contains(','))
+        .filter(|(_, area)| area.contains(',') || area.ends_with(" or") || area.ends_with(" me"))
     {
         if !crate::places::lookup(&format!("weather in {area}"))
             .and_then(Result::ok)
-            .is_some_and(|city| city.name == area)
+            .is_some_and(|city| city.name == area || city.name.replace(", ", " ") == area)
         {
             return Some(Task::Invalid("Choose a recognized US city and state."));
         }
+        subject = prefix;
         normalized = format!("{subject} near {}", area.replace(", ", " "));
         &normalized
     } else {
         topic
     };
+    // Check command words outside the verified place and the lodging noun phrase.
+    let subject = subject.replace("bed and breakfast", "lodging");
     if text.contains(char::is_control)
         || !brief_goal::public_topic(topic)
-        || topic.to_ascii_lowercase().split([' ', '-']).any(|word| {
+        || subject.split([' ', '-']).any(|word| {
             matches!(
                 word,
                 "and"
@@ -157,6 +161,21 @@ mod tests {
                 matches!(parse(text), Some(Task::SaveBrief { topic: Some(topic), selection, textedit })
                 if topic == "Lake Erie" && selection == expected && textedit == editor),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_subjects_and_state_codes_are_not_commands() {
+        for subject in [
+            "cafes near Portland OR",
+            "cafes near Portland, ME",
+            "bed and breakfasts near Portland, Oregon",
+        ] {
+            let goal = format!("Find {subject} and save a summary in Notes");
+            assert!(
+                matches!(parse(&goal), Some(Task::SaveBrief {topic:Some(t), ..}) if t.to_lowercase() == subject.to_lowercase().replace(", ", " ")),
+                "{goal}"
             );
         }
     }
