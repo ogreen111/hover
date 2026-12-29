@@ -59,8 +59,28 @@ impl Source {
                 url.query_pairs_mut()
                     .append_pair("query", format!("{name} {location}").trim());
             }
-        } else {
-            url.set_query(None);
+        } else if let Some(query) = url.query() {
+            // Keep page identifiers exactly as encoded, including duplicate keys.
+            if url
+                .query_pairs()
+                .any(|(k, v)| !plain(&k, r) || !plain(&v, r))
+            {
+                return None;
+            }
+            let kept = query
+                .split('&')
+                .filter(|part| {
+                    let key = part
+                        .split('=')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    !key.starts_with("utm_")
+                        && !matches!(key.as_str(), "tracking" | "gclid" | "fbclid")
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            url.set_query((!kept.is_empty()).then_some(&kept));
         }
         url.set_fragment(None);
         let link = url.to_string();
@@ -551,6 +571,18 @@ mod tests {
         row["summary"] = json!("There are tables on the patio overlooking the harbor.");
         assert!(!has_rating(&[row.clone()], &r));
         assert!(render(&[row], "Dining", 0, &r).unwrap().contains("patio"));
+    }
+
+    #[test]
+    fn phase17_citations_keep_distinct_review_pages() {
+        let rows = [
+            json!({"title":"Bay Cafe","summary":"4.2/5","source":"https://guide.org/reviews?id=42&utm_source=x"}),
+            json!({"title":"Pier Cafe","summary":"4.3/5","source":"https://guide.org/reviews?id=43&tag=a%2Fb"}),
+        ];
+        let out = render(&rows, "Dining", 2, &Redactor::default()).unwrap();
+        assert!(out.contains("https://guide.org/reviews?id=42"));
+        assert!(out.contains("https://guide.org/reviews?id=43&tag=a%2Fb"));
+        assert!(!out.contains("utm_source"));
     }
 
     #[test]
