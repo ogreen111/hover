@@ -573,11 +573,16 @@ impl Connections {
                     return Ok(json!({"models":models,"provider":p.vessel}));
                 }
                 let time = Instant::now();
-                let response=providers::generate(&rt.http,&k,&p,"A connection test. Reply with only the single word READY in upper case. No tools.",None,false).await?;
-                ensure!(
-                    ready(&response),
-                    "Unexpected reply. Check the selected model."
-                );
+                let response = providers::generate(
+                    &rt.http, &k, &p,
+                    "A connection test. Reply with only the single word READY in upper case. No tools.",
+                    None, false,
+                ).await.and_then(|reply| {
+                    ensure!(ready(&reply), "Unexpected reply. Check the selected model.");
+                    Ok(reply)
+                });
+                rt.answer_health.record(p.vessel, "test", time, &response);
+                response?;
                 return Ok(json!({"ok":true,"provider":p.vessel,"ms":time.elapsed().as_millis()}));
             }
             _ => bail!("Unknown connection control"),

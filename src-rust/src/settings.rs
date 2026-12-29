@@ -323,12 +323,24 @@ impl CodexPreset {
     }
 }
 
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerRoute {
+    #[default]
+    Off,
+    Retry,
+    Helium,
+    LocalFallback,
+    Local,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefs {
     #[serde(skip)]
     pub recovery: bool,
     pub vessel: Vessel,
+    pub answer_route: AnswerRoute,
     pub voice: Speech,
     pub reflex: bool,
     pub local_only: bool,
@@ -380,6 +392,7 @@ impl Default for Prefs {
         Self {
             recovery: false,
             vessel: Vessel::Gemini,
+            answer_route: AnswerRoute::Off,
             voice: Speech::Fish,
             reflex: true,
             local_only: false,
@@ -489,9 +502,16 @@ impl Prefs {
                     && !self.workspace,
                 "Device only requires Local, Text only, local search and model targeting"
             );
+        }
+        if self.local_only
+            || matches!(
+                self.answer_route,
+                AnswerRoute::Local | AnswerRoute::LocalFallback
+            )
+        {
             ensure!(
                 !self.local_model.to_ascii_lowercase().ends_with("cloud"),
-                "Choose a local model for Device only"
+                "Choose a local model for Device only or local answers"
             );
         }
         api_base(&self.local_url, true, self.local_protocol)?;

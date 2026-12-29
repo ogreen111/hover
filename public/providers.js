@@ -1,4 +1,4 @@
-import { $, all, icon, option, select, sw, providers, codexPresets, voices, fireIcon } from './layout.js'
+import { $, all, icon, option, select, sw, safe, providers, codexPresets, voices, fireIcon } from './layout.js'
 
 const router = 'https://openrouter.ai/api/v1'
 const trustedRouter = 'https://api.trustedrouter.com/v1'
@@ -100,6 +100,29 @@ export const pendingLogin =
       <div class="button-row"><input type="password" spellcheck="false" id="sign-in-code" aria-label="One-time sign-in code" autocomplete="off" placeholder="Paste code" maxlength="4096"><button type="button" class="soft" data-auth="code">Continue</button></div>
     </details>
   </section>`
+const answerRoutes = {
+  off: 'Off · Use selected model',
+  retry: 'Retry Gemini once',
+  helium: 'Use Gemini Helium',
+  local_fallback: 'Gemini with local fallback',
+  local: 'Local answers only',
+}
+const routeDetails = {
+  off: 'The selected model answers directly.',
+  retry: 'Native Gemini text requests retry once on a temporary error. Other models are unchanged.',
+  helium: 'With Codex selected, Google receives the question first through Gemini Helium. On a temporary error, Codex gets the same question. Without a Google key, Hover uses Codex directly. Neon and Carbon fall back to Helium on temporary errors. Helium retries once. Other models are unchanged.',
+  local_fallback: 'If Neon, Carbon or Helium has a temporary error, the configured local server gets the same question once. Check that it runs locally and does not forward requests. Other models are unchanged.',
+  local: 'Only the configured local server (for example, Ollama) produces the final answer. There is no cloud fallback. Check that the server does not forward requests. Decision and voice may still send data to cloud services.',
+}
+
+export function answerHealth(rows = []) {
+  if (!rows.length) return '<p class="hint">No answers or model tests yet this session.</p>'
+  return rows.map(({ model, status, kind, latency_ms, age_secs, attempts, failures }) =>
+    `<div class="provider-line"><span><strong>${safe(model)} · ${safe(status)}</strong>
+      <small>${safe(kind)} · ${safe(latency_ms)} ms · ${safe(age_secs)} s ago · Attempts ${safe(attempts)} · Failures ${safe(failures)}</small></span></div>`,
+  ).join('')
+}
+
 export const providerForm = () => `<div class="group planner-settings">
   <div class="panel-head"><h2>Execution model</h2><span class="plan-kind" id="planner-billing"></span></div>
   <p class="hint">Runs multi-step tasks and answers questions. Simple commands run directly. Web research uses Firecrawl. Grok searches run in your browser.</p>
@@ -142,9 +165,21 @@ export const providerForm = () => `<div class="group planner-settings">
   ${sw('local_only', 'Device only', 'Use a local model, text input and local memory. Blocks cloud requests from the app. Check that your model server also runs locally.')}
   ${sw('reflex', 'Gemini Decision 2', 'Choose the next action as the task progresses. Uses your Google API key during active tasks.')}
   <div class="field-grid" id="budget-line"><label>Daily Decision budget in USD<input id="budget" type="number" step="0.001" min="0" max="10000"></label><p class="hint">Estimated at $0.10 per million input tokens. The counter resets at midnight UTC.</p></div>
+</div>
+<div class="group">
+  <label>Answer routing${select('answer_route', answerRoutes, 'Answer routing')}</label>
+  <p class="hint" id="route-detail" role="status"></p>
+  <p class="hint" id="route-scope">Only for standalone plain text answers without prior conversation, screen context, tools or code. Retries and fallbacks can send your question to providers up to twice. Both attempts may be billed. No free tier is guaranteed. Recovery applies only to HTTP 429, 500, 502, 503 or 504 without Retry-After. Timeouts stop the request.</p>
+</div>
+<div class="group">
+  <h2>Answer health</h2>
+  <p class="hint">Latest standalone answer or connection test by provider this session. Refresh updates these figures without testing models.</p>
+  <div id="answer-health"></div>
 </div>`
 
 export function providerPanel({ current, send, notify, values, changed, probe, protect, commit, edited }) {
+  const route = $('#answer_route')
+  route.setAttribute('aria-describedby', 'route-detail route-scope')
   let waiting = null,
     request = 0,
     lastHealth = null,
@@ -223,6 +258,10 @@ export function providerPanel({ current, send, notify, values, changed, probe, p
     const locked = $('#local_only').checked
     for (const id of ['planner', 'reflex', 'embedding', 'allow-workspace', 'voice'])
       $('#' + id).disabled = locked
+    route.disabled = locked
+    $('#route-detail').textContent = locked
+      ? 'Device only overrides answer routing. Your selection is paused.'
+      : routeDetails[route.value]
     const target = $('#reflex').checked && keys.google
     $('#target-info').textContent = target ? 'Decision 2' : 'Model targeting'
     $('#voice-info').textContent = voices[$('#voice').value]

@@ -1,0 +1,251 @@
+use anyhow::Result;
+use axum::{
+    extract::State,
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use reflexdesk::{
+    decision,
+    engine::{Network, Runtime},
+    guard::Interlock,
+    model::{Action, Frame, Origin, Permissions, WindowInfo},
+    platform::DesktopDriver,
+    settings::{Keys, Prefs, Speech},
+};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use tokio::time::{sleep, timeout, Duration};
+
+struct Desk;
+impl DesktopDriver for Desk {
+    fn permissions(&self) -> Permissions {
+        Permissions::default()
+    }
+    fn permissions_page(&self, _: &str) -> Result<()> {
+        panic!("unexpected permissions request")
+    }
+    fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+        Ok(())
+    }
+    fn observe(&self, _: bool) -> Result<Frame> {
+        Ok(Frame::default())
+    }
+    fn system_command(&self, _: &str) -> Result<Option<String>> {
+        panic!("unexpected system command")
+    }
+    fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+        panic!("unexpected desktop input")
+    }
+}
+
+const NEON: &str = "/models/gemini-4-neon:generateContent";
+const HELIUM: &str = "/models/gemini-helium:generateContent";
+const QUESTION: &str = "Why is the sky blue?";
+
+struct Fixture {
+    calls: Vec<String>,
+    neon: StatusCode,
+}
+
+async fn generate(
+    State(state): State<Arc<Mutex<Fixture>>>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut fixture = state.lock().unwrap();
+    fixture.calls.push(uri.path().into());
+    if uri.path() == "/api/chat" {
+        assert_eq!(body["model"], "fixture");
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(QUESTION));
+        return Json(json!({"message":{"content":"Local answer."}})).into_response();
+    }
+    if body["contents"][0]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("A connection test.")
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
+    }
+    assert!(body["contents"][0]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(QUESTION));
+    let error = Json(json!({"error":{"message":"private-upstream-detail"}}));
+    match uri.path() {
+        HELIUM => {
+            Json(json!({"candidates":[{"content":{"parts":[{"text":"Rayleigh scattering."}]}}]}))
+                .into_response()
+        }
+        NEON if fixture.neon == StatusCode::TOO_MANY_REQUESTS => {
+            (fixture.neon, [("retry-after", "2")], error).into_response()
+        }
+        NEON => (fixture.neon, error).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+// Both the Google base and the isolated profile are process-wide.
+#[tokio::test]
+async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
+    let profile = tempfile::tempdir().unwrap();
+    std::env::set_var("HOVER_DATA_DIR", profile.path());
+    std::env::remove_var("HOVER_ENV_FILE");
+    std::env::set_var("GOOGLE_API_KEY", "fixture-google-key-0000");
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    decision::set_loopback_base(&base).unwrap();
+    let fixture = Arc::new(Mutex::new(Fixture {
+        calls: vec![],
+        neon: StatusCode::SERVICE_UNAVAILABLE,
+    }));
+    let app = Router::new()
+        .route("/models/{model}", post(generate))
+        .route("/api/chat", post(generate))
+        .with_state(fixture.clone());
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+
+    let runtime = |route: &str| {
+        let dir = profile.path().join(route);
+        std::fs::create_dir(&dir).unwrap();
+        let mut prefs: Prefs = serde_json::from_value(json!({"answer_route":route})).unwrap();
+        prefs.local_model = "fixture".into();
+        prefs.local_protocol = reflexdesk::settings::Protocol::Ollama;
+        prefs.local_url = base.clone();
+        prefs.voice = Speech::Text;
+        prefs.embedding = false;
+        prefs.workspace = false;
+        prefs.reflex = false;
+        Runtime::new(
+            dir,
+            Arc::new(Desk),
+            Keys::load(false),
+            prefs,
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap()
+    };
+    let rt = runtime("helium");
+    let ask = |id: &str| rt.run(id.into(), QUESTION.into(), Origin::Local);
+    let reply = ask("sky").await.unwrap();
+    assert_eq!(reply["answer"], "Rayleigh scattering.");
+    assert!(ask("sky").await.is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [NEON, HELIUM]);
+    let turns = rt.store.conversation().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["text"], reply["answer"]);
+
+    let health = rt.snapshot()["answer_health"].clone();
+    assert_eq!(health.as_array().unwrap().len(), 2);
+    assert_eq!(health[0]["model"], "Gemini Helium");
+    assert_eq!(health[1]["model"], "Gemini Neon");
+    assert_eq!(health[0]["status"], "Available");
+    assert_eq!(health[0]["kind"], "fallback");
+    assert_eq!(health[1]["status"], "HTTP 503");
+    assert_eq!(health[1]["kind"], "primary");
+    for (i, row) in health.as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["attempts"], 1);
+        assert_eq!(row["failures"], i);
+        assert!(row["latency_ms"].is_u64());
+        assert!(row["age_secs"].is_u64());
+    }
+    for (id, status) in [
+        ("auth", StatusCode::UNAUTHORIZED),
+        ("limited", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        rt.clear_chat();
+        fixture.lock().unwrap().neon = status;
+        assert!(ask(id).await.is_err());
+        let latest = &rt.snapshot()["answer_health"][0];
+        assert_eq!(latest["model"], "Gemini Neon");
+        assert_eq!(latest["status"], format!("HTTP {}", status.as_u16()));
+    }
+    assert_eq!(fixture.lock().unwrap().calls, [NEON, HELIUM, NEON, NEON]);
+    let snapshot = rt.snapshot().to_string();
+    assert!(!snapshot.contains("private-upstream-detail"));
+    assert!(!snapshot.contains("fixture-google-key-0000"));
+
+    fixture.lock().unwrap().neon = StatusCode::SERVICE_UNAVAILABLE;
+    let retry = runtime("retry");
+    let cancel = async {
+        while retry.snapshot()["answer_health"][0]["status"] != "HTTP 503" {
+            sleep(Duration::from_millis(10)).await;
+        }
+        retry.stop();
+    };
+    let request = retry.run("stop".into(), QUESTION.into(), Origin::Local);
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(request, cancel)
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().to_string().contains("Stopped"));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture.lock().unwrap().calls,
+        [NEON, HELIUM, NEON, NEON, NEON]
+    );
+    fixture.lock().unwrap().calls.clear();
+    retry.clear_chat();
+    assert!(retry
+        .run("twice".into(), QUESTION.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [NEON, NEON]);
+    let latest = retry.snapshot()["answer_health"][0].clone();
+    assert_eq!(latest["kind"], "retry");
+    assert_eq!(latest["failures"], 3);
+
+    for route in ["local", "local_fallback"] {
+        fixture.lock().unwrap().calls.clear();
+        let local = runtime(route);
+        let result = local
+            .run("local".into(), QUESTION.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(result["answer"], "Local answer.");
+        let expected = if route == "local" {
+            vec!["/api/chat"]
+        } else {
+            vec![NEON, "/api/chat"]
+        };
+        assert_eq!(fixture.lock().unwrap().calls, expected);
+        assert_eq!(local.snapshot()["answer_health"][0]["model"], "Local");
+    }
+    // An explicit connection test must report the chosen model, never a rescue.
+    fixture.lock().unwrap().calls.clear();
+    let connections = reflexdesk::connections::Connections::new(false);
+    let probe = connections
+        .handle(&rt, "test_provider", json!({"draft":rt.preferences()}))
+        .await;
+    assert!(probe.is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [NEON]);
+    assert_eq!(rt.snapshot()["answer_health"][0]["kind"], "test");
+
+    let default = runtime("off");
+    fixture.lock().unwrap().calls.clear();
+    assert!(default
+        .run("default".into(), QUESTION.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [NEON]);
+
+    rt.clear_chat();
+    fixture.lock().unwrap().calls.clear();
+    rt.prefs.write().unwrap().vessel = reflexdesk::settings::Vessel::Codex;
+    let answer = ask("codex").await.unwrap();
+    assert_eq!(answer["answer"], "Rayleigh scattering.");
+    assert_eq!(fixture.lock().unwrap().calls, [HELIUM]);
+    assert_eq!(rt.preferences().vessel, reflexdesk::settings::Vessel::Codex);
+    // No prior conversation context may be disclosed to a fallback provider.
+    rt.prefs.write().unwrap().vessel = reflexdesk::settings::Vessel::Gemini;
+    assert!(ask("followup").await.is_err());
+    assert_eq!(fixture.lock().unwrap().calls, [HELIUM, NEON]);
+
+    assert_eq!(json!(Prefs::default())["answer_route"], "off");
+}

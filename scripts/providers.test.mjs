@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { compatibleKey } from '../public/providers.js'
+import { answerHealth, compatibleKey } from '../public/providers.js'
 
 const state = { keys: {}, router_key: true, trustedrouter_key: true }
 
@@ -39,4 +39,17 @@ test('Gemini Helium is selectable alongside Neon and Carbon', async () => {
   assert.equal(providers.helium, 'Gemini Helium · API')
   assert.equal(providers.gemini, 'Gemini 4 Neon · API')
   assert.equal(providers.carbon, 'Gemini 4 Carbon · API')
+})
+
+test('answer health preserves newest-first observations and renders only escaped metrics', () => {
+  assert.match(answerHealth(), /No answers/)
+  assert.equal(answerHealth([]), answerHealth())
+  const row = {
+    model: '<b>Helium</b>', status: 'ok', kind: 'fallback', latency_ms: 120, age_secs: 0,
+    attempts: 2, failures: 1, prompt: 'private question', error: 'private diagnostics',
+  }
+  const html = answerHealth([row, { ...row, model: 'Neon', status: '<error>', kind: 'primary', age_secs: 5 }])
+  assert.match(html, /&lt;b&gt;Helium&lt;\/b&gt; · ok[\s\S]*fallback · 120 ms · 0 s ago · Attempts 2 · Failures 1/)
+  assert.match(html, /Helium[\s\S]*Neon · &lt;error&gt;/)
+  assert.doesNotMatch(html, /private|<b>|<error>/)
 })

@@ -65,6 +65,7 @@ const fixtures = (opts = 'light') => {
     prefs: {
       vessel: 'codex',
       local_only: false,
+      answer_route: 'off',
       client_yolo: false,
       codex_profile: '',
       claude_profile: '',
@@ -1651,7 +1652,28 @@ const run = async (engine) => {
         )
         await page.waitForFunction((notice) => document.querySelector('#notice').textContent === notice, switched)
         assert.equal((await calls('prefs')).length, saveCount)
+        assert.equal(await page.inputValue('#answer_route'), 'off')
+        assert.match(await page.innerText('#answer-health'), /No answers/)
+        const testsBeforeRefresh = (await calls('test_provider')).length
+        await page.selectOption('#answer_route', 'local_fallback')
+        assert.match(await page.innerText('#route-detail'), /configured local server/)
+        await page.selectOption('#answer_route', 'retry')
+        assert.match(await page.innerText('#route-detail'), /Native Gemini/)
+        await page.selectOption('#answer_route', 'helium')
+        assert.match(await page.innerText('#route-detail'), /Codex.*Google.*Helium/)
+        await page.evaluate(() => {
+          lab.state.answer_health = [
+            { model: 'Helium', status: 'ok', kind: 'test', latency_ms: 240, age_secs: 3, attempts: 2, failures: 1 },
+          ]
+        })
+        await action('refresh')
+        await page.waitForSelector('#answer-health .provider-line')
+        assert.match(await page.innerText('#answer-health'), /Helium · ok\s+test · 240 ms · 3 s ago · Attempts 2 · Failures 1/)
+        assert.equal((await calls('test_provider')).length, testsBeforeRefresh)
+        assert.equal(await page.inputValue('#answer_route'), 'helium')
         await click('#local_only + .switch')
+        assert.equal(await page.isDisabled('#answer_route'), true)
+        assert.match(await page.innerText('#route-detail'), /Device only overrides/)
         assert.equal(await page.inputValue('#planner'), 'local')
         assert.equal(await page.inputValue('#voice'), 'text')
         for (const id of ['reflex', 'embedding', 'allow-workspace']) {
@@ -1662,6 +1684,8 @@ const run = async (engine) => {
         await action('discard')
         assert.equal(await page.inputValue('#planner'), 'claude')
         assert.equal(await page.inputValue('#voice'), 'fish')
+        assert.equal(await page.isDisabled('#answer_route'), false)
+        assert.equal(await page.inputValue('#answer_route'), 'off')
         await page.selectOption('#planner', 'helium')
         assert(await page.isVisible('#planner-key'))
         assert.match(await page.innerText('#planner-hint'), /Google AI/)
@@ -1682,6 +1706,8 @@ const run = async (engine) => {
         // A field changed only elsewhere joins the draft instead of blocking it.
         await page.waitForSelector('#discard-settings', { state: 'hidden' })
         await page.fill('#budget', '2')
+        await page.selectOption('#answer_route', 'local')
+        assert.match(await page.innerText('#route-detail'), /Ollama.*no cloud fallback.*Decision and voice/)
         await page.evaluate(() => {
           lab.state.settings_id = 'connected-elsewhere'
           lab.state.prefs.vessel = 'claude'
@@ -1691,6 +1717,7 @@ const run = async (engine) => {
         assert.equal(await page.innerText('#save-hint'), 'Unsaved changes')
         await click('.save-bar .primary')
         await page.waitForFunction(() => lab.state.prefs.budget === 2)
+        assert.equal(await page.evaluate(() => lab.state.prefs.answer_route), 'local')
         assert.equal(await page.evaluate(() => lab.state.prefs.vessel), 'claude')
         await page.waitForSelector('#discard-settings', { state: 'hidden' })
         await page.selectOption('#planner', 'codex')

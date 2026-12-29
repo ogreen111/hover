@@ -3,7 +3,7 @@ import { MicCheck } from './mic-check.js'
 import { geminiSettings, catalogDialog, catalog } from './voice-catalog.js'
 import { phoneForm, phonePanel } from './phone-panel.js'
 import { bridgeForm, bridgePanel } from './bridge.js'
-import { providerForm, providerPanel, pendingLogin, compatibleKey } from './providers.js'
+import { answerHealth, providerForm, providerPanel, pendingLogin, compatibleKey } from './providers.js'
 import { $, all, icon, safe, option, select, sw, header, voices, googleVoice, fireIcon } from './layout.js'
 
 const services = {
@@ -344,6 +344,7 @@ export function connections({ send, save, refresh, current, notify, protect }) {
   const render = (s = current(), force = false) => {
     if (!s?.prefs) return
     diagnostics.paint()
+    $('#answer-health').innerHTML = answerHealth(s.answer_health)
     const source = {
       vault: 'System credential store',
       home: 'Home configuration',

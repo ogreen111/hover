@@ -355,3 +355,19 @@ For a separate, view-only comparison, add a Google Places API (New) key in Conne
 On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 110 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
 
 For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.
+
+## Phase 18 answer routing
+
+Open **Connections → Answer routing**, choose a policy and save. New and existing profiles start with **Off**. Start a new chat and ask “Why is the sky blue?” to try a standalone answer. **Test connection** always checks the model selected in the draft directly.
+
+- **Off** uses the selected executor once.
+- **Retry Gemini once** gives Neon, Carbon or Helium one more attempt after a temporary service error.
+- **Use Gemini Helium** sends a standalone Codex question to Google first. Codex receives the question if Helium has a temporary error. Without a Google key, Hover uses Codex directly. With Neon or Carbon selected, Helium is the backup. With Helium selected, Hover retries Helium once.
+- **Gemini with local fallback** tries your configured loopback server after a temporary Neon, Carbon or Helium error.
+- **Local answers only** sends eligible questions straight to the configured local server. Check that the server and model run locally. Choose **Device only** to disable cloud services throughout Hover, including Decision and voice.
+
+Recovery waits one second after HTTP 429, 500, 502, 503 or 504. A Retry-After header stops automatic recovery. So do authorization errors, missing credentials, ambiguous network failures and invalid responses. Stop cancels the pending attempt. The limit is two answer attempts per eligible request. Both can incur charges. The Decision budget applies separately.
+
+Follow-ups with chat history, screen context, code proposals, workflows, desktop actions and tool calls keep their existing routes. Recovery never restarts a task or repeats a save. **Answer health** shows the latest observation and counts per provider since launch. Refresh updates the display without probing providers. The health record excludes prompts, keys, endpoint addresses and response bodies.
+
+Run the offline regression with `cargo test --offline --locked --manifest-path src-rust/Cargo.toml --no-default-features --test answer_routes`.
