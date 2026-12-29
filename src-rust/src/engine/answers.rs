@@ -1,5 +1,6 @@
 // Recovery stays inside the final text generation. Never retry a task, plan or tool.
 use super::*;
+use crate::providers::SubscriptionFailure;
 use crate::settings::{AnswerRoute, HttpFailure, Vessel};
 
 #[derive(Default)]
@@ -54,12 +55,18 @@ impl Health {
         started: Instant,
         result: &Result<String>,
     ) {
+        let failure = result
+            .as_ref()
+            .err()
+            .and_then(|err| err.downcast_ref::<SubscriptionFailure>());
         let cooling = kind != "test"
-            && matches!(vessel, Vessel::Gemini | Vessel::Carbon | Vessel::Helium)
-            && result.as_ref().is_err_and(transient);
-        let status = match result {
-            Ok(_) => "Available".into(),
-            Err(e) => crate::settings::failed_status(e)
+            && (failure.is_some()
+                || matches!(vessel, Vessel::Gemini | Vessel::Carbon | Vessel::Helium)
+                    && result.as_ref().is_err_and(transient));
+        let status = match (result, failure) {
+            (Ok(_), _) => "Available".into(),
+            (_, Some(reason)) => reason.to_string(),
+            (Err(e), _) => crate::settings::failed_status(e)
                 .map(|code| format!("HTTP {code}"))
                 .unwrap_or_else(|| "Failed".into()),
         };
@@ -115,6 +122,8 @@ fn route(p: &Prefs, google_available: bool) -> Vec<Vessel> {
         return vec![Local];
     }
     match (p.answer_route, p.vessel) {
+        (AnswerRoute::Subscription, Codex) => vec![Codex, Claude, Local],
+        (AnswerRoute::Subscription, Claude) => vec![Claude, Codex, Local],
         (AnswerRoute::Rescue, Codex) if google_available => vec![Helium, Local, Codex],
         (AnswerRoute::Rescue, Gemini | Carbon) => vec![p.vessel, Helium, Local],
         (AnswerRoute::Rescue, Helium) => vec![Helium, Local],
@@ -140,7 +149,30 @@ impl Run<'_> {
         prefs.vessel = vessel;
         self.via = prefs.executor();
         let started = Instant::now();
-        let result = providers::generate(c.http, c.k, &prefs, prompt, None, false).await;
+        let result = async {
+            if prefs.answer_route == AnswerRoute::Subscription
+                && matches!(c.p.vessel, Vessel::Codex | Vessel::Claude)
+            {
+                if vessel == Vessel::Local {
+                    // Never attach a configured gateway key to automatic recovery.
+                    let mut keys = c.k.clone();
+                    keys.disable_local();
+                    return providers::generate(c.http, &keys, &prefs, prompt, None, false).await;
+                }
+                let name = if vessel == Vessel::Codex {
+                    "codex"
+                } else {
+                    "claude"
+                };
+                let account = crate::accounts::Account::from_prefs(name, &prefs)?;
+                if !account.subscription_ready(c.k).await? {
+                    return Err(anyhow::Error::msg(SubscriptionFailure::Unavailable));
+                }
+                self.ready().await?;
+            }
+            providers::generate(c.http, c.k, &prefs, prompt, None, false).await
+        }
+        .await;
         self.engine
             .answer_health
             .record(vessel, kind, started, &result);
@@ -149,15 +181,22 @@ impl Run<'_> {
 
     pub(super) async fn plain_answer(&mut self, c: &Session<'_>, prompt: &str) -> Result<String> {
         let mut path = route(c.p, c.k.present("google"));
-        if c.p.answer_route == AnswerRoute::Rescue {
+        let subscription = c.p.answer_route == AnswerRoute::Subscription
+            && matches!(c.p.vessel, Vessel::Codex | Vessel::Claude);
+        if subscription || c.p.answer_route == AnswerRoute::Rescue {
             let rows = self.engine.answer_health.0.lock().unwrap();
             path.retain(|model| {
-                !rows
-                    .iter()
-                    .any(|r| r.vessel == *model && r.cooldown_secs() > 0)
+                let eligible = if subscription {
+                    matches!(model, Vessel::Codex | Vessel::Claude)
+                } else {
+                    matches!(model, Vessel::Gemini | Vessel::Carbon | Vessel::Helium)
+                };
+                !eligible
+                    || !rows
+                        .iter()
+                        .any(|r| r.vessel == *model && r.cooldown_secs() > 0)
             });
         }
-        // Every rescue chain includes a non-Gemini provider. Only Gemini can cool down.
         let mut attempts = path.into_iter();
         let mut current = attempts.next().context("No answer model available")?;
         let mut result = self.answer_attempt(c, prompt, current, "primary").await;
@@ -167,7 +206,12 @@ impl Run<'_> {
                 && err
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
-            if !transient(err) && !refused {
+            let recover = if subscription {
+                err.is::<SubscriptionFailure>()
+            } else {
+                transient(err) || refused
+            };
+            if !recover {
                 break;
             }
             let (kind, message) = if next == current {
@@ -200,6 +244,21 @@ mod tests {
             p.vessel = model;
             assert_eq!(route(&p, true), [model]);
         }
+        p.answer_route = AnswerRoute::Subscription;
+        for model in [Openai, Anthropic, Local, Compatible, Gemini, Carbon, Helium] {
+            p.vessel = model;
+            assert_eq!(route(&p, true), [model]);
+        }
+        p.vessel = Codex;
+        assert_eq!(route(&p, true), [Codex, Claude, Local]);
+        p.vessel = Claude;
+        assert_eq!(route(&p, false), [Claude, Codex, Local]);
+        p.local_only = true;
+        assert_eq!(route(&p, true), [Local]);
+        p.local_only = false;
+        p.local_model = "remote:Cloud".into();
+        assert!(p.validate().is_err());
+        p.local_model = "fixture".into();
         p.answer_route = AnswerRoute::Helium;
         for model in [Claude, Openai, Anthropic, Local, Compatible] {
             p.vessel = model;

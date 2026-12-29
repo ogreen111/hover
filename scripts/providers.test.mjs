@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { answerHealth, compatibleKey } from '../public/providers.js'
+import { answerHealth, compatibleKey, providerForm } from '../public/providers.js'
 
 const state = { keys: {}, router_key: true, trustedrouter_key: true }
 
@@ -60,4 +60,18 @@ test('answer health shows the third attempt and only active recovery pauses', ()
   for (const cooldown_secs of [0, undefined])
     assert.doesNotMatch(answerHealth([{ ...row, cooldown_secs }]), /skips this model/)
   assert.match(answerHealth([{ ...row, model: 'Helium', kind: 'primary', status: '429', cooldown_secs: 42 }]), /If enabled, Helium with local recovery skips this model for 42 s/)
+})
+
+test('Subscription first is opt-in and covers only standalone answers', () => {
+  const form = providerForm()
+  assert.match(form, /<select id="answer_route"[^>]*><option value="off">.*<option value="subscription">Subscription first<\/option>/)
+  assert.match(form, /standalone plain text answers.*Voice and Decision are separate.*never retries actions.*Subscription first.*three distinct attempts/)
+})
+
+test('CLI cooldowns identify Subscription first in answer health', () => {
+  for (const model of ['Codex', 'Claude']) {
+    const row = { model, status: 'unavailable', kind: 'primary', latency_ms: 10, age_secs: 2, attempts: 1, failures: 1 }
+    assert.match(answerHealth([{ ...row, cooldown_secs: 58 }]), /Subscription first skips this model for 58 s/)
+    assert.doesNotMatch(answerHealth([{ ...row, cooldown_secs: 0 }]), /skips this model/)
+  }
 })

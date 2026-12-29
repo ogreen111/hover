@@ -382,6 +382,161 @@ esac
         assert_eq!(rows[0]["kind"], "rescue");
         assert_eq!(rows[1]["model"], "Local");
         assert_eq!(rows[2]["status"], "HTTP 503");
+
+        use reflexdesk::settings::Vessel;
+        let claude = bin.join("claude");
+        std::fs::write(&claude, r#"#!/bin/sh
+if [ "$1" = auth ]; then
+  echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}'
+  exit 0
+fi
+cat >/dev/null
+echo 'Claude answer.'
+"#).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+        reflexdesk::providers::clear_executable_cache();
+        assert_eq!(
+            reflexdesk::providers::executable("claude"),
+            Some(claude.clone())
+        );
+        let subscription = || {
+            let rt = runtime("subscription");
+            rt.prefs.write().unwrap().vessel = Vessel::Codex;
+            rt
+        };
+        fixture.lock().unwrap().calls.clear();
+        fixture.lock().unwrap().local_down = false;
+        let first = subscription();
+        let fresh = tempfile::tempdir().unwrap();
+        let defaults = reflexdesk::settings::load_prefs(fresh.path(), &first.secrets());
+        assert_eq!(defaults.vessel, Vessel::Codex);
+        assert!(!defaults.reflex);
+        assert_eq!(json!(defaults)["answer_route"], "off");
+        let ask = |id: &str| first.run(id.into(), QUESTION.into(), Origin::Local);
+        assert_eq!(
+            ask("primary").await.unwrap()["answer"],
+            "Subscription fixture."
+        );
+        let reverse = subscription();
+        reverse.prefs.write().unwrap().vessel = Vessel::Claude;
+        let reverse_ask = |id: &str| reverse.run(id.into(), QUESTION.into(), Origin::Local);
+        assert_eq!(
+            reverse_ask("claude").await.unwrap()["answer"],
+            "Claude answer."
+        );
+        reverse.clear_chat();
+        reverse.prefs.write().unwrap().claude_use_token = true;
+        assert_eq!(
+            reverse_ask("token").await.unwrap()["answer"],
+            "Subscription fixture."
+        );
+        let rows = reverse.snapshot()["answer_health"].clone();
+        assert_eq!(rows[0]["model"], "Codex");
+        assert_eq!(rows[1]["status"], "Subscription unavailable");
+        // The saved route must survive opening Hover again, even with a Google key present.
+        reflexdesk::settings::save_prefs(fresh.path(), &first.preferences(), &first.secrets())
+            .unwrap();
+        assert_eq!(
+            reflexdesk::settings::load_prefs(fresh.path(), &first.secrets()),
+            first.preferences()
+        );
+        let codex_path = bin.join("codex");
+        std::fs::write(
+            &codex_path,
+            r#"#!/bin/sh
+if [ "$1" = login ]; then echo "Logged in using ChatGPT"; exit 0; fi
+cat >/dev/null
+echo "ERROR: You've hit your usage limit. private-fixture" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        // Existing conversation must not cross accounts.
+        assert!(ask("followup").await.is_err());
+        first.clear_chat();
+        assert_eq!(ask("quota").await.unwrap()["answer"], "Claude answer.");
+        let health = first.snapshot()["answer_health"].clone();
+        assert_eq!(health[0]["kind"], "fallback");
+        assert_eq!(health[1]["status"], "Usage limit");
+        assert!(!health.to_string().contains("private-fixture"));
+        first.clear_chat();
+        assert_eq!(ask("cooling").await.unwrap()["answer"], "Claude answer.");
+        assert_eq!(first.snapshot()["answer_health"][1]["attempts"], 2);
+        assert!(fixture.lock().unwrap().calls.is_empty());
+
+        std::fs::write(
+            &claude,
+            r#"#!/bin/sh
+if [ "$1" = auth ]; then
+  echo '{"loggedIn":true,"authMethod":"api_key"}'
+  exit 0
+fi
+echo 'Unexpected billed call'
+"#,
+        )
+        .unwrap();
+        first.clear_chat();
+        assert_eq!(ask("api-key").await.unwrap()["answer"], "Local answer.");
+        assert_eq!(fixture.lock().unwrap().calls, ["/api/chat"]);
+        assert_eq!(
+            first.snapshot()["answer_health"][1]["status"],
+            "Subscription unavailable"
+        );
+        first.clear_chat();
+        assert_eq!(ask("both-paused").await.unwrap()["answer"], "Local answer.");
+        assert_eq!(first.snapshot()["answer_health"][0]["kind"], "primary");
+
+        let both = subscription();
+        let answer = both
+            .run("double".into(), QUESTION.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(answer["answer"], "Local answer.");
+        assert_eq!(both.snapshot()["answer_health"][0]["kind"], "rescue");
+        let stopped = subscription();
+        let cancel = async {
+            while stopped.snapshot()["answer_health"][0]["status"] != "Usage limit" {
+                sleep(Duration::from_millis(10)).await;
+            }
+            stopped.stop();
+        };
+        let request = stopped.run("cancel".into(), QUESTION.into(), Origin::Local);
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(request, cancel)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            stopped.snapshot()["answer_health"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let unknown = subscription();
+        std::fs::write(
+            &codex_path,
+            r#"#!/bin/sh
+if [ "$1" = login ]; then echo 'Logged in using ChatGPT'; exit 0; fi
+cat >/dev/null
+echo 'unrecognized failure' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        assert!(unknown
+            .run("unknown".into(), QUESTION.into(), Origin::Local)
+            .await
+            .is_err());
+        assert_eq!(
+            unknown.snapshot()["answer_health"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fixture.lock().unwrap().calls, ["/api/chat"; 3]);
     }
     assert_eq!(json!(Prefs::default())["answer_route"], "off");
 }

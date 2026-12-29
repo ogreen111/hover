@@ -573,10 +573,83 @@ fn cli_failure(out: &[u8], err: &[u8]) -> &'static str {
         "CLI request failed. Check this account and its available quota."
     }
 }
+#[derive(Debug)]
+pub(crate) enum SubscriptionFailure {
+    Unavailable,
+    Limit,
+    Offline,
+}
+
+impl std::fmt::Display for SubscriptionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "Subscription unavailable",
+            Self::Limit => "Usage limit",
+            Self::Offline => "Service unavailable",
+        })
+    }
+}
+
+// Only known CLI diagnostics on a nonzero exit allow another provider to see
+// the prompt. The more permissive display classifier can match echoed input.
+fn recoverable_cli_error(input: &str, out: &[u8], err: &[u8]) -> Option<SubscriptionFailure> {
+    let stderr = String::from_utf8_lossy(err);
+    let stdout = String::from_utf8_lossy(out);
+    let diagnostic = stderr.lines().rev().find(|line| !line.trim().is_empty());
+    let line = match diagnostic.and_then(|line| line.trim().split_once(':')) {
+        Some((prefix, message)) if prefix.eq_ignore_ascii_case("error") => message.trim(),
+        _ => stdout.trim(),
+    };
+    let message = line.to_ascii_lowercase();
+    if line.is_empty()
+        || line.len() >= 1000
+        || line.contains(['\n', '\r'])
+        || input.contains(line)
+        || message.contains("timed out")
+        || message.contains("timeout")
+        || message.contains("retry-after")
+    {
+        return None;
+    }
+    if [
+        "you've hit your usage limit",
+        "you've hit your limit",
+        "rate limit exceeded",
+        "usage limit reached",
+        "api error: 429",
+        "unexpected status 429",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+    {
+        Some(SubscriptionFailure::Limit)
+    } else if [
+        "service unavailable",
+        "could not connect",
+        "error sending request",
+        "unexpected status 503",
+        "api error: 503",
+        "api error: 529",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+    {
+        Some(SubscriptionFailure::Offline)
+    } else {
+        None
+    }
+}
+
 async fn model_pipe(mut c: Command, input: &str, secs: u64) -> Result<String> {
     c.stderr(Stdio::piped());
     let (ok, out, err) = output(c, input, secs, 4_194_304).await?;
-    ensure!(ok, "{}", cli_failure(&out, &err));
+    if !ok {
+        let message = cli_failure(&out, &err);
+        if let Some(reason) = recoverable_cli_error(input, &out, &err) {
+            return Err(anyhow::Error::msg(reason).context(message));
+        }
+        bail!("{message}");
+    }
     Ok(String::from_utf8(out)
         .context("Invalid CLI output")?
         .trim()
@@ -1616,6 +1689,32 @@ mod reply_tests {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn recovery_requires_a_recognized_diagnostic_without_echoed_input() {
+        for line in [
+            "unknown error",
+            "error sending request: timed out",
+            "unexpected status 429 Retry-After: 15",
+            "usage limit reached\nprivate details",
+        ] {
+            assert!(recoverable_cli_error("question", line.as_bytes(), b"").is_none());
+        }
+        assert!(recoverable_cli_error(
+            "Request: ERROR: service unavailable",
+            b"",
+            b"ERROR: service unavailable"
+        )
+        .is_none());
+        assert!(matches!(
+            recoverable_cli_error("question", b"You've hit your limit", b""),
+            Some(SubscriptionFailure::Limit)
+        ));
+        assert!(matches!(
+            recoverable_cli_error("question", b"", b"ERROR: unexpected status 503"),
+            Some(SubscriptionFailure::Offline)
+        ));
+    }
 
     #[test]
     fn failures_name_the_fix_and_never_repeat_private_text() {

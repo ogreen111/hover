@@ -269,6 +269,10 @@ impl Account {
             .await
             .unwrap_or_else(|_| Status::new(State::Unavailable))
     }
+    // A new recipient needs a fresh check, even if a previous CLI login was cached.
+    pub(crate) async fn subscription_ready(&self, k: &Keys) -> Result<bool> {
+        Ok(!self.token && self.status_internal(k, false).await?.state == State::Subscription)
+    }
     pub async fn authorize(&self, k: &Keys) -> Result<()> {
         let key = self.auth_cache_key(k);
         let stamp = self.auth_file_stamp();

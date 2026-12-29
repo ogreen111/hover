@@ -102,6 +102,7 @@ export const pendingLogin =
   </section>`
 const answerRoutes = {
   off: 'Off · Use selected model',
+  subscription: 'Subscription first',
   retry: 'Retry Gemini once',
   helium: 'Use Gemini Helium',
   rescue: 'Helium with local recovery',
@@ -110,6 +111,7 @@ const answerRoutes = {
 }
 const routeDetails = {
   off: 'The selected model answers directly.',
+  subscription: 'Select and save to opt in. With Codex selected, Hover tries Codex, then Claude Code, then the configured local server. With Claude selected, it tries Claude Code, then Codex, then local. Other execution models are unchanged. Each CLI requires a subscription sign-in. API keys and tokens do not qualify. This fallback uses no paid API routes, but your plan may charge for extra usage. A missing or unavailable CLI or a usage limit can cause Hover to skip that subscription for 60 seconds. Local servers may forward requests.',
   retry: 'Native Gemini text requests retry once on a temporary error. Other models are unchanged.',
   helium: 'With Codex selected, Google receives the question first through Gemini Helium. On a temporary error, Codex gets the same question. Without a Google key, Hover uses Codex directly. Neon and Carbon fall back to Helium on temporary errors. Helium retries once. Other models are unchanged.',
   rescue: 'Neon or Carbon runs first, followed by Helium and then the configured local server. Helium alone falls back to local. With Codex selected, Hover tries Gemini Helium, then local, then Codex. Without a Google key, Codex runs directly. A refused local connection also allows fallback to Codex. Other models are unchanged. Local servers may forward requests. This route skips Gemini models for 60 seconds after a temporary answer failure. Test bypasses the pause and clears it on success.',
@@ -122,7 +124,7 @@ export function answerHealth(rows = []) {
   return rows.map(({ model, status, kind, latency_ms, age_secs, attempts, failures, cooldown_secs }) =>
     `<div class="provider-line"><span><strong>${safe(model)} · ${safe(status)}</strong>
       <small>${safe(kind)} · ${safe(latency_ms)} ms · ${safe(age_secs)} s ago · Attempts ${safe(attempts)} · Failures ${safe(failures)}</small>
-      ${cooldown_secs > 0 ? `<small>If enabled, Helium with local recovery skips this model for ${safe(cooldown_secs)} s</small>` : ''}</span></div>`,
+      ${cooldown_secs > 0 ? `<small>If enabled, ${model === 'Codex' || model === 'Claude' ? answerRoutes.subscription : answerRoutes.rescue} skips this model for ${safe(cooldown_secs)} s</small>` : ''}</span></div>`,
   ).join('')
 }
 
@@ -172,7 +174,7 @@ export const providerForm = () => `<div class="group planner-settings">
 <div class="group">
   <label>Answer routing${select('answer_route', answerRoutes, 'Answer routing')}</label>
   <p class="hint" id="route-detail" role="status"></p>
-  <p class="hint" id="route-scope">Only for standalone plain text answers without prior conversation, screen context, tools or code. Voice and Decision are separate. Helium with local recovery allows up to three distinct attempts per question, including up to two cloud attempts. Other routes make at most two attempts. Each attempt may be billed. No free tier is guaranteed. Recovery from HTTP errors requires 429, 500, 502, 503 or 504 without Retry-After. Timeouts stop the request.</p>
+  <p class="hint" id="route-scope">Only for standalone plain text answers without prior conversation, screen context, tools or code. Voice and Decision are separate. Answer routing never retries actions. Subscription first and Helium with local recovery allow up to three distinct attempts per question, including up to two cloud attempts. Other routes make at most two attempts. Each attempt may be billed. No free tier is guaranteed. Gemini recovery from HTTP errors requires 429, 500, 502, 503 or 504 without Retry-After. Timeouts stop the request.</p>
 </div>
 <div class="group">
   <h2>Answer health</h2>

@@ -345,6 +345,7 @@ impl CodexPreset {
 pub enum AnswerRoute {
     #[default]
     Off,
+    Subscription,
     Retry,
     Helium,
     LocalFallback,
@@ -524,7 +525,10 @@ impl Prefs {
         if self.local_only
             || matches!(
                 self.answer_route,
-                AnswerRoute::Local | AnswerRoute::LocalFallback | AnswerRoute::Rescue
+                AnswerRoute::Local
+                    | AnswerRoute::LocalFallback
+                    | AnswerRoute::Rescue
+                    | AnswerRoute::Subscription
             )
         {
             ensure!(
@@ -1353,10 +1357,12 @@ pub fn load_prefs(dir: &Path, keys: &Keys) -> Prefs {
             local_url: keys.local_base.to_string(),
             ..Default::default()
         };
-        if !keys.present("google") {
-            // Explicit API keys come first, then installed subscription
-            // CLIs, then a local model server. Hover never reads another
-            // tool's credential files.
+        // Prefer the signed-in CLI path on a new install. Never enable
+        // cross-provider sharing or Gemini Decision just by finding a CLI.
+        if !keys.present("local") && crate::providers::executable("codex").is_some() {
+            p.vessel = Vessel::Codex;
+            p.reflex = false;
+        } else if !keys.present("google") {
             if keys.present("openai") {
                 p.vessel = Vessel::Openai;
             } else if keys.present("anthropic") {
@@ -1373,8 +1379,6 @@ pub fn load_prefs(dir: &Path, keys: &Keys) -> Prefs {
             } else if keys.present("claude") {
                 p.claude_use_token = true;
                 p.vessel = Vessel::Claude;
-            } else if crate::providers::executable("codex").is_some() {
-                p.vessel = Vessel::Codex;
             } else if crate::providers::executable("claude").is_some() {
                 p.vessel = Vessel::Claude;
             } else {
@@ -1792,7 +1796,7 @@ mod tests {
     }
 
     #[test]
-    fn first_run_picks_an_explicit_api_key_before_falling_back() {
+    fn first_run_prefers_codex_but_respects_an_explicit_local_key() {
         let dir = tempfile::tempdir().unwrap();
         for (service, expected) in [
             ("google", Vessel::Gemini),
@@ -1809,6 +1813,11 @@ mod tests {
                 ..Default::default()
             };
             let prefs = load_prefs(dir.path(), &keys);
+            if service != "local" && crate::providers::executable("codex").is_some() {
+                assert_eq!(prefs.vessel, Vessel::Codex);
+                assert!(!prefs.reflex);
+                continue;
+            }
             assert_eq!(prefs.vessel, expected, "service={service}");
             if service == "claude" {
                 assert!(prefs.claude_use_token);

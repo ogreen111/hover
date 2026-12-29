@@ -386,3 +386,16 @@ For a standalone answer, Hover follows the order below and stops at the first su
 The same transient HTTP rules as Phase 18 apply. A refused connection to the local server also allows the final Codex attempt. An uncertain timeout, authentication failure, invalid response or Retry-After header stops recovery. Hover tries each model at most once per question, up to three attempts total, including at most two direct cloud requests. Voice and Decision run separately. Each service may charge for its requests.
 
 After a qualifying Gemini answer failure, this policy skips the affected model for 60 seconds. **Refresh** in Connections updates the time remaining under **Answer health**. **Test connection** checks the selected model even while paused. A successful probe clears its pause. A failed probe leaves the original deadline unchanged. Pauses are held in memory for this session. No desktop actions or tools are retried.
+
+## Phase 20 subscription-first answers
+
+On a new profile, Hover prefers the installed Codex CLI when there is no explicit local key. Gemini Decision starts off in that case. Existing settings, including **Use Gemini Helium**, are preserved. With **Off** and Codex selected, plain questions go directly to Codex.
+
+To allow recovery, sign in through the official Codex and Claude Code clients, choose a working local model in **Connections** and test it. Choose **Codex** or **Claude** as the executor, select **Subscription first** in **Answer routing** and save. This lets Hover send the same standalone question to another subscription and then to your local server.
+
+- Codex starts with ChatGPT, then tries Claude Code, then the local server. Selecting Claude reverses the first two attempts.
+- Hover checks each CLI sign-in before sending the question. Missing or ineligible accounts, recognized usage limits and temporary service failures allow recovery. **Answer health** shows a 60-second pause for affected providers. Stop, timeouts and unknown request failures end the attempt without further routing.
+- API-key logins and manually supplied Claude tokens do not qualify. This route omits the local server key. Use a loopback server that runs the model locally. A proxy may forward requests, and subscriptions may charge for extra usage.
+- Other executors retain their own billing and routing. Device only stays local. Conversations with history, screenshots, code tasks, explicit provider requests and desktop actions never enter this chain. Voice and Gemini Decision have separate settings.
+
+For a manual check, start a new chat and ask “Why is the sky blue?” Check **Connections → Answer health**. A successful primary answer should make only one attempt. The offline answer routing test uses fake CLIs and a loopback server to exercise failures without consuming quota.
