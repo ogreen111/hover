@@ -8185,6 +8185,11 @@ async fn phase17_rejects_remote_private_and_uncredentialed_searches() {
             "Google Places",
         ),
         (
+            "Deep research open source software and save a report in Notes",
+            Origin::Local,
+            "public topic",
+        ),
+        (
             "Deep research my private files and save a report in Notes",
             Origin::Local,
             "public topic",

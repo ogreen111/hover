@@ -217,8 +217,8 @@ impl Run<'_> {
 
     pub(super) async fn research_report(&mut self, c: &Session<'_>, req: Request) -> Result<Value> {
         ensure!(
-            !c.k.redactor.secret(&req.topic) && c.k.redactor.display(&req.topic) == req.topic,
-            "Use a public topic without personal data."
+            report::valid_topic(&req.topic, &c.k.redactor),
+            "Use a short public topic without action words or personal data."
         );
         let plan = req.budget(c);
         if matches!(self.mode, Mode::Guide | Mode::DryRun) {

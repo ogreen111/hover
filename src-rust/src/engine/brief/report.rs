@@ -465,6 +465,10 @@ pub(in crate::engine) fn enough(rows: &[Value], count: usize, redactor: &Redacto
     }
 }
 
+pub(in crate::engine) fn valid_topic(topic: &str, r: &Redactor) -> bool {
+    topic.len() <= 200 && plain(topic, r) && !r.secret(topic) && r.display(topic) == topic
+}
+
 pub(in crate::engine) fn render(
     rows: &[Value],
     topic: &str,
@@ -475,10 +479,7 @@ pub(in crate::engine) fn render(
         count == 0 || (2..=5).contains(&count),
         "Expected a digest or 2 to 5 businesses"
     );
-    ensure!(
-        topic.len() <= 200 && plain(topic, redactor),
-        "Unsafe research topic"
-    );
+    ensure!(valid_topic(topic, redactor), "Unsafe research topic");
     let entries = collect(rows, count != 0, redactor);
     let mut out = if count == 0 {
         format!("Research digest - {topic}\nSource excerpts may be incomplete or outdated.")
