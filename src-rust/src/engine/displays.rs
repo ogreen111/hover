@@ -694,6 +694,7 @@ impl Run<'_> {
             ));
         }
         self.ready().await?;
+        self.bind_confirmed_window();
         self.via = "Direct · Window".into();
         self.step = 1;
         self.engine.event(
@@ -726,12 +727,18 @@ impl Run<'_> {
                 } else {
                     None
                 };
+                let expected = if self.confirmed_window.is_some() {
+                    let window = self.checked_tile_target().await?.window;
+                    Some((window.pid, window.id))
+                } else {
+                    None
+                };
                 let dev = self.engine.device.clone();
                 let lock = self.engine.lock.clone();
                 let t = self.ticket;
                 tokio::task::spawn_blocking(move || {
                     ensure!(lock.live(t), "Window action stopped");
-                    dev.window_action(action, display_id)
+                    dev.window_action(action, display_id, expected)
                 })
                 .await??
             }

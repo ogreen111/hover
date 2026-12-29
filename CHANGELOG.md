@@ -2,6 +2,11 @@
 
 All notable changes to Hover are documented here.
 
+## [0.9.19] - 2026-12-28
+
+- Fixed #42. After you approve **Read screen**, typed follow-up actions such as **Click Send** stop if a different window is in front. To switch targets, approve **Read screen** again. Thanks to @bulucommits for the reproduction.
+- Direct typed gestures now use the foreground window even when the Hover widget sits on a different display. Existing input checks still apply.
+
 ## [0.9.18] - 2026-12-27
 
 - Added an opt-in TrustedRouter preset under Compatible API. The dedicated environment key works only at its own API address. Thanks to @jperla for #41.

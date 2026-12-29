@@ -358,6 +358,8 @@ struct Run<'a> {
     workflow_parent: Option<String>,
     /// The original request matched a shortcut without a rewrite or replay.
     literal_shortcut: bool,
+    /// A restriction on this task, never permission to send input.
+    confirmed_window: Option<ConfirmedWindow>,
     /// Windows that existed just before the last input.
     known_windows: Vec<u64>,
 }
@@ -1518,6 +1520,17 @@ struct PendingBrowser {
     nonce: Uuid,
 }
 
+// Local to the current conversation. A draft can change the title and bounds,
+// so keep only the native owner, window handle and redacted app name.
+#[derive(Clone)]
+struct ConfirmedWindow {
+    pid: u32,
+    id: u64,
+    app: String,
+}
+
+const WINDOW_CHANGED: &str = "The window confirmed with Read screen is no longer in front. Bring it forward, or use Read screen to confirm another window.";
+
 // Only redacted, bounded user-facing text from this chat reaches models.
 #[derive(Default)]
 pub(crate) struct Chat {
@@ -1525,6 +1538,7 @@ pub(crate) struct Chat {
     browser_tabs: Option<post_tabs::Batch>,
     pending_browser: Option<PendingBrowser>,
     inspected_display: Option<u32>,
+    confirmed_window: Option<ConfirmedWindow>,
     workflows: VecDeque<(String, Workflow)>,
     workflow_ready: bool,
     /// The last request, so "try again" has something to try.
@@ -2217,6 +2231,15 @@ impl Runtime {
                 self.preferences() == p,
                 "Settings changed. Repeat Read screen."
             );
+            // Bind the exact approved capture, even if the card took focus.
+            // A rejected replacement never changes the previous restriction.
+            if let Some(scope) = chat {
+                scope.lock().unwrap().confirmed_window = Some(ConfirmedWindow {
+                    pid: f.window.pid,
+                    id: f.window.id,
+                    app: safe_app.clone(),
+                });
+            }
         }
         let where_from = display
             .as_ref()
@@ -2894,6 +2917,7 @@ impl Runtime {
                 && resumed.is_none()
                 && direct.is_none()
                 && selected_workflow.is_none(),
+            confirmed_window: None,
             known_windows: Vec::new(),
         };
         let ctx = Session {
@@ -3007,6 +3031,7 @@ impl Runtime {
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(request) = page_request {
+                    job.bind_confirmed_window();
                     ensure!(job.literal_shortcut && origin != Origin::Mcp, "Ask for a page scroll directly in Hover.");
                     return job.scroll_page(&ctx, goal, request).await;
                 }
@@ -3636,7 +3661,29 @@ impl Run<'_> {
             && !self.known_windows.is_empty()
             && !self.known_windows.contains(&after.id)
     }
+    fn bind_confirmed_window(&mut self) {
+        if self.origin == Origin::Local {
+            self.confirmed_window = self
+                .chat
+                .and_then(|chat| chat.lock().unwrap().confirmed_window.clone());
+        }
+    }
     fn check_instructions(&mut self, frame: &Frame, after_input: bool) -> Result<()> {
+        if let Some(pin) = &self.confirmed_window {
+            ensure!(
+                pin.pid != 0
+                    && pin.id != 0
+                    && (frame.window.pid, frame.window.id) == (pin.pid, pin.id)
+                    && guard::safe_app_name(&frame.window, &self.engine.secrets().redactor)
+                        == pin.app,
+                "{}",
+                if after_input {
+                    "Input sent. The confirmed window changed, so verification stopped."
+                } else {
+                    WINDOW_CHANGED
+                }
+            );
+        }
         if let Some((area, source, category)) = guard::injection_finding(frame) {
             let (title, message) = if after_input {
                 ("Input sent. Verification blocked", guard::FEEDBACK_BLOCK)
@@ -3802,7 +3849,20 @@ impl Run<'_> {
             self.ready().await?;
             let dev = self.engine.device.clone();
             let pinned = window.clone();
-            match tokio::task::spawn_blocking(move || dev.focus(&pinned)).await? {
+            let confirmed = self.confirmed_window.is_some();
+            match tokio::task::spawn_blocking(move || {
+                // Do not refocus the old target over a new foreground window
+                // after review. Drivers without a front probe still have to
+                // pass the full fresh observation and validation below.
+                if confirmed {
+                    if let Some(front) = dev.observe_front_window() {
+                        ensure!(front == (pinned.pid, pinned.id), "{WINDOW_CHANGED}");
+                    }
+                }
+                dev.focus(&pinned)
+            })
+            .await?
+            {
                 Ok(()) => return Ok(()),
                 Err(error) if idx + 1 < delays.len() && transient_focus_error(&error) => {
                     let dev = self.engine.device.clone();
@@ -4015,6 +4075,7 @@ impl Run<'_> {
                 return Ok(result);
             }
             if let Some(shortcut) = crate::controls::direct_shortcut(goal) {
+                self.bind_confirmed_window();
                 ensure!(
                     self.mode != Mode::Background,
                     "Choose a desktop mode to control the active window"
@@ -4337,6 +4398,13 @@ impl Run<'_> {
             let receipt = self.launch(c, nav, None, 0., true).await?.value;
             return Ok(receipt);
         }
+        // A request that starts by opening a destination verifies that launch
+        // separately. Ordinary follow-ups must stay on the confirmed window,
+        // including retries, ordered clicks and the incremental planner.
+        let needs_view = needs_initial_screen(goal, &self.planning);
+        if needs_view || !agent::starts_at_destination(goal) {
+            self.bind_confirmed_window();
+        }
         // Never route an ambiguous tab closure from the widget's display.
         // Inspect the front window locally before sharing a view with the planner.
         if cfg!(target_os = "macos")
@@ -4365,7 +4433,7 @@ impl Run<'_> {
             && self.origin != Origin::Mcp
             && self.mode != Mode::Background
             && c.p.screen
-            && needs_initial_screen(goal, &self.planning);
+            && needs_view;
         let mut chosen_display = false;
         let mut initial_view = if read_initial_view {
             engine.event(
@@ -4373,15 +4441,23 @@ impl Run<'_> {
                 json!({"req_id":self.id,"mode":self.mode,"activity":"Reading the active window"}),
             );
             self.ready().await?;
-            let dev = engine.device.clone();
-            let preferred = tokio::task::spawn_blocking(move || {
-                dev.displays(false)
-                    .ok()?
-                    .into_iter()
-                    .find(|display| display.widget)
-            })
-            .await?
-            .map(|display| display.id);
+            // The widget can be on another monitor. Never offer that monitor's
+            // window to a model before resolving the target of an action.
+            let preferred = if self.confirmed_window.is_some()
+                || (self.origin == Origin::Local && direct_gesture(goal))
+            {
+                None
+            } else {
+                let dev = engine.device.clone();
+                tokio::task::spawn_blocking(move || {
+                    dev.displays(false)
+                        .ok()?
+                        .into_iter()
+                        .find(|display| display.widget)
+                })
+                .await?
+                .map(|display| display.id)
+            };
             let pixels = c.p.pixels || c.p.thumbnails;
             chosen_display = preferred.is_some();
             let view = match engine.observe_on(pixels, preferred).await {
@@ -4401,6 +4477,9 @@ impl Run<'_> {
                     None
                 }
                 Ok(frame) => Some(self.check_agent_frame(frame)?),
+                Err(err) if self.confirmed_window.is_some() => {
+                    return Err(err.context(WINDOW_CHANGED))
+                }
                 Err(_) => None,
             }
         } else {

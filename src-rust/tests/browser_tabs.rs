@@ -314,7 +314,12 @@ impl DesktopDriver for BrowserLabDriver {
         self.placed.lock().unwrap().push((display, info.window));
         Ok(())
     }
-    fn window_action(&self, action: &str, display: Option<u32>) -> Result<String> {
+    fn window_action(
+        &self,
+        action: &str,
+        display: Option<u32>,
+        _expected: Option<(u32, u64)>,
+    ) -> Result<String> {
         self.window_actions
             .lock()
             .unwrap()

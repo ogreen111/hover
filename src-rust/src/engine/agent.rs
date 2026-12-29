@@ -368,6 +368,9 @@ pub(super) fn first_app(goal: &str) -> Option<String> {
     }
 }
 
+pub(super) fn starts_at_destination(goal: &str) -> bool {
+    wants_navigation(goal) && !references_current_view(goal)
+}
 fn wants_navigation(goal: &str) -> bool {
     if first_app(goal).is_some() {
         return true;
@@ -1244,6 +1247,7 @@ impl Run<'_> {
                     continue;
                 }
                 AgentMove::OpenApp { .. } | AgentMove::OpenUrl { .. } => {
+                    ensure!(self.confirmed_window.is_none(), "This task is limited to the window confirmed with Read screen. Open the destination separately.");
                     if close_tab {
                         bail!(
                             "{}",
