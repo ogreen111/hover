@@ -648,7 +648,12 @@ pub trait DesktopDriver: Send + Sync + 'static {
     ) -> Result<()> {
         anyhow::bail!("Window tiling is unavailable on this device")
     }
-    fn window_action(&self, _action: &str, _display: Option<u32>) -> Result<String> {
+    fn window_action(
+        &self,
+        _action: &str,
+        _display: Option<u32>,
+        _expected: Option<(u32, u64)>,
+    ) -> Result<String> {
         anyhow::bail!("Window management is available on macOS")
     }
     fn hide_app(&self, _app: &str) -> Result<bool> {

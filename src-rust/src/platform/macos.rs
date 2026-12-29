@@ -1204,7 +1204,12 @@ impl DesktopDriver for Native {
         let c_app = CString::new(app)?;
         Ok(unsafe { rd_hide_app(c_app.as_ptr()) })
     }
-    fn window_action(&self, action: &str, display: Option<u32>) -> Result<String> {
+    fn window_action(
+        &self,
+        action: &str,
+        display: Option<u32>,
+        expected: Option<(u32, u64)>,
+    ) -> Result<String> {
         let code = match action {
             "left" => 1,
             "right" => 2,
@@ -1215,6 +1220,10 @@ impl DesktopDriver for Native {
             _ => bail!("Unknown window action"),
         };
         let win = top()?;
+        ensure!(
+            expected.is_none_or(|target| target == (win.pid, win.id)),
+            "The window confirmed with Read screen is no longer in front."
+        );
         ensure!(
             unsafe { rd_window_action(win.pid as i32, win.id as u32, code, display.unwrap_or(0)) },
             "Could not adjust the active window. Check Accessibility permission."

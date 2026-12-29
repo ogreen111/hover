@@ -89,6 +89,16 @@ impl DesktopDriver for FixtureDevice {
     fn observe_display(&self, _: u32, _: bool) -> Result<Frame> {
         Ok(self.widget.clone().expect("widget display"))
     }
+    fn window_action(
+        &self,
+        _: &str,
+        _: Option<u32>,
+        expected: Option<(u32, u64)>,
+    ) -> Result<String> {
+        assert_eq!(expected, Some((17, 6)));
+        self.dispatches.fetch_add(1, SeqCst);
+        Ok("Adjusted window".into())
+    }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         let frame = self.last_frame.lock().unwrap();
         Some((frame.window.pid, frame.window.id))
@@ -897,6 +907,21 @@ async fn confirm_read(rt: &Runtime, allow: bool) {
 }
 
 #[tokio::test]
+async fn confirmed_window_allows_management_of_the_original_window() {
+    let dev = Arc::new(FixtureDevice::single(composer("Orca", 17, 6)));
+    let (rt, _dir) = runtime_with(dev.clone(), Arc::new(SpyBrain::default()), Mode::Drive);
+    confirm_read(&rt, true).await;
+    rt.run(
+        "arrange".into(),
+        "Tile this window left".into(),
+        Origin::Local,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dev.dispatches.load(SeqCst), 1);
+}
+
+#[tokio::test]
 async fn confirmed_window_stops_wrong_app_or_sibling_before_routing_or_input() {
     for mode in [Mode::Drive, Mode::Yolo] {
         for goal in [
@@ -905,6 +930,10 @@ async fn confirmed_window_stops_wrong_app_or_sibling_before_routing_or_input() {
             "Click Send then click Confirm",
             "Scroll down",
             "Type a draft here",
+            "Tile this window left",
+            "Minimize this window",
+            "Center this window",
+            "Maximize this window",
         ] {
             for other in [
                 composer("ChatGPT", 44, 9),
