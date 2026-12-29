@@ -1,5 +1,6 @@
 // User-authored goals only. No model-generated steps or saved workflow replay.
 mod composition;
+mod deep;
 use super::*;
 use crate::{
     navigation,
@@ -17,6 +18,7 @@ pub(super) enum Selection {
 }
 
 pub(super) enum Task {
+    Report(deep::Request),
     AskPlace {
         topic: String,
         selection: Selection,
@@ -46,6 +48,7 @@ pub(super) enum Task {
 impl Task {
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Self::Report(_) => "Review research report",
             Self::AskPlace { .. } => "Choose a public search area",
             Self::WeatherNote(_) => "Save weather comparison in Apple Notes",
             Self::ResumeSite => "Resume site navigation",
@@ -228,6 +231,9 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
+    if let Some(task) = deep::parse(text) {
+        return Some(task);
+    }
     if crate::utterance::core(text).eq_ignore_ascii_case("use the reading list") {
         return Some(Task::Invalid(
             "No current reading list offer. Prepare a new brief.",
@@ -575,6 +581,9 @@ impl Run<'_> {
     }
 
     pub(super) async fn run_task(&mut self, c: &Session<'_>, task: Task) -> Result<Value> {
+        if let Task::Report(request) = task {
+            return self.research_report(c, request).await;
+        }
         let label = task.label();
         if let Task::Invalid(message) = task {
             bail!(message)

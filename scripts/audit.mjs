@@ -109,7 +109,7 @@ const fixtures = (opts = 'light') => {
     },
     can_reveal: true,
     permissions: { accessibility: true, capture: true, microphone: false, monitor: true },
-    keys: { google: true, fish: true, firecrawl: true, anthropic: false, openai: false, compatible: false },
+    keys: { google: true, fish: true, firecrawl: true, google_places: false, anthropic: false, openai: false, compatible: false },
     mode: 'drive',
     settings_id: 'start',
     state: 'idle',

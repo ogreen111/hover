@@ -13,6 +13,7 @@ pub mod model;
 pub mod navigation;
 pub mod phone;
 mod places;
+pub(crate) mod places_search;
 pub mod platform;
 pub mod providers;
 pub mod settings;

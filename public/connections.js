@@ -10,6 +10,7 @@ const services = {
   google: 'Google AI',
   fish: 'Fish Audio',
   firecrawl: 'Firecrawl',
+  google_places: 'Google Places',
   anthropic: 'Anthropic',
   openai: 'OpenAI',
   compatible: 'Compatible API',

@@ -555,10 +555,11 @@ fn valid_accent(value: &str) -> bool {
         hex.len() == 6 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
 }
-pub const SERVICES: [&str; 7] = [
+pub const SERVICES: [&str; 8] = [
     "google",
     "fish",
     "firecrawl",
+    "google_places",
     "anthropic",
     "openai",
     "compatible",
@@ -988,6 +989,7 @@ impl Keys {
             ("openrouter", &["OPENROUTER_API_KEY"]),
             ("trustedrouter", &["TRUSTEDROUTER_API_KEY"]),
             ("firecrawl", &["FIRECRAWL_API_KEY"]),
+            ("google_places", &["GOOGLE_PLACES_API_KEY"]),
             ("claude", &["CLAUDE_CODE_OAUTH_TOKEN"]),
         ] {
             let read = if use_vault && SERVICES.contains(&n) {
@@ -1133,6 +1135,7 @@ impl Keys {
     pub fn need(&self, n: &str) -> Result<&str> {
         let label = match n {
             "google" => "a Google AI",
+            "google_places" => "a Google Places",
             "fish" => "a Fish Audio",
             "firecrawl" => "a Firecrawl",
             "anthropic" => "an Anthropic",

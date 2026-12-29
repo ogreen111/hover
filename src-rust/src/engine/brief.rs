@@ -1,12 +1,13 @@
 mod saved;
 pub(super) use saved::Saved;
 mod ratings;
+pub(in crate::engine) mod report;
 use super::tasks::Selection;
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
 
-fn clean(text: &str, redactor: &guard::Redactor) -> bool {
+pub(super) fn clean(text: &str, redactor: &guard::Redactor) -> bool {
     static BLOCKED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\b(?:private|redacted|address hidden)\b|\[address\]|",

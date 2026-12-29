@@ -38,7 +38,7 @@ test('Phase 13 shows exact form and link details before approval without relabel
   const elements = new Map()
   const $ = (selector) => {
     if (!elements.has(selector)) elements.set(selector, {
-      classList: { toggle() {} }, setAttribute() {}, style: { setProperty() {} }, focus() {},
+      firstChild: {}, classList: { toggle() {} }, setAttribute() {}, style: { setProperty() {} }, focus() {},
     })
     return elements.get(selector)
   }
@@ -53,6 +53,15 @@ test('Phase 13 shows exact form and link details before approval without relabel
   const link = {
     ...field, nonce: 'link', label: 'Review and open “Support” in a new tab', rect: { w: 800, h: 600 },
     details: 'Open in a new tab · https://forms.example/support',
+  }
+  for (const [context, badge, action] of [
+    ['Google Maps comparison', 'View only', 'Done'],
+    ['Research budget', 'Paid lookup', 'Approve once'],
+  ]) {
+    ui.displayReview({ ...field, nonce: context, context, rect: { w: 0, h: 0 }, details: 'Reviewed data' })
+    assert.equal($('#review-context').textContent, 'Reviewed data')
+    assert.equal($('#risk-score').textContent, badge)
+    assert.equal($('[data-action="approve"]').firstChild.textContent.trim(), action)
   }
   for (const [card, badge] of [[field, 'Form entry'], [link, 'New tab']]) {
     ui.displayReview(card)

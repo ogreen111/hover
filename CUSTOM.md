@@ -336,8 +336,22 @@ If five results cannot be verified, check the suggested next reply.
 
 Use the offered reply on the next turn in the same chat or call and mode within five minutes. Review the proposed note or TextEdit draft before approving. Stop or declining the review leaves the destination untouched. Replies reuse the original table without another paid lookup. A reading list is temporary and does not enable restoring otherwise ineligible research.
 
-## Phase 11–16 offline benchmark
+## Phase 17 research reports
 
-On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 107 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
+Try “Find the five best restaurants in Charleston, compare their reviews and prices, and save the results in Notes.” You can request two to five businesses. For a general digest, try “Deep research Fort Sumter and save a report in Notes.”
+
+In Safety mode, review the search and its potential cost first. Hover sends the public topic to Firecrawl, tries one additional query if results are insufficient and reads up to three eligible HTTPS pages from distinct hosts. The maximum planned usage is seven base credits. Provider extras can cost more. Guide and Dry Run preview the plan.
+
+Hover compares explicit ratings, review counts, price symbols and locations when available. It can separate numbered Markdown entries in a guide and compare up to two sites per name. Results favor the highest minimum cited rating, then review count. Coverage depends on accessible pages. Check for similarly named businesses and different locations. Hover labels incomplete rankings, offers unranked passages if scores are unavailable and stops if no safe evidence remains.
+
+To request AI synthesis, say “Deep research Fort Sumter and save a report with AI in Notes.” The configured model receives public evidence and may incur separate charges. Check the synthesis against the cited sources. If synthesis fails validation, the report keeps the evidence alone.
+
+Review the exact report separately before creating one note in the default folder, which may sync. To reuse a local search table without spending more, type “Save a report from the latest research in Notes.” Changing that table before approval cancels the save.
+
+For a separate, view-only comparison, add a Google Places API (New) key in Connections and try “Compare five restaurants in Charleston using Google Places.” This requires billing and approval for one text search. Google Maps results stay in the review view and are excluded from Notes, the research table and AI synthesis.
+
+## Phase 11–17 offline benchmark
+
+On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 110 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
 
 For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.

@@ -375,6 +375,14 @@ impl Research<'_> {
     /// concurrently so a single slow site can't stall a spoken conversation.
     /// Full datasets and manual scrapes keep their original depth and timeout.
     pub(crate) async fn find_sources(&self, query: &str, limit: usize) -> Result<Vec<Value>> {
+        let pages = self.find_candidates(query, limit).await?;
+        ensure!(
+            !pages.is_empty(),
+            "Firecrawl returned no usable public results"
+        );
+        Ok(pages)
+    }
+    pub(crate) async fn find_candidates(&self, query: &str, limit: usize) -> Result<Vec<Value>> {
         ensure!(
             !query.trim().is_empty() && query.len() <= 5000 && !self.keys.redactor.secret(query),
             "Enter a public research query without secrets"
@@ -399,10 +407,6 @@ impl Research<'_> {
             })
             .take(limit.clamp(1, 20))
             .collect::<Vec<_>>();
-        ensure!(
-            !pages.is_empty(),
-            "Firecrawl returned no usable public results"
-        );
         Ok(pages)
     }
     pub(crate) fn sources_dataset(&self, pages: Vec<Value>) -> Result<(Dataset, usize)> {
@@ -498,6 +502,32 @@ impl Research<'_> {
             .or(response["data"].as_array())
             .context("No web results")?;
         Ok(items.iter().take(limit.clamp(1, 20)).cloned().collect())
+    }
+    // No enhanced-proxy retry, PDF extraction or LLM extraction in reviewed reports.
+    pub(crate) async fn report_page(&self, url: &str) -> Result<String> {
+        public_url(url)?;
+        ensure!(
+            !self.keys.redactor.secret(url),
+            "Remove secrets from the URL"
+        );
+        let result = self
+            .call(
+                "scrape",
+                Some(json!({
+                    "url": url, "onlyMainContent": true, "formats": ["markdown"],
+                    "proxy": "basic", "parsers": []
+                })),
+            )
+            .await?;
+        let page = &result["data"];
+        if let Some(actual) = page["metadata"]["url"].as_str() {
+            ensure!(
+                public_url(actual)?.host_str() == public_url(url)?.host_str(),
+                "Source changed hosts"
+            );
+        }
+        let body = page["markdown"].as_str().context("No public page text")?;
+        Ok(self.keys.redactor.clean(&short(body, 24000)))
     }
     pub async fn firecrawl_scrape(
         &self,

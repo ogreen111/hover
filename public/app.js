@@ -1323,12 +1323,17 @@ function displayReview(card) {
   const newTab =
     card.probability === 0 && card.label?.startsWith('Review and open “') &&
     card.details?.startsWith('Open in a new tab · https://')
-  const showDetails = formEntry || newTab || question || snapshot ||
+  const report = card.rect?.w === 0 && card.rect?.h === 0 &&
+    ['Research budget', 'Google Maps comparison'].includes(card.context)
+  $('[data-action="approve"]').firstChild.textContent =
+    report && card.context === 'Google Maps comparison' ? 'Done ' : 'Approve once '
+  const showDetails = report || formEntry || newTab || question || snapshot ||
     /^(Type in |Drag |Create item · |Open results · )/.test(card.details)
   expand(!!card.details && showDetails)
   $('#reason').textContent = plain(card.reason)
   const score = $('#risk-score')
-  if (formEntry) score.textContent = 'Form entry'
+  if (report) score.textContent = card.context === 'Research budget' ? 'Paid lookup' : 'View only'
+  else if (formEntry) score.textContent = 'Form entry'
   else if (newTab) score.textContent = 'New tab'
   else if (snapshot) score.textContent = 'Screen read'
   else if (question) score.textContent = 'External request'

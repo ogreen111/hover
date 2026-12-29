@@ -8145,3 +8145,107 @@ async fn phase16_realistic_ratings_review_top_five() {
     assert_eq!(job.await.unwrap().unwrap()["verified"], true);
     assert_eq!(lab.d.items.lock().unwrap().len(), 1);
 }
+
+const PHASE17_GOAL: &str = "Find the five best restaurants in Charleston, compare their reviews and prices, and save the results in Notes.";
+
+#[tokio::test]
+async fn phase17_preview_search_and_provider_boundaries() {
+    for (goal, expected) in [
+        (PHASE17_GOAL, "7 base credits"),
+        (
+            "Deep research Fort Sumter and save a report with AI in Notes",
+            "AI synthesis",
+        ),
+        (
+            "Compare five restaurants in Charleston using Google Places",
+            "View in Hover only",
+        ),
+    ] {
+        let lab = task_lab(false);
+        *lab.rt.mode.lock().unwrap() = Mode::Guide;
+        let preview = lab.run(goal).await.unwrap();
+        assert!(
+            preview["proposed"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected)),
+            "{preview}"
+        );
+        assert!(lab.rt.card().is_none() && lab.d.items.lock().unwrap().is_empty());
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+#[tokio::test]
+async fn phase17_rejects_remote_private_and_uncredentialed_searches() {
+    for (goal, origin, expected) in [
+        (PHASE17_GOAL, Origin::Mcp, "directly in Hover"),
+        (PHASE17_GOAL, Origin::Local, "Firecrawl"),
+        (
+            "Compare five restaurants in Charleston using Google Places",
+            Origin::Local,
+            "Google Places",
+        ),
+        (
+            "Deep research my private files and save a report in Notes",
+            Origin::Local,
+            "public topic",
+        ),
+        (
+            "Find six cafes in Charleston, compare prices and save the results in Notes",
+            Origin::Local,
+            "public topic",
+        ),
+    ] {
+        let lab = task_lab(false);
+        let err = lab
+            .rt
+            .run("check".into(), goal.into(), origin)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{goal}: {err}");
+        assert!(lab.rt.card().is_none() && lab.d.items.lock().unwrap().is_empty());
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase17_report_approval_and_stale_sources() {
+    for action in ["approve", "decline", "clear", "stop"] {
+        let lab = task_lab(false);
+        lab.rt.results.lock().unwrap().insert(reflexdesk::research::Dataset{
+            mode:"search".into(),pages:2,rows:vec![
+                serde_json::json!({"title":"Harbor History","summary":"The fort stands in Charleston Harbor.","source":"https://fort.example/history"}),
+                serde_json::json!({"title":"Park Guide","summary":"Boats depart from the visitor center.","source":"https://park.example/boats"}),
+            ]},Origin::Local).unwrap();
+        let job = lab.start(
+            "Save a report from the latest research in Notes",
+            Origin::Local,
+        );
+        let card = lab.review().await;
+        assert!(
+            card.details.contains("https://fort.example/history")
+                && card.details.contains("https://park.example/boats")
+                && card.details.contains("Boats depart"),
+            "{}",
+            card.details
+        );
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        if action == "clear" {
+            lab.rt.results.lock().unwrap().clear();
+        }
+        if action == "stop" {
+            lab.rt.stop();
+        } else {
+            lab.rt.respond(&card.nonce, action != "decline").unwrap();
+        }
+        let outcome = job.await.unwrap();
+        assert_eq!(
+            outcome.is_ok_and(|v| v["verified"] == true),
+            action == "approve"
+        );
+        assert_eq!(
+            lab.d.items.lock().unwrap().len(),
+            usize::from(action == "approve")
+        );
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
