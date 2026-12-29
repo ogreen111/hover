@@ -36,7 +36,7 @@ NOTE = (r"(?:(?:prepare|draft|make|write) (?:me )?a note|"
 # Protect compound region names while splitting a two-city comparison.
 REGION = re.compile(r"\b(?:Trinidad and Tobago|Antigua and Barbuda|Bosnia and Herzegovina|"
                     r"Saint Kitts and Nevis|Saint Vincent and the Grenadines|S[aã]o Tom[eé] and Pr[ií]ncipe|"
-                    r"Wallis and Futuna|Turks and Caicos Islands|Newfoundland and Labrador)\b", re.I)
+                    r"Jammu and Kashmir|Brighton and Hove|Wallis and Futuna|Turks and Caicos Islands|Newfoundland and Labrador)\b", re.I)
 
 
 class Conversation:
@@ -121,12 +121,14 @@ class Conversation:
             if len(pair) == 1:
                 if protected.count(",") == 2:
                     left, middle, right = protected.split(",")
-                    halves = re.split(" and ", middle, maxsplit=1, flags=re.I)
+                    halves = re.split(" and ", middle, flags=re.I)
                     if len(halves) != 2:
-                        return None
+                        return Plan("clarify")
                     pair = [left + "," + halves[0], halves[1] + "," + right]
                 elif re.match(r"compare |.*? between ", text, re.I):
                     pair = re.split(" and ", protected, flags=re.I)
+                    if len(pair) > 2:
+                        return Plan("clarify")
                 elif protected.lower().count(" and ") > 1:
                     return None
             cities = tuple(c.replace("\t", " ") for c in pair)

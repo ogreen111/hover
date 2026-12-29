@@ -179,6 +179,9 @@ def listen(account, call, allowed, folder):
                 if kind == "help":
                     send(HELP)
                     continue
+                if kind == "clarify":
+                    send("Please separate the two locations with ‘versus’, e.g. Weather in Paris, France versus Rome, Italy.")
+                    continue
                 if kind == "missing":
                     send("No matching recent result. Send a new request or /help.")
                     continue

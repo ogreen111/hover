@@ -38,6 +38,11 @@ class ConversationTests(unittest.TestCase):
     def test_country_with_conjunction(self):
         for name in ("Brighton and Hove, United Kingdom", "Brighton and Hove", "Mata-Utu, Wallis and Futuna", "Leh, Jammu and Kashmir"):
             self.assertEqual(Conversation().parse("Weather in " + name).cities, (name,))
+        self.assertEqual(Conversation().parse("Compare weather in Srinagar, Jammu and Kashmir and Paris, France").cities,
+                         ("Srinagar, Jammu and Kashmir", "Paris, France"))
+        self.assertEqual(Conversation().parse("Compare weather in A, B and C and D, E").kind, "clarify")
+        self.assertEqual(Conversation().parse("Compare weather in A, B and C versus D, E").cities,
+                         ("A, B and C", "D, E"))
         pair = ("Brighton and Hove, United Kingdom", "Paris, France")
         for cities in (pair, pair[::-1]):
             self.assertEqual(Conversation().parse("Compare weather in " + " and ".join(cities)).cities, cities)
