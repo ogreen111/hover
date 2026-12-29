@@ -44,7 +44,7 @@ fn passage<'a>(summary: &'a str, title: &str, budget: usize) -> Option<&'a str> 
                 .trim_start_matches('#')
                 .strip_prefix(' ')?
                 .strip_prefix(title)?;
-            let sentence = rest.strip_prefix('\n').or_else(|| rest.strip_prefix(' '))?;
+            let sentence = rest.strip_prefix('\n')?;
             if !sentence.starts_with(char::is_uppercase) || !sentence.ends_with(['.', '!', '?']) {
                 return None;
             }
@@ -527,8 +527,8 @@ mod tests {
     fn phase16_preserves_whole_paragraphs_and_rejects_unsafe_pages() {
         let r = guard::Redactor::new(vec!["hiddenfixture".into()]);
         let page = |text: &str| json!({"mode":"search","rows":[{"source":"https://fort.example","title":"Fort Sumter","summary":text}]});
+        assert!(draft(&page("# Fort Sumter History and Facts."), &r).is_err());
         for text in [
-            "# Fort Sumter The fort stands in Charleston Harbor.",
             "The fort stands in Charleston Harbor.\n",
             "\r\nThe fort stands in Charleston Harbor.\r\n",
             "# Fort Sumter\nThe fort stands in Charleston Harbor.",
