@@ -79,7 +79,27 @@ Run the Phase 23 checks above. The offline Hermes check verifies source attribut
 
 ## Phase 25 — Add remote requests and notifications
 
-Pilot one messaging channel with an authorized account. Verify that an unknown sender cannot start a task, results return only to the requesting account and remote replies cannot grant desktop approval.
+The opt-in [Telegram listener](../scripts/briefing_telegram.py) accepts exactly `/briefing` in a private chat. The sender and chat must both match the one numeric user ID supplied at launch. A request runs the Phase 24 World and Technology workers and returns one plain-text notification to that account with BBC headlines and source links. Missing topics are named. There is no desktop command, approval, calendar, model, saved draft or scheduled delivery path.
+
+### Run a private pilot
+
+1. Use one dedicated bot on one Mac. Create it through [BotFather](https://t.me/BotFather) and keep its token private. Use your own verified numeric Telegram user ID, separate from the bot ID. Avoid sharing a bot with another listener, webhook or Hermes gateway. Starting the listener discards the bot’s queued messages using the [Telegram polling offset](https://core.telegram.org/bots/api#getupdates).
+2. Use the Phase 23 Python environment, an existing briefing profile and this checkout’s scripts. The daily schedule can stay off. From the repository root, replace the example ID and check the profile path.
+
+```sh
+profile="${HOVER_DATA_DIR:-$HOME/Library/Application Support/ReflexDesk}"
+python="$HOME/.local/share/hover-briefing/venv/bin/python"
+"$python" -B scripts/briefing_telegram.py --profile "$profile" --account 123456789
+```
+
+3. Enter the bot token only at the hidden terminal prompt. The listener keeps it in memory. Wait for **Ready**, then send a new `/briefing` directly to the bot. Telegram carries both the command and public results. The bot requests protected content and disables link previews.
+4. Press Control-C to stop. The foreground listener operates independently of the daily switch and exits when it detects Device only. A request already transmitted cannot be recalled. On connection or delivery failure the listener exits without retrying an uncertain send. Restart and send a fresh command.
+
+The listener ignores unknown users, groups, stale messages older than 90 seconds, forwarded or edited messages, replies and arbitrary text. Requests run one at a time. Closing Hover leaves this terminal process running. No login service is installed.
+
+### Verify without a token
+
+Run `"$python" -B -m unittest discover -s scripts -p 'test_briefing*.py'`. The suite exercises the CLI with simulated Telegram responses, real worker processes and fixture stories. It verifies sender and destination checks, rejected approvals, duplicate suppression, Device only cancellation, source filtering, size limits and partial results. A real Telegram phone round trip requires separate activation.
 
 ## Phase 26 — Manage background work in Hover
 

@@ -438,3 +438,7 @@ The [Hermes comparison](docs/HERMES-ROADMAP.md#phase-22--evaluate-memory-and-lea
 ## Phase 24 — Parallel briefing research
 
 [Two independent workers](docs/HERMES-ROADMAP.md#phase-24--delegate-independent-research) collect up to three stories each from BBC World and Technology. Each story includes its source URL and the publisher’s summary when available. If a topic fails, the draft identifies it and keeps the other results. **Disable briefing** cancels both workers and prevents future runs. Existing Phase 23 companions need both worker scripts updated.
+
+## Phase 25 — Private Telegram requests
+
+Run the [private bot pilot](docs/HERMES-ROADMAP.md#phase-25--add-remote-requests-and-notifications) to request a fresh public briefing by sending `/briefing` from one authorized Telegram account. The foreground listener is separate from the daily schedule. Replies include BBC source links and identify unavailable topics. Desktop approvals remain local. Stop the listener with Control-C.
