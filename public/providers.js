@@ -40,6 +40,7 @@ const providerNames = { codex: 'ChatGPT', claude: 'Claude', gws: 'Google' }
 const descriptions = {
   gemini: 'Google AI credits · Shares a key with Decision 2 and Gemini Live.',
   carbon: 'Google AI credits · Shares a key with Decision 2 and Gemini Live.',
+  helium: 'Google AI credits · Shares a key with Decision 2 and Gemini Live.',
   codex: 'Uses your ChatGPT subscription through Codex CLI.',
   claude: 'Uses your selected account through Claude Code.',
   openai: 'Uses the Responses API with storage disabled.',
@@ -195,8 +196,8 @@ export function providerPanel({ current, send, notify, values, changed, probe, p
   function updateKey() {
     const chosen = $('#planner').value
     const { keys } = current()
-    $('#planner-key').hidden = !['gemini', 'carbon', 'openai', 'anthropic', 'local', 'compatible'].includes(chosen)
-    const keyName = { gemini: 'google', carbon: 'google', openai: 'openai', anthropic: 'anthropic', local: 'local', compatible: 'compatible' }[chosen]
+    $('#planner-key').hidden = !['gemini', 'carbon', 'helium', 'openai', 'anthropic', 'local', 'compatible'].includes(chosen)
+    const keyName = { gemini: 'google', carbon: 'google', helium: 'google', openai: 'openai', anthropic: 'anthropic', local: 'local', compatible: 'compatible' }[chosen]
     if (keyName && !$('#planner-key').hidden) {
       const hasKey = keyName === 'compatible'
         ? compatibleKey(current(), $('#compatible_url').value, $('#compatible_protocol').value)
@@ -211,7 +212,7 @@ export function providerPanel({ current, send, notify, values, changed, probe, p
     const { prefs, keys } = current() || {}
     if (!prefs) return
     const chosen = $('#planner').value
-    const family = { openai: 'codex', anthropic: 'claude', carbon: 'gemini' }[chosen] || chosen
+    const family = { openai: 'codex', anthropic: 'claude', carbon: 'gemini', helium: 'gemini' }[chosen] || chosen
     $('#plan-symbol').innerHTML = accounts.includes(family)
       ? emblem(family)
       : icon({ gemini: 'compass', local: 'monitor', compatible: 'plugs-connected' }[family] || 'stack-simple')

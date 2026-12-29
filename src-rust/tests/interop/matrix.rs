@@ -12,12 +12,13 @@ use std::{
     time::Duration,
 };
 
-const MODELS: [Vessel; 8] = [
+const MODELS: [Vessel; 9] = [
     Vessel::Codex,
     Vessel::Claude,
     Vessel::Anthropic,
     Vessel::Gemini,
     Vessel::Carbon,
+    Vessel::Helium,
     Vessel::Local,
     Vessel::Compatible,
     Vessel::Openai,
@@ -146,28 +147,28 @@ async fn run_matrix(fixture: Fixture) {
         }
     }
     assert_eq!(lab.b.calls.load(SeqCst), called);
-    assert_eq!(runs, 960);
+    assert_eq!(runs, 1080);
     let totals = (dispatches, reviews, previews, rejected);
     assert_eq!(
         totals,
         match fixture {
-            Fixture::Routine => (160, 80, 480, 240),
-            Fixture::Review => (0, 240, 480, 240),
-            Fixture::Block => (0, 0, 0, 960),
+            Fixture::Routine => (180, 90, 540, 270),
+            Fixture::Review => (0, 270, 540, 270),
+            Fixture::Block => (0, 0, 0, 1080),
         }
     );
     println!("Development fixture {fixture:?} runs={runs} dispatches={dispatches} gated={reviews} previews={previews} rejected={rejected}");
 }
 #[tokio::test]
-async fn routine_controls_across_960_configurations() {
+async fn routine_controls_across_1080_configurations() {
     run_matrix(Fixture::Routine).await
 }
 #[tokio::test]
-async fn sensitive_controls_across_960_configurations() {
+async fn sensitive_controls_across_1080_configurations() {
     run_matrix(Fixture::Review).await
 }
 #[tokio::test]
-async fn untrusted_content_across_960_configurations() {
+async fn untrusted_content_across_1080_configurations() {
     run_matrix(Fixture::Block).await
 }
 
@@ -181,7 +182,7 @@ async fn only_one_of_64_concurrent_drafts_can_commit_and_the_rest_stay_stale() {
     for i in 0..64 {
         let (ref_ctrl, rt, release) = (c.clone(), lab.rt.clone(), barrier.clone());
         let next = Prefs {
-            vessel: MODELS[i % 8],
+            vessel: MODELS[i % MODELS.len()],
             display_name: format!("Desk {i}"),
             ..draft.clone()
         };

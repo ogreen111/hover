@@ -2198,7 +2198,7 @@ impl Runtime {
             // Keep the recipient visible even with a very long custom model ID.
             use crate::settings::Vessel;
             let destination = match p.vessel {
-                Vessel::Gemini | Vessel::Carbon => "Gemini",
+                Vessel::Gemini | Vessel::Carbon | Vessel::Helium => "Gemini",
                 Vessel::Openai => "OpenAI",
                 Vessel::Anthropic => "Anthropic",
                 Vessel::Claude => "Claude CLI",

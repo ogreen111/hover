@@ -33,3 +33,10 @@ test('router indicators reject lookalikes, invalid URLs and unavailable keys', (
   assert.equal(compatibleKey(saved, 'https://api.trustedrouter.com/v1', 'chat'), 'TrustedRouter')
   assert.equal(compatibleKey(saved, 'invalid', 'chat'), '')
 })
+
+test('Gemini Helium is selectable alongside Neon and Carbon', async () => {
+  const { providers } = await import('../public/layout.js')
+  assert.equal(providers.helium, 'Gemini Helium · API')
+  assert.equal(providers.gemini, 'Gemini 4 Neon · API')
+  assert.equal(providers.carbon, 'Gemini 4 Carbon · API')
+})

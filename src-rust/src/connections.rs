@@ -36,7 +36,7 @@ pub(crate) fn needs(p: &Prefs, k: &Keys) -> String {
     };
     let missing = |name: &str| providers::executable(name).is_none();
     match p.vessel {
-        Vessel::Gemini | Vessel::Carbon => key("google", "Google"),
+        Vessel::Gemini | Vessel::Carbon | Vessel::Helium => key("google", "Google"),
         Vessel::Openai => key("openai", "OpenAI"),
         Vessel::Anthropic => key("anthropic", "Anthropic"),
         Vessel::Codex if missing("codex") => {
@@ -462,7 +462,7 @@ impl Connections {
                 let required = match p.vessel {
                     Vessel::Openai => Some("openai"),
                     Vessel::Anthropic => Some("anthropic"),
-                    Vessel::Gemini | Vessel::Carbon => Some("google"),
+                    Vessel::Gemini | Vessel::Carbon | Vessel::Helium => Some("google"),
                     _ => None,
                 };
                 if required.is_some_and(|key| k.need(key).is_err()) {

@@ -17,6 +17,7 @@ export const sw = (key, title, desc) =>
 export const providers = {
   gemini: 'Gemini 4 Neon · API',
   carbon: 'Gemini 4 Carbon · API',
+  helium: 'Gemini Helium · API',
   codex: 'Codex · ChatGPT',
   claude: 'Claude · Subscription',
   anthropic: 'Anthropic API',

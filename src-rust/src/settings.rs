@@ -159,6 +159,7 @@ pub enum Vessel {
     #[default]
     Gemini,
     Carbon,
+    Helium,
     Local,
     Compatible,
     Openai,
@@ -431,6 +432,7 @@ impl Prefs {
         let (name, model) = match self.vessel {
             Vessel::Gemini => return "Gemini 4 Neon · Google API".into(),
             Vessel::Carbon => return "Gemini 4 Carbon · Google API".into(),
+            Vessel::Helium => return "Gemini Helium · Google API".into(),
             Vessel::Claude => ("Claude CLI", &self.claude_model),
             Vessel::Codex => {
                 if let Some((model, tier)) = self.codex_preset.model_and_tier() {
@@ -463,8 +465,8 @@ impl Prefs {
             Vessel::Anthropic => &mut self.anthropic_model,
             Vessel::Local => &mut self.local_model,
             Vessel::Compatible => &mut self.compatible_model,
-            Vessel::Gemini | Vessel::Carbon => {
-                bail!("Gemini has fixed models. Choose Neon or Carbon.")
+            Vessel::Gemini | Vessel::Carbon | Vessel::Helium => {
+                bail!("Gemini has fixed models. Choose Neon, Carbon or Helium.")
             }
         };
         *field = choice;

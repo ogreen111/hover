@@ -778,6 +778,7 @@ function renderStatus() {
       {
         gemini: 'Neon',
         carbon: 'Carbon',
+        helium: 'Helium',
         codex: state.prefs.codex_model || 'Codex',
         claude: state.prefs.claude_model || 'Claude',
       }[v] ||

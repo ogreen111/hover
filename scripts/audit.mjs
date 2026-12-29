@@ -328,7 +328,7 @@ const fixtures = (opts = 'light') => {
           state.prefs.codex_preset=data.choice==='codex'?'standard':data.choice
         } else {
           if (data.field === 'model') {
-            if (['gemini', 'carbon'].includes(state.prefs.vessel)) throw Error('Fixed model')
+            if (['gemini', 'carbon', 'helium'].includes(state.prefs.vessel)) throw Error('Fixed model')
             state.prefs[state.prefs.vessel + '_model'] = data.choice
             if (state.prefs.vessel === 'codex') state.prefs.codex_preset = 'standard'
           } else state.prefs[data.field] = data.choice
@@ -1662,6 +1662,13 @@ const run = async (engine) => {
         await action('discard')
         assert.equal(await page.inputValue('#planner'), 'claude')
         assert.equal(await page.inputValue('#voice'), 'fish')
+        await page.selectOption('#planner', 'helium')
+        assert(await page.isVisible('#planner-key'))
+        assert.match(await page.innerText('#planner-hint'), /Google AI/)
+        await action('probe')
+        await page.waitForSelector('#probe-result[data-tone=good]')
+        assert.equal((await calls('test_provider')).at(-1).data.draft.vessel, 'helium')
+        assert.equal(await page.inputValue('#vessel'), 'claude')
         await page.selectOption('#planner', 'gemini')
         await page.evaluate(() => {
           lab.state.settings_id = 'different'

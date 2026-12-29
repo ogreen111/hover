@@ -790,7 +790,7 @@ pub(crate) async fn check_vision(http: &Client, k: &Keys, p: &Prefs) -> Result<b
                 .sample_image(http, prompt, &jpeg)
                 .await?
         }
-        Vessel::Gemini | Vessel::Carbon | Vessel::Claude | Vessel::Codex => {
+        Vessel::Gemini | Vessel::Carbon | Vessel::Helium | Vessel::Claude | Vessel::Codex => {
             executor_reply(http, k, p, prompt, Some(&jpeg), false, None).await?
         }
     };
@@ -811,11 +811,12 @@ async fn executor_reply(
     let output = match p.vessel {
         Vessel::Codex => subscription("codex", k, p, text, image, secs).await?,
         Vessel::Claude => subscription("claude", k, p, text, image, secs).await?,
-        Vessel::Gemini | Vessel::Carbon => {
-            let model = if p.vessel == Vessel::Carbon {
-                "gemini-4-carbon"
-            } else {
-                "gemini-4-neon"
+        Vessel::Gemini | Vessel::Carbon | Vessel::Helium => {
+            let model = match p.vessel {
+                Vessel::Gemini => "gemini-4-neon",
+                Vessel::Carbon => "gemini-4-carbon",
+                Vessel::Helium => "gemini-helium",
+                _ => unreachable!(),
             };
             let mut parts = vec![json!({"text":text})];
             if let Some(jpeg) = image {
