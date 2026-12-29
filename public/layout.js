@@ -239,7 +239,21 @@ function session() {
     <header>${icon('wrench')}<h2 id="voice-tools-title">Tool calls</h2><span id="voice-tool-count" hidden></span></header>
     <div id="voice-tool-list" role="log" aria-label="Voice tool calls"></div>
   </aside>
-  <div class="session-chat">${chatToolbar}${chatModel}</div>
+  <div class="session-chat">${chatToolbar}
+    <button type="button" class="quiet" id="local-open">${icon('microphone')}Local Voice</button>
+    <button type="button" class="quiet" id="local-silence" hidden>Stop speaking</button>${chatModel}</div>
+  <dialog id="local-voice" aria-labelledby="local-title">
+    <form method="dialog">
+      <h2 id="local-title">Local Voice</h2>
+      <div class="dialog-detail">English audio stays on this Mac. Each request starts fresh. Gemini Decision is off for this turn. Commands can use connected services.</div>
+      <strong id="local-destination"></strong>
+      <button id="local-record" class="quiet" type="button">Record</button>
+      <span id="local-status" role="status"></span>
+      <label>Transcript<textarea id="local-transcript" rows="3" maxlength="4000"></textarea></label>
+      <label class="switch-row"><span><strong>Read reply aloud</strong><small>Uses an installed English voice on this Mac.</small></span><input type="checkbox" role="switch" id="local-aloud" checked><span class="switch"></span></label>
+      <div class="button-row"><button type="button" class="quiet" id="local-cancel">Cancel</button><button type="button" id="local-submit" class="primary" disabled>Run reviewed command</button></div>
+    </form>
+  </dialog>
   <form id="composer" class="composer">
      ${field('What would you like to do?')}
      <div class="command-footer">${mode}<button type="button" data-tab="connections" data-destination="permissions" class="screen-link">${icon('monitor')}<span id="model-state">Screen off</span></button>${resume}</div>

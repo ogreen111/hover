@@ -1097,6 +1097,9 @@ impl Keys {
             redactor: Redactor::new(hidden),
         }
     }
+    pub(crate) fn disable_google_ai(&mut self) {
+        Arc::make_mut(&mut self.values).remove("google");
+    }
     pub fn present(&self, name: &str) -> bool {
         self.values.contains_key(name)
     }

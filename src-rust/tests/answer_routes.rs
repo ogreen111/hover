@@ -440,6 +440,26 @@ echo 'Claude answer.'
             reflexdesk::settings::load_prefs(fresh.path(), &first.secrets()),
             first.preferences()
         );
+        // A reviewed local transcript is independent of a prior typed chat.
+        let spoken = subscription();
+        spoken.prefs.write().unwrap().reflex = true;
+        let before = spoken.preferences();
+        for id in ["voice-one", "voice-two"] {
+            let reply = spoken
+                .run_local_voice(id.into(), QUESTION.into())
+                .await
+                .unwrap();
+            assert_eq!(reply["answer"], "Subscription fixture.");
+        }
+        assert_eq!(spoken.preferences(), before);
+        assert!(fixture.lock().unwrap().calls.is_empty());
+        let blocked = runtime("helium");
+        assert!(blocked
+            .run_local_voice("blocked".into(), QUESTION.into())
+            .await
+            .is_err());
+        assert!(fixture.lock().unwrap().calls.is_empty());
+
         let codex_path = bin.join("codex");
         std::fs::write(
             &codex_path,

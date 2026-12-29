@@ -399,3 +399,15 @@ To allow recovery, sign in through the official Codex and Claude Code clients, c
 - Other executors retain their own billing and routing. Device only stays local. Conversations with history, screenshots, code tasks, explicit provider requests and desktop actions never enter this chain. Voice and Gemini Decision have separate settings.
 
 For a manual check, start a new chat and ask “Why is the sky blue?” Check **Connections → Answer health**. A successful primary answer should make only one attempt. The offline answer routing test uses fake CLIs and a loopback server to exercise failures without consuming quota.
+
+## Phase 21A — Local Voice on macOS
+
+Follow the [Whisper setup guide](docs/LOCAL-VOICE-SETUP.md) for each Mac. In **Session → Local Voice**, choose **Record**, speak for up to 30 seconds in English and choose **Finish recording**. Edit the transcript and choose **Run reviewed command**. Cancel discards the draft. The regular voice button still starts the existing voice service.
+
+- Choose Codex, Claude or Local with answer routing Off, Subscription first or Local answers only. Use Safety for desktop tasks. Local Voice rejects YOLO. Each turn starts without previous chat context and skips Gemini Decision. Saved settings stay unchanged.
+- Audio is processed on this Mac. Reviewed text can reach the selected providers and requested tools. Local answers only covers standalone answers. For local execution use Device only with a genuinely local server.
+- Read aloud uses an installed English system voice, up to 1,200 characters. Stop speaking ends playback. If no local English voice is available, read the text response.
+
+## Phase 21B — Hermes MCP verification
+
+The [Hermes check](docs/HERMES-ROADMAP.md#phase-21--test-the-mcp-connection) uses a temporary profile and a simulated desktop. Running Hover does not require Hermes. The check does not register any persistent integration.

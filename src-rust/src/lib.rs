@@ -8,6 +8,7 @@ pub mod endpoint;
 pub mod firecrawl;
 pub mod guard;
 mod local_mcp;
+pub mod local_voice;
 pub mod mcp;
 pub mod model;
 pub mod navigation;

@@ -1,3 +1,4 @@
+import { localVoice } from './local-voice.js'
 import { holdToTalk } from './hold-to-talk.js'
 import { desktopAccess, accessPrompt, desktopHint, safetyStopMessage } from './access.js'
 import { widgetGesture } from './widget.js'
@@ -52,6 +53,7 @@ let noticeTimer,
   waylandSelects,
   voice,
   voiceUI,
+  dictation,
   releaseTalk,
   muted = false,
   voiceText = '',
@@ -1186,12 +1188,13 @@ function answer(payload) {
       setWidgetView('expanded')
   }
 }
-async function run(previewId = '', listing = '') {
+async function run(previewId = '', listing = '', spoken = null) {
+  dictation?.silence()
   const input = $('#goal')
-  const rawGoal = listing ? `Open ${listing}` : input.value.trim()
+  const rawGoal = spoken ? spoken.goal : listing ? `Open ${listing}` : input.value.trim()
   if (!rawGoal && !previewId) return
   if (!previewId && /^(stop|pause|cancel)$/i.test(rawGoal)) {
-    input.value = ''
+    if (!spoken) input.value = ''
     await send('stop')
     return
   }
@@ -1210,13 +1213,13 @@ async function run(previewId = '', listing = '') {
   }
   if (previewId && pendingPreview?.id !== previewId) return
   const retry =
-    pendingPreview &&
+    !spoken && pendingPreview &&
     state.mode === 'dry_run' &&
     (previewId || /^(yes|yes go|go|do it|run it|proceed|run)[.!]?$/i.test(rawGoal))
   const goal = retry ? pendingPreview.goal : rawGoal
   const id = (currentReq = crypto.randomUUID())
   submitted = { id, goal }
-  if (!previewId && !listing) {
+  if (!spoken && !previewId && !listing) {
     input.value = ''
     fitDraft()
   }
@@ -1230,12 +1233,13 @@ async function run(previewId = '', listing = '') {
     }
     if (floating && !state.prefs.onboarded) await dismissIntro()
     if (currentReq !== id) return
-    const result = await send('run', { id, goal })
+    const result = await send(spoken ? 'local_voice_run' : 'run', { id, goal })
     if (id !== currentReq) return
     answer({ ...result, req_id: id })
+    if (spoken?.aloud && !connected) dictation.speak(result.answer || result.message)
   } catch (err) {
     if (currentReq === id) {
-      if (!previewId && !listing && !input.value && !seenPrompts.has(id)) {
+      if (!spoken && !previewId && !listing && !input.value && !seenPrompts.has(id)) {
         input.value = goal
         fitDraft()
       }
@@ -1477,6 +1481,7 @@ function event(kind, payload) {
       protect(null, refresh)
       break
     case 'halt':
+      dictation?.cancel()
       plan.start(null)
       fireTask = ''
       if (lastRequest?.id && !seenResults.has(lastRequest.id)) failed(lastRequest.id, 'Stopped')
@@ -1568,6 +1573,7 @@ function event(kind, payload) {
     case 'voice_state':
       if (!payload.active && payload.id && voiceSession && payload.id !== voiceSession) break
       if (payload.active) voiceSession = payload.id || ''
+      if (payload.active) dictation?.cancel()
       connected = payload.active
       if (connected) ui?.config.stopPreview()
       if (!connected) {
@@ -1707,6 +1713,25 @@ async function init() {
     const initial = await send('card')
     if (!reviewId) displayReview(initial)
     return
+  }
+  if (main) {
+    $('#local-open').hidden = !navigator.platform.includes('Mac')
+    dictation = localVoice({
+      send, notify,
+      run: (goal, aloud) => protect(null, () => run('', '', { goal, aloud })),
+      ready: () => {
+        if (!state || connected || currentReq || preferenceChange || state.state !== 'idle')
+          return { error: 'Finish the current task or call first.' }
+        if (state.mode === 'yolo') return { error: 'Switch to Safety or Preview first.' }
+        const { vessel, answer_route: route, mic } = state.prefs
+        if (!['codex', 'claude', 'local'].includes(vessel) || !['off', 'subscription', 'local'].includes(route))
+          return { error: 'Choose Codex, Claude or Local and turn off Gemini answer routing in Connections.' }
+        const label = route === 'subscription' && vessel !== 'local'
+          ? (vessel === 'codex' ? 'Codex → Claude → Local' : 'Claude → Codex → Local')
+          : providers[vessel]
+        return { mic, label: route === 'local' ? label + ' · Local answers only' : label }
+      },
+    })
   }
   voiceUI = voiceControls({
     floating,

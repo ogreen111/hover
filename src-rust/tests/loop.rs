@@ -1604,6 +1604,8 @@ async fn native_review_and_dispatch_share_one_plan_step_number() {
 }
 #[path = "interop/clients.rs"]
 mod clients;
+#[path = "interop/hermes.rs"]
+mod hermes;
 #[path = "interop/matrix.rs"]
 mod matrix;
 #[tokio::test]

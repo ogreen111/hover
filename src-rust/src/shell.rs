@@ -1310,7 +1310,12 @@ impl Desktop {
                     let _ = rt.device.monitor(rt.lock.clone());
                 }
             }
-            "run" => {
+            "local_transcribe" if label == "console" => {
+                ensure!(!self.voice.busy(), "End the voice call first");
+                let text = crate::local_voice::transcribe(arg(&data, "pcm")?).await?;
+                return Ok(json!(text));
+            }
+            "run" | "local_voice_run" => {
                 let req_id = arg(&data, "id")?.to_string();
                 let goal = arg(&data, "goal")?;
                 let other = if label == "widget" {
@@ -1318,7 +1323,13 @@ impl Desktop {
                 } else {
                     "widget"
                 };
-                let result = if let Some(query) = crate::fish::voice_request(goal).filter(|_| {
+                let result = if op == "local_voice_run" {
+                    ensure!(
+                        label == "console" && !self.voice.busy(),
+                        "Use Local Voice in the console outside a call"
+                    );
+                    rt.run_local_voice(req_id.clone(), goal.into()).await
+                } else if let Some(query) = crate::fish::voice_request(goal).filter(|_| {
                     matches!(rt.preferences().voice, Speech::Fish | Speech::FishRealtime)
                 }) {
                     async {

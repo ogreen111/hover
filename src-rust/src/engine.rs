@@ -1643,6 +1643,13 @@ impl Chat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Entry {
+    Standard,
+    Widget,
+    LocalVoice,
+}
+
 pub struct Runtime {
     #[cfg(feature = "desktop")]
     catalog: std::sync::OnceLock<tauri::AppHandle>,
@@ -2321,17 +2328,22 @@ impl Runtime {
             format!("Click {label}"),
             Origin::Mcp,
             Some(DirectTool::PhoneButton),
-            false,
+            Entry::Standard,
             None,
         )
         .await
     }
+    pub async fn run_local_voice(&self, id: String, goal: String) -> Result<Value> {
+        self.run_inner(id, goal, Origin::Local, None, Entry::LocalVoice, None)
+            .await
+    }
     pub async fn run(&self, id: String, goal: String, origin: Origin) -> Result<Value> {
-        self.run_inner(id, goal, origin, None, false, None).await
+        self.run_inner(id, goal, origin, None, Entry::Standard, None)
+            .await
     }
     #[cfg(feature = "desktop")]
     pub(crate) async fn run_widget(&self, id: String, goal: String) -> Result<Value> {
-        self.run_inner(id, goal, Origin::Local, None, true, None)
+        self.run_inner(id, goal, Origin::Local, None, Entry::Widget, None)
             .await
     }
     pub(crate) async fn voice_desktop(&self, goal: &str, chat: &Mutex<Chat>) -> Result<Value> {
@@ -2340,7 +2352,7 @@ impl Runtime {
             goal.to_owned(),
             Origin::Voice,
             None,
-            false,
+            Entry::Standard,
             Some(chat),
         )
         .await
@@ -2357,7 +2369,7 @@ impl Runtime {
             prompt.to_owned(),
             Origin::Voice,
             Some(DirectTool::Image { ratio, size }),
-            false,
+            Entry::Standard,
             Some(chat),
         )
         .await
@@ -2373,7 +2385,7 @@ impl Runtime {
             query.to_owned(),
             Origin::Voice,
             Some(DirectTool::Research { mode }),
-            false,
+            Entry::Standard,
             chat,
         )
         .await
@@ -2390,7 +2402,7 @@ impl Runtime {
             "Use the selected source display".into(),
             Origin::Voice,
             Some(DirectTool::DisplayChoice { nonce, display }),
-            false,
+            Entry::Standard,
             Some(chat),
         )
         .await
@@ -2403,10 +2415,14 @@ impl Runtime {
         goal: String,
         origin: Origin,
         direct: Option<DirectTool<'_>>,
-        widget: bool,
+        entry: Entry,
         call_chat: Option<&Mutex<Chat>>,
     ) -> Result<Value> {
-        let chat = if origin == Origin::Local {
+        let widget = entry == Entry::Widget;
+        let local_voice = entry == Entry::LocalVoice;
+        let chat = if local_voice {
+            None
+        } else if origin == Origin::Local {
             Some(&self.chat)
         } else {
             call_chat
@@ -2625,39 +2641,43 @@ impl Runtime {
         .then(|| workflow::named(typed, &self.store.workflows().unwrap_or_default()))
         .flatten()
         .filter(|w| crate::navigation::app_plan(&w.request).is_some());
-        let understood =
-            if direct.is_none() && origin != Origin::Mcp && lane_bound && named_plan.is_none() {
-                let (keys, prefs) = (self.secrets(), self.preferences());
-                let session = Session {
-                    http: &self.http,
-                    k: &keys,
-                    p: &prefs,
-                    store: &self.store,
-                };
-                let context = PlanningContext {
-                    prior_turns: chat
-                        .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
-                        .unwrap_or_default(),
-                    ..Default::default()
-                };
-                let classify = crate::trace::scope(
-                    trace.clone(),
-                    Box::pin(self.brain.understand(&session, said, &context)),
-                );
-                tokio::pin!(classify);
-                loop {
-                    let changed = self.lock.notified();
-                    ensure!(self.lock.emergencies() == emergency, "Stopped");
-                    tokio::select! {
-                        biased;
-                        _ = stops.changed() => bail!("Stopped"),
-                        _ = changed => continue,
-                        answer = &mut classify => break answer,
-                    }
-                }
-            } else {
-                None
+        let understood = if !local_voice
+            && direct.is_none()
+            && origin != Origin::Mcp
+            && lane_bound
+            && named_plan.is_none()
+        {
+            let (keys, prefs) = (self.secrets(), self.preferences());
+            let session = Session {
+                http: &self.http,
+                k: &keys,
+                p: &prefs,
+                store: &self.store,
             };
+            let context = PlanningContext {
+                prior_turns: chat
+                    .map(|chat| chat.lock().unwrap().turns.iter().cloned().collect())
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            let classify = crate::trace::scope(
+                trace.clone(),
+                Box::pin(self.brain.understand(&session, said, &context)),
+            );
+            tokio::pin!(classify);
+            loop {
+                let changed = self.lock.notified();
+                ensure!(self.lock.emergencies() == emergency, "Stopped");
+                tokio::select! {
+                    biased;
+                    _ = stops.changed() => bail!("Stopped"),
+                    _ = changed => continue,
+                    answer = &mut classify => break answer,
+                }
+            }
+        } else {
+            None
+        };
         let request = understood
             .as_ref()
             .and_then(|u| u.canonical.as_deref())
@@ -2700,7 +2720,10 @@ impl Runtime {
             return Ok(json!({"message":"Stopped"}));
         }
         let _session = self.session()?;
-        let k = self.secrets();
+        let mut k = self.secrets();
+        if local_voice {
+            k.disable_google_ai();
+        }
         ensure!(
             !k.redactor.secret(said) && !k.redactor.secret(typed),
             "Remove sensitive values from the task"
@@ -2824,7 +2847,20 @@ impl Runtime {
             && post_tabs::unresolved_tab_follow_up(goal);
         let (ticket, mode, p) = {
             let mode = self.mode.lock().unwrap();
-            let prefs = self.preferences();
+            let mut prefs = self.preferences();
+            if local_voice {
+                use crate::settings::{AnswerRoute, Vessel};
+                ensure!(
+                    *mode != Mode::Yolo,
+                    "Choose Safety or Preview before using Local Voice"
+                );
+                ensure!(
+                    matches!(prefs.vessel, Vessel::Local | Vessel::Codex | Vessel::Claude)
+                        && matches!(prefs.answer_route, AnswerRoute::Off | AnswerRoute::Subscription | AnswerRoute::Local),
+                    "Choose Codex, Claude or Local with answer routing Off, Subscription first or Local answers only"
+                );
+                prefs.reflex = false;
+            }
             if matches!(direct, Some(DirectTool::PhoneButton)) {
                 ensure!(
                     *mode == Mode::Drive && prefs.screen && !prefs.local_only,

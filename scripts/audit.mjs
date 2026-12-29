@@ -398,6 +398,7 @@ const fixtures = (opts = 'light') => {
         if (op === 'switch_chat') activeChat = data.id
         fire('chat_changed', { ...chatIndex(), action: op })
       }
+      if (op === 'local_voice_run') return { answer: 'Reviewed speech result' }
       if (op === 'run' && surface === 'widget') {
         const req_id = data.id
         const request = { req_id, goal: data.goal, desktop: !lab.runKind, widget: true }
@@ -647,6 +648,27 @@ const run = async (engine) => {
         assert.equal((await calls('voice_toggle')).length, 0)
         assert(await page.isHidden('.telemetry'))
         assert(await page.isVisible('.starters'))
+        // Expose the Mac control on Linux browser runners without changing shortcut behavior.
+        const macOnly = await page.isHidden('#local-open')
+        await page.evaluate(() => { document.querySelector('#local-open').hidden = false })
+        await page.fill('#goal', 'Keep this draft')
+        await click('#local-open')
+        await snap('local-voice')
+        await page.fill('#local-transcript', 'Discard this text')
+        await click('#local-cancel')
+        assert.equal((await calls('local_voice_run')).length, 0)
+        await click('#local-open')
+        assert.equal(await page.inputValue('#local-transcript'), '')
+        await page.fill('#local-transcript', 'Reviewed text')
+        await click('#local-aloud + .switch')
+        assert.equal(await page.isChecked('#local-aloud'), false)
+        await click('#local-submit')
+        await page.waitForFunction(() => lab.calls.some(c => c.op === 'local_voice_run'))
+        assert.equal((await calls('local_voice_run'))[0].data.goal, 'Reviewed text')
+        assert.equal(await page.inputValue('#goal'), 'Keep this draft')
+        await page.fill('#goal', '')
+        await page.evaluate(hidden => { document.querySelector('#local-open').hidden = hidden }, macOnly)
+        checks.push(name + ' local voice cancellation, review and draft preservation')
         await page.evaluate(()=>{lab.turns=[{id:'past',at:lab.step.at,goal:'Earlier request',text:'**Earlier reply**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n[Source](https://example.org) [Bad](javascript:alert(1))\n\n<img src="https://example.org/pixel" onerror="alert(1)">',via:'Gemini 4 Neon · Google API'}]})
         await emit('turn_saved',{id:'past'})
         await click('[data-log=history]')
