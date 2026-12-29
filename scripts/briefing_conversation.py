@@ -36,7 +36,7 @@ NOTE = (r"(?:(?:prepare|draft|make|write) (?:me )?a note|"
 # Protect compound region names while splitting a two-city comparison.
 REGION = re.compile(r"\b(?:Trinidad and Tobago|Antigua and Barbuda|Bosnia and Herzegovina|"
                     r"Saint Kitts and Nevis|Saint Vincent and the Grenadines|S[aã]o Tom[eé] and Pr[ií]ncipe|"
-                    r"Turks and Caicos Islands|Newfoundland and Labrador)\b", re.I)
+                    r"Wallis and Futuna|Turks and Caicos Islands|Newfoundland and Labrador)\b", re.I)
 
 
 class Conversation:
@@ -85,6 +85,7 @@ class Conversation:
                 return Plan("research", topic.strip(), provider="" if provider == "research" else provider, draft=draft)
             return None
 
+        text = re.sub(r"^(?:what|how) about (?:the )?(?=(?:weather|forecast) (?:in|for) )", "", text, flags=re.I)
         match = re.fullmatch(r"(?:(?:what['’]s|what is|compare|show me) (?:the )?)?"
                              r"(weather|forecast|/weather|what about|how about|compare)"
                              r"(?: in| for| between)? (.+)", text, re.I)
@@ -114,7 +115,13 @@ class Conversation:
             cities = self.last.cities
         else:
             protected = REGION.sub(lambda m: m[0].replace(" ", "\t"), places)
-            cities = tuple(c.replace("\t", " ") for c in re.split(r" (?:and|vs\.?|versus) ", protected, flags=re.I))
+            # A single qualified place can have an arbitrary compound region.
+            # Require an explicit comparison or a second qualifier to split it.
+            region = protected.partition(",")[2]
+            single = (protected.count(",") == 1 and re.search(r" and ", region, re.I)
+                      and not re.match(r"compare |.*? between ", text, re.I))
+            separator = r" (?:vs\.?|versus) " if single else r" (?:and|vs\.?|versus) "
+            cities = tuple(c.replace("\t", " ") for c in re.split(separator, protected, flags=re.I))
         if mode == "compare" and len(cities) != 2:
             return None
         if (len(cities) > 2 or any(not c or len(c) > 160 or not c[0].isalpha()
