@@ -245,10 +245,13 @@ function session() {
   <dialog id="local-voice" aria-labelledby="local-title">
     <form method="dialog">
       <h2 id="local-title">Local Voice</h2>
-      <div class="dialog-detail">English audio stays on this Mac. Each request starts fresh. Gemini Decision is off for this turn. Commands can use connected services.</div>
+      <div class="dialog-detail">English audio stays on this Mac. Recording stops after a pause or 30 seconds. Commands can use connected services.</div>
       <strong id="local-destination"></strong>
+      <label class="switch-row"><span><strong>Auto-send simple questions</strong><small>After Record, nearby speech may reach the model after 3 seconds. Answers only, no tools.</small></span><input type="checkbox" role="switch" id="local-auto"><span class="switch"></span></label>
+      <label class="switch-row" id="local-context" hidden><span><strong>Follow up on the last answer</strong><small id="local-topic"></small></span><input type="checkbox" role="switch" id="local-follow"><span class="switch"></span></label>
       <button id="local-record" class="quiet" type="button">Record</button>
       <span id="local-status" role="status"></span>
+      <button type="button" class="quiet" id="local-hold" hidden>Keep for review</button>
       <label>Transcript<textarea id="local-transcript" rows="3" maxlength="4000"></textarea></label>
       <label class="switch-row"><span><strong>Read reply aloud</strong><small>Uses an installed English voice on this Mac.</small></span><input type="checkbox" role="switch" id="local-aloud" checked><span class="switch"></span></label>
       <div class="button-row"><button type="button" class="quiet" id="local-cancel">Cancel</button><button type="button" id="local-submit" class="primary" disabled>Run reviewed command</button></div>
@@ -327,6 +330,7 @@ function memory() {
   </section>
   <form class="panel form-panel" id="notes"><label for="fact">Remember a fact</label><textarea rows="2" id="fact" placeholder="What would you like to remember?" required></textarea>
     <div class="button-row"><span class="hint" id="memory-mode">Stored on this device</span><button class="primary push">Save memory</button></div></form>
+  <div id="learning"></div>
   <div id="saved"></div>
 </section>`
 }

@@ -398,7 +398,8 @@ const fixtures = (opts = 'light') => {
         if (op === 'switch_chat') activeChat = data.id
         fire('chat_changed', { ...chatIndex(), action: op })
       }
-      if (op === 'local_voice_run') return { answer: 'Reviewed speech result' }
+      if (op === 'local_voice_run') return { answer: 'Reviewed speech result', coding: false, answer_only: data.goal !== 'Read screen' }
+      if (op === 'local_question') return { answer: 'Follow-up result', answer_only: true }
       if (op === 'run' && surface === 'widget') {
         const req_id = data.id
         const request = { req_id, goal: data.goal, desktop: !lab.runKind, widget: true }
@@ -653,7 +654,7 @@ const run = async (engine) => {
         await page.evaluate(() => { document.querySelector('#local-open').hidden = false })
         await page.fill('#goal', 'Keep this draft')
         await click('#local-open')
-        await snap('local-voice')
+        await snap('local-voice-review')
         await page.fill('#local-transcript', 'Discard this text')
         await click('#local-cancel')
         assert.equal((await calls('local_voice_run')).length, 0)
@@ -667,6 +668,48 @@ const run = async (engine) => {
         assert.equal((await calls('local_voice_run'))[0].data.goal, 'Reviewed text')
         assert.equal(await page.inputValue('#goal'), 'Keep this draft')
         await page.fill('#goal', '')
+        await click('#local-open')
+        assert.equal(await page.isChecked('#local-auto'), false)
+        await click('#local-follow + .switch')
+        await page.fill('#local-transcript', 'Why?')
+        await click('#local-submit')
+        await page.waitForFunction(() => lab.calls.some(c => c.op === 'local_question'))
+        const follow = (await calls('local_question'))[0].data
+        assert.deepEqual(JSON.parse(follow.previous), ['Reviewed text', 'Reviewed speech result'])
+        assert.equal(follow.settings, 'start')
+        await click('#local-open')
+        await page.fill('#local-transcript', 'Read screen')
+        await click('#local-submit')
+        await page.waitForFunction(() => lab.calls.filter(c => c.op === 'local_voice_run').length === 2)
+        await click('#local-open')
+        assert(await page.isHidden('#local-context'))
+        await click('#local-cancel')
+        await tab('memory')
+        await page.selectOption('#learning select', 'Personal')
+        await page.fill('#learning textarea[aria-label="Preference for future drafts"]', 'Keep it short')
+        await click('#learning button:has-text("Save preference")')
+        await tab('session')
+        for (let i = 0; i < 2; i++) {
+          await click('#local-open')
+          assert.equal(await page.isVisible('#local-follow + .switch'), i === 1)
+          await page.fill('#local-transcript', 'Describe London')
+          await click('#local-submit')
+          await page.waitForFunction(n => lab.calls.filter(c => c.op === 'local_voice_run').length === n, i + 3)
+        }
+        await tab('memory')
+        await page.fill('#learning textarea[aria-label="Task template"]', 'Describe {{place}}')
+        await click('#learning button:has-text("Save task")')
+        await page.fill('#learning textarea[aria-label="place"]', 'Paris')
+        await snap('learning-draft')
+        await click('#learning button:has-text("Use draft")')
+        assert.equal(await page.inputValue('#goal'), 'Describe Paris Preference: Keep it short')
+        await tab('memory')
+        await page.selectOption('#learning select', 'Work')
+        assert.equal(await page.inputValue('#goal'), '')
+        assert.equal(await page.locator('#learning textarea[aria-label="Task template"]').count(), 0)
+        assert.equal((await calls('run')).length, 0)
+        await tab('session')
+        checks.push(name + ' follow-up context, learned draft and profile change')
         await page.evaluate(hidden => { document.querySelector('#local-open').hidden = hidden }, macOnly)
         checks.push(name + ' local voice cancellation, review and draft preservation')
         await page.evaluate(()=>{lab.turns=[{id:'past',at:lab.step.at,goal:'Earlier request',text:'**Earlier reply**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n[Source](https://example.org) [Bad](javascript:alert(1))\n\n<img src="https://example.org/pixel" onerror="alert(1)">',via:'Gemini 4 Neon · Google API'}]})

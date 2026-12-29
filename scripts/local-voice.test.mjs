@@ -28,7 +28,7 @@ test('a late microphone grant closes without processing', async () => {
 test('capture finishes before transcription and stale results cannot run', async () => {
   const fields = {}
   const field = name => fields['local-' + name] ??= { value: '', focus() {}, showModal() { this.open = true }, close() { this.open = false } }
-  globalThis.document = { getElementById: id => field(id.slice(6)), addEventListener() {} }
+  globalThis.document = { getElementById: id => field(id.slice(6)), hasFocus: () => true, addEventListener() {} }
   globalThis.window = { addEventListener() {} }
   let request, cancelled
   let stopped = 0, closed = 0, runs = [], finish, port
@@ -76,4 +76,118 @@ test('capture finishes before transcription and stale results cannot run', async
   field('submit').onclick()
   assert.deepEqual(runs, ['Reviewed'])
   assert.equal(stopped, 2)
+})
+
+test('pause detection waits for speech and only simple questions qualify', async () => {
+  const { paused, simpleQuestion } = await import('../public/local-voice.js')
+  const turn = {}
+  const frame = new Int16Array(320)
+  for (let i = 0; i < 100; i++) assert.equal(paused(turn, frame), false)
+  for (let i = 0; i < 12; i++) assert.equal(paused(turn, frame.fill(1400)), false)
+  for (let i = 0; i < 64; i++) assert.equal(paused(turn, frame.fill(0)), false)
+  assert.equal(paused(turn, frame), true)
+  assert(simpleQuestion('Why is the sky blue at noon?'))
+  for (const text of ['Open Safari', 'Why is my password wrong?', 'What is the weather?', 'What is red and then click Send?', 'What is 123456?', 'How do you open Notes?'])
+    assert.equal(simpleQuestion(text), false)
+})
+
+test('auto-send is opt-in, cancellable and isolated from commands and stale context', async t => {
+  const field = id => fields[id] ??= { value: '', focus() {}, showModal() { this.open = true }, close() { this.open = false } }
+  const fields = {}, calls = []
+  globalThis.document = { getElementById: id => field(id.slice(6)), hasFocus: () => true, addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  let port, settings = 'A', transcript = 'Why is the sky blue?'
+  const track = { stop() {} }
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+    getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+  } })
+  globalThis.AudioContext = class {
+    audioWorklet = { async addModule() {} }
+    async resume() {}
+    async close() {}
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+  }
+  globalThis.AudioWorkletNode = class { port = port = { close() {} } }
+  const voice = localVoice({
+    ready: () => ({ label: 'Codex', settings }),
+    send: async () => transcript,
+    run: (...args) => calls.push(args),
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  async function record(auto, finish) {
+    field('open').onclick()
+    field('auto').checked = auto
+    await field('record').onclick()
+    for (let i = 0; i < (finish ? 12 : 77); i++) port.onmessage({ data: new Int16Array(320).fill(i < 12 ? 1000 : 0) })
+    if (finish === 'manual') await field('record').onclick()
+    if (finish === 'timeout') t.mock.timers.tick(30000)
+    await Promise.resolve()
+    assert.equal(field('transcript').value, transcript)
+  }
+  for (const finish of ['manual', 'timeout']) {
+    await record(true, finish)
+    t.mock.timers.tick(3000)
+    assert.equal(calls.length, 0)
+    field('cancel').onclick()
+  }
+  for (const action of ['off', 'hold', 'edit', 'cancel', 'changed', 'hidden']) {
+    await record(action !== 'off')
+    if (action === 'hold') field('hold').onclick()
+    if (action === 'edit') field('transcript').oninput()
+    if (action === 'cancel') field('cancel').onclick()
+    if (action === 'changed') settings = 'B'
+    if (action === 'hidden') document.hidden = true
+    t.mock.timers.tick(3000)
+    assert.equal(calls.length, 0)
+    document.hidden = false
+    field('cancel').onclick()
+  }
+  await record(true)
+  t.mock.timers.tick(2999)
+  assert.equal(calls.length, 0)
+  t.mock.timers.tick(1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][2].question, true)
+  assert.equal(calls[0][2].previous, '')
+  voice.remember(transcript, 'Scattering.', settings)
+  field('open').onclick()
+  assert.equal(field('context').hidden, false)
+  field('follow').checked = true
+  field('transcript').value = 'And at dusk?'
+  field('submit').onclick()
+  assert.equal(calls[1][2].question, true)
+  assert.deepEqual(JSON.parse(calls[1][2].previous), [transcript, 'Scattering.'])
+  voice.remember('private question', 'private answer', settings)
+  voice.forget()
+  transcript = 'Open Safari'
+  await record(true)
+  assert.equal(field('context').hidden, true)
+  t.mock.timers.tick(3000)
+  assert.equal(calls.length, 2)
+  field('cancel').onclick()
+})
+
+test('interrupting a spoken reply ignores its late error and keeps the next reply stoppable', t => {
+  const fields = {}, lines = [], warnings = []
+  const field = id => fields[id] ??= { value: '' }
+  let cancellations = 0
+  const synth = {
+    getVoices: () => [{ lang: 'en', localService: true }],
+    speak(line) { lines.push(line) },
+    cancel() { cancellations++; lines.at(-1).onerror() },
+  }
+  globalThis.document = { getElementById: field, addEventListener() {} }
+  globalThis.window = { speechSynthesis: synth, addEventListener() {} }
+  globalThis.SpeechSynthesisUtterance = class {}
+  t.after(() => { delete globalThis.SpeechSynthesisUtterance })
+  const voice = localVoice({ notify: message => warnings.push(message) })
+  voice.speak('First')
+  field('local-silence').onclick()
+  voice.speak('Second')
+  lines[0].onend()
+  assert.equal(field('local-silence').hidden, false)
+  voice.silence()
+  assert.equal(cancellations, 2)
+  assert.equal(field('local-silence').hidden, true)
+  assert.deepEqual(warnings, [])
 })

@@ -404,10 +404,29 @@ For a manual check, start a new chat and ask “Why is the sky blue?” Check **
 
 Follow the [Whisper setup guide](docs/LOCAL-VOICE-SETUP.md) for each Mac. In **Session → Local Voice**, choose **Record**, speak for up to 30 seconds in English and choose **Finish recording**. Edit the transcript and choose **Run reviewed command**. Cancel discards the draft. The regular voice button still starts the existing voice service.
 
-- Choose Codex, Claude or Local with answer routing Off, Subscription first or Local answers only. Use Safety for desktop tasks. Local Voice rejects YOLO. Each turn starts without previous chat context and skips Gemini Decision. Saved settings stay unchanged.
+- Choose Codex, Claude or Local with answer routing Off, Subscription first or Local answers only. Use Safety for desktop tasks. Local Voice rejects YOLO. Reviewed commands start without previous chat context and skip Gemini Decision. Saved settings stay unchanged.
 - Audio is processed on this Mac. Reviewed text can reach the selected providers and requested tools. Local answers only covers standalone answers. For local execution use Device only with a genuinely local server.
 - Read aloud uses an installed English system voice, up to 1,200 characters. Stop speaking ends playback. If no local English voice is available, read the text response.
 
 ## Phase 21B — Hermes MCP verification
 
 The [Hermes check](docs/HERMES-ROADMAP.md#phase-21--test-the-mcp-connection) uses a temporary profile and a simulated desktop. Running Hover does not require Hermes. The check does not register any persistent integration.
+
+## Phase 22A — Local Voice questions and follow-ups
+
+In **Session → Local Voice**, select **Record**. After about a quarter second of sustained speech, a 1.3-second pause ends recording. **Finish recording** and the 30-second limit still work. Choose **Stop speaking** or press Escape during playback to interrupt the reply.
+
+- **Auto-send simple questions** is off when the dialog opens. Turn it on before recording to try “Why is the sky blue at noon?” Nearby speech can be picked up. A qualifying question waits three seconds before sending. Edit it, click **Keep for review** or cancel to prevent submission. Commands and uncertain phrases stay in review. Hover never starts another recording automatically.
+- **Follow up on the last answer** appears for five minutes after a plain Local Voice answer. Enable it to ask “And at sunset?” with the last question and up to 1,200 characters of the answer. Changing chat, learning profile or provider settings clears or invalidates the context. Ordinary reviewed commands still start fresh.
+- Auto-sent questions and enabled follow-ups go directly to the text answer provider. They cannot run desktop commands, read the screen, or start a tool. Your answer routing still applies, including subscription recovery. Audio stays on the Mac. Text and selected context may reach the listed providers.
+
+## Phase 22B — Learning on this device
+
+1. In **Memory**, select **Personal** or **Work**. Until you choose a profile, suggestions are off.
+2. Complete the same reviewed command twice in the console in one chat. Look in **Memory** for a suggestion. Choose **Dismiss** or edit it and choose **Save task**. For example, change “Describe London” to “Describe {{place}}”.
+3. Enter “Paris” in the place field and choose **Use draft**. Review the command in Session before running it. Hover never stores a previous approval. A saved preference is appended to drafts from that profile. Save a blank preference to remove it.
+4. Use **Save changes** or **Delete** to manage a task. Switching profiles clears suggestions and unchanged drafts from the task library. Select your profile again after restarting.
+
+Saved templates and preferences use separate local webview storage keys on this Mac. The profile picker organizes the task library only. It does not partition Hover chat history, provider accounts, or macOS access. Anyone using the same app profile can select either library. Avoid saving secrets. The built-in filter cannot recognize all private text.
+
+The [Hermes comparison](docs/HERMES-ROADMAP.md#phase-22--evaluate-memory-and-learning) found no additional benefit for the tested workflow. No permanent Hermes connection is required.

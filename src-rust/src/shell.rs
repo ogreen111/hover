@@ -1323,7 +1323,7 @@ impl Desktop {
                 .await?;
                 return Ok(json!(text));
             }
-            "run" | "local_voice_run" => {
+            "run" | "local_voice_run" | "local_question" => {
                 let req_id = arg(&data, "id")?.to_string();
                 let goal = arg(&data, "goal")?;
                 let other = if label == "widget" {
@@ -1331,12 +1331,22 @@ impl Desktop {
                 } else {
                     "widget"
                 };
-                let result = if op == "local_voice_run" {
+                let result = if op != "run" {
                     ensure!(
                         label == "console" && !self.voice.busy(),
                         "Use Local Voice in the console outside a call"
                     );
-                    rt.run_local_voice(req_id.clone(), goal.into()).await
+                    if op == "local_question" {
+                        rt.local_question(
+                            req_id.clone(),
+                            goal,
+                            arg(&data, "previous")?,
+                            arg(&data, "settings")?,
+                        )
+                        .await
+                    } else {
+                        rt.run_local_voice(req_id.clone(), goal.into()).await
+                    }
                 } else if let Some(query) = crate::fish::voice_request(goal).filter(|_| {
                     matches!(rt.preferences().voice, Speech::Fish | Speech::FishRealtime)
                 }) {

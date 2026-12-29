@@ -1,3 +1,4 @@
+import { learning } from './learning.js'
 import { localVoice } from './local-voice.js'
 import { holdToTalk } from './hold-to-talk.js'
 import { desktopAccess, accessPrompt, desktopHint, safetyStopMessage } from './access.js'
@@ -54,6 +55,7 @@ let noticeTimer,
   voice,
   voiceUI,
   dictation,
+  lessons, learnedDraft, learningSession = 0,
   releaseTalk,
   muted = false,
   voiceText = '',
@@ -1191,6 +1193,8 @@ function answer(payload) {
 async function run(previewId = '', listing = '', spoken = null) {
   dictation?.silence()
   const input = $('#goal')
+  const generation = learningSession
+  const fromLibrary = !spoken && !listing && input.value === learnedDraft
   const rawGoal = spoken ? spoken.goal : listing ? `Open ${listing}` : input.value.trim()
   if (!rawGoal && !previewId) return
   if (!previewId && /^(stop|pause|cancel)$/i.test(rawGoal)) {
@@ -1221,6 +1225,7 @@ async function run(previewId = '', listing = '', spoken = null) {
   submitted = { id, goal }
   if (!spoken && !previewId && !listing) {
     input.value = ''
+    learnedDraft = null
     fitDraft()
   }
   try {
@@ -1233,9 +1238,17 @@ async function run(previewId = '', listing = '', spoken = null) {
     }
     if (floating && !state.prefs.onboarded) await dismissIntro()
     if (currentReq !== id) return
-    const result = await send(spoken ? 'local_voice_run' : 'run', { id, goal })
+    const result = spoken?.question
+      ? await send('local_question', { id, goal, previous: spoken.previous, settings: spoken.settings })
+      : await send(spoken ? 'local_voice_run' : 'run', { id, goal })
     if (id !== currentReq) return
     answer({ ...result, req_id: id })
+    if (generation !== learningSession) return
+    if (spoken && typeof result.answer === 'string' && result.answer_only === true)
+      dictation.remember(goal, result.answer, spoken.settings)
+    if (!fromLibrary && !previewId && !listing && !retry && !spoken?.automatic && !spoken?.previous &&
+        !result.proposed && !result.needs_drive && result.verified !== false &&
+        (result.verified === true || result.answer || result.saved)) lessons?.observe(goal)
     if (spoken?.aloud && !connected) dictation.speak(result.answer || result.message)
   } catch (err) {
     if (currentReq === id) {
@@ -1609,6 +1622,11 @@ function event(kind, payload) {
       void protect(null, refreshChats)
       break
     case 'chat_changed':
+      learningSession++
+      dictation?.forget()
+      lessons?.clearSession()
+      if (learnedDraft && $('#goal').value === learnedDraft) $('#goal').value = ''
+      learnedDraft = null
       plan.start(null)
       feedVersion++
       if (main) ui.resetConversation()
@@ -1716,9 +1734,28 @@ async function init() {
   }
   if (main) {
     $('#local-open').hidden = !navigator.platform.includes('Mac')
+    const root = $('#learning')
+    const command = $('#goal')
+    lessons = learning({ root, notify, draft: value => {
+      if (command.value || currentReq || connected || state?.state !== 'idle') return false
+      ui.tab('session')
+      command.value = learnedDraft = value.replace(/[\r\n]+/g, ' ')
+      fitDraft()
+      command.focus()
+      return true
+    } })
+    root.addEventListener('learning-profile-change', () => {
+      learningSession++
+      dictation.forget()
+      if (command.value === learnedDraft) {
+        command.value = ''
+        fitDraft()
+      }
+      learnedDraft = null
+    })
     dictation = localVoice({
       send, notify,
-      run: (goal, aloud) => protect(null, () => run('', '', { goal, aloud })),
+      run: (goal, aloud, options) => protect(null, () => run('', '', { goal, aloud, ...options })),
       ready: () => {
         if (!state || connected || currentReq || preferenceChange || state.state !== 'idle')
           return { error: 'Finish the current task or call first.' }
@@ -1729,7 +1766,7 @@ async function init() {
         const label = route === 'subscription' && vessel !== 'local'
           ? (vessel === 'codex' ? 'Codex → Claude → Local' : 'Claude → Codex → Local')
           : providers[vessel]
-        return { mic, label: route === 'local' ? label + ' · Local answers only' : label }
+        return { mic, settings: state.settings_id, label: route === 'local' ? label + ' · Local answers only' : label }
       },
     })
   }
@@ -1999,6 +2036,11 @@ async function init() {
       return
     }
     if (e.key === 'Escape' && !e.isComposing) {
+      if (main && !$('#local-silence').hidden) {
+        e.preventDefault()
+        dictation.silence()
+        return
+      }
       if ($('dialog[open]')) return
       if (main && state?.state === 'idle' && $('#session').dataset.view === 'voice') {
         e.preventDefault()

@@ -19,9 +19,16 @@ The fixture answers local review cards through Hover’s runtime. This check doe
 
 ## Phase 22 — Evaluate memory and learning
 
-Compare a Hermes-generated skill with a [saved Hover workflow](../README.md#saved-workflows) for the same task. After restarting, repeat it with different inputs. Check that the user can inspect and remove the skill and that another profile cannot recall it.
+**Phase 22B decision — keep [saved Hover workflows](../README.md#saved-workflows) for desktop procedures.** Both paths reused the same instruction with a new report name. Hermes added a second copy of the procedure and a separate profile to manage. This task showed no additional savings that justify a permanent integration.
 
-Keep the integration only where it saves repeated instructions without duplicating saved workflows or carrying approvals forward.
+Run [`scripts/hermes-learning.sh`](../scripts/hermes-learning.sh) from the repository root with the Phase 21 prerequisites. Setup downloads the same pinned Hermes source and installs its Python dependencies. The optional check uses disposable profiles and runs each stage in a fresh process.
+
+1. The [Hover test](../src-rust/tests/hermes_learning.rs) clicks **Send Amber** on an in-memory Reports screen, verifies the change and saves **Report delivery** through the ordinary workflow command. The [Hermes fixture](../scripts/hermes-learning.py) replaces Amber in the observed action with `{report}` and asks `skill_manage` to create the skill.
+2. Before deletion, a second home can neither list nor open the skill. In the original home, `skills_list` finds it and `skill_view` prints the stored instructions, which match the file and omit Amber.
+3. After restart, Hover loads the saved click and verification step for **Report Indigo**. Separately, the fixture fills in Indigo from the current request using the retrieved skill and passes the goal to Hover as an MCP-origin request with an empty workflow store. Both buttons remain available at the start of each run. Each path selects **Send Indigo** exactly once after local approval and verifies the change.
+4. Denial dispatches nothing. Each retry needs fresh review. Hover rejects consumed review identifiers, including the original approval presented during workflow replay. After `skill_manage` deletes the skill, a new process confirms the file, listing and lookup are gone.
+
+The fixture supplies deterministic skill text and planner decisions. This checks persistence, retrieval and local review. It does not measure autonomous model learning, automatic skill selection or time saved. Phase 21 covers MCP transport. Separate homes test ordinary lookup isolation, without establishing an OS security boundary or secure erasure. No live provider, physical desktop or real delivery is involved.
 
 ## Phase 23 — Schedule a morning briefing
 

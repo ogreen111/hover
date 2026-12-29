@@ -9,6 +9,24 @@ export function localSpeaker(synth, text, Utterance = globalThis.SpeechSynthesis
   return line
 }
 
+// The input worklet sends 20 ms frames. Require sustained signal before
+// counting a trailing pause, so initial silence never submits a request.
+export function paused(turn, frame) {
+  let power = 0
+  for (const sample of frame) power += sample * sample
+  if (power > 350 ** 2 * frame.length) {
+    turn.voiced = (turn.voiced || 0) + 1
+    turn.quiet = 0
+  } else if (turn.voiced >= 12) return ++turn.quiet >= 65
+  else turn.voiced = 0
+  return false
+}
+
+export function simpleQuestion(text) {
+  return /^(why|what|when|where|who|how) (is|are|was|were|do|does|did|can|many|much|long|far|old|often) [a-z][a-z ,'’-]{1,180}[?.]?$/i.test(text)
+    && !/\b(i|you|me|my|we|our|us|your|password|code|secret|account|key|address|phone|email|pin|token|click|open|search|save|send|post|delete|run|write|copy|paste|close|install|buy|pay|call|screen|notes|files?|calendar|weather|news|and then)\b/i.test(text)
+}
+
 // Each recording owns its resources, including a late microphone grant.
 export async function capture(turn, device, finish, fail) {
   const stream = await navigator.mediaDevices.getUserMedia({
@@ -29,6 +47,7 @@ export async function capture(turn, device, finish, fail) {
     turn.samples.set(data, turn.length)
     turn.length += data.length
     if (turn.length >= turn.samples.length) finish()
+    else if (paused(turn, data)) finish(true)
   }
   turn.source = context.createMediaStreamSource(stream)
   turn.source.connect(node)
@@ -49,18 +68,42 @@ export function localVoice({ send, ready, run, notify }) {
   const dialog = get('voice'), record = get('record'), text = get('transcript')
   const status = get('status'), submit = get('submit'), stop = get('silence')
   const synth = window.speechSynthesis
-  let active, speaking
+  const auto = get('auto'), follow = get('follow'), hold = get('hold')
+  let active, speaking, pending, previous, destination
+  function review() {
+    clearTimeout(pending)
+    pending = null
+    hold.hidden = true
+    submit.textContent = follow.checked ? 'Ask follow-up' : 'Run reviewed command'
+    status.textContent = 'Review and edit the transcript before sending.'
+  }
+  function forget() {
+    previous = null
+    follow.checked = false
+    get('topic').textContent = ''
+    auto.checked = false
+    cancel()
+  }
+  function remember(question, answer, settings) {
+    previous = { question, answer: answer.slice(0, 1200), settings, until: Date.now() + 300000 }
+  }
+  function valid(check) {
+    return previous && previous.settings === check.settings && Date.now() < previous.until
+  }
   function silence() {
-    if (speaking) synth.cancel()
+    const current = speaking
     speaking = null
+    if (current) synth.cancel()
     stop.hidden = true
   }
   function cancel() {
+    review()
     if (active?.id) send('local_transcribe_cancel', { id: active.id }).catch(() => {})
     if (active) release(active)
     active = null
     if (dialog.open) dialog.close()
     text.value = ''
+    auto.checked = false
     silence()
   }
   function reset(message) {
@@ -74,7 +117,13 @@ export function localVoice({ send, ready, run, notify }) {
     const check = ready()
     if (check.error) return notify(check.error, true)
     silence()
-    reset('Record up to 30 seconds. Review your words before sending.')
+    destination = check.settings
+    if (!valid(check)) previous = null
+    get('context').hidden = !previous
+    get('topic').textContent = previous ? 'Include the previous exchange for an answer only: ' + previous.question.slice(0, 100) : ''
+    follow.checked = false
+    review()
+    reset('Choose Record to begin, or type a command below.')
     get('destination').textContent = check.label
     synth?.getVoices()
     dialog.showModal()
@@ -84,18 +133,24 @@ export function localVoice({ send, ready, run, notify }) {
   get('cancel').onclick = cancel
   stop.onclick = silence
   window.addEventListener('pagehide', cancel)
-  document.addEventListener('visibilitychange', () => { if (document.hidden && active) cancel() })
-  text.oninput = () => { submit.disabled = !text.value.trim() }
+  document.addEventListener('visibilitychange', () => { if (document.hidden && (active || pending)) cancel() })
+  window.addEventListener('blur', () => { if (pending) review() })
+  hold.onclick = review
+  auto.onchange = follow.onchange = review
+  text.oninput = () => { review(); submit.disabled = !text.value.trim() }
   record.onclick = async () => {
     if (active) return active.finish()
+    review()
+    const automatic = auto.checked, include = follow.checked
     const check = ready()
     if (check.error) return reset(check.error)
+    if (check.settings !== destination) return reset('Settings changed. Close and reopen Local Voice.')
     const turn = active = { samples: new Int16Array(16000 * 30), length: 0 }
     const fail = (message = 'Microphone disconnected.') => {
       release(turn)
       if (active === turn) reset(message)
     }
-    turn.finish = async () => {
+    turn.finish = async (afterPause = false) => {
       if (turn.cancelled || active !== turn) return
       release(turn)
       if (turn.length < 3200) return reset('Record a longer phrase.')
@@ -109,6 +164,17 @@ export function localVoice({ send, ready, run, notify }) {
         text.value = transcript.trim()
         reset('Review and edit the transcript before sending.')
         text.focus()
+        if (afterPause && automatic && auto.checked && include === follow.checked &&
+            simpleQuestion(text.value) && !document.hidden && document.hasFocus()) {
+          const question = text.value
+          status.textContent = 'Sending as a question in 3 seconds. Edit or keep for review to stop.'
+          hold.hidden = false
+          submit.textContent = 'Send question now'
+          pending = setTimeout(() => {
+            if (!document.hidden && document.hasFocus() && dialog.open && question === text.value && auto.checked) submitTurn(true)
+            else review()
+          }, 3000)
+        }
       } catch (error) {
         if (active === turn) reset(String(error))
       }
@@ -125,18 +191,27 @@ export function localVoice({ send, ready, run, notify }) {
       status.textContent = 'Listening on this Mac…'
     } catch { fail('Check microphone access and the selected input.') }
   }
-  submit.onclick = () => {
+  submit.onclick = () => submitTurn(!!pending)
+  function submitTurn(automatic) {
+    review()
     if (active || !text.value.trim()) return
     const check = ready()
     if (check.error) return reset(check.error)
+    if (check.settings !== destination) return reset('Settings changed. Close and reopen Local Voice.')
+    if (follow.checked && !valid(check)) return reset('Follow-up expired. Close and reopen Local Voice.')
     if (check.label !== get('destination').textContent) {
       get('destination').textContent = check.label
       return reset('Settings changed. Check where your request will go.')
     }
     const goal = text.value.trim()
     const aloud = get('aloud').checked
+    const options = {
+      automatic, settings: destination, question: automatic || follow.checked,
+      previous: follow.checked ? JSON.stringify([previous.question, previous.answer]) : '',
+    }
+    previous = null
     cancel()
-    run(goal, aloud)
+    run(goal, aloud, options)
   }
   function speak(value) {
     if (!value || dialog.open) return
@@ -149,5 +224,5 @@ export function localVoice({ send, ready, run, notify }) {
     line.onerror = () => { if (speaking === line) { line.onend(); missing() } }
     synth.speak(line)
   }
-  return { cancel, speak, silence }
+  return { cancel, speak, silence, remember, forget }
 }

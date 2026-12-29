@@ -125,6 +125,9 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
     let runtime = |route: &str| {
         let dir = tempfile::tempdir_in(profile.path()).unwrap().keep();
         let mut prefs: Prefs = serde_json::from_value(json!({"answer_route":route})).unwrap();
+        if route == "local" {
+            prefs.vessel = reflexdesk::settings::Vessel::Local;
+        }
         prefs.local_model = "fixture".into();
         prefs.local_protocol = reflexdesk::settings::Protocol::Ollama;
         prefs.local_url = base.clone();
@@ -142,7 +145,34 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
         )
         .unwrap()
     };
+    // Even desktop-shaped speech can only reach the answer provider. The
+    // fixture requires QUESTION, which is present only in the prior exchange.
+    let voice = runtime("local");
+    let snapshot = voice.snapshot();
+    let settings = snapshot["settings_id"].as_str().unwrap();
+    let ask = |id: &str| voice.local_question(id.into(), "Open Safari", QUESTION, settings);
+    assert!(voice
+        .local_question("stale".into(), QUESTION, "", "changed")
+        .await
+        .is_err());
+    let follow = ask("follow").await.unwrap();
+    assert_eq!(follow["answer"], "Local answer.");
+    assert_eq!(follow["answer_only"], true);
+    assert!(ask("follow").await.is_err());
+    assert!(voice.store.conversation().unwrap().is_empty());
+    assert_eq!(voice.snapshot()["state"], "idle");
+    assert_eq!(fixture.lock().unwrap().calls, ["/api/chat"]);
+    fixture.lock().unwrap().calls.clear();
     let rt = runtime("helium");
+    assert!(rt
+        .local_question(
+            "blocked".into(),
+            QUESTION,
+            "",
+            rt.snapshot()["settings_id"].as_str().unwrap()
+        )
+        .await
+        .is_err());
     let ask = |id: &str| rt.run(id.into(), QUESTION.into(), Origin::Local);
     let reply = ask("sky").await.unwrap();
     assert_eq!(reply["answer"], "Rayleigh scattering.");
@@ -450,6 +480,7 @@ echo 'Claude answer.'
                 .await
                 .unwrap();
             assert_eq!(reply["answer"], "Subscription fixture.");
+            assert_eq!(reply["answer_only"], true);
         }
         assert_eq!(spoken.preferences(), before);
         assert!(fixture.lock().unwrap().calls.is_empty());
