@@ -95,16 +95,16 @@ class Conversation:
         follow = mode in ("what about", "how about", "compare")
         if follow and not self.last and mode != "compare":
             return Plan("missing")
+        if mode in ("what about", "how about") and self.last.kind == "briefing":
+            return Plan("missing")
+        if mode in ("what about", "how about") and self.last.kind == "research":
+            if 0 < len(places) <= 160:
+                return Plan("research", places, draft=draft)
+            return Plan("missing")
         period = self.last.period if follow and self.last else "now"
         date = re.search(PERIOD, places, re.I)
         if date:
             places, period = places[:date.start()].strip(), date[1].lower()
-        if mode in ("what about", "how about") and self.last.kind == "briefing":
-            return Plan("missing")
-        if mode in ("what about", "how about") and self.last.kind == "research":
-            if not date and 0 < len(places) <= 160:
-                return Plan("research", places, draft=draft)
-            return Plan("missing")
         if places.lower() in ("both cities", "them", "both"):
             if len(self.recent) != 2:
                 return Plan("missing")
@@ -115,12 +115,21 @@ class Conversation:
             cities = self.last.cities
         else:
             protected = REGION.sub(lambda m: m[0].replace(" ", "\t"), places)
-            # A conjunction alone is ambiguous in both city and region names.
-            compare = re.match(r"compare |.*? between ", text, re.I) or protected.count(",") == 2
-            if not compare and protected.lower().count(" and ") > 1:
-                return None
-            separator = r" (?:and|vs\.?|versus) " if compare else r" (?:vs\.?|versus) "
-            cities = tuple(c.replace("\t", " ") for c in re.split(separator, protected, flags=re.I))
+            # In a qualified pair only a conjunction between the commas
+            # separates locations. Explicit "versus" takes precedence.
+            pair = re.split(r" (?:vs\.?|versus) ", protected, flags=re.I)
+            if len(pair) == 1:
+                if protected.count(",") == 2:
+                    left, middle, right = protected.split(",")
+                    halves = re.split(" and ", middle, maxsplit=1, flags=re.I)
+                    if len(halves) != 2:
+                        return None
+                    pair = [left + "," + halves[0], halves[1] + "," + right]
+                elif re.match(r"compare |.*? between ", text, re.I):
+                    pair = re.split(" and ", protected, flags=re.I)
+                elif protected.lower().count(" and ") > 1:
+                    return None
+            cities = tuple(c.replace("\t", " ") for c in pair)
         if mode == "compare" and len(cities) != 2:
             return None
         if (len(cities) > 2 or any(not c or len(c) > 160 or not c[0].isalpha()

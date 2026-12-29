@@ -38,6 +38,9 @@ class ConversationTests(unittest.TestCase):
     def test_country_with_conjunction(self):
         for name in ("Brighton and Hove, United Kingdom", "Brighton and Hove", "Mata-Utu, Wallis and Futuna", "Leh, Jammu and Kashmir"):
             self.assertEqual(Conversation().parse("Weather in " + name).cities, (name,))
+        pair = ("Brighton and Hove, United Kingdom", "Paris, France")
+        for cities in (pair, pair[::-1]):
+            self.assertEqual(Conversation().parse("Compare weather in " + " and ".join(cities)).cities, cities)
         city = "Port of Spain, Trinidad and Tobago"
         self.assertEqual(Conversation().parse("Weather in " + city).cities, (city,))
         self.assertEqual(Conversation().parse("Compare weather in " + city + " and Rome").cities,
@@ -50,6 +53,7 @@ class ConversationTests(unittest.TestCase):
             self.assertIsNone(chat.parse(text))
         chat.remember(chat.parse("Ask Claude to research solar power"), "report")
         self.assertEqual(chat.parse("What about the weather in Charleston, SC?").cities, ("Charleston, SC",))
+        self.assertEqual(chat.parse("What about The Day After Tomorrow?"), Plan("research", "The Day After Tomorrow"))
         self.assertEqual(chat.parse("What about wind power?"), Plan("research", "wind power"))
         self.assertEqual(chat.parse("Use Codex to research aviation").provider, "codex")
 
