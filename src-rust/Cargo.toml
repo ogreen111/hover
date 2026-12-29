@@ -1,6 +1,6 @@
 [package]
 name = "reflexdesk"
-version = "0.9.18"
+version = "0.9.19"
 edition = "2021"
 rust-version = "1.95"
 description = "Voice and desktop controls with local action review"

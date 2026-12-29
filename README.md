@@ -199,7 +199,11 @@ Bring a disposable document to the front. Type **Read screen** in Hover. Check t
   <img src="docs/img/confirm-window.png" width="424" alt="The local approval card identifies Preview and sample.png before sending text and an image to Gemini.">
 </p>
 
-**Approve once** shares the captured view shown by that card. Switching windows while the card is open does not replace it. Private windows and unsafe content can still stop the read locally. This confirmation applies to the typed **Read screen** command, including YOLO. Other questions, voice requests and connected tools keep their existing behavior. [Test details `V39`](docs/VERIFICATION.md#records)
+**Approve once** shares the captured view shown by that card. Switching windows while the card is open does not replace it. Private windows and unsafe content can still stop the read locally. This confirmation applies to the typed **Read screen** command, including YOLO. [Test details `V39`](docs/VERIFICATION.md#records)
+
+**Keep working in that window.** After you approve **Read screen**, keep the same window in front for typed actions like **Type a draft here**, **Scroll down** or **Click Send**. If another window takes its place, even in the same app, Hover stops before sharing that other view with the model or sending input to it. To change targets, bring the new window forward and approve **Read screen** again. Cancelling keeps the previous target. A read never approves a click or keystroke.
+
+This check tracks the window in memory for the current chat. Tabs, documents and recipients inside it can change, so check them before sending. Changing chats, restarting Hover or changing connection settings can clear the target. Voice, connected tools, explicit app launches and dedicated browser commands use their own targeting rules. [Test details `V46`](docs/VERIFICATION.md#records)
 
 ### Ask Claude or compare two answers
 

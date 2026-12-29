@@ -4,7 +4,7 @@ use reflexdesk::{
     engine::{Brain, Runtime, Session, Understood},
     guard::{self, Interlock, Redactor, Verdict},
     model::*,
-    platform::{Capabilities, DesktopDriver, LaunchInfo},
+    platform::{Capabilities, DesktopDriver, Display, LaunchInfo},
     providers::AgentMove,
     settings::{Keys, Prefs},
     workflow::PlanningContext,
@@ -18,6 +18,7 @@ use std::sync::{
 struct FixtureDevice {
     frames: Mutex<VecDeque<Frame>>,
     last_frame: Mutex<Frame>,
+    widget: Option<Frame>,
     dispatches: AtomicUsize,
     observations: AtomicUsize,
 }
@@ -29,6 +30,7 @@ impl FixtureDevice {
             last_frame: Mutex::new(frame),
             dispatches: AtomicUsize::new(0),
             observations: AtomicUsize::new(0),
+            widget: None,
         }
     }
 
@@ -39,6 +41,7 @@ impl FixtureDevice {
             last_frame: Mutex::new(fallback),
             dispatches: AtomicUsize::new(0),
             observations: AtomicUsize::new(0),
+            widget: None,
         }
     }
 }
@@ -72,6 +75,24 @@ impl DesktopDriver for FixtureDevice {
             window: f.window.id as u32,
         })
     }
+    fn displays(&self, _: bool) -> Result<Vec<Display>> {
+        Ok(self
+            .widget
+            .iter()
+            .map(|_| Display {
+                id: 2,
+                widget: true,
+                ..Default::default()
+            })
+            .collect())
+    }
+    fn observe_display(&self, _: u32, _: bool) -> Result<Frame> {
+        Ok(self.widget.clone().expect("widget display"))
+    }
+    fn observe_front_window(&self) -> Option<(u32, u64)> {
+        let frame = self.last_frame.lock().unwrap();
+        Some((frame.window.pid, frame.window.id))
+    }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         self.observations.fetch_add(1, SeqCst);
         let mut frame = {
@@ -88,8 +109,25 @@ impl DesktopDriver for FixtureDevice {
         }
         Ok(frame)
     }
-    fn dispatch(&self, _: &WindowInfo, _: &Action, lock: &Interlock, ticket: u64) -> Result<()> {
+    fn dispatch(
+        &self,
+        _: &WindowInfo,
+        action: &Action,
+        lock: &Interlock,
+        ticket: u64,
+    ) -> Result<()> {
         anyhow::ensure!(lock.live(ticket), "Stopped");
+        if let Gesture::Type {
+            text,
+            submit: false,
+        } = &action.gesture
+        {
+            self.last_frame
+                .lock()
+                .unwrap()
+                .field_values
+                .push(text.clone());
+        }
         self.dispatches.fetch_add(1, SeqCst);
         Ok(())
     }
@@ -98,6 +136,7 @@ impl DesktopDriver for FixtureDevice {
 #[derive(Default)]
 struct SpyBrain {
     window_calls: AtomicUsize,
+    shared: Mutex<Vec<String>>,
     move_calls: AtomicUsize,
     moves: Mutex<VecDeque<AgentMove>>,
 }
@@ -106,6 +145,7 @@ impl SpyBrain {
     fn with_moves(list: Vec<AgentMove>) -> Self {
         Self {
             window_calls: AtomicUsize::new(0),
+            shared: Mutex::default(),
             move_calls: AtomicUsize::new(0),
             moves: Mutex::new(list.into()),
         }
@@ -128,11 +168,15 @@ impl Brain for SpyBrain {
     async fn route_with_screen(
         &self,
         _: &Session<'_>,
-        _: &str,
+        goal: &str,
         _: &PlanningContext,
-        _: &Frame,
+        frame: &Frame,
     ) -> Result<(Lane, bool)> {
-        Ok((Lane::DesktopReflex, true))
+        self.shared.lock().unwrap().push(frame.window.app.clone());
+        Ok((
+            Lane::DesktopReflex,
+            !reflexdesk::engine::direct_gesture(goal),
+        ))
     }
     async fn plan(
         &self,
@@ -151,6 +195,7 @@ impl Brain for SpyBrain {
         _: Option<&str>,
         _: bool,
     ) -> Result<Pick> {
+        self.shared.lock().unwrap().push(frame.window.app.clone());
         let target = frame
             .targets
             .iter()
@@ -812,4 +857,190 @@ async fn read_screen_rejects_wrong_app_and_never_swaps_the_approved_capture() {
         assert_eq!(dev.observations.load(SeqCst), 2);
         assert_eq!(dev.dispatches.load(SeqCst), 0);
     }
+}
+
+fn composer(app: &str, pid: u32, id: u64) -> Frame {
+    Frame {
+        window: WindowInfo {
+            id,
+            pid,
+            app: app.into(),
+            title: "Sample draft".into(),
+            bounds: bounds(),
+        },
+        source: "Accessibility".into(),
+        targets: vec![
+            Target {
+                role: "AXTextField".into(),
+                editable: true,
+                ..btn("Draft", 120., 130.)
+            },
+            btn("Send", 120., 200.),
+        ],
+        ..Default::default()
+    }
+}
+
+async fn confirm_read(rt: &Runtime, allow: bool) {
+    let (reply, ()) = tokio::join!(
+        rt.run(
+            uuid::Uuid::new_v4().to_string(),
+            "Read screen".into(),
+            Origin::Local
+        ),
+        async {
+            let card = next_snapshot(rt).await;
+            rt.respond(&card.nonce, allow).unwrap();
+        }
+    );
+    assert_eq!(reply.is_ok(), allow, "{reply:?}");
+}
+
+#[tokio::test]
+async fn confirmed_window_stops_wrong_app_or_sibling_before_routing_or_input() {
+    for mode in [Mode::Drive, Mode::Yolo] {
+        for goal in [
+            "Click Send",
+            "Click the Send button",
+            "Click Send then click Confirm",
+            "Scroll down",
+            "Type a draft here",
+        ] {
+            for other in [
+                composer("ChatGPT", 44, 9),
+                composer("Orca", 17, 9),
+                composer("ChatGPT", 17, 6),
+                composer("Orca", 44, 6),
+                composer("Orca", 17, 0),
+            ] {
+                let dev = Arc::new(FixtureDevice::single(composer("Orca", 17, 6)));
+                let brain = Arc::new(SpyBrain::default());
+                let (rt, _dir) = runtime_with(dev.clone(), brain.clone(), mode);
+                confirm_read(&rt, true).await;
+                *dev.last_frame.lock().unwrap() = other;
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    rt.run("followup".into(), goal.into(), Origin::Local),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    brain.shared.lock().unwrap().is_empty(),
+                    "{goal} shared {:?}",
+                    brain.shared
+                );
+                assert_eq!(brain.move_calls.load(SeqCst), 0, "{goal}");
+                assert_eq!(dev.dispatches.load(SeqCst), 0);
+                assert!(rt.card().is_none());
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains("Read screen") || message.contains("No usable target window"),
+                    "{goal}: {message}"
+                );
+            }
+        }
+    }
+}
+
+async fn action_card(rt: &Runtime, app: &str) -> Review {
+    for _ in 0..200 {
+        if let Some(card) = rt.card() {
+            assert!(card.details.contains(app), "{card:?}");
+            assert_ne!(card.label, "Share this window?");
+            return card;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("Expected a separate action review for {app}");
+}
+
+#[tokio::test]
+async fn confirmed_window_ignores_widget_display_but_still_reviews_send() {
+    let mut source = FixtureDevice::single(composer("Orca", 17, 6));
+    source.widget = Some(composer("ChatGPT", 44, 9));
+    let dev = Arc::new(source);
+    let brain = Arc::new(SpyBrain::with_moves(vec![AgentMove::Type {
+        goal: "Type in Draft".into(),
+        target: Some("el_001".into()),
+        text: "Sample text".into(),
+        submit: false,
+        reason: String::new(),
+    }]));
+    let (rt, _dir) = runtime_with(dev.clone(), brain.clone(), Mode::Drive);
+    confirm_read(&rt, true).await;
+    let (draft, ()) = tokio::join!(
+        rt.run("draft".into(), "Type a draft here".into(), Origin::Local),
+        async {
+            let card = action_card(&rt, "Orca").await;
+            assert!(card.details.contains("Sample text"));
+            rt.respond(&card.nonce, true).unwrap();
+        }
+    );
+    assert_eq!(draft.unwrap()["verified"], true);
+    assert_eq!(dev.dispatches.load(SeqCst), 1);
+    dev.last_frame.lock().unwrap().window.title = "Edited draft".into();
+    let (result, ()) = tokio::join!(
+        rt.run(
+            uuid::Uuid::new_v4().to_string(),
+            "Click Send".into(),
+            Origin::Local
+        ),
+        async {
+            let card = action_card(&rt, "Orca").await;
+            rt.respond(&card.nonce, false).unwrap();
+        }
+    );
+    assert!(result.is_err());
+    let shared = brain.shared.lock().unwrap();
+    assert!(
+        !shared.is_empty() && shared.iter().all(|app| app == "Orca"),
+        "{shared:?}"
+    );
+    assert_eq!(dev.dispatches.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn confirmed_window_only_changes_on_approval_and_rechecks_focus_after_review() {
+    let dev = Arc::new(FixtureDevice::single(composer("Orca", 17, 6)));
+    let brain = Arc::new(SpyBrain::default());
+    let (rt, _dir) = runtime_with(dev.clone(), brain.clone(), Mode::Drive);
+    confirm_read(&rt, true).await;
+    *dev.last_frame.lock().unwrap() = composer("ChatGPT", 44, 9);
+    confirm_read(&rt, false).await;
+    let run = || {
+        rt.run(
+            uuid::Uuid::new_v4().to_string(),
+            "Click Send".into(),
+            Origin::Local,
+        )
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), run())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("Read screen")
+    );
+    assert!(brain.shared.lock().unwrap().is_empty());
+    confirm_read(&rt, true).await;
+    let (result, ()) = tokio::join!(run(), async {
+        let card = action_card(&rt, "ChatGPT").await;
+        *dev.last_frame.lock().unwrap() = composer("Orca", 17, 6);
+        rt.respond(&card.nonce, true).unwrap();
+    });
+    assert!(result.is_err());
+    assert!(brain
+        .shared
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|app| app == "ChatGPT"));
+    rt.clear_chat();
+    let (result, ()) = tokio::join!(run(), async {
+        let card = action_card(&rt, "Orca").await;
+        rt.respond(&card.nonce, false).unwrap();
+    });
+    assert!(result.is_err());
+    assert_eq!(dev.dispatches.load(SeqCst), 0);
 }
