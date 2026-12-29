@@ -25,6 +25,15 @@ impl Source {
         let domain = url.domain()?.trim_end_matches('.');
         let host = domain.strip_prefix("www.").unwrap_or(domain).to_owned();
         let maps = row["places"] == true;
+        if maps && url.query_pairs().any(|(key, _)| key == "g_mp") {
+            // Places can append attribution metadata in either parameter order.
+            let mut cleaned = url.clone();
+            cleaned.set_query(None);
+            cleaned
+                .query_pairs_mut()
+                .extend_pairs(url.query_pairs().filter(|(key, _)| key != "g_mp"));
+            url = cleaned;
+        }
         // Long numeric Maps IDs can resemble payment cards. Keep the ID out
         // of the report and explicitly label the replacement as a search.
         let search = maps
@@ -566,6 +575,23 @@ mod tests {
         let out = render(&rows, "Travel", 0, &r).unwrap();
         assert_eq!(out.matches("The ferry leaves at dawn.").count(), 1);
         assert!(out.contains("Both sites") && out.len() <= LIMIT && out.ends_with("/3"));
+    }
+
+    #[test]
+    fn places_metadata_does_not_hide_results() {
+        for query in [
+            "cid=1234567890123456789&g_mp=abc",
+            "g_mp=abc&cid=1234567890123456789",
+            "cid=123&g_mp=abc",
+        ] {
+            let row = json!({"places":true,"name":"Elm Cafe","rating":4.6,"source":format!("https://maps.google.com/maps?{query}")});
+            let out = render(&[row], "Dining", 2, &Redactor::default()).unwrap();
+            assert!(
+                out.contains("Elm Cafe")
+                    && !out.contains("g_mp")
+                    && !out.contains("1234567890123456789")
+            );
+        }
     }
 
     #[test]
