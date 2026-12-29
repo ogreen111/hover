@@ -72,6 +72,7 @@ struct Device {
     missing_post: Option<&'static str>,
     browser_fixture: Option<(&'static str, Vec<BrowserLink>)>,
     blank_site_tab: AtomicBool,
+    only_first_link_once: AtomicBool,
     site_pages: Mutex<Vec<(&'static str, Vec<BrowserLink>)>>,
     field_prepares: AtomicUsize,
     focus_calls: AtomicUsize,
@@ -480,7 +481,9 @@ impl DesktopDriver for Device {
             tabs: tab_ids.len(),
             tab_ids,
             links: read_links.then(|| {
-                if self.search_page && self.search_reads.fetch_add(1, SeqCst) == 0 {
+                if self.only_first_link_once.swap(false, SeqCst) {
+                    links.iter().take(1).cloned().collect()
+                } else if self.search_page && self.search_reads.fetch_add(1, SeqCst) == 0 {
                     vec![]
                 } else if self.reorder_results.load(SeqCst) {
                     links.iter().rev().cloned().collect()
@@ -6675,6 +6678,43 @@ async fn phase13_site_waits_for_blank_tab_without_reopening() {
 }
 
 #[tokio::test]
+async fn phase14_site_skips_detour_when_direct_link_loads_late() {
+    let lab = phase13_site_lab();
+    {
+        let mut pages = lab.d.site_pages.lock().unwrap();
+        pages[0].1.push(browser_link(PHASE13_FAQ, "FAQ", 0, false));
+        pages.remove(1);
+    }
+    lab.d.only_first_link_once.store(true, SeqCst);
+    let job = lab.start("On this site find FAQ", Origin::Local);
+    let card = lab.review().await;
+    assert!(card.details.contains(PHASE13_FAQ));
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert_eq!(job.await.unwrap().unwrap()["opened"], 1);
+    phase13_assert_tabs(&lab, &[PHASE13_FAQ]);
+}
+
+#[tokio::test]
+async fn phase14_site_stops_on_late_external_link_before_detour() {
+    let lab = phase13_site_lab();
+    lab.d.site_pages.lock().unwrap()[0].1.push(browser_link(
+        "https://other.example/faq",
+        "FAQ",
+        0,
+        false,
+    ));
+    lab.d.only_first_link_once.store(true, SeqCst);
+    let result = tokio::time::timeout(Duration::from_secs(3), lab.run("On this site find FAQ"))
+        .await
+        .unwrap();
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("outside the permitted site"));
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
 async fn phase13_site_stops_if_a_shorter_path_appears_during_review() {
     let lab = phase13_site_lab();
     let job = lab.start("On this site find FAQ", Origin::Local);
@@ -7639,4 +7679,110 @@ async fn phase13_site_save_after_detour() {
         *lab.d.items.lock().unwrap(),
         vec![format!("Note({PHASE13_FAQ:?})")]
     );
+}
+
+async fn phase14_paused_site(goal: &str) -> Scenario {
+    let lab = phase13_site_lab();
+    lab.d.site_pages.lock().unwrap()[1].1.clear();
+    let job = lab.start(goal, Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let error = job.await.unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("resume site navigation"),
+        "{error}"
+    );
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+    lab.d.site_pages.lock().unwrap()[1]
+        .1
+        .push(browser_link(PHASE13_FAQ, "FAQ", 0, false));
+    lab
+}
+
+#[tokio::test]
+async fn phase14_resume_site_only_reviews_remaining_link() {
+    let lab = phase14_paused_site(PHASE13_SITE).await;
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move {
+        rt.run(
+            "resume".into(),
+            "resume site navigation".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let card = lab.review().await;
+    assert!(card.details.contains(PHASE13_FAQ));
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert_eq!(job.await.unwrap().unwrap()["opened"], 1);
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT, PHASE13_FAQ]);
+}
+
+#[tokio::test]
+async fn phase14_resume_site_changed_tabs_consumes_checkpoint() {
+    let lab = phase14_paused_site(PHASE13_SITE).await;
+    lab.d.extra_tabs.lock().unwrap().push(99);
+    for id in ["changed", "again"] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            lab.rt
+                .run(id.into(), "resume site navigation".into(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        lab.d.extra_tabs.lock().unwrap().clear();
+    }
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT]);
+}
+
+#[tokio::test]
+async fn phase14_weather_note_previews_and_blocks_remote_or_ambiguous_requests() {
+    let goal = "Compare weather in New Hartford, New York and Charleston, South Carolina through Saturday and save in Notes";
+    let lab = phase13_site_lab();
+    for mode in [Mode::Guide, Mode::DryRun] {
+        *lab.rt.mode.lock().unwrap() = mode;
+        let reply = lab
+            .rt
+            .run(format!("preview-{mode:?}"), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        let steps = reply["proposed"].as_str().unwrap();
+        assert!(steps.contains("National Weather Service") && steps.contains("Apple Notes"));
+    }
+    *lab.rt.mode.lock().unwrap() = Mode::Drive;
+    assert!(lab
+        .rt
+        .run("remote".into(), goal.into(), Origin::Mcp)
+        .await
+        .is_err());
+    assert!(lab
+        .run(&goal.replace("Charleston, South Carolina", "Springfield"))
+        .await
+        .is_err());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    phase13_assert_tabs(&lab, &[]);
+}
+
+#[tokio::test]
+async fn phase14_resume_site_requires_fresh_notes_approval() {
+    let lab = phase14_paused_site(&format!("{PHASE13_SITE} and save the link in Notes")).await;
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move {
+        rt.run(
+            "resume".into(),
+            "resume site navigation".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let open = lab.review().await;
+    assert!(open.details.contains(PHASE13_FAQ));
+    lab.rt.respond(&open.nonce, true).unwrap();
+    let note = lab.review().await;
+    assert!(note.context.contains("Notes") && note.details.contains(PHASE13_FAQ));
+    lab.rt.respond(&note.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    phase13_assert_tabs(&lab, &[PHASE13_SUPPORT, PHASE13_FAQ]);
 }

@@ -62,11 +62,11 @@ export async function reviewFixture() {
       assert.equal(await details.textContent(), card.details)
       const cancel = page.getByRole('button', { name: 'Cancel', exact: true })
       assert(await cancel.evaluate((button) => button === document.activeElement))
-      const link = card.req_id === 'link'
+      const link = card.req_id === 'link' || card.req_id === 'late'
       assert.equal(await page.locator('#risk-score').innerText(), link ? 'New tab' : 'Form entry')
       assert.equal(await details.evaluate((el) => el.scrollTop), 0)
       assert(await details.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
-      if (link) {
+      if (card.req_id === 'link') {
         assert(await details.evaluate((el) => el.scrollHeight > el.clientHeight))
         await details.focus()
         await page.keyboard.press('PageDown')

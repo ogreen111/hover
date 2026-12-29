@@ -15,6 +15,8 @@ pub(super) enum Selection {
 }
 
 pub(super) enum Task {
+    ResumeSite,
+    WeatherNote(crate::weather::comparison::Comparison),
     Site {
         labels: Vec<String>,
         discover: bool,
@@ -37,6 +39,8 @@ pub(super) enum Task {
 impl Task {
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Self::WeatherNote(_) => "Save weather comparison in Apple Notes",
+            Self::ResumeSite => "Resume site navigation",
             Self::Site { .. } => "Follow links on the current site",
             Self::CheckFields(_) => "Check empty browser fields",
             Self::Fill(_) => "Review browser fields",
@@ -55,6 +59,7 @@ impl Task {
             self,
             Self::Search(..)
                 | Self::SaveLinks(..)
+                | Self::ResumeSite
                 | Self::Site { .. }
                 | Self::Fill(_)
                 | Self::CheckFields(_)
@@ -144,6 +149,15 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
+    if let Some(plan) = crate::weather::comparison::parse(crate::utterance::lead(text)) {
+        return Some(match plan {
+            Ok(plan) => Task::WeatherNote(plan),
+            Err(_) => Task::Invalid("Use two different cities and states, for example ‘Compare weather in New Hartford, New York and Charleston, South Carolina through Saturday and save in Notes’."),
+        });
+    }
+    if crate::utterance::core(text).eq_ignore_ascii_case("resume site navigation") {
+        return Some(Task::ResumeSite);
+    }
     let core = crate::utterance::lead(text);
     if let Some(task) = explicit::spatial::parse(crate::utterance::tail(core)) {
         return Some(task);
@@ -423,15 +437,23 @@ impl Run<'_> {
         if let Task::Guide(guide) = task {
             return self.guide_window(c, guide).await;
         }
+        if let Task::ResumeSite = task {
+            return self.resume_site(c).await;
+        }
         if let Task::Site {
             labels,
             discover,
             save,
         } = task
         {
-            return self.follow_site(c, labels, discover, save).await;
+            return self.follow_site(c, labels, discover, save, None).await;
         }
-        let steps = if matches!(task, Task::SaveLinks(..)) {
+        let steps = if matches!(task, Task::WeatherNote(_)) {
+            [
+                "Compare two National Weather Service forecasts",
+                "Review and save one comparison in Apple Notes",
+            ]
+        } else if matches!(task, Task::SaveLinks(..)) {
             [
                 "Verify the Google search in the requested browser",
                 "Review the exact links and save one Apple note",
@@ -521,6 +543,16 @@ impl Run<'_> {
         let mut checkpoint = None;
         let item = match task {
             Task::Create(item) => item,
+            Task::WeatherNote(plan) => {
+                c.p.require_network()?;
+                let body = crate::weather::comparison::prepare(plan)
+                    .await
+                    .context("Could not verify both forecasts. No note was created.")?;
+                self.ready().await?;
+                self.check_drive_mode()?;
+                self.report(1, total, "running", steps[1]);
+                OrganizerItem::Note(body)
+            }
             Task::SaveLinks(nav, n) => {
                 let page = self.search_page(c, *nav, Some(n)).await?;
                 let body = post_tabs::note_links(&page, n, &c.k.redactor)

@@ -78,6 +78,14 @@ try {
     } else if (command.startsWith("{")) {
       const { card, allow } = JSON.parse(command);
       console.log(JSON.stringify(await review.decide(card, allow)));
+    } else if (command === "faq") {
+      await page.evaluate(() => {
+        const faq = document.createElement("a");
+        faq.href = "/faq";
+        faq.textContent = "FAQ";
+        document.querySelector("a").after(faq);
+      });
+      console.log(JSON.stringify({ added: true }));
     } else if (command === "focus") {
       console.log(JSON.stringify({ focused: await city.evaluate(
         (input) => document.hasFocus() && input === document.activeElement && input.value === ""

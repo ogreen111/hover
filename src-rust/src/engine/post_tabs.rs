@@ -1,4 +1,4 @@
-mod site;
+pub(super) mod site;
 use super::*;
 use crate::{
     navigation,

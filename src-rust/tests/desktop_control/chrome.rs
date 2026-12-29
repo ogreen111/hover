@@ -6,7 +6,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-struct Fixture(u32);
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Fixture(u32, AtomicBool);
 
 impl Fixture {
     // A completed DOM reload does not mean Chrome has published its new AX tree.
@@ -67,6 +69,9 @@ impl DesktopDriver for Fixture {
             .browser_page(read_links)?
             .context("Chrome page unavailable")?;
         self.check(&page)?;
+        if read_links {
+            self.1.store(true, Ordering::SeqCst);
+        }
         Ok(Some(page))
     }
     fn focus(&self, window: &WindowInfo) -> Result<()> {
@@ -121,8 +126,9 @@ async fn phase13_chrome_approvals() -> Result<()> {
         };
         let pid: u32 = serde_json::from_value(request("")?["pid"].take())?;
         let brain = ScriptedBrain::new(vec![]);
-        let (rt, _, _dir) = runtime_with(Arc::new(Fixture(pid)), brain.clone(), Mode::Drive, true);
-        Fixture(pid).wait_for_fields().await?;
+        let fixture = Arc::new(Fixture(pid, AtomicBool::new(false)));
+        let (rt, _, _dir) = runtime_with(fixture.clone(), brain.clone(), Mode::Drive, true);
+        fixture.wait_for_fields().await?;
         let check = rt
             .run(
                 "check".into(),
@@ -132,16 +138,21 @@ async fn phase13_chrome_approvals() -> Result<()> {
             .await?;
         ensure!(check["checked"] == 3 && check["filled"] == 0);
         for case in [
-            "link", "scroll", "decline", "replace", "reload", "approve", "autofill", "three",
+            "link", "late", "scroll", "decline", "replace", "reload", "approve", "autofill",
+            "three",
         ] {
             if case != "link" {
                 ensure!(request("reset")?["reset"] == true);
-                Fixture(pid)
+                fixture
                     .wait_for_fields()
                     .await
                     .with_context(|| format!("{case} setup"))?;
             }
-            let goal = if case == "link" {
+            let mut waiting = case == "late";
+            fixture.1.store(false, Ordering::SeqCst);
+            let goal = if waiting {
+                "On this site find FAQ"
+            } else if case == "link" {
                 "On this site open Support"
             } else if case == "scroll" {
                 "Fill the City field with Charleston"
@@ -157,9 +168,15 @@ async fn phase13_chrome_approvals() -> Result<()> {
                 tokio::select! {
                     result = &mut job => break result,
                     _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                        if waiting && fixture.1.load(Ordering::SeqCst) {
+                            ensure!(request("faq")?["added"] == true);
+                            waiting = false;
+                        }
                         let Some(card) = rt.card() else { continue };
                         ensure!(card.req_id == case);
-                        if case == "link" {
+                        if case == "late" {
+                            ensure!(!waiting && reviews == 0 && card.details == "Open in a new tab · https://forms.example/faq");
+                        } else if case == "link" {
                             ensure!(reviews == 0 && card.details == format!("Open in a new tab · https://forms.example/support/{}", "policy/".repeat(26)));
                         } else {
                             let (details, city, destination) = match reviews {
@@ -181,7 +198,7 @@ async fn phase13_chrome_approvals() -> Result<()> {
                                 _ => {}
                             }
                         }
-                        let allow = case != "link" && (reviews == 0 || case != "decline");
+                        let allow = !matches!(case, "link" | "late") && (reviews == 0 || case != "decline");
                         let decision = request(&serde_json::json!({"card":card, "allow":allow}).to_string())?;
                         ensure!(decision["nonce"] == card.nonce && decision["allow"] == allow);
                         rt.respond(
@@ -195,7 +212,7 @@ async fn phase13_chrome_approvals() -> Result<()> {
             ensure!(
                 reviews
                     == match case {
-                        "scroll" | "link" | "autofill" => 1,
+                        "scroll" | "link" | "late" | "autofill" => 1,
                         "three" => 3,
                         _ => 2,
                     },
@@ -211,7 +228,7 @@ async fn phase13_chrome_approvals() -> Result<()> {
             } else {
                 ensure!(result.is_err(), "{case} should stop");
             }
-            let city = if matches!(case, "scroll" | "reload" | "link" | "autofill") {
+            let city = if matches!(case, "scroll" | "reload" | "link" | "late" | "autofill") {
                 ""
             } else {
                 "Charleston"

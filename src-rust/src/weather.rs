@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{env, sync::LazyLock, time::Duration};
 use time::{Date, OffsetDateTime};
 
+pub(crate) mod comparison;
 mod hourly;
 
 #[derive(Debug, PartialEq)]

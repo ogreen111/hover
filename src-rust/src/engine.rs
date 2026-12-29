@@ -354,6 +354,7 @@ struct Run<'a> {
     sequence_started: bool,
     progress: Option<(usize, usize)>,
     paused_apps: Option<launch::AppPlan>,
+    paused_site: Option<post_tabs::site::Checkpoint>,
     workflow_parent: Option<String>,
     /// The original request matched a shortcut without a rewrite or replay.
     literal_shortcut: bool,
@@ -1533,6 +1534,7 @@ pub(crate) struct Chat {
     call_search: Option<String>,
     forecast: Option<(Instant, crate::weather::Plan)>,
     paused_apps: Option<launch::AppPlan>,
+    paused_site: Option<post_tabs::site::Checkpoint>,
     /// A request that is waiting for an answer to Hover's question.
     asked: Option<(String, String)>,
 }
@@ -2381,6 +2383,7 @@ impl Runtime {
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         let typed = goal.trim();
+        let previous_site = chat.and_then(|chat| chat.lock().unwrap().paused_site.take());
         let previous_forecast = chat
             .and_then(|chat| chat.lock().unwrap().forecast.take())
             .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
@@ -2851,6 +2854,7 @@ impl Runtime {
             sequence_started: false,
             progress: None,
             paused_apps: None,
+            paused_site: None,
             workflow_parent: None,
             literal_shortcut: first_look.route == "shortcut"
                 && typed == goal
@@ -2983,6 +2987,10 @@ impl Runtime {
                 }
                 if let Some(task)=task {
                     ensure!(typed==goal && selected_workflow.is_none() && resumed.is_none() && first_look.route=="desktop.task","Ask for this task directly.");
+                    if matches!(task, tasks::Task::ResumeSite) {
+                        ensure!(origin == Origin::Local, "Type resume site navigation in the same chat.");
+                        job.paused_site = previous_site;
+                    }
                     return job.run_task(&ctx,task).await;
                 }
                 if let Some(request)=brief_request {
@@ -3164,6 +3172,7 @@ impl Runtime {
                 chat.forecast = forecast.map(|plan| (Instant::now(), plan));
             }
             chat.paused_apps = job.paused_apps.take();
+            chat.paused_site = job.paused_site.take();
             chat.incomplete_sequence = job.sequence_started
                 && !output.as_ref().is_ok_and(|value| value["verified"] == true);
             chat.last_goal = (!chat.incomplete_sequence

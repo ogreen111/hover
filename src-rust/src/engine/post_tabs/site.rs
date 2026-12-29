@@ -107,13 +107,33 @@ fn unchanged(a: &BrowserPage, b: &BrowserPage) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::engine) struct Checkpoint {
+    at: Instant,
+    page: BrowserPage,
+    remaining: Vec<String>,
+    visited: Vec<Url>,
+    save: bool,
+}
+
 impl Run<'_> {
+    pub(in crate::engine) async fn resume_site(&mut self, c: &Session<'_>) -> Result<Value> {
+        let mut pause = self
+            .paused_site
+            .take()
+            .filter(|pause| pause.at.elapsed() < Duration::from_secs(120))
+            .context("No recent site navigation to resume.")?;
+        let labels = std::mem::take(&mut pause.remaining);
+        self.follow_site(c, labels, false, pause.save, Some(pause))
+            .await
+    }
+
     pub(in crate::engine) async fn follow_site(
         &mut self,
         c: &Session<'_>,
         labels: Vec<String>,
         discover: bool,
         save: bool,
+        resume: Option<Checkpoint>,
     ) -> Result<Value> {
         ensure!(
             labels.iter().all(|s| !c.k.redactor.secret(s)),
@@ -166,7 +186,12 @@ impl Run<'_> {
         );
         self.engine
             .event("plan", json!({"req_id":self.id,"steps":steps}));
-        let mut visited = vec![crate::firecrawl::public_url(&page.document)?];
+        let mut visited = if let Some(pause) = resume {
+            unchanged(&pause.page, &page)?;
+            pause.visited
+        } else {
+            vec![crate::firecrawl::public_url(&page.document)?]
+        };
         let mut index = 0;
         while index + usize::from(save) < steps.len() {
             self.step = index + 1;
@@ -218,16 +243,37 @@ impl Run<'_> {
                 }
             };
             let mut target = select(&page)?;
-            for delay in [200, 450] {
-                if target.is_some() {
+            for (attempt, delay) in [200, 450].into_iter().enumerate() {
+                // A Help link can render before the direct destination.
+                if target
+                    .as_ref()
+                    .is_some_and(|hop| !hop.intermediate || attempt > 0)
+                {
                     break;
                 }
-                self.update_progress("recovering", "Waiting for links on the same page");
+                self.update_progress("recovering", "Checking for a direct link on the same page");
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let fresh = self.read_browser_links().await?;
                 unchanged(&page, &fresh)?;
                 target = select(&fresh)?;
                 page = fresh;
+            }
+            if target.is_none()
+                && index > 0
+                && !discover
+                && self.origin == Origin::Local
+                && page.has_tab_ids()
+            {
+                page.links = None;
+                page.window.title.clear();
+                self.paused_site = Some(Checkpoint {
+                    at: Instant::now(),
+                    page,
+                    remaining: labels[index..].to_vec(),
+                    visited,
+                    save,
+                });
+                bail!("Link missing. Keep this tab open and type “resume site navigation” as your next request within two minutes.");
             }
             let hop = target.context("No matching link appeared within the route limit.")?;
             let url = &hop.url;

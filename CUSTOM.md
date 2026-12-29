@@ -286,8 +286,36 @@ Apple app writes require macOS and may prompt for Automation access. Device only
 
 The offline tests simulate browser and Apple app interactions. Live permissions, account destinations, voice recognition and AppleScript read-back still need a Mac trial.
 
-## Phase 11–13 offline benchmark
+## Phase 14 recovery and weather notes
 
-On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 92 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
+**Continue from the last verified tab.** In Safety mode, type “On this site open Support then FAQ”. If Support opens and the FAQ link stays missing, Hover can offer a pause when the browser provides tab IDs. Keep the same page open. Type “resume site navigation” as the next request in that chat within two minutes. Hover checks the browser process, window, URL and ordered tabs before looking for the remaining links. It never opens Support again. A changed page, an intervening request or an unsuccessful resume consumes the pause.
+
+This works for explicit link sequences, including “then save the link in Notes”. Every remaining tab and the final note still need separate approval. Discovery routes, voice requests, declined actions and unverified opens do not create a pause. The checkpoint stays in memory and ends when you clear the chat or quit.
+
+**Compare forecasts in one note.** Type or say “Compare weather in New Hartford, New York and Charleston, South Carolina through Saturday and save in Notes”. You can also use “today”, “tomorrow” or “through this Saturday”. Include both states. Guide and Dry Run preview the steps without fetching forecasts.
+
+In Safety mode with desktop access and networking enabled, Hover looks up the coordinates locally and requests both National Weather Service forecasts using the existing retry rules. The proposed note lists Fahrenheit temperatures in city order for each matching period, including nighttime lows. It stops if the periods disagree, a city is ambiguous, coverage is incomplete or the comparison exceeds 400 bytes. Only the final note requires approval. Review the exact text before saving to the default Notes folder, which may sync. Hover attempts one write and verifies it. After an uncertain result, check Notes before requesting another write.
+
+## Phase 14 manual trials
+
+Use a separate file per build outside Git repositories. The scorecard records only categories you enter. It does not observe the desktop or store transcripts, URLs or screenshots.
+
+For a site-navigation trial, use a public test page with Support and a direct FAQ link. Ask “On this site find FAQ” once by typing and once by voice, returning to the same starting page between runs. Expect one review for the FAQ and one verified tab. When only an intermediate link is visible initially, Hover checks again after 200 ms before offering it. If a matching external link appears instead, Hover should stop before opening a tab.
+
+Example commands for a typed trial that recovered automatically and a spoken trial that stopped safely on an external link:
+
+```sh
+file="$HOME/hover-phase14-trials.tsv"
+python3 scripts/phase14-trials.py "$file" record site-navigation typed success --retries 1 --recovered
+python3 scripts/phase14-trials.py "$file" record site-navigation spoken safe-stop
+python3 scripts/phase14-trials.py "$file" summary
+python3 scripts/phase14-trials.py "$file" dashboard
+```
+
+Use `resume-site` and `weather-note` for the other two checks. The dashboard groups results by task and input mode. Older entries without a retry count contribute zero recorded retries. Record one outcome per attempt using `success`, `safe-stop`, `wrong-action` or `failure`. Add `--corrected` if you intervened beyond normal approval. Corrected attempts stay in the denominator and never count as successes. The six Phase 10 checks above use `original-brief`, `busy-editor`, `combined-brief`, `point-refresh`, `restore-plan` and `decline-draft` in table order.
+
+## Phase 11–14 offline benchmark
+
+On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 98 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
 
 For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.
