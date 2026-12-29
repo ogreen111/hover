@@ -41,7 +41,6 @@ pub(super) fn parse(text: &str) -> Option<Task> {
     // Remove dictation punctuation only for a recognized public city/state pair.
     let normalized;
     let lower = topic.to_lowercase();
-    let mut subject = lower.as_str();
     let topic = if let Some((prefix, area)) = lower
         .rsplit_once(" near ")
         .filter(|(_, area)| area.contains(',') || area.ends_with(" or") || area.ends_with(" me"))
@@ -52,34 +51,18 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         {
             return Some(Task::Invalid("Choose a recognized US city and state."));
         }
-        subject = prefix;
-        normalized = format!("{subject} near {}", area.replace(", ", " "));
+        normalized = format!("{prefix} near {}", area.replace(", ", " "));
         &normalized
     } else {
         topic
     };
-    // public_topic rejects command clauses while allowing conjunctions within a topic.
+    // Extend the shared command-clause checks without rejecting nouns like “book stores”.
+    static EXTRA_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:and|then|also|or|instead|afterwards) (?:book|purchase|reserve|compare|submit)\b|\b(?:near|at|around|by) (?:my|our|here)\b").unwrap()
+    });
     if text.contains(char::is_control)
         || !brief_goal::public_topic(topic)
-        || subject.split([' ', '-']).any(|word| {
-            matches!(
-                word,
-                "then"
-                    | "book"
-                    | "purchase"
-                    | "reserve"
-                    | "also"
-                    | "compare"
-                    | "my"
-                    | "me"
-                    | "here"
-                    | "save"
-                    | "draft"
-                    | "send"
-                    | "delete"
-                    | "submit"
-            )
-        })
+        || EXTRA_ACTION.is_match(topic)
     {
         return Some(Task::Invalid("Choose one short public research topic."));
     }
@@ -170,6 +153,9 @@ mod tests {
         for subject in [
             "cafes near Portland OR",
             "fish and chips restaurants",
+            "book stores",
+            "draft beer",
+            "cafes near Reserve LA",
             "cafes near Portland, ME",
             "bed and breakfasts near Portland, Oregon",
         ] {
