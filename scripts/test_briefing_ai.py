@@ -1,5 +1,6 @@
 import json
 import os
+import pwd
 import signal
 import subprocess
 import unittest
@@ -43,6 +44,7 @@ class Synthesis(unittest.TestCase):
         self.launch.side_effect = [process(CLAUDE), model]
         self.assertEqual(self.run_ai(), "A star.\n\nSources\n" + LINK)
         for call in self.launch.call_args_list:
+            self.assertEqual(call.kwargs["env"]["USER"], pwd.getpwuid(os.getuid()).pw_name)
             self.assertNotIn("secret", str(call.kwargs["env"]))
             self.assertNotIn("the sun", str(call.args))
             self.assertFalse(os.path.exists(call.kwargs["cwd"]))
@@ -76,6 +78,12 @@ class Synthesis(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_ai("codex")
         self.assertIn("--no-subagents", self.launch.call_args.args[0])
+
+    def test_dotted_names_do_not_turn_into_links(self):
+        self.launch.side_effect = [process(CLAUDE), process(answer("Node.js and ASP.NET"))]
+        result = self.run_ai()
+        self.assertTrue(result.startswith("Node.\u200bjs and ASP.\u200bNET"))
+        self.assertTrue(result.endswith(LINK))
 
     def test_invalid_request_never_starts(self):
         for provider, sources in (("auto", SOURCES), ("claude", SOURCES + "&other"),

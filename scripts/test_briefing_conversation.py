@@ -35,6 +35,12 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(plan, Plan("weather", cities=("New Hartford, New York", "Charleston, South Carolina"),
                                     draft=True))
 
+    def test_country_with_conjunction(self):
+        city = "Port of Spain, Trinidad and Tobago"
+        self.assertEqual(Conversation().parse("Weather in " + city).cities, (city,))
+        self.assertEqual(Conversation().parse("Compare weather in " + city + " and Rome").cities,
+                         (city, "Rome"))
+
     def test_no_implicit_provider_or_desktop_action(self):
         chat = Conversation()
         for text in ("open Notes", "approve", "/daily on and open Notes", "/codex",

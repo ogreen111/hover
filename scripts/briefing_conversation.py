@@ -33,6 +33,12 @@ NOTE = (r"(?:(?:prepare|draft|make|write) (?:me )?a note|"
         r"(?:put|save)(?: it| that| the information| the results)? in notes)")
 
 
+# Protect compound region names while splitting a two-city comparison.
+REGION = re.compile(r"\b(?:Trinidad and Tobago|Antigua and Barbuda|Bosnia and Herzegovina|"
+                    r"Saint Kitts and Nevis|Saint Vincent and the Grenadines|S[aã]o Tom[eé] and Pr[ií]ncipe|"
+                    r"Turks and Caicos Islands|Newfoundland and Labrador)\b", re.I)
+
+
 class Conversation:
     def __init__(self):
         self.clear()
@@ -107,7 +113,8 @@ class Conversation:
         elif not places and follow and self.last and self.last.cities:
             cities = self.last.cities
         else:
-            cities = tuple(re.split(r" (?:and|vs\.?|versus) ", places, flags=re.I))
+            protected = REGION.sub(lambda m: m[0].replace(" ", "\t"), places)
+            cities = tuple(c.replace("\t", " ") for c in re.split(r" (?:and|vs\.?|versus) ", protected, flags=re.I))
         if mode == "compare" and len(cities) != 2:
             return None
         if (len(cities) > 2 or any(not c or len(c) > 160 or not c[0].isalpha()
