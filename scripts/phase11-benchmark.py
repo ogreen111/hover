@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run 98 offline macOS mock scenarios. A pass means the expected behavior held."""
+"""Run 103 offline macOS mock scenarios. A pass means the expected behavior held."""
 
 import re
 import subprocess
@@ -10,6 +10,11 @@ RUST = Path(__file__).resolve().parents[1] / "src-rust"
 DONE, STOP, MIXED = "completion", "expected safe stop", "mixed"
 SCENARIOS = {
     "loop": [
+        (DONE, "Keep ranking and destination after clarifying the city", "agent::phase15_place_reply_keeps_ranking_and_destination"),
+        (STOP, "Reject a private or ambiguous area", "agent::phase15_private_area_never_becomes_a_search"),
+        (MIXED, "Review a shorter list and write once only if approved", "agent::phase15_smaller_list_needs_explicit_review_and_writes_once"),
+        (STOP, "Invalidate an offer on stop", "agent::phase15_stop_invalidates_recovery_offer"),
+        (STOP, "Require consent to switch to unranked excerpts", "agent::phase15_unranked_sources_require_explicit_consent"),
         (DONE, "Resume only the remaining link", "agent::phase14_resume_site_only_reviews_remaining_link"),
         (STOP, "Reject changed tabs and expire the pause", "agent::phase14_resume_site_changed_tabs_consumes_checkpoint"),
         (STOP, "Require independent Notes approval after resume", "agent::phase14_resume_site_requires_fresh_notes_approval"),
@@ -151,10 +156,10 @@ def main():
             print(f"{detail} [{kind}] {task}")
 
     total = sum(passed for passed, _ in counts.values())
-    print(f"Mock checks passed: {total}/98")
+    print(f"Mock checks passed: {total}/103")
     for kind, (passed, expected) in counts.items():
         print(f"  {kind}: {passed}/{expected}")
-    if not success or total != 98:
+    if not success or total != 103:
         print("Benchmark failed or incomplete.", file=sys.stderr)
         return 1
     return 0

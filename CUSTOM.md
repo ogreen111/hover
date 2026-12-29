@@ -314,8 +314,16 @@ python3 scripts/phase14-trials.py "$file" dashboard
 
 Use `resume-site` and `weather-note` for the other two checks. The dashboard groups results by task and input mode. Older entries without a retry count contribute zero recorded retries. Record one outcome per attempt using `success`, `safe-stop`, `wrong-action` or `failure`. Add `--corrected` if you intervened beyond normal approval. Corrected attempts stay in the denominator and never count as successes. The six Phase 10 checks above use `original-brief`, `busy-editor`, `combined-brief`, `point-refresh`, `restore-plan` and `decline-draft` in table order.
 
-## Phase 11–14 offline benchmark
+## Phase 15 research follow-ups
 
-On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 98 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
+Try “Find the best restaurants near my hotel, compare their reviews, and save the top five in Notes.” When Hover asks for a public US city and state, reply “Charleston, South Carolina.” Hover searches the city area. It does not know your hotel or measure distance. You can also say “Find cafes near Charleston, South Carolina and draft a summary in TextEdit.”
+
+Use Guide to preview. In Safety mode a new Firecrawl search may use credits and returns up to five results. A ranking compares eligible scores in search snippets from different domains. It cannot establish the best venues in a city. When there are too few results, Hover may offer “Use the smaller list” or “Use sources instead” for unranked excerpts. Either reply reuses the prepared results without another search. Review the content before approving a single new note or unsaved draft.
+
+Answer on the next turn within five minutes in the same chat or call and mode. Stop cancels the offer. If creation cannot be verified, check Notes or TextEdit before retrying. The offline checks simulate voice tool calls and app actions. Live speech recognition, search quality and app permissions need a separate trial.
+
+## Phase 11–15 offline benchmark
+
+On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 103 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
 
 For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.

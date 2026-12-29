@@ -1533,6 +1533,7 @@ pub(crate) struct Chat {
     prepared_brief: Option<brief::Checkpoint>,
     call_search: Option<String>,
     forecast: Option<(Instant, crate::weather::Plan)>,
+    pending_research: Option<tasks::PendingResearch>,
     comparison_places: Option<(Instant, String, tokio::sync::watch::Receiver<()>)>,
     paused_apps: Option<launch::AppPlan>,
     paused_site: Option<post_tabs::site::Checkpoint>,
@@ -2396,6 +2397,14 @@ impl Runtime {
             .filter(|_| direct.is_none() && origin != Origin::Mcp)
             .unwrap_or(goal);
         let typed = goal.trim();
+        let pending_research = chat.and_then(|state| {
+            state
+                .lock()
+                .unwrap()
+                .pending_research
+                .take()
+                .map(|pending| (pending, state))
+        });
         let previous_site = chat.and_then(|chat| chat.lock().unwrap().paused_site.take());
         let previous_forecast = chat
             .and_then(|chat| chat.lock().unwrap().forecast.take())
@@ -2496,7 +2505,14 @@ impl Runtime {
         } else {
             None
         };
-        let task = tasks::parse(typed);
+        let reply_task = pending_research
+            .filter(|_| direct.is_none() && origin != Origin::Mcp)
+            .and_then(|(pending, state)| {
+                let mode = *self.mode.lock().unwrap();
+                pending.resolve(typed, mode, state)
+            });
+        let research_reply = reply_task.is_some();
+        let task = reply_task.or_else(|| tasks::parse(typed));
         let filling_fields = matches!(&task, Some(tasks::Task::Fill(_)));
         let direct = if task.is_some() {
             ensure!(
@@ -2548,13 +2564,17 @@ impl Runtime {
         // classifier what the request is. A confident answer is restated in
         // the spelling a local procedure accepts and handled exactly as if
         // the user had typed that. Nothing new can be done this way.
-        let first_look = preview::preview(
-            said,
-            preview::Context {
-                voice: origin == Origin::Voice,
-                ..Default::default()
-            },
-        );
+        let first_look = if research_reply {
+            preview::task_preview(task.as_ref().context("Missing research plan")?)
+        } else {
+            preview::preview(
+                said,
+                preview::Context {
+                    voice: origin == Origin::Voice,
+                    ..Default::default()
+                },
+            )
+        };
         // No local rule chose anything at all.
         let unmatched = first_look.route == "lane.model";
         #[cfg(target_os = "macos")]

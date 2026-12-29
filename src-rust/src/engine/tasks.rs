@@ -1,4 +1,5 @@
 // User-authored goals only. No model-generated steps or saved workflow replay.
+mod composition;
 use super::*;
 use crate::{
     navigation,
@@ -15,6 +16,11 @@ pub(super) enum Selection {
 }
 
 pub(super) enum Task {
+    AskPlace {
+        topic: String,
+        selection: Selection,
+        textedit: bool,
+    },
     ResumeSite,
     WeatherNote(crate::weather::comparison::Comparison),
     Site {
@@ -39,6 +45,7 @@ pub(super) enum Task {
 impl Task {
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Self::AskPlace { .. } => "Choose a public search area",
             Self::WeatherNote(_) => "Save weather comparison in Apple Notes",
             Self::ResumeSite => "Resume site navigation",
             Self::Site { .. } => "Follow links on the current site",
@@ -64,6 +71,67 @@ impl Task {
                 | Self::Fill(_)
                 | Self::CheckFields(_)
         )
+    }
+}
+
+enum Next {
+    Area(String),
+    Alternative(brief::Checkpoint, &'static str),
+}
+
+pub(super) struct PendingResearch {
+    next: Next,
+    selection: Selection,
+    textedit: bool,
+    mode: Mode,
+    started: Instant,
+    stops: tokio::sync::watch::Receiver<()>,
+}
+
+impl PendingResearch {
+    pub(super) fn resolve(self, reply: &str, mode: Mode, chat: &Mutex<Chat>) -> Option<Task> {
+        if mode != self.mode
+            || self.started.elapsed() >= Duration::from_secs(300)
+            || self.stops.has_changed().unwrap_or(true)
+        {
+            return None;
+        }
+        let topic = match self.next {
+            Next::Alternative(pin, phrase) => {
+                if !crate::utterance::tail(reply).eq_ignore_ascii_case(phrase) {
+                    return None;
+                }
+                if chat.lock().unwrap().prepared_brief.as_ref() != Some(&pin) {
+                    return Some(Task::Invalid("The brief changed. Request a new list."));
+                }
+                return Some(Task::SaveBrief {
+                    topic: None,
+                    selection: self.selection,
+                    textedit: self.textedit,
+                });
+            }
+            Next::Area(topic) => topic,
+        };
+        if stop_request(reply) {
+            return None;
+        }
+        let area = crate::utterance::tail(reply).to_lowercase();
+        let area = area.strip_prefix("near ").unwrap_or(&area);
+        let Some(city) = crate::places::lookup(&format!("weather in {area}"))
+            .and_then(Result::ok)
+            .filter(|city| city.name == area || city.name.replace(", ", " ") == area)
+        else {
+            return Some(Task::Invalid("No search started. Repeat the request with a US city and state instead of a private address."));
+        };
+        let query = format!("{topic} near {}", city.name.replace(", ", " "));
+        if !brief_goal::public_topic(&query) {
+            return Some(Task::Invalid("Use a shorter public search topic and city."));
+        }
+        Some(Task::SaveBrief {
+            topic: Some(query),
+            selection: self.selection,
+            textedit: self.textedit,
+        })
     }
 }
 
@@ -149,6 +217,16 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
+    if crate::utterance::core(text).eq_ignore_ascii_case("use sources instead") {
+        return Some(Task::Invalid(
+            "No current source offer. Please request a specific source count from that brief.",
+        ));
+    }
+    if crate::utterance::core(text).eq_ignore_ascii_case("use the smaller list") {
+        return Some(Task::Invalid(
+            "No current smaller list. Ask for a specific count from that brief.",
+        ));
+    }
     if let Some(plan) = crate::weather::comparison::parse(crate::utterance::lead(text)) {
         return Some(match plan {
             Ok(plan) => Task::WeatherNote(plan),
@@ -297,6 +375,9 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             save: save_request.is_some(),
         });
     }
+    if let Some(task) = composition::parse(text) {
+        return Some(task);
+    }
     static SAVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)^(?:research (?P<topic>.+?)(?P<compare>,? (?:and )?compare (?:their )?(?:reviews|ratings),?)? and )?",
@@ -422,10 +503,78 @@ impl Run<'_> {
         }
     }
 
+    // Only offer alternatives that fit the original, verified table. Never
+    // issue a second search or change the requested output without a reply.
+    fn research_alternative(
+        &self,
+        c: &Session<'_>,
+        selection: Selection,
+        textedit: bool,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let Some(chat) = self.chat else { return error };
+        let count = match selection {
+            Selection::Ratings(n) | Selection::Sources(n) => n,
+            Selection::Brief => return error,
+        };
+        let app = if textedit { "TextEdit" } else { "Notes" };
+        let mut choices = (2..count)
+            .rev()
+            .map(|n| match selection {
+                Selection::Ratings(_) => (Selection::Ratings(n), n, "Use the smaller list"),
+                _ => (Selection::Sources(n), n, "Use the smaller list"),
+            })
+            .collect::<Vec<_>>();
+        if matches!(selection, Selection::Ratings(_)) {
+            choices.push((Selection::Sources(count), count, "Use sources instead"));
+        }
+        for (alternative, n, phrase) in choices {
+            if let Ok((pin, _)) = self.prepared_output(c, alternative) {
+                chat.lock().unwrap().pending_research = Some(PendingResearch {
+                    next: Next::Alternative(pin, phrase),
+                    selection: alternative,
+                    textedit,
+                    mode: self.mode,
+                    started: Instant::now(),
+                    stops: self.engine.stop_events.subscribe(),
+                });
+                let kind = if matches!(alternative, Selection::Ratings(_)) {
+                    "rated results"
+                } else {
+                    "unranked sources"
+                };
+                return anyhow::anyhow!("{error} Say “{phrase}” next to review {n} {kind} in {app} without another search.");
+            }
+        }
+        error
+    }
+
     pub(super) async fn run_task(&mut self, c: &Session<'_>, task: Task) -> Result<Value> {
         let label = task.label();
         if let Task::Invalid(message) = task {
             bail!(message)
+        }
+        if let Task::AskPlace {
+            topic,
+            selection,
+            textedit,
+        } = task
+        {
+            ensure!(
+                brief_goal::public_topic(&topic) && !c.k.redactor.secret(&topic),
+                "Choose a public research topic."
+            );
+            let chat = self.chat.context("Ask in a chat or an active call.")?;
+            chat.lock().unwrap().pending_research = Some(PendingResearch {
+                next: Next::Area(topic),
+                selection,
+                textedit,
+                mode: self.mode,
+                started: Instant::now(),
+                stops: self.engine.stop_events.subscribe(),
+            });
+            let question = "Which US city and state should I search? Say the city and state, like Charleston, South Carolina. I’ll search citywide without using your hotel address.";
+            return Ok(json!({"answer":question, "speech_summary":question}));
         }
         if let Task::WeatherNote(plan) = &task {
             if let Some(places) = plan.pending_places() {
@@ -584,7 +733,9 @@ impl Run<'_> {
                     )
                     .await?;
                 }
-                let (pin, text) = self.prepared_output(c, selection)?;
+                let (pin, text) = self
+                    .prepared_output(c, selection)
+                    .map_err(|error| self.research_alternative(c, selection, textedit, error))?;
                 if check.is_some() {
                     self.report(2, total, "running", steps[2]);
                 }

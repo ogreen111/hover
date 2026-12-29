@@ -7810,3 +7810,176 @@ async fn phase14_weather_note_dictated_list_and_yolo_guidance() {
     assert!(lab.d.items.lock().unwrap().is_empty());
     phase13_assert_tabs(&lab, &[]);
 }
+
+const PHASE15_NEAR: &str = "Find the best restaurants near my hotel, compare their reviews, and save the top five in Notes.";
+
+#[tokio::test]
+async fn phase15_place_reply_keeps_ranking_and_destination() {
+    let lab = task_lab(false);
+    *lab.rt.mode.lock().unwrap() = Mode::Guide;
+    let question = lab.run(PHASE15_NEAR).await.unwrap();
+    assert!(question["answer"]
+        .as_str()
+        .unwrap()
+        .contains("city and state"));
+    let reply = lab
+        .rt
+        .run(
+            "area".into(),
+            "Charleston, South Carolina.".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    let steps = reply["proposed"].as_str().unwrap();
+    assert!(
+        steps.contains("Firecrawl") && steps.contains("Rank 5") && steps.contains("Apple Notes"),
+        "{reply}"
+    );
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase15_private_area_never_becomes_a_search() {
+    for area in [
+        "123 Main Street",
+        "Charleston, SC and email the results",
+        "my hotel",
+    ] {
+        let lab = task_lab(false);
+        lab.run(PHASE15_NEAR).await.unwrap();
+        let error = lab
+            .rt
+            .run("area".into(), area.into(), Origin::Local)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No search started"), "{error}");
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+
+async fn phase15_short_list() -> Scenario {
+    let lab = task_lab(false);
+    lab.rt.results.lock().unwrap().insert(reflexdesk::research::Dataset{
+        mode:"search".into(),pages:1,rows:vec![
+            serde_json::json!({"source":"https://pier.example","title":"Pier Grill","summary":"4.7 out of 5 stars (123 reviews)"}),
+            serde_json::json!({"source":"https://harbor.example","title":"Harbor Cafe","summary":"Rating: 4.8/5 (456 reviews)"}),
+            serde_json::json!({"source":"https://other.example","title":"Other Cafe","summary":"4/10"}),
+        ]}, Origin::Local).unwrap();
+    lab.run("Prepare a brief from the latest research")
+        .await
+        .unwrap();
+    let error = lab
+        .rt
+        .run(
+            "rank".into(),
+            "Save the top five from that brief in Notes".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Use the smaller list"),
+        "{error}"
+    );
+    assert!(lab.rt.card().is_none() && lab.d.items.lock().unwrap().is_empty());
+    lab
+}
+
+#[tokio::test]
+async fn phase15_smaller_list_needs_explicit_review_and_writes_once() {
+    for allow in [false, true] {
+        let lab = phase15_short_list().await;
+        let rt = lab.rt.clone();
+        let job = tokio::spawn(async move {
+            rt.run(
+                "smaller".into(),
+                "Use the smaller list".into(),
+                Origin::Local,
+            )
+            .await
+        });
+        let card = lab.review().await;
+        assert!(card
+            .details
+            .contains("1. harbor.example: Harbor Cafe 4.8/5 | 2. pier.example: Pier Grill 4.7/5"));
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        lab.rt.respond(&card.nonce, allow).unwrap();
+        let result = job.await.unwrap();
+        assert_eq!(result.is_ok_and(|v| v["verified"] == true), allow);
+        assert_eq!(lab.d.items.lock().unwrap().len(), usize::from(allow));
+        assert!(lab
+            .rt
+            .run("again".into(), "Use the smaller list".into(), Origin::Local)
+            .await
+            .is_err());
+        assert!(lab.plan.routing.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase15_stop_invalidates_recovery_offer() {
+    let lab = phase15_short_list().await;
+    lab.rt.stop();
+    let error = lab
+        .rt
+        .run(
+            "cancelled".into(),
+            "Use the smaller list".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("No current smaller list"),
+        "{error}"
+    );
+    assert!(lab.rt.card().is_none() && lab.d.items.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase15_unranked_sources_require_explicit_consent() {
+    let lab = task_lab(false);
+    lab.rt.results.lock().unwrap().insert(reflexdesk::research::Dataset {
+        mode: "search".into(), pages: 1, rows: vec![
+            serde_json::json!({"source":"https://pier.example","title":"Pier Grill","summary":"Fresh seafood served nightly."}),
+            serde_json::json!({"source":"https://harbor.example","title":"Harbor Cafe","summary":"Fresh bread served every morning."}),
+        ]}, Origin::Local).unwrap();
+    lab.run("Prepare a brief from the latest research")
+        .await
+        .unwrap();
+    let error = lab
+        .rt
+        .run(
+            "rank".into(),
+            "Save the top two from that brief in Notes".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Use sources instead"), "{error}");
+    assert!(lab.rt.card().is_none() && lab.d.items.lock().unwrap().is_empty());
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move {
+        rt.run(
+            "fallback".into(),
+            "Use sources instead".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let card = lab.review().await;
+    assert!(
+        card.details
+            .contains("harbor.example: Fresh bread served every morning.")
+            && !card.details.contains("/5"),
+        "{}",
+        card.details
+    );
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
