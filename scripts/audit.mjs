@@ -163,6 +163,7 @@ const fixtures = (opts = 'light') => {
     for (const id of listeners) callbacks[id]({ payload: { kind, payload: structuredClone(payload) } })
   }
   window.lab = { disconnectPhone: () => { phone = false }, calls, fire, state, step, card, signed: new Set(), tests: [] }
+  lab.background = { ready: false, approval_pending: false, jobs: [] }
   lab.briefing = {
     configured: false, enabled: false, at: '07:00', timezone: 'America/Chicago', last_tick: null, draft: null,
   }
@@ -369,6 +370,18 @@ const fixtures = (opts = 'light') => {
         }
         fire('dataset', d)
         return d
+      }
+      if (['background', 'background_start', 'background_cancel'].includes(op)) {
+        if (lab.offline) throw Error('Service offline')
+        if (op === 'background_start') {
+          if (!lab.background.ready) throw Error('Unavailable')
+          lab.background.jobs.unshift({
+            id: 'desktop-1', origin: 'desktop', kind: 'briefing', state: 'queued',
+            delivery: 'none', at: Math.floor(Date.now() / 1000), result: null,
+          })
+        }
+        if (op === 'background_cancel') lab.background.jobs.find((job) => job.id === data.id).state = 'cancelled'
+        return structuredClone(lab.background)
       }
       if (op === 'briefing_enabled') lab.briefing.enabled = data.enabled
       if (op === 'briefing' || op === 'briefing_enabled') return structuredClone(lab.briefing)
@@ -2109,6 +2122,41 @@ const run = async (engine) => {
         assert(await page.isDisabled('#briefing-toggle'))
         assert.equal((await calls('briefing_enabled')).length, 0)
         await snap('workspace-setup')
+        const jobs = page.locator('#background-jobs')
+        assert(await page.isDisabled('#background-start'))
+        assert.deepEqual((await calls('background')).at(-1).data, {})
+        await page.evaluate(() => { lab.offline = true })
+        await click('#background-refresh')
+        await page.waitForFunction(() => document.querySelector('#background-status').textContent.includes('Retrying'))
+        await page.evaluate(() => {
+          lab.offline = false
+          lab.background = {
+            ready: true, approval_pending: true, jobs: [
+              { id: 't', origin: 'telegram', kind: 'research', state: 'running', delivery: 'none', at: 1700000002, result: null },
+              { id: 's', origin: 'schedule', kind: 'weather', state: 'completed', delivery: 'sent', at: 1700000001, result: '<button>Approve</button><img src=x>' },
+              { id: 'f', origin: 'telegram', kind: 'briefing', state: 'failed', delivery: 'failed', at: 1700000000, result: 'Feed unavailable' },
+            ],
+          }
+        })
+        await page.waitForSelector('#background-start:enabled')
+        assert.match(await page.textContent('#background-status'), /Approval pending.*locally/)
+        assert.match(await jobs.textContent(), /research · telegram · running.*weather · schedule · completed.*Delivery: sent.*<button>Approve.*Delivery: failed.*Feed unavailable/)
+        assert.equal(await jobs.locator('button,img,a').count(), 1)
+        await click('#background-start')
+        await page.waitForFunction(() => document.querySelector('#background-jobs').textContent.startsWith('briefing · desktop · queued'))
+        assert.deepEqual((await calls('background_start')).map((x) => x.data), [{}])
+        assert.equal((await calls('briefing_enabled')).length, 0)
+        assert.equal(await jobs.locator('button').count(), 2)
+        await snap('background-tasks')
+        await jobs.locator('button').first().click()
+        await page.waitForFunction(() => document.querySelector('#background-jobs').textContent.includes('cancelled'))
+        assert.equal(await jobs.locator('button').count(), 1)
+        await click('#background-jobs button')
+        assert.deepEqual((await calls('background_cancel')).map((x) => x.data), [{ id: 'desktop-1' }, { id: 't' }])
+        await page.evaluate(() => { lab.background = { ready: true, approval_pending: false, jobs: [] } })
+        await click('#background-refresh')
+        await page.waitForFunction(() => document.querySelector('#background-jobs').textContent.includes('No recent tasks'))
+        checks.push(name + ' background tasks, offline recovery, local approval notice, inert results, one-time start and cancellation')
         await page.evaluate(() => {
           lab.briefing.configured = true
           lab.briefing.last_tick = Math.floor(Date.now() / 1000)

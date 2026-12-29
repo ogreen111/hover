@@ -2589,6 +2589,23 @@ impl Runtime {
             .filter(|_| direct.is_none() && origin != Origin::Mcp)
             .unwrap_or(goal);
         let typed = goal.trim();
+        if let Some(op) = crate::background::command(typed) {
+            ensure!(
+                direct.is_none()
+                    && (origin == Origin::Local
+                        || (origin == Origin::Voice && call_chat.is_some())),
+                "Ask directly in Hover."
+            );
+            let _session = self.session()?;
+            let mut recent = self.recent.lock().unwrap();
+            ensure!(!recent.contains(&id), "Duplicate request");
+            recent.push_back(id);
+            if recent.len() > 256 {
+                recent.pop_front();
+            }
+            let response = crate::background::handle(self, op, None)?;
+            return Ok(json!({"answer":response["answer"]}));
+        }
         let pending_research = chat.and_then(|state| {
             state
                 .lock()

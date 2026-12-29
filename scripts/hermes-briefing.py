@@ -73,11 +73,18 @@ def main():
     if args.command == "setup":
         setup(folder, args.at, args.timezone)
         return
-    while True:
+    if args.command == "tick":
         tick(folder)
-        if args.command == "tick":
-            return
-        time.sleep(60)
+        return
+    from briefing_tasks import desktop_tick
+
+    next_tick = 0
+    while True:
+        if time.monotonic() >= next_tick:
+            tick(folder)
+            next_tick = time.monotonic() + 60
+        desktop_tick(folder)
+        time.sleep(1)
 
 
 if __name__ == "__main__":

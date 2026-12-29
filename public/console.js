@@ -168,6 +168,7 @@ export function consoleUI(ctx) {
       config.probe().catch((e) => notify(e, true))
     }
     if (name === 'workspace') void briefing()
+    watchBackground()
     if (name === 'code' && proposal) handoff.received(goal, proposal)
     if (goal) {
       const input = {
@@ -619,6 +620,77 @@ export function consoleUI(ctx) {
       if (changingBriefing) notify(error, true)
     } finally {
       if (request === briefingRequest) changingBriefing = refreshBriefing.disabled = false
+    }
+  }
+  const startBackground = $('#background-start')
+  const refreshBackground = $('#background-refresh')
+  const backgroundJobs = $('#background-jobs')
+  let backgroundTimer, lastJobs
+  let changingBackground = false
+  let backgroundRequest = 0
+  function watchBackground() {
+    clearTimeout(backgroundTimer)
+    if (active === 'workspace' && !document.hidden) void background()
+  }
+  document.addEventListener('visibilitychange', watchBackground)
+  refreshBackground.onclick = watchBackground
+  startBackground.onclick = (event) => {
+    if (event.isTrusted && !startBackground.disabled) void background('background_start')
+  }
+  async function background(op = 'background', data = {}) {
+    if (changingBackground || active !== 'workspace' || document.hidden) return
+    clearTimeout(backgroundTimer)
+    const request = ++backgroundRequest
+    changingBackground = op !== 'background'
+    if (changingBackground) startBackground.disabled = refreshBackground.disabled = true
+    const status = $('#background-status')
+    try {
+      const { ready, approval_pending, jobs } = await send(op, data)
+      if (request !== backgroundRequest) return
+      const message = (ready ? 'Ready.' : 'Background service unavailable.') +
+        (approval_pending ? ' Approval pending. Review it locally on this desktop.' : '')
+      if (status.textContent !== message) status.textContent = message
+      startBackground.disabled = !ready
+      const snapshot = JSON.stringify(jobs)
+      if (snapshot === lastJobs) return
+      backgroundJobs.textContent = jobs.length ? '' : 'No recent tasks.'
+      for (const job of jobs) {
+        const row = document.createElement('div')
+        row.className = 'button-row'
+        const label = document.createElement('b')
+        label.textContent = `${job.kind} · ${job.origin} · ${job.state}`
+        row.append(label)
+        if (job.state === 'queued' || job.state === 'running') {
+          const cancel = document.createElement('button')
+          cancel.className = 'soft push'
+          cancel.type = 'button'
+          cancel.textContent = 'Cancel'
+          cancel.onclick = (event) => {
+            if (event.isTrusted) void background('background_cancel', { id: job.id })
+          }
+          row.append(cancel)
+        }
+        const meta = document.createElement('p')
+        meta.className = 'hint'
+        meta.textContent = formatWhen(job.at * 1000) + ' · Delivery: ' + job.delivery
+        backgroundJobs.append(row, meta)
+        if (job.result) {
+          const result = document.createElement('p')
+          result.textContent = job.result
+          backgroundJobs.append(result)
+        }
+      }
+      lastJobs = snapshot
+    } catch (error) {
+      if (request !== backgroundRequest) return
+      startBackground.disabled = true
+      status.textContent = 'Could not load background tasks. Retrying automatically.'
+      if (changingBackground) notify(error, true)
+    } finally {
+      if (request === backgroundRequest) {
+        changingBackground = refreshBackground.disabled = false
+        if (active === 'workspace' && !document.hidden) backgroundTimer = setTimeout(watchBackground, 5000)
+      }
     }
   }
   function workspace(enabled) {

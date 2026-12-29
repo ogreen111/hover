@@ -1,5 +1,6 @@
 //! The UI, speech sessions and local integrations share a single action boundary.
 pub mod accounts;
+mod background;
 #[cfg(any(feature = "desktop", test))]
 mod briefing;
 pub mod connections;

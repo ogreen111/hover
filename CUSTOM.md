@@ -442,3 +442,7 @@ The [Hermes comparison](docs/HERMES-ROADMAP.md#phase-22--evaluate-memory-and-lea
 ## Phase 25 — Private Telegram requests
 
 Run the [private bot pilot](docs/HERMES-ROADMAP.md#phase-25--add-remote-requests-and-notifications) to request a fresh public briefing by sending `/briefing` from one authorized Telegram account. The foreground listener is separate from the daily schedule. Replies include BBC source links and identify unavailable topics. Desktop approvals remain local. Stop the listener with Control-C.
+
+## Phase 26 — Background tasks
+
+Use **Workspace → Background tasks** or say “Start a briefing”, “Briefing status” or “Cancel my briefing”. The [companion guide](docs/HERMES-ROADMAP.md#phase-26--manage-background-work-in-hover) covers installation, delivery history and private Telegram commands. [Telegram login startup](docs/BRIEFING-STARTUP.md) is optional and uses a separate macOS Keychain item.

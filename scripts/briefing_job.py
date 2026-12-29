@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from briefing_sources import TOPICS, build_draft
@@ -20,6 +21,50 @@ def publish(path, value):
         json.dump(value, tmp)
         tmp.close()
         os.replace(tmp.name, path)
+
+
+class Task:
+    """One status record per job. Only desktop public news may include text."""
+    def __init__(self, folder, kind, origin="telegram", identifier=None):
+        self.jobs = folder / "tasks"
+        self.kind = kind
+        self.origin = origin
+        self.id = identifier or uuid4().hex
+        self.record = self.jobs / (self.id + ".json")
+        self.stop = self.jobs / (self.id + ".cancel")
+        self.outcome = ("failed", "none", None)
+
+    def write(self, state, delivery, result=None):
+        publish(self.record, dict(id=self.id, origin=self.origin, kind=self.kind, state=state,
+                                  delivery=delivery, at=int(time.time()),
+                                  result=result if self.origin == "desktop" else None))
+
+    def __enter__(self):
+        self.jobs.mkdir(mode=0o700, exist_ok=True)
+        if self.jobs.is_symlink():
+            raise ValueError("Invalid task directory")
+        self.write("running", "none")
+        return self
+
+    def cancelled(self):
+        return self.stop.exists()
+
+    def finish(self, state, delivery, result=None):
+        self.outcome = (state, delivery, result)
+
+    def __exit__(self, exc_type, *_):
+        self.write(*self.outcome)
+        self.stop.unlink(missing_ok=True)
+        records = []
+        for path in self.jobs.glob("*.json"):
+            if len(path.stem) != 32 or not path.stem.isalnum() or path.is_symlink():
+                continue
+            try:
+                records.append((path.stat().st_mtime_ns, path))
+            except FileNotFoundError:
+                continue
+        for _, path in sorted(records, reverse=True)[30:]:
+            path.unlink(missing_ok=True)
 
 
 def permission(folder):
@@ -94,16 +139,19 @@ def prepare(folder, now=datetime.datetime.now, research=research_topics):
         if not token or already_saved():
             return
 
-        def cancelled():
-            return permission(folder) != token or not news_allowed(folder)
+        with Task(folder, "briefing", "schedule") as task:
+            def cancelled():
+                return task.cancelled() or permission(folder) != token or not news_allowed(folder)
 
-        results = {} if cancelled() else research(cancelled)
-        draft = build_draft(today, results if not cancelled() else {})
-        with (folder / "control.lock").open("a") as control:
-            fcntl.flock(control, fcntl.LOCK_EX)
-            if permission(folder) != token or now(zone).date() != today or already_saved():
-                return
-            publish(final, {"day": today.isoformat(), **draft})
+            results = {} if cancelled() else research(cancelled)
+            draft = build_draft(today, results if not cancelled() else {})
+            with (folder / "control.lock").open("a") as control:
+                fcntl.flock(control, fcntl.LOCK_EX)
+                if task.cancelled() or permission(folder) != token or now(zone).date() != today or already_saved():
+                    task.finish("cancelled", "none")
+                    return
+                publish(final, {"day": today.isoformat(), **draft})
+                task.finish("completed" if results else "failed", "none")
 
 
 if __name__ == "__main__":

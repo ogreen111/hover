@@ -1600,6 +1600,14 @@ impl Desktop {
                     .await);
             }
             _ if label != "console" => bail!("Open the console for this control"),
+            "background" | "background_start" | "background_cancel" => {
+                let id = if op == "background_cancel" {
+                    Some(arg(&data, "id")?)
+                } else {
+                    None
+                };
+                return crate::background::handle(rt, op, id);
+            }
             "briefing" => return crate::briefing::status(&rt.dir),
             "briefing_enabled" => {
                 let enabled = data["enabled"].as_bool().context("Expected enabled flag")?;

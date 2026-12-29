@@ -93,7 +93,7 @@ python="$HOME/.local/share/hover-briefing/venv/bin/python"
 ```
 
 3. Enter the bot token only at the hidden terminal prompt. The listener keeps it in memory. Wait for **Ready**, then send a new `/briefing` directly to the bot. Telegram carries both the command and public results. The bot requests protected content and disables link previews.
-4. Press Control-C to stop. The foreground listener operates independently of the daily switch and exits when it detects Device only. A request already transmitted cannot be recalled. On connection or delivery failure the listener exits without retrying an uncertain send. Restart and send a fresh command.
+4. Press Control-C to stop. The foreground listener operates independently of the daily switch and exits when it detects Device only. A request already transmitted cannot be recalled. Phase 26 retries temporary polling failures. It never retries an uncertain send. Restart and send a fresh command.
 
 The listener ignores unknown users, groups, stale messages older than 90 seconds, forwarded or edited messages, replies and arbitrary text. Requests run one at a time. Closing Hover leaves this terminal process running. No login service is installed.
 
@@ -103,4 +103,30 @@ Run `"$python" -B -m unittest discover -s scripts -p 'test_briefing*.py'`. The s
 
 ## Phase 26 — Manage background work in Hover
 
-Show running jobs, pending approvals, results and failures in Hover. Test starting a briefing by voice, checking progress by text and cancelling from the interface. Disconnect Hermes and verify that ordinary Hover requests still work.
+**Workspace → Background tasks** shows one-time desktop briefings, scheduled runs and private Telegram tasks. The panel refreshes while open and indicates when Hover has a local approval pending. Review that approval on the desktop. Task status and cancellation never approve actions.
+
+### Desktop briefing
+
+Run the Phase 23 companion with `serve`. This also handles one-time requests when the daily schedule is off. For an existing installation, stop the companion and listener before replacing their scripts. Update `briefing_job.py` and `briefing_sources.py` together in the dedicated Hermes scripts folder as in Phase 24. In the companion directory keep the matching versions of `hermes-briefing.py`, `briefing_job.py`, `briefing_sources.py`, `briefing_message.py`, `briefing_tasks.py`, `briefing_telegram.py` and `briefing_startup.py`. No new Python dependencies are needed.
+
+1. Say or type “Start a briefing” in Hover, or choose **Run news briefing**. This requests public BBC news and requires network access. Guide and preview modes cannot start a briefing.
+2. Ask “Briefing status” or open Workspace. One-time public results appear in the task list. Scheduled drafts stay in the morning panel.
+3. Choose **Cancel** on the desired job or say “Cancel my briefing” for an active one-time desktop briefing. A cancellation cannot recall a message already sent. A queued request expires after 45 seconds. After 30 seconds without a companion heartbeat Hover stops accepting new one-time requests.
+
+### Telegram commands and delivery
+
+The Phase 25 private sender restrictions still apply. Each request gets a start notification and a final response. One task runs at a time per listener.
+
+| Send privately | Expected response |
+| --- | --- |
+| `/briefing` | BBC headlines from World and Technology |
+| `/research solar power` | Up to three English Wikipedia search excerpts with article links |
+| `/weather New Hartford, New York` | Current local temperature and wind from Open-Meteo |
+| `/status` | Whether this listener has an active task |
+| `/cancel` | Request cancellation of the active Telegram task |
+
+Use a full state or country name after the comma to disambiguate a city. Otherwise the first geocoding match is used. Check the place name in the reply. Telegram receives commands and replies. Wikipedia receives the research query and Open-Meteo receives the city and coordinates. Avoid sensitive queries. Switching to Device only prevents new requests and suppresses results when detected. In-flight network requests can finish.
+
+The local task directory retains up to 30 recent records including one-time desktop news. Telegram records contain task type, time, origin, random identifier, state and final delivery status. They omit account IDs, queries and replies. Sent means Telegram accepted the response. Failed delivery may indicate a lost acknowledgement. Transient polling failures retry after 1, 2, 4, 8, 16 and then 30 seconds until recovery. A restart discards pending updates.
+
+[Optional login startup](BRIEFING-STARTUP.md) applies to the Telegram listener on one Mac. The Hermes desktop companion still needs its own foreground process. Use the Phase 23 offline tests to check worker cancellation, simulated account isolation, connection resets and login setup. The startup tests use simulated launchctl and Keychain executables. The Rust test `background::tests::local_voice_to_dashboard` injects a transcript without using a microphone.

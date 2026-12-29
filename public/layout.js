@@ -344,6 +344,13 @@ function workspace() {
     <div class="button-row"><button class="soft" id="briefing-toggle" type="button" disabled>Enable briefing</button></div>
     <div id="briefing-draft" hidden></div>
   </section>
+  <section class="panel form-panel" aria-labelledby="background-heading">
+    <div class="button-row"><h2 id="background-heading">Background tasks</h2><button class="soft push" id="background-refresh" type="button">Refresh</button></div>
+    <p class="hint">Run a one-time news briefing on this desktop. It fetches public BBC News feeds over the network and leaves your daily briefing setting unchanged.</p>
+    <div role="status" id="background-status"></div>
+    <div class="button-row"><button class="soft" id="background-start" type="button" disabled>Run news briefing</button></div>
+    <div id="background-jobs"></div>
+  </section>
   <div id="workspace-search" class="panel form-panel" hidden><form class="button-row" id="inbox"><input id="mail-search" placeholder="Search Gmail" aria-label="Search Gmail"><button class="soft">${icon('envelope-simple')} Find mail</button><button class="primary" data-action="calendar" type="button">${icon('calendar-blank')} Next 7 days</button></form></div>
   <div id="workspace-setup">${empty('lock-key', 'Mail and calendar', 'Enable Workspace to search Gmail, see your week and prepare a reply for review.')}<button class="soft" data-tab="connections" data-destination="integrations">Connect Workspace ${icon('arrow-right')}</button></div>
   <div id="matches" aria-live="polite"></div>
