@@ -2847,7 +2847,7 @@ impl Runtime {
             && post_tabs::unresolved_tab_follow_up(goal);
         let (ticket, mode, p) = {
             let mode = self.mode.lock().unwrap();
-            let mut prefs = self.preferences();
+            let prefs = self.preferences();
             if local_voice {
                 use crate::settings::{AnswerRoute, Vessel};
                 ensure!(
@@ -2859,7 +2859,6 @@ impl Runtime {
                         && matches!(prefs.answer_route, AnswerRoute::Off | AnswerRoute::Subscription | AnswerRoute::Local),
                     "Choose Codex, Claude or Local with answer routing Off, Subscription first or Local answers only"
                 );
-                prefs.reflex = false;
             }
             if matches!(direct, Some(DirectTool::PhoneButton)) {
                 ensure!(

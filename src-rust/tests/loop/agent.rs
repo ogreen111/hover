@@ -4131,6 +4131,36 @@ mod chrome_scroll {
     const READ: &str = "Scroll and read: Which rows are visible?";
 
     #[tokio::test]
+    async fn local_voice_read_preserves_decision_preference() {
+        let lab = page(
+            &[DENSE],
+            Device {
+                window: TestWindow {
+                    followup: Some("Next headline"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        {
+            let mut prefs = lab.rt.prefs.write().unwrap();
+            prefs.reflex = true;
+            prefs.vessel = reflexdesk::settings::Vessel::Codex;
+        }
+        let reply = lab
+            .rt
+            .run_local_voice("spoken".into(), READ.into())
+            .await
+            .unwrap();
+        assert!(reply["answer"]
+            .as_str()
+            .unwrap()
+            .contains("two window views"));
+        assert_eq!(*lab.d.page_input.lock().unwrap(), [(-525, true)]);
+        assert!(lab.rt.preferences().reflex);
+    }
+
+    #[tokio::test]
     async fn page_turns_are_one_wheel_event_only() {
         for (q, pixels) in [
             ("Please scroll this page.", -525),
