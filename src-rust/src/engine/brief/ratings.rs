@@ -18,17 +18,15 @@ fn score(summary: &str, named: bool) -> Option<&str> {
         .unwrap()
     });
     static CLAIM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:rated|ratings?|scores?|stars?|reviews?|not|only|for|about|of|at|other|except|but|instead|belongs|applies)\b")
+        Regex::new(r"(?i)\b(?:rated|ratings?|scores?|stars?|reviews?|not|except|instead|belongs|applies)\b|^(?:only +|actually +|specifically +)?(?:for|about|of|at)\b|\b(?:only for|for other|but for|refers to)\b")
             .unwrap()
     });
     let captures = SCORE.captures(summary.trim())?;
     if let Some(prose) = captures.get(5) {
         // Descriptive tails need a matching title before the score.
-        let prose = prose.as_str().to_ascii_lowercase();
-        let description = prose.strip_prefix("known for ").unwrap_or(&prose);
         if !named
             || (captures.get(1).is_none() && captures.get(3).is_none() && captures.get(4).is_none())
-            || CLAIM.is_match(description)
+            || CLAIM.is_match(prose.as_str())
         {
             return None;
         }
@@ -192,6 +190,20 @@ mod tests {
 
     #[test]
     fn ranks_attributed_snippets_and_checks_the_whole_summary() {
+        assert_eq!(
+            attributed_score(
+                "Harbor Cafe",
+                "Harbor Cafe is rated 4.8/5 stars. Known for views of Charleston Harbor."
+            ),
+            Some("4.8")
+        );
+        assert_eq!(
+            attributed_score(
+                "Harbor Cafe",
+                "Harbor Cafe is rated 4.8/5 stars. Outdoor seating at sunset."
+            ),
+            Some("4.8")
+        );
         let mut data = json!({"mode":"search","rows":[
             {"source":"https://example.org","title":"Harbor Cafe",
              "summary":"Harbor Cafe is rated 4.8 out of 5 stars based on 1,234 reviews. known for fresh bread."},
