@@ -68,23 +68,42 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         return None;
     };
     let topic = topic.replace(", ", " ");
-    if !brief_goal::public_topic(&topic)
-        || text.contains(char::is_control)
-        || topic.to_ascii_lowercase().split([' ', '-']).any(|s| {
-            matches!(
-                s,
-                "my" | "me"
-                    | "here"
-                    | "our"
-                    | "send"
-                    | "submit"
-                    | "delete"
-                    | "email"
-                    | "then"
-                    | "also"
-                    | "save"
+    // Preserve Maine's postal abbreviation after a named location, while
+    // keeping relative requests like "near me" out of paid searches.
+    let privacy_text = topic
+        .strip_suffix(" ME")
+        .filter(|prefix| {
+            !matches!(
+                prefix
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "near" | "around" | "by" | "for" | "to" | "from" | "in" | "with"
             )
         })
+        .unwrap_or(&topic);
+    if !brief_goal::public_topic(&topic)
+        || text.contains(char::is_control)
+        || privacy_text
+            .to_ascii_lowercase()
+            .split([' ', '-'])
+            .any(|s| {
+                matches!(
+                    s,
+                    "my" | "me"
+                        | "here"
+                        | "our"
+                        | "send"
+                        | "submit"
+                        | "delete"
+                        | "email"
+                        | "then"
+                        | "also"
+                        | "save"
+                )
+            })
     {
         return Some(invalid);
     }
@@ -379,6 +398,22 @@ fn safe_summary(s: &str, r: &guard::Redactor) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase17_maine_is_distinct_from_relative_location() {
+        assert!(matches!(
+            parse("Compare five restaurants in Portland, ME using Google Places"),
+            Some(Task::Report(_))
+        ));
+        for text in ["near me", "near ME", "around me"] {
+            assert!(matches!(
+                parse(&format!(
+                    "Compare five restaurants {text} using Google Places"
+                )),
+                Some(Task::Invalid(_))
+            ));
+        }
+    }
 
     #[test]
     fn phase17_limits_page_reads_and_filters_model_output() {
