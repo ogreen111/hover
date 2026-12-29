@@ -29,7 +29,7 @@ fn parse_pair(goal: &str, tail: &str) -> Result<Comparison> {
         .to_lowercase();
     static PAIR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^in (.+?) (?:and|with) (.+?) (today|tomorrow|through (?:this )?[a-z]+) ",
+            r"^in (.+?) (today|tomorrow|through (?:this )?[a-z]+),? ",
             r"and (?:save in notes|put the results in a note)$"
         ))
         .unwrap()
@@ -38,8 +38,22 @@ fn parse_pair(goal: &str, tail: &str) -> Result<Comparison> {
         .captures(&text)
         .context("Specify two cities, a period and save in Notes")?;
     let request =
-        period(&pair[3], false).context("Expected today, tomorrow or through a weekday")?;
-    let cities = [city(&pair[1])?, city(&pair[2])?];
+        period(&pair[2], false).context("Expected today, tomorrow or through a weekday")?;
+    let places = &pair[1];
+    let (first, second) = places
+        .split_once(" and ")
+        .or_else(|| places.split_once(" with "))
+        .or_else(|| {
+            // Dictation can separate two city/state pairs with a third comma.
+            let mut commas = places.match_indices(',');
+            let (middle, _) = commas.nth(1)?;
+            (commas.count() == 1).then(|| (&places[..middle], &places[middle + 1..]))
+        })
+        .context("Expected two city and state pairs")?;
+    let cities = [
+        city(first.trim_end_matches(','))?,
+        city(second.trim_start())?,
+    ];
     ensure!(
         (cities[0].lat, cities[0].lon) != (cities[1].lat, cities[1].lon),
         "Expected different cities"
@@ -184,6 +198,8 @@ mod tests {
         assert!(parse("Weather in Charleston, SC").is_none());
         assert!(parse("Compare the weather in New Hartford, NY with Charleston, SC through this Saturday and put the results in a note.").unwrap().is_ok());
         for bad in [
+            GOAL.replace(" and Charleston", ", Boston, Massachusetts, Charleston"),
+            GOAL.replace(" and Charleston, South Carolina", ", Charleston"),
             GOAL.replace(", New York", ""),
             GOAL.replace(", South Carolina", ""),
             GOAL.replace("Charleston, South Carolina", "New Hartford, NY"),

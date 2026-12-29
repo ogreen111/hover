@@ -7786,3 +7786,27 @@ async fn phase14_resume_site_requires_fresh_notes_approval() {
     assert!(lab.d.items.lock().unwrap().is_empty());
     phase13_assert_tabs(&lab, &[PHASE13_SUPPORT, PHASE13_FAQ]);
 }
+
+#[tokio::test]
+async fn phase14_weather_note_dictated_list_and_yolo_guidance() {
+    let lab = phase13_site_lab();
+    let goal = "Compare weather in New Hartford, New York, Charleston, South Carolina through Saturday and save in notes";
+    *lab.rt.mode.lock().unwrap() = Mode::Guide;
+    let preview = lab.run(goal).await.unwrap();
+    assert!(preview["proposed"]
+        .as_str()
+        .unwrap()
+        .contains("Apple Notes"));
+    *lab.rt.mode.lock().unwrap() = Mode::Yolo;
+    let error = lab
+        .rt
+        .run("yolo".into(), goal.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("switch from YOLO to Safety"),
+        "{error}"
+    );
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    phase13_assert_tabs(&lab, &[]);
+}

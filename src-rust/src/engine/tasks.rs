@@ -507,6 +507,10 @@ impl Run<'_> {
             );
         }
         ensure!(
+            !matches!(task, Task::WeatherNote(_)) || self.mode != Mode::Yolo,
+            "To save a weather comparison, switch from YOLO to Safety and ask again. You’ll review the note before it’s saved."
+        );
+        ensure!(
             self.mode == Mode::Drive && c.p.screen,
             "Use Safety mode with desktop access for this task."
         );
