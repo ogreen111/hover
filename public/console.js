@@ -601,8 +601,16 @@ export function consoleUI(ctx) {
         for (const event of draft.calendar) line('p', event)
       }
       if (!draft.missing.includes('news')) {
-        line('h3', 'Public news')
-        for (const item of draft.news) line('p', item.title + ' · ' + item.url)
+        for (const topic of ['World', 'Technology', 'Public news']) {
+          if (draft.missing.includes(topic)) continue
+          const items = draft.news.filter((item) => (item.topic || 'Public news') === topic)
+          if (!items.length) continue
+          line('h3', topic)
+          for (const item of items) {
+            line('p', item.title + ' · ' + item.url)
+            if (item.summary) line('p', item.summary)
+          }
+        }
       }
       review.hidden = false
     } catch (error) {

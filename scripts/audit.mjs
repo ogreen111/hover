@@ -2123,7 +2123,27 @@ const run = async (engine) => {
         const briefingDraft = page.locator('#briefing-draft')
         assert.match(await briefingDraft.textContent(), /Pending review.*Sample calendar.*<button>Sample meeting.*Public news.*<img src=x> Sample.*example.invalid/)
         assert.equal(await briefingDraft.locator('a,button,img').count(), 0)
+        await page.evaluate(() => {
+          lab.briefing.draft.news = [
+            { topic: 'Technology', title: 'New chip', url: 'https://example.invalid/chip', summary: 'Chip details' },
+            { topic: 'World', title: '<img src=x> Summit', url: '<a href="#">Source</a>', summary: '<button>Read more</button>' },
+            { topic: 'Technology', title: 'New phone', url: 'https://example.invalid/phone' },
+          ]
+        })
+        await click('#briefing-refresh')
+        await page.waitForFunction(() => document.querySelector('#briefing-draft').textContent.includes('New phone'))
+        assert.match(await briefingDraft.textContent(), /World<img src=x> Summit.*<a href="#">Source<\/a>.*<button>Read more<\/button>.*TechnologyNew chip.*Chip details.*New phone/)
+        assert.equal(await briefingDraft.locator('a,button,img').count(), 0)
         await snap('briefing-review')
+        await page.evaluate(() => {
+          const draft = lab.briefing.draft
+          draft.news = draft.news.filter((item) => item.topic === 'Technology')
+          draft.missing = ['World']
+        })
+        await click('#briefing-refresh')
+        await page.waitForFunction(() => document.querySelector('#briefing-draft').textContent.includes('Missing World'))
+        assert.match(await briefingDraft.textContent(), /Missing World.*Sample meeting.*TechnologyNew chip.*Chip details.*New phone/)
+        assert.doesNotMatch(await briefingDraft.textContent(), /Summit/)
         await page.evaluate(() => {
           lab.briefing.last_tick -= 240
           Object.assign(lab.briefing.draft, { day: '2001-01-01', news: [], missing: ['news'] })
@@ -2136,7 +2156,7 @@ const run = async (engine) => {
         assert(await briefingDraft.isHidden())
         assert.deepEqual((await calls('briefing_enabled')).map((x) => x.data), [{ enabled: true }, { enabled: false }])
         assert.deepEqual((await calls('briefing')).at(-1).data, {})
-        checks.push(name + ' morning briefing setup, inert review, partial draft and disable')
+        checks.push(name + ' morning briefing setup, legacy and grouped news, inert summaries, partial draft and disable')
         await click('#workspace-setup button')
         assert(await page.isVisible('#allow-workspace'))
         await click('#allow-workspace + .switch')

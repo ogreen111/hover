@@ -339,7 +339,7 @@ function workspace() {
   ${header('Workspace', 'Read the next seven days or find a message to reply to.')}
   <section class="panel form-panel" aria-labelledby="briefing-heading">
     <div class="button-row"><h2 id="briefing-heading">Morning briefing</h2><button class="soft push" id="briefing-refresh" type="button">Refresh</button></div>
-    <p class="hint">Uses a sample calendar. Enabling the briefing allows the separate Hermes companion to fetch public news over the network. Drafts are for review only.</p>
+    <p class="hint">Uses a sample calendar. Enabling the briefing lets the Hermes companion fetch two public BBC News feeds over the network, World and Technology. Disable briefing stops both workers. Drafts are for review only.</p>
     <div role="status" id="briefing-status"></div>
     <div class="button-row"><button class="soft" id="briefing-toggle" type="button" disabled>Enable briefing</button></div>
     <div id="briefing-draft" hidden></div>

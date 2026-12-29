@@ -433,4 +433,8 @@ The [Hermes comparison](docs/HERMES-ROADMAP.md#phase-22--evaluate-memory-and-lea
 
 ## Phase 23 — Morning briefing
 
-**Workspace → Morning briefing** shows the schedule, companion check-in and latest draft. [Set up the optional Hermes companion](docs/HERMES-ROADMAP.md#phase-23--schedule-a-morning-briefing) separately on each Mac. Choose **Enable briefing** to allow scheduled BBC World News requests. No Workspace account is required. The calendar is sample data. Refresh reads local status only. **Disable briefing** hides the draft and prevents future runs. No desktop actions happen automatically.
+**Workspace → Morning briefing** shows the schedule, companion check-in and latest draft. [Set up the optional Hermes companion](docs/HERMES-ROADMAP.md#phase-23--schedule-a-morning-briefing) separately on each Mac. Choose **Enable briefing** to allow scheduled BBC World and Technology requests. No Workspace account is required. The calendar is sample data. Refresh reads local status only. **Disable briefing** hides the draft and prevents future runs. No desktop actions happen automatically.
+
+## Phase 24 — Parallel briefing research
+
+[Two independent workers](docs/HERMES-ROADMAP.md#phase-24--delegate-independent-research) collect up to three stories each from BBC World and Technology. Each story includes its source URL and the publisher’s summary when available. If a topic fails, the draft identifies it and keeps the other results. **Disable briefing** cancels both workers and prevents future runs. Existing Phase 23 companions need both worker scripts updated.

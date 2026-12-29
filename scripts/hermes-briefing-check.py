@@ -1,5 +1,7 @@
 """Exercise real Hermes in fresh processes with an offline fixture and temporary home."""
 import json
+import os
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -25,17 +27,24 @@ def check(profile):
     source = home / "scripts" / "briefing_sources.py"
     # Replace the network implementation in this disposable copy before enabling.
     code = source.read_text()
-    source.write_text(code[:code.index("def _fetch()")] + '''
-def _fetch():
+    source.write_text(code[:code.index("def _fetch(topic)")] + '''
+def _fetch(topic):
     from pathlib import Path
     with Path(__file__).with_name("calls").open("a") as f:
         f.write("x")
-    return Path(__file__).with_name("feed").read_bytes()
+    import os, time
+    here = Path(__file__).parent
+    if (here / "block").exists():
+        (here / (topic + ".pid")).write_text(str(os.getpid()))
+        time.sleep(30)
+    return (here / topic).read_bytes()
 
-''' + code[code.index("def _news("):])
+''' + code[code.index("def _plain("):])
     calls = source.with_name("calls")
-    feed = source.with_name("feed")
-    feed.write_bytes(b"<rss><channel><item><title>Fixture</title><link>https://www.bbc.com/news/test</link></item></channel></rss>")
+    for topic in ("World", "Technology"):
+        source.with_name(topic).write_text(
+            f"<rss><channel><item><title>{topic}</title><description>{topic} detail</description>"
+            f"<link>https://www.bbc.com/news/{topic}</link></item></channel></rss>")
     marker = folder / "enabled"
     draft = folder / "draft.json"
 
@@ -47,19 +56,46 @@ def _fetch():
     assert not draft.exists() and not calls.exists()
     marker.write_text("first")
     companion("tick")
-    assert json.loads(draft.read_text())["news"][0]["title"].endswith("Fixture")
+    data = json.loads(draft.read_text())
+    assert not data["missing"]
+    assert [row["topic"] for row in data["news"]] == ["World", "Technology"]
+    for row in data["news"]:
+        assert row["url"].endswith("/" + row["topic"])
+        assert row["summary"] == row["topic"] + " detail"
     saved = draft.stat().st_mtime_ns
     trigger()
-    assert draft.stat().st_mtime_ns == saved and calls.read_text() == "x"
+    assert draft.stat().st_mtime_ns == saved and calls.read_text() == "xx"
     draft.unlink()
-    feed.unlink()
+    source.with_name("World").unlink()
     trigger()
-    assert json.loads(draft.read_text())["missing"] == ["news"]
+    partial = json.loads(draft.read_text())
+    assert partial["missing"] == ["World"] and partial["news"] == data["news"][1:]
     marker.unlink()
     draft.unlink()
     trigger()
-    assert not draft.exists() and calls.read_text() == "xx"
-    print("Passed Hermes briefing setup, restart, duplicate suppression, missing news and disable.")
+    assert not draft.exists() and calls.read_text() == "xxxx"
+
+    source.with_name("block").touch()
+    marker.write_text("second")
+    pidfiles = [source.with_name(topic + ".pid") for topic in ("World", "Technology")]
+    with subprocess.Popen([sys.executable, "-B", str(script), "--profile", str(profile), "tick"],
+                          cwd=profile, env=env) as tick:
+        try:
+            deadline = time.monotonic() + 12
+            while not all(path.exists() and path.stat().st_size for path in pidfiles):
+                assert time.monotonic() < deadline and tick.poll() is None
+                time.sleep(0.05)
+        finally:
+            marker.unlink()
+        assert tick.wait(timeout=6) == 0
+    for path in pidfiles:
+        try:
+            os.kill(int(path.read_text()), 0)
+        except ProcessLookupError:
+            continue
+        raise AssertionError("Research worker survived cancellation")
+    assert not draft.exists() and calls.read_text() == "xxxxxx"
+    print("Passed Hermes briefing setup, restart, duplicate suppression, partial research, disable and two-worker cancellation.")
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ The fixture supplies deterministic skill text and planner decisions. This checks
 
 ## Phase 23 — Schedule a morning briefing
 
-The optional macOS companion stores one daily Hermes script job in a dedicated home under the selected Hover profile. The script prepares a sample calendar and up to six attributed BBC World News headlines. Hover displays plain text for local review. No model, calendar account, desktop request, notification or delivery account is involved. To act on a draft, make a separate request in Hover with normal local review.
+The optional macOS companion stores one daily Hermes script job in a dedicated home under the selected Hover profile. The script prepares a sample calendar and up to three stories each from BBC World and Technology. Hover displays plain text for local review. No model, calendar account, desktop request, notification or delivery account is involved. To act on a draft, make a separate request in Hover with normal local review.
 
 ### Install and check the companion
 
@@ -63,13 +63,19 @@ profile="${HOVER_DATA_DIR:-$HOME/Library/Application Support/ReflexDesk}"
 
 The schedule starts off. In **Workspace → Morning briefing**, select **Enable briefing**. The companion checks once per minute. Keep it running and restart the serve command after login. No login service is installed. For one check of due work, replace serve with tick. Refresh in Hover reads local state. A check-in older than three minutes triggers a warning. Closing Hover leaves the separate companion running.
 
-Hermes has a three-hour catch-up window. The latest draft stays in `morning/draft.json`. Concurrent checks and restarts skip a saved date, including partial drafts. Missing or unreadable settings, Device only mode and feed failures leave news marked missing. The companion needs a saved `local_only` value of false to fetch news. It never reads the real calendar. Disabling hides the draft and blocks further dispatch. A request already in flight may finish, but its old permission cannot publish after disable or re-enable. The existing draft stays on disk. Use Control-C to stop the foreground companion.
+Hermes has a three-hour catch-up window. The latest draft stays in `morning/draft.json`. Concurrent checks and restarts skip a saved date, including partial drafts. Missing or unreadable settings, Device only mode and feed failures leave news marked missing. The companion needs a saved `local_only` value of false to fetch news. It never reads the real calendar. Disabling hides the draft and blocks further dispatch. Disabling also cancels both active workers. A completed request cannot publish using permission from before disable or re-enable. The existing draft stays on disk. Use Control-C to stop the foreground companion.
 
 The [scheduler check](../scripts/hermes-briefing-check.py) forces due times in a temporary Hermes profile across fresh processes. It checks initial opt-out, delivery of a local draft, duplicate suppression, missing news and disable. The browser audit uses a simulated Hover bridge. Neither check exercises live news or an unattended overnight run.
 
 ## Phase 24 — Delegate independent research
 
-Have two agents research separate topics for one briefing. Verify that the combined report preserves sources, identifies partial failures and stops both tasks when cancelled.
+The scheduled Hermes job starts one independent Python process per topic. Each reads a fixed BBC RSS feed, filters article URLs, removes duplicate links within that topic and returns the first three eligible headlines with publisher descriptions and source links. These workers use no language model or private context. Workspace renders the results as plain text in World and Technology sections. Earlier drafts remain readable under Public news.
+
+The workers share a 15-second deadline. If one fails, times out or has no usable stories, its topic appears under Missing and the other topic survives. Device only stops research and keeps the sample calendar. **Disable briefing** stops both workers, prevents publication and leaves the schedule off. It cannot retract a request already sent.
+
+For an existing Phase 23 installation, disable the briefing and stop the companion before upgrading. Update both `briefing_job.py` and `briefing_sources.py` together in the companion directory and in the selected profile’s `morning/hermes/scripts` directory from this checkout’s `scripts` folder. Keep the existing schedule and draft. Restart the companion and opt in again when ready. The next scheduled date uses both feeds.
+
+Run the Phase 23 checks above. The offline Hermes check verifies source attribution, partial success, restart deduplication and cancellation by blocking both workers, withdrawing permission and checking both process IDs and the absence of a new draft. The unit suite also simulates a stalled topic and a switch to Device only during research.
 
 ## Phase 25 — Add remote requests and notifications
 

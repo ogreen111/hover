@@ -25,6 +25,10 @@ struct Draft {
 
 #[derive(Deserialize, Serialize)]
 struct Article {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
     title: String,
     url: String,
 }
@@ -114,6 +118,13 @@ mod tests {
         let draft = status(dir)?["draft"].clone();
         assert_eq!(draft["missing"][0], "news");
         assert!(draft.get("extra").is_none());
+        fs::write(folder.join("draft.json"), br#"{"day":"2026-12-29","calendar":[],"news":[{"title":"Old","url":"legacy"},{"topic":"Technology","title":"New","url":"source","summary":"Detail"}],"missing":["World"]}"#)?;
+        let draft = status(dir)?["draft"].clone();
+        assert!(draft["news"][0].get("topic").is_none());
+        assert_eq!(draft["news"][1]["topic"], "Technology");
+        assert_eq!(draft["news"][1]["summary"], "Detail");
+        assert_eq!(draft["news"][1]["url"], "source");
+        assert_eq!(draft["missing"][0], "World");
         assert!(set_enabled(dir, false)?["draft"].is_null());
         set_enabled(dir, true)?;
         assert_ne!(token, fs::read(folder.join("enabled"))?);
