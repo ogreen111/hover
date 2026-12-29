@@ -35,9 +35,10 @@ pub(super) fn shortlist(data: &Value, redactor: &guard::Redactor, count: usize) 
 // Extract only intact paragraphs. Never cut a sentence to fit the note or
 // strip an instruction from a rejected page to make it pass validation.
 fn passage<'a>(summary: &'a str, title: &str, budget: usize) -> Option<&'a str> {
+    let summary = summary.trim();
     let structured = summary.contains('\n');
     summary.split("\n\n").find_map(|block| {
-        let block = block.trim_matches(' ');
+        let block = block.trim();
         let block = if block.starts_with('#') && !title.is_empty() {
             let rest = block
                 .trim_start_matches('#')
@@ -528,6 +529,8 @@ mod tests {
         let page = |text: &str| json!({"mode":"search","rows":[{"source":"https://fort.example","title":"Fort Sumter","summary":text}]});
         for text in [
             "# Fort Sumter The fort stands in Charleston Harbor.",
+            "The fort stands in Charleston Harbor.\n",
+            "\r\nThe fort stands in Charleston Harbor.\r\n",
             "# Fort Sumter\nThe fort stands in Charleston Harbor.",
             "# Fort Sumter\r\n\r\nThe fort stands in Charleston Harbor.\r\n\r\n| Date | Event |",
         ] {
