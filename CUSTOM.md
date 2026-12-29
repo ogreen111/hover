@@ -322,8 +322,22 @@ Use Guide to preview. In Safety mode a new Firecrawl search may use credits and 
 
 Answer on the next turn within five minutes in the same chat or call and mode. Stop cancels the offer. If creation cannot be verified, check Notes or TextEdit before retrying. The offline checks simulate voice tool calls and app actions. Live speech recognition, search quality and app permissions need a separate trial.
 
-## Phase 11–15 offline benchmark
+## Phase 16 research extraction and recovery
 
-On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 103 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
+Try “Find the history of Fort Sumter and save a summary in Notes.” Hover selects complete excerpts from up to two distinct public domains. It can skip a Markdown heading or table and retain a complete paragraph, including a heading that exactly repeats the page title. It does not shorten a paragraph to fit or invent a summary. The review card shows the proposed text within the existing 400-byte limit.
+
+For “Find restaurants near Charleston, South Carolina, compare their reviews, and save the top five in Notes,” Hover checks for explicit scores out of five. It recognizes some named ratings with review counts and descriptive text. Search order, popularity lists and mentions of other venues do not establish a score. A list of rated sources is limited to the evidence returned by Firecrawl.
+
+If five results cannot be verified, check the suggested next reply.
+
+- “Use the smaller list” keeps the requested format with fewer results.
+- “Use sources instead” switches to unranked excerpts, possibly fewer than requested.
+- “Use the reading list” reviews source titles and domains only. The note begins with “Reading list”. This option also works when a summary has no usable paragraphs but safe titles remain.
+
+Use the offered reply on the next turn in the same chat or call and mode within five minutes. Review the proposed note or TextEdit draft before approving. Stop or declining the review leaves the destination untouched. Replies reuse the original table without another paid lookup. A reading list is temporary and does not enable restoring otherwise ineligible research.
+
+## Phase 11–16 offline benchmark
+
+On a Mac with the Rust dependencies cached, run `python3 scripts/phase11-benchmark.py` from the checkout root. The runner checks 107 named scenarios against fixture apps and browser pages. It reports completion checks, expected safe stops and tests covering both outcomes separately. A missing, skipped or failed check fails the run. The counts measure regression coverage. Use the live task checks above to measure actual desktop performance.
 
 For the additional weather tests, run `cargo test --offline --locked --lib weather` and `cargo test --offline --locked --test custom_read` from `src-rust`. These tests use local data and mock services.

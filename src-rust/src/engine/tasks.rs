@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Selection {
     Brief,
+    ReadingList,
     Sources(usize),
     Ratings(usize),
 }
@@ -227,6 +228,11 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
+    if crate::utterance::core(text).eq_ignore_ascii_case("use the reading list") {
+        return Some(Task::Invalid(
+            "No current reading list offer. Prepare a new brief.",
+        ));
+    }
     if crate::utterance::core(text).eq_ignore_ascii_case("use sources instead") {
         return Some(Task::Invalid(
             "No current source offer. Please request a specific source count from that brief.",
@@ -525,7 +531,8 @@ impl Run<'_> {
         let Some(chat) = self.chat else { return error };
         let count = match selection {
             Selection::Ratings(n) | Selection::Sources(n) => n,
-            Selection::Brief => return error,
+            Selection::Brief => 0,
+            Selection::ReadingList => return error,
         };
         let app = if textedit { "TextEdit" } else { "Notes" };
         let mut choices = (2..count)
@@ -536,8 +543,13 @@ impl Run<'_> {
             })
             .collect::<Vec<_>>();
         if matches!(selection, Selection::Ratings(_)) {
-            choices.push((Selection::Sources(count), count, "Use sources instead"));
+            choices.extend(
+                (2..=count)
+                    .rev()
+                    .map(|n| (Selection::Sources(n), n, "Use sources instead")),
+            );
         }
+        choices.push((Selection::ReadingList, 0, "Use the reading list"));
         for (alternative, n, phrase) in choices {
             if let Ok((pin, _)) = self.prepared_output(c, alternative) {
                 chat.lock().unwrap().pending_research = Some(PendingResearch {
@@ -548,6 +560,9 @@ impl Run<'_> {
                     started: Instant::now(),
                     stops: self.engine.stop_events.subscribe(),
                 });
+                if alternative == Selection::ReadingList {
+                    return anyhow::anyhow!("Not enough usable evidence for that request. Nothing written. Say “{phrase}” next to review unranked titles and domains in {app} without another search.");
+                }
                 let kind = if matches!(alternative, Selection::Ratings(_)) {
                     "rated results"
                 } else {
@@ -656,6 +671,9 @@ impl Run<'_> {
             steps[1] = "Review and verify an unsaved TextEdit draft";
         }
         let check = match selection {
+            Selection::ReadingList => {
+                Some("Check source titles and domains without ranking".into())
+            }
             Selection::Sources(n) => {
                 Some(format!("Check {n} excerpts from distinct source domains"))
             }

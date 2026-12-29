@@ -68,6 +68,7 @@ const stopMessages = {
   desktop_model_untrusted: 'The model flagged possible instructions. Hover blocked this step.',
   desktop_untrusted_after: 'Input sent. Untrusted instructions stopped verification. Check the result before retrying.',
   desktop_mode: 'Choose a desktop mode first.',
+  research_titles: 'Say “Use the reading list” to review unranked titles and domains. Nothing was saved.',
   research_smaller: 'Say “Use the smaller list” to review fewer results. Nothing was saved.',
   research_sources: 'Too few verified ratings. Say “Use sources instead” to review unranked excerpts.',
   research_area: 'No search started. Repeat the request with a US city and state.',

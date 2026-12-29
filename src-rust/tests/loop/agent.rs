@@ -7983,3 +7983,165 @@ async fn phase15_unranked_sources_require_explicit_consent() {
     assert!(lab.d.items.lock().unwrap().is_empty());
     assert!(lab.plan.routing.lock().unwrap().is_empty());
 }
+
+async fn phase16_search(pages: Vec<serde_json::Value>) -> Scenario {
+    let lab = task_lab(false);
+    lab.rt
+        .results
+        .lock()
+        .unwrap()
+        .insert(
+            reflexdesk::research::Dataset {
+                mode: "search".into(),
+                pages: pages.len(),
+                rows: reflexdesk::firecrawl::rows(&pages),
+            },
+            Origin::Local,
+        )
+        .unwrap();
+    lab.run("Prepare a brief from the latest research")
+        .await
+        .unwrap();
+    lab
+}
+
+#[tokio::test]
+async fn phase16_markdown_excerpt_review_and_verified_note() {
+    let lab = phase16_search(vec![
+        serde_json::json!({"url":"https://fort.example/path", "title":"Fort Sumter", "description":"# Fort Sumter\n\nThe fort stands in Charleston Harbor.\n\n| Date | Event |"}),
+        serde_json::json!({"url":"https://park.example/path", "title":"Park history", "description":"## Park history\n\n**Construction began in 1829.**"}),
+    ]).await;
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move {
+        rt.run(
+            "save".into(),
+            "Save two sources from that brief in Notes".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let card = lab.review().await;
+    assert!(card.details.contains("1. fort.example: The fort stands in Charleston Harbor. | 2. park.example: Construction began in 1829."), "{}",card.details);
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+    assert_eq!(lab.d.items.lock().unwrap().len(), 1);
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase16_reading_list_requires_opt_in() {
+    let lab=phase16_search(vec![
+        serde_json::json!({"url":"https://fort.example/path","title":"The History of Fort Sumter","description":"# Fort Sumter | Built | 1829;<br>"}),
+        serde_json::json!({"url":"https://park.example/path","title":"Fort Sumter Battle Facts","description":"April 12 to 14, 1861…"}),
+    ]).await;
+    let err = lab
+        .rt
+        .run(
+            "save".into(),
+            "Save that brief in Notes".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Use the reading list"), "{err}");
+    assert!(lab.rt.card().is_none());
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move {
+        rt.run(
+            "titles".into(),
+            "Okay, use the reading list".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let card = lab.review().await;
+    assert!(
+        card.details.contains("Reading list")
+            && card
+                .details
+                .contains("fort.example: The History of Fort Sumter")
+            && card
+                .details
+                .contains("park.example: Fort Sumter Battle Facts"),
+        "{}",
+        card.details
+    );
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    assert!(lab.plan.routing.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase16_partial_sources_after_missing_ratings() {
+    let lab=phase16_search(vec![
+        serde_json::json!({"url":"https://pier.example","title":"Pier Grill","description":"Fresh seafood served nightly."}),
+        serde_json::json!({"url":"https://cafe.example","title":"Harbor Cafe","description":"Local coffee and pastries."}),
+    ]).await;
+    let err = lab
+        .rt
+        .run(
+            "rank".into(),
+            "Save the top five from that brief in Notes".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Use sources instead")
+            && err.to_string().contains("2 unranked sources"),
+        "{err}"
+    );
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move {
+        rt.run(
+            "partial".into(),
+            "Use sources instead".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let card = lab.review().await;
+    assert!(
+        card.details.contains("pier.example")
+            && card.details.contains("cafe.example")
+            && !card.details.contains("/5")
+    );
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert!(lab.d.items.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase16_realistic_ratings_review_top_five() {
+    let pages = ["Pier", "Dock", "Quay", "Harbor", "Bay"].iter().enumerate().map(|(i,name)| {
+        serde_json::json!({
+            "url": format!("https://{}.example", name.to_lowercase()),
+            "title": format!("{name} Cafe"),
+            "description":format!("{name} Cafe is rated 4.{i} out of 5 stars based on 1,234 reviews. Known for fresh bread.")
+        })
+    }).collect();
+    let lab = phase16_search(pages).await;
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move {
+        rt.run(
+            "ranking".into(),
+            "Save the top five from that brief in Notes".into(),
+            Origin::Local,
+        )
+        .await
+    });
+    let card = lab.review().await;
+    assert!(
+        card.details.contains("1. bay.example: Bay Cafe 4.4/5")
+            && card.details.ends_with("5. pier.example: Pier Cafe 4.0/5"),
+        "{}",
+        card.details
+    );
+    assert_eq!(card.details.matches("/5").count(), 5);
+    assert!(lab.d.items.lock().unwrap().is_empty());
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+    assert_eq!(lab.d.items.lock().unwrap().len(), 1);
+}
