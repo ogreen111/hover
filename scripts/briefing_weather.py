@@ -37,10 +37,8 @@ def _resolve(query):
         if (place["name"].casefold() != city.strip().casefold() or
                 not place.get("feature_code", "PPL").startswith("PPL")):
             continue
-        if state:
-            if place.get("country_code", "US") != "US" or place.get("admin1") != state:
-                continue
-        elif region and region.casefold() not in (
+        state_match = state and place.get("country_code") == "US" and place.get("admin1") == state
+        if region and not state_match and region.casefold() not in (
                 place.get(key, "").casefold() for key in ("admin1", "country", "country_code")):
             continue
         matches.append(place)

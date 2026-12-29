@@ -58,6 +58,14 @@ class Weather(unittest.TestCase):
         self.assertEqual(result.count("2026-12-27"), 2)
         self.assertIn("warmer", result)
 
+    def test_overlapping_country_and_state_codes(self):
+        berlin = dict(location("Berlin", "Berlin"), country_code="DE", country="Germany")
+        self.get.side_effect = [{"results": [berlin]}, weather(),
+                                {"results": [berlin, location("Berlin", "Delaware")]}]
+        self.assertIn("Germany", forecast(("Berlin, DE",), "today", lambda: False))
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            forecast(("Berlin, DE",), "today", lambda: False)
+
     def test_ambiguous_and_fuzzy(self):
         self.get.return_value = self.sc
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
