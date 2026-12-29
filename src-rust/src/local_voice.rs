@@ -8,6 +8,34 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
 
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+static ACTIVE: std::sync::Mutex<Option<(Uuid, CancellationToken)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn cancel(id: Uuid) {
+    let mut slot = ACTIVE.lock().unwrap();
+    if slot.as_ref().is_some_and(|(current, _)| *current == id) {
+        if let Some((_, token)) = slot.take() {
+            token.cancel();
+        }
+    }
+}
+
+pub(crate) async fn record_request(id: Uuid, pcm: &str) -> Result<String> {
+    let token = CancellationToken::new();
+    if let Some((_, previous)) = ACTIVE.lock().unwrap().replace((id, token.clone())) {
+        previous.cancel();
+    }
+    let result = tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(anyhow::anyhow!("Transcription cancelled")),
+        result = transcribe(pcm) => result,
+    };
+    cancel(id);
+    result
+}
+
 const MAX_BYTES: usize = 30 * 16_000 * 2;
 const MAX_TEXT: u64 = 16_384;
 static TRANSCRIBER: Semaphore = Semaphore::const_new(1);
@@ -41,9 +69,9 @@ fn wav(pcm: &str) -> Result<Vec<u8>> {
 
 /// Accepts standard base64 of raw signed 16-bit little-endian mono PCM at 16 kHz.
 pub async fn transcribe(pcm: &str) -> Result<String> {
-    let _permit = TRANSCRIBER
-        .try_acquire()
-        .context("Local transcription busy")?;
+    let _permit = timeout(Duration::from_secs(2), TRANSCRIBER.acquire())
+        .await
+        .context("Local transcription busy")??;
     let audio = wav(pcm)?;
     let dir = crate::settings::data_dir().join("local-voice");
     let cli = dir.join("whisper-cli");
@@ -93,6 +121,26 @@ pub async fn transcribe(pcm: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancel_targets_only_the_pending_recording() {
+        let permit = TRANSCRIBER.acquire().await.unwrap();
+        let id = Uuid::new_v4();
+        let job = tokio::spawn(record_request(id, "AAA="));
+        tokio::task::yield_now().await;
+        cancel(Uuid::new_v4());
+        assert!(!job.is_finished());
+        cancel(id);
+        assert_eq!(
+            job.await.unwrap().unwrap_err().to_string(),
+            "Transcription cancelled"
+        );
+        drop(permit);
+        let _next = timeout(Duration::from_secs(5), TRANSCRIBER.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn rejects_invalid_audio() {

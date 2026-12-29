@@ -1310,9 +1310,17 @@ impl Desktop {
                     let _ = rt.device.monitor(rt.lock.clone());
                 }
             }
+            "local_transcribe_cancel" if label == "console" => {
+                crate::local_voice::cancel(Uuid::parse_str(arg(&data, "id")?)?);
+                return Ok(json!({}));
+            }
             "local_transcribe" if label == "console" => {
                 ensure!(!self.voice.busy(), "End the voice call first");
-                let text = crate::local_voice::transcribe(arg(&data, "pcm")?).await?;
+                let text = crate::local_voice::record_request(
+                    Uuid::parse_str(arg(&data, "id")?)?,
+                    arg(&data, "pcm")?,
+                )
+                .await?;
                 return Ok(json!(text));
             }
             "run" | "local_voice_run" => {

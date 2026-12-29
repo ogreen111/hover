@@ -30,6 +30,7 @@ test('capture finishes before transcription and stale results cannot run', async
   const field = name => fields['local-' + name] ??= { value: '', focus() {}, showModal() { this.open = true }, close() { this.open = false } }
   globalThis.document = { getElementById: id => field(id.slice(6)), addEventListener() {} }
   globalThis.window = { addEventListener() {} }
+  let request, cancelled
   let stopped = 0, closed = 0, runs = [], finish, port
   const track = { stop() { stopped++ } }
   navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track], getAudioTracks: () => [track] })
@@ -43,6 +44,11 @@ test('capture finishes before transcription and stale results cannot run', async
   localVoice({
     ready: () => ({ label: 'Codex' }),
     send: (op, data) => {
+      if (op === 'local_transcribe_cancel') {
+        cancelled = data.id
+        return Promise.resolve()
+      }
+      request = data.id
       assert.equal(op, 'local_transcribe')
       assert.equal(atob(data.pcm).length, 6400)
       assert.equal(stopped, closed)
@@ -56,7 +62,11 @@ test('capture finishes before transcription and stale results cannot run', async
     await field('record').onclick()
     for (let i = 0; i < 10; i++) port.onmessage({ data: new Int16Array(320) })
     const pending = field('record').onclick()
-    if (cancel) field('cancel').onclick()
+    if (cancel) {
+      field('cancel').onclick()
+      assert.ok(request)
+      assert.equal(cancelled, request)
+    }
     finish('Draft')
     await pending
     assert.equal(field('transcript').value, cancel ? '' : 'Draft')

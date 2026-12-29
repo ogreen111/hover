@@ -56,6 +56,7 @@ export function localVoice({ send, ready, run, notify }) {
     stop.hidden = true
   }
   function cancel() {
+    if (active?.id) send('local_transcribe_cancel', { id: active.id }).catch(() => {})
     if (active) release(active)
     active = null
     if (dialog.open) dialog.close()
@@ -101,7 +102,8 @@ export function localVoice({ send, ready, run, notify }) {
       record.disabled = true
       status.textContent = 'Transcribing on this Mac…'
       try {
-        const transcript = await send('local_transcribe', { pcm: bytes64(turn.samples.subarray(0, turn.length)) })
+        turn.id = crypto.randomUUID()
+        const transcript = await send('local_transcribe', { id: turn.id, pcm: bytes64(turn.samples.subarray(0, turn.length)) })
         if (active !== turn) return
         if (!transcript.trim() || transcript.length > 4000) return reset('Try a shorter, clearer recording.')
         text.value = transcript.trim()
