@@ -446,3 +446,7 @@ Run the [private bot pilot](docs/HERMES-ROADMAP.md#phase-25--add-remote-requests
 ## Phase 26 — Background tasks
 
 Use **Workspace → Background tasks** or say “Start a briefing”, “Briefing status” or “Cancel my briefing”. The [companion guide](docs/HERMES-ROADMAP.md#phase-26--manage-background-work-in-hover) covers installation, delivery history and private Telegram commands. [Telegram login startup](docs/BRIEFING-STARTUP.md) is optional and uses a separate macOS Keychain item.
+
+## Phase 27 — Private Telegram conversations
+
+Ask for weather in two cities, follow up with “What about tomorrow?” and request a note draft. Use `/claude topic` or `/codex topic` for an explicit subscription summary of Wikipedia results. Daily BBC headlines are optional and start off. See the [conversation guide](docs/HERMES-ROADMAP.md#phase-27--private-conversations-and-morning-delivery) for examples and privacy limits.

@@ -1,6 +1,6 @@
 # Hover roadmap for optional Hermes integration
 
-**Phases 21–26** follow [Phase 20 subscription-first answers](../CUSTOM.md#phase-20-subscription-first-answers). Review each phase before starting the next. Hover must remain usable with Hermes disabled or offline.
+**Phases 21–27** follow [Phase 20 subscription-first answers](../CUSTOM.md#phase-20-subscription-first-answers). Review each phase before starting the next. Hover must remain usable with Hermes disabled or offline.
 
 Hover owns voice input, desktop control, local approvals and verification. Evaluate Hermes for background work and reusable skills. Keep personal and business credentials, history and learned skills separate.
 
@@ -79,7 +79,7 @@ Run the Phase 23 checks above. The offline Hermes check verifies source attribut
 
 ## Phase 25 — Add remote requests and notifications
 
-The opt-in [Telegram listener](../scripts/briefing_telegram.py) accepts exactly `/briefing` in a private chat. The sender and chat must both match the one numeric user ID supplied at launch. A request runs the Phase 24 World and Technology workers and returns one plain-text notification to that account with BBC headlines and source links. Missing topics are named. There is no desktop command, approval, calendar, model, saved draft or scheduled delivery path.
+The Phase 25 [Telegram listener](../scripts/briefing_telegram.py) accepts exactly `/briefing` in a private chat. The sender and chat must both match the one numeric user ID supplied at launch. A request runs the Phase 24 World and Technology workers and returns one plain-text notification to that account with BBC headlines and source links. Missing topics are named. There is no desktop command, approval, calendar, model, saved draft or scheduled delivery path.
 
 ### Run a private pilot
 
@@ -125,8 +125,26 @@ The Phase 25 private sender restrictions still apply. Each request gets a start 
 | `/status` | Whether this listener has an active task |
 | `/cancel` | Request cancellation of the active Telegram task |
 
-Use a full state or country name after the comma to disambiguate a city. Otherwise the first geocoding match is used. Check the place name in the reply. Telegram receives commands and replies. Wikipedia receives the research query and Open-Meteo receives the city and coordinates. Avoid sensitive queries. Switching to Device only prevents new requests and suppresses results when detected. In-flight network requests can finish.
+In Phase 26, use a full state or country name after the comma to disambiguate a city. Otherwise the first geocoding match is used. Check the place name in the reply. Telegram receives commands and replies. Wikipedia receives the research query and Open-Meteo receives the city and coordinates. Avoid sensitive queries. Switching to Device only prevents new requests and suppresses results when detected. In-flight network requests can finish.
 
 The local task directory retains up to 30 recent records including one-time desktop news. Telegram records contain task type, time, origin, random identifier, state and final delivery status. They omit account IDs, queries and replies. Sent means Telegram accepted the response. Failed delivery may indicate a lost acknowledgement. Transient polling failures retry after 1, 2, 4, 8, 16 and then 30 seconds until recovery. A restart discards pending updates.
 
 [Optional login startup](BRIEFING-STARTUP.md) applies to the Telegram listener on one Mac. The Hermes desktop companion still needs its own foreground process. Use the Phase 23 offline tests to check worker cancellation, simulated account isolation, connection resets and login setup. The startup tests use simulated launchctl and Keychain executables. The Rust test `background::tests::local_voice_to_dashboard` injects a transcript without using a microphone.
+
+## Phase 27 — Private conversations and morning delivery
+
+Keep `briefing_conversation.py`, `briefing_delivery.py`, `briefing_ai.py` and `briefing_weather.py` alongside the matching Phase 26 companion files and updated `briefing_telegram.py`. Restart the single listener after upgrading. No new Python packages are needed. Keep the work Mac listener off when using the personal bot. Run the Phase 23 checks above before rollout.
+
+Send fresh messages in the paired private chat. Telegram replies using the Reply button, forwarded messages and group messages are ignored. For examples send `/help`. The listener recognizes a limited set of phrases. Unsupported commands may be ignored.
+
+1. Send “What's the weather in Charleston, SC this weekend?” If several towns match, include the state or country. Forecasts use local dates, Fahrenheit and precipitation probability. On Sunday the weekend covers Sunday only.
+2. Send “What about New Hartford, New York?” followed by “Compare weather in both cities and prepare a note”. A comparison uses the current temperature or each location’s highest forecast temperature for the period. A partial result identifies the missing location. Try “What about tomorrow?” or “Compare weather in New Hartford, NY and Charleston, SC through Saturday”.
+3. Send “Prepare a note” to reuse the last successfully delivered answer. Even “save in Notes” returns a text draft in Telegram. Nothing is saved to Apple Notes. Desktop approvals remain local.
+4. Send “Research solar power” for Wikipedia excerpts. For a summary, explicitly send “Ask Claude to research solar power”, `/claude solar power` or `/codex solar power`. The named CLI must be installed and signed in with its subscription. The query goes to Wikipedia and then with public excerpts to the named provider. CLI requests use subscription quota. A failed provider produces an unavailable message. There is no automatic provider switch. Research follow-ups use Wikipedia alone.
+5. Use “What's running?” or “Cancel my task” while a task runs. Send `/forget` to clear the last answer and recent locations. Context expires after 15 minutes or a restart. Clearing context does not cancel an active task, remove Telegram history or erase provider records.
+
+### Daily private BBC headlines
+
+Delivery starts off. Use `/daily status`, `/daily on` and `/daily off`. “Send me my morning briefing every day” and “Stop daily briefings” also work. This opt-in follows the configured Hermes time and time zone independently of the desktop daily switch. It sends public World and Technology news only. No calendar, personal files or model requests are included.
+
+The listener must be running, allowed to use the network and idle during the scheduled minute. An empty poll triggers the check. The listener records a claim before starting and makes at most one attempt per local date. Sleep, downtime, a busy listener, cancellation or a lost acknowledgement can result in a missed day. There is no late replay. Turning delivery off suppresses pending results but cannot recall an in-flight send. The private profile file `morning/telegram-delivery.json` holds the numeric account, opt-in and last claimed date. Removing a login agent does not clear this preference. Send `/daily off` before removing it.

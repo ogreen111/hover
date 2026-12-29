@@ -10,6 +10,10 @@ from threading import Event, Lock, Thread
 import time
 import warnings
 
+from briefing_ai import synthesize
+from briefing_conversation import Conversation, HELP, Plan
+from briefing_delivery import Delivery
+from briefing_weather import forecast
 from briefing_job import news_allowed
 from briefing_tasks import Task, run_task
 
@@ -32,19 +36,8 @@ def telegram(token, method, payload):
         connection.close()
 
 
-def command(text):
-    if not isinstance(text, str):
-        return None
-    if text in ("/briefing", "/status", "/cancel"):
-        return text[1:], ""
-    name, _, query = text.partition(" ")
-    if name in ("/research", "/weather") and query.strip() and query.isprintable():
-        return name[1:], query.strip()
-    return None
-
-
 def authorized(message, account, now):
-    if not isinstance(message, dict) or not command(message.get("text")):
+    if not isinstance(message, dict):
         return False
     if any(key in message for key in (
         "forward_origin", "forward_date", "sender_chat", "via_bot", "business_connection_id",
@@ -80,6 +73,8 @@ def requests(call, allowed):
         if not updates:
             if initial:
                 offset = 0
+            if not initial:
+                yield None
             continue
         update = updates[0]
         if not isinstance(update, dict) or type(update.get("update_id")) is not int:
@@ -87,11 +82,13 @@ def requests(call, allowed):
         if update["update_id"] < offset:
             continue
         offset = update["update_id"] + 1
-        if not initial:
-            yield update.get("message")
+        if not initial and isinstance(update.get("message"), dict):
+            yield update["message"]
 
 
 def listen(account, call, allowed, folder):
+    session = Conversation()
+    daily = Delivery(folder, account)
     worker = None
     stop = Event()
     # Serialize cancellation with the decision to send a final result.
@@ -108,30 +105,41 @@ def listen(account, call, allowed, folder):
             return "failed"  # A lost response may still mean Telegram delivered it.
         return "sent"
 
-    def work(kind, query):
+    def work(plan, scheduled):
         nonlocal active
+        kind = plan.kind
         try:
             with Task(folder, kind) as task:
                 def cancelled():
-                    if not allowed():
+                    if not allowed() or (scheduled and not daily.enabled()):
                         stop.set()
                     return stop.is_set() or task.cancelled()
 
                 result = None
                 try:
-                    if not cancelled():
+                    if not scheduled and not cancelled():
                         send(f"Starting {kind}. Use /status or /cancel.")
                     if not cancelled():
-                        result = run_task(kind, query, cancelled)
+                        if kind == "weather" and not plan.query:
+                            result = forecast(plan.cities, plan.period, cancelled)
+                        else:
+                            result = run_task(kind, plan.query, cancelled)
+                        if plan.provider and not cancelled():
+                            result = synthesize(plan.provider, plan.query, result, cancelled)
                         state = "completed"
                 except (ValueError, OSError, HTTPException):
-                    result, state = f"{kind.capitalize()} unavailable.", "failed"
+                    state = "failed"
+                    result = f"{(plan.provider or kind).capitalize()} unavailable."
+                    if kind == "weather":
+                        result += " Try a city and state or country, e.g. Charleston, SC."
                 with delivery:
                     if result is None or cancelled():
                         state = "cancelled"
                         outcome = "none" if stop.is_set() else send("Task cancelled.")
                     else:
-                        outcome = send(result)
+                        outcome = send("Note draft\n\n" + result if plan.draft and state == "completed" else result)
+                        if not scheduled and outcome == "sent" and state == "completed":
+                            session.remember(plan, result)
                     active = None
                     task.finish(state, outcome)
         except (OSError, ValueError):
@@ -144,10 +152,36 @@ def listen(account, call, allowed, folder):
         for message in requests(call, allowed):
             if not allowed():
                 break
-            if not authorized(message, account, int(time.time())):
+            scheduled = message is None
+            if not scheduled and not authorized(message, account, int(time.time())):
                 continue
-            kind, query = command(message["text"])
             with delivery:
+                if scheduled:
+                    if time.monotonic() >= session.expires:
+                        session.clear()
+                    if active or not daily.claim():
+                        continue
+                    plan = Plan("briefing")
+                else:
+                    plan = session.parse(message.get("text"))
+                    if not plan:
+                        continue
+                kind = plan.kind
+                if kind in ("on", "off", "daily"):
+                    send(daily.status() if kind == "daily" else daily.configure(kind == "on"))
+                    if kind == "off" and active == "daily briefing":
+                        stop.set()
+                    continue
+                if kind == "forget":
+                    session.clear()
+                    send("Conversation cleared.")
+                    continue
+                if kind == "help":
+                    send(HELP)
+                    continue
+                if kind == "missing":
+                    send("No matching recent result. Send a new request or /help.")
+                    continue
                 if kind == "status":
                     send(f"Running {active}." if active else "No active task.")
                     continue
@@ -159,11 +193,14 @@ def listen(account, call, allowed, folder):
                 if active:
                     send(f"Already running {active}. Use /status or /cancel.")
                     continue
+                if kind == "note":
+                    send("Note draft\n\n" + session.answer)
+                    continue
             if worker:
                 worker.join()
-            active = kind
+            active = "daily briefing" if scheduled else kind
             stop.clear()
-            worker = Thread(target=work, args=(kind, query))
+            worker = Thread(target=work, args=(plan, scheduled))
             worker.start()
     finally:
         stop.set()
