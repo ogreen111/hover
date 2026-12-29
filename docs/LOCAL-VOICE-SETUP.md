@@ -25,6 +25,9 @@ Keep the test profile selected. These commands use the installed Samantha voice 
 ```bash
 (
   cd "$HOVER_DATA_DIR" || exit 1
+  say -v Samantha -o dusk.aiff "And at sunset?"
+  afconvert -f WAVE -d LEI16@16000 -c 1 dusk.aiff dusk.wav
+  python3 -c 'import wave; f=wave.open("dusk.wav"); open("dusk.pcm","wb").write(f.readframes(f.getnframes()))'
   say -v Samantha -o sample.aiff "Please open the calendar and check the weather tomorrow."
   afconvert -f WAVE -d LEI16@16000 -c 1 sample.aiff sample.wav
   python3 -c 'import wave; f=wave.open("sample.wav"); open("sample.pcm","wb").write(f.readframes(f.getnframes()))'
@@ -32,7 +35,7 @@ Keep the test profile selected. These commands use the installed Samantha voice 
 cargo test --manifest-path src-rust/Cargo.toml --lib --no-default-features local_voice::tests -- --include-ignored
 ```
 
-The integration test checks for both “calendar” and “weather”. Ordinary test runs skip it.
+The speech tests check “calendar” and “weather” and repeat “And at sunset?” with three lengths of leading silence. Ordinary test runs skip these audio fixtures. Only opted-in follow-ups normalize quiet leading samples and give Whisper a fixed question hint. No prior conversation is passed to Whisper.
 
 ## Rust interface
 

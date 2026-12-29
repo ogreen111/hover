@@ -158,7 +158,10 @@ export function localVoice({ send, ready, run, notify }) {
       status.textContent = 'Transcribing on this Mac…'
       try {
         turn.id = crypto.randomUUID()
-        const transcript = await send('local_transcribe', { id: turn.id, pcm: bytes64(turn.samples.subarray(0, turn.length)) })
+        const transcript = await send('local_transcribe', {
+          id: turn.id, pcm: bytes64(turn.samples.subarray(0, turn.length)),
+          follow_up: include && follow.checked && valid(check),
+        })
         if (active !== turn) return
         if (!transcript.trim() || transcript.length > 4000) return reset('Try a shorter, clearer recording.')
         text.value = transcript.trim()

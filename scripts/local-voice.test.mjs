@@ -110,7 +110,12 @@ test('auto-send is opt-in, cancellable and isolated from commands and stale cont
   globalThis.AudioWorkletNode = class { port = port = { close() {} } }
   const voice = localVoice({
     ready: () => ({ label: 'Codex', settings }),
-    send: async () => transcript,
+    send: async (op, data) => {
+      assert.equal(op, 'local_transcribe')
+      assert.equal(data.follow_up, !!field('follow').checked)
+      assert.deepEqual(Object.keys(data).sort(), ['follow_up', 'id', 'pcm'])
+      return transcript
+    },
     run: (...args) => calls.push(args),
   })
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -153,10 +158,14 @@ test('auto-send is opt-in, cancellable and isolated from commands and stale cont
   field('open').onclick()
   assert.equal(field('context').hidden, false)
   field('follow').checked = true
-  field('transcript').value = 'And at dusk?'
+  transcript = 'And at dusk?'
+  await field('record').onclick()
+  for (let i = 0; i < 12; i++) port.onmessage({ data: new Int16Array(320).fill(1000) })
+  await field('record').onclick()
+  assert.equal(field('transcript').value, transcript)
   field('submit').onclick()
   assert.equal(calls[1][2].question, true)
-  assert.deepEqual(JSON.parse(calls[1][2].previous), [transcript, 'Scattering.'])
+  assert.deepEqual(JSON.parse(calls[1][2].previous), ['Why is the sky blue?', 'Scattering.'])
   voice.remember('private question', 'private answer', settings)
   voice.forget()
   transcript = 'Open Safari'

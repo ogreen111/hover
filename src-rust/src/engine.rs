@@ -2459,8 +2459,8 @@ impl Runtime {
                 self.lock.finish(t);
                 bail!("Stopped");
             }
-            // These routes use the browser's open commands. Mouse motion
-            // cannot interfere with their input, and each launch checks focus.
+            // Text answers need no desktop input. Browser open commands
+            // check focus at each launch.
             if hands_off {
                 self.lock.hands_off(t);
             }
@@ -2530,7 +2530,7 @@ impl Runtime {
             None,
             true,
             false,
-            false,
+            true, // This ticket can only return text.
             &stops,
             emergency,
         )?;

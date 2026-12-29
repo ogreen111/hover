@@ -22,7 +22,7 @@ pub(crate) fn cancel(id: Uuid) {
     }
 }
 
-pub(crate) async fn record_request(id: Uuid, pcm: &str) -> Result<String> {
+pub(crate) async fn record_request(id: Uuid, pcm: &str, follow_up: bool) -> Result<String> {
     let token = CancellationToken::new();
     if let Some((_, previous)) = ACTIVE.lock().unwrap().replace((id, token.clone())) {
         previous.cancel();
@@ -30,7 +30,7 @@ pub(crate) async fn record_request(id: Uuid, pcm: &str) -> Result<String> {
     let result = tokio::select! {
         biased;
         _ = token.cancelled() => Err(anyhow::anyhow!("Transcription cancelled")),
-        result = transcribe(pcm) => result,
+        result = decode(pcm, follow_up) => result,
     };
     cancel(id);
     result
@@ -40,7 +40,7 @@ const MAX_BYTES: usize = 30 * 16_000 * 2;
 const MAX_TEXT: u64 = 16_384;
 static TRANSCRIBER: Semaphore = Semaphore::const_new(1);
 
-fn wav(pcm: &str) -> Result<Vec<u8>> {
+fn wav(pcm: &str, follow_up: bool) -> Result<Vec<u8>> {
     ensure!(pcm.len() <= MAX_BYTES / 3 * 4, "Audio exceeds 30 seconds");
     let samples = STANDARD
         .decode(pcm)
@@ -49,7 +49,20 @@ fn wav(pcm: &str) -> Result<Vec<u8>> {
         !samples.is_empty() && samples.len().is_multiple_of(2),
         "Expected complete PCM16 samples"
     );
-    let size = samples.len() as u32;
+    // Whisper can mis-segment short questions after a long quiet lead-in.
+    // Normalize to 30 ms of pre-roll without exceeding the 30-second limit.
+    let mut samples = samples.as_slice();
+    let mut padding = 0;
+    if follow_up {
+        let (frames, _) = samples.as_chunks::<2>();
+        let start = frames
+            .iter()
+            .position(|v| i16::from_le_bytes(*v).unsigned_abs() > 100)
+            .context("No speech detected")?;
+        padding = (480usize.saturating_sub(start) * 2).min(MAX_BYTES - samples.len());
+        samples = &samples[start.saturating_sub(480) * 2..];
+    }
+    let size = (samples.len() + padding) as u32;
     let mut bytes = Vec::with_capacity(44 + samples.len());
     bytes.extend(b"RIFF");
     bytes.extend((36 + size).to_le_bytes());
@@ -63,16 +76,21 @@ fn wav(pcm: &str) -> Result<Vec<u8>> {
     bytes.extend(16u16.to_le_bytes());
     bytes.extend(b"data");
     bytes.extend(size.to_le_bytes());
-    bytes.extend(samples);
+    bytes.resize(44 + padding, 0);
+    bytes.extend_from_slice(samples);
     Ok(bytes)
 }
 
 /// Accepts standard base64 of raw signed 16-bit little-endian mono PCM at 16 kHz.
 pub async fn transcribe(pcm: &str) -> Result<String> {
+    decode(pcm, false).await
+}
+
+async fn decode(pcm: &str, follow_up: bool) -> Result<String> {
     let _permit = timeout(Duration::from_secs(2), TRANSCRIBER.acquire())
         .await
         .context("Local transcription busy")??;
-    let audio = wav(pcm)?;
+    let audio = wav(pcm, follow_up)?;
     let dir = crate::settings::data_dir().join("local-voice");
     let cli = dir.join("whisper-cli");
     let model = dir.join("ggml-base.en.bin");
@@ -88,7 +106,12 @@ pub async fn transcribe(pcm: &str) -> Result<String> {
     let mut input = tempfile::tempfile()?;
     input.write_all(&audio)?;
     input.rewind()?;
-    let mut child = Command::new(cli)
+    let mut command = Command::new(cli);
+    if follow_up {
+        // Fixed context only. Never expose the previous exchange in process arguments.
+        command.args(["--prompt", "A short follow-up question."]);
+    }
+    let mut child = command
         .env_clear()
         .arg("-m")
         .arg(model)
@@ -126,7 +149,7 @@ mod tests {
     async fn cancel_targets_only_the_pending_recording() {
         let permit = TRANSCRIBER.acquire().await.unwrap();
         let id = Uuid::new_v4();
-        let job = tokio::spawn(record_request(id, "AAA="));
+        let job = tokio::spawn(record_request(id, "AAA=", false));
         tokio::task::yield_now().await;
         cancel(Uuid::new_v4());
         assert!(!job.is_finished());
@@ -143,20 +166,53 @@ mod tests {
     }
 
     #[test]
+    fn only_follow_ups_trim_quiet_lead_in() {
+        let mut samples = vec![0; 16000];
+        let quiet = STANDARD.encode(&samples);
+        assert!(wav(&quiet, true).is_err());
+        samples.extend_from_slice(&(-1200i16).to_le_bytes());
+        let pcm = STANDARD.encode(&samples);
+        assert_eq!(&wav(&pcm, false).unwrap()[44..], samples);
+        let normalized = wav(&pcm, true).unwrap();
+        assert_eq!(&normalized[44..], &samples[16000 - 960..]);
+        assert_eq!(
+            wav(&STANDARD.encode(&samples[16000..]), true).unwrap(),
+            normalized
+        );
+    }
+
+    #[test]
     fn rejects_invalid_audio() {
         for input in ["", "%bad", "AA==", &STANDARD.encode(vec![0; MAX_BYTES + 2])] {
-            assert!(wav(input).is_err());
+            assert!(wav(input, false).is_err());
         }
     }
 
     #[test]
     fn wraps_thirty_seconds_without_changing_samples() {
         let samples = [0x00, 0x80, 0xff, 0x7f].repeat(MAX_BYTES / 4);
-        let bytes = wav(&STANDARD.encode(&samples)).unwrap();
+        let bytes = wav(&STANDARD.encode(&samples), false).unwrap();
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(&bytes[24..28], &16_000u32.to_le_bytes());
         assert_eq!(&bytes[40..44], &(MAX_BYTES as u32).to_le_bytes());
         assert_eq!(&bytes[44..], samples);
+        assert_eq!(wav(&STANDARD.encode(&samples), true).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local voice and synthetic dusk.pcm (see LOCAL-VOICE-SETUP.md)"]
+    async fn short_follow_up_with_leading_silence() {
+        let speech = std::fs::read(crate::settings::data_dir().join("dusk.pcm")).unwrap();
+        for lead_ms in [0, 200, 500] {
+            let mut pcm = vec![0; lead_ms * 32];
+            pcm.extend_from_slice(&speech);
+            pcm.resize(pcm.len() + 1200 * 32, 0);
+            let text = decode(&STANDARD.encode(pcm), true).await.unwrap();
+            assert_eq!(
+                text.trim_end_matches(['?', '.']).to_lowercase(),
+                "and at sunset"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1319,6 +1319,7 @@ impl Desktop {
                 let text = crate::local_voice::record_request(
                     Uuid::parse_str(arg(&data, "id")?)?,
                     arg(&data, "pcm")?,
+                    data["follow_up"] == true,
                 )
                 .await?;
                 return Ok(json!(text));

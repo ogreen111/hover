@@ -49,6 +49,7 @@ struct Fixture {
     neon: StatusCode,
     outage: bool,
     local_down: bool,
+    incidental_input: Option<Arc<Interlock>>,
 }
 
 async fn generate(
@@ -58,6 +59,10 @@ async fn generate(
 ) -> Response {
     let mut fixture = state.lock().unwrap();
     fixture.calls.push(uri.path().into());
+    if let Some(lock) = fixture.incidental_input.take() {
+        lock.input(false, 10);
+        assert_eq!(lock.state(), "running");
+    }
     if uri.path() == "/api/chat" {
         if fixture.local_down {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -115,6 +120,7 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
         neon: StatusCode::SERVICE_UNAVAILABLE,
         outage: false,
         local_down: false,
+        incidental_input: None,
     }));
     let app = Router::new()
         .route("/models/{model}", post(generate))
@@ -155,6 +161,7 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
         .local_question("stale".into(), QUESTION, "", "changed")
         .await
         .is_err());
+    fixture.lock().unwrap().incidental_input = Some(voice.lock.clone());
     let follow = ask("follow").await.unwrap();
     assert_eq!(follow["answer"], "Local answer.");
     assert_eq!(follow["answer_only"], true);
@@ -174,6 +181,7 @@ async fn typed_answers_fail_over_once_and_respect_terminal_errors_and_stop() {
         .await
         .is_err());
     let ask = |id: &str| rt.run(id.into(), QUESTION.into(), Origin::Local);
+    fixture.lock().unwrap().incidental_input = Some(rt.lock.clone());
     let reply = ask("sky").await.unwrap();
     assert_eq!(reply["answer"], "Rayleigh scattering.");
     assert!(ask("sky").await.is_err());
