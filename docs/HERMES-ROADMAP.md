@@ -32,7 +32,40 @@ The fixture supplies deterministic skill text and planner decisions. This checks
 
 ## Phase 23 — Schedule a morning briefing
 
-Prepare a daily draft from sample calendar entries and public news. Verify that a restart produces no duplicate briefing, a missed source is reported, and disabling the schedule prevents future runs. Leave desktop actions pending for local review.
+The optional macOS companion stores one daily Hermes script job in a dedicated home under the selected Hover profile. The script prepares a sample calendar and up to six attributed BBC World News headlines. Hover displays plain text for local review. No model, calendar account, desktop request, notification or delivery account is involved. To act on a draft, make a separate request in Hover with normal local review.
+
+### Install and check the companion
+
+From the repository root, use a new directory for the pinned Hermes checkout and Python environment. Installation downloads Hermes and its dependencies. The checks use temporary data and an offline feed.
+
+```sh
+base="$HOME/.local/share/hover-briefing"
+mkdir -p "$base" && mkdir "$base/hermes"
+revision=c98e35b56dda6fa0adb2e53a305ca515446567bd
+curl -fsSL "https://github.com/NousResearch/hermes-agent/archive/$revision.tar.gz" |
+  tar -xz -C "$base/hermes" --strip-components=1
+uv venv --python 3.14 "$base/venv"
+python="$base/venv/bin/python"
+uv pip install --python "$python" -e "$base/hermes"
+"$python" -B -m unittest discover -s scripts -p 'test_briefing*.py'
+"$python" -B scripts/hermes-briefing-check.py
+```
+
+### Run on one Mac
+
+Use the existing data directory for that copy of Hover. Verify the path before setup, especially with a custom build. The example uses the standard macOS default. Run setup once. It refuses to overwrite an existing morning folder.
+
+```sh
+profile="${HOVER_DATA_DIR:-$HOME/Library/Application Support/ReflexDesk}"
+"$python" -B scripts/hermes-briefing.py --profile "$profile" setup --at 07:00 --timezone America/Chicago
+"$python" -B scripts/hermes-briefing.py --profile "$profile" serve
+```
+
+The schedule starts off. In **Workspace → Morning briefing**, select **Enable briefing**. The companion checks once per minute. Keep it running and restart the serve command after login. No login service is installed. For one check of due work, replace serve with tick. Refresh in Hover reads local state. A check-in older than three minutes triggers a warning. Closing Hover leaves the separate companion running.
+
+Hermes has a three-hour catch-up window. The latest draft stays in `morning/draft.json`. Concurrent checks and restarts skip a saved date, including partial drafts. Missing or unreadable settings, Device only mode and feed failures leave news marked missing. The companion needs a saved `local_only` value of false to fetch news. It never reads the real calendar. Disabling hides the draft and blocks further dispatch. A request already in flight may finish, but its old permission cannot publish after disable or re-enable. The existing draft stays on disk. Use Control-C to stop the foreground companion.
+
+The [scheduler check](../scripts/hermes-briefing-check.py) forces due times in a temporary Hermes profile across fresh processes. It checks initial opt-out, delivery of a local draft, duplicate suppression, missing news and disable. The browser audit uses a simulated Hover bridge. Neither check exercises live news or an unattended overnight run.
 
 ## Phase 24 — Delegate independent research
 

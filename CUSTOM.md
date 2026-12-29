@@ -430,3 +430,7 @@ In **Session → Local Voice**, select **Record**. After about a quarter second 
 Saved templates and preferences use separate local webview storage keys on this Mac. The profile picker organizes the task library only. It does not partition Hover chat history, provider accounts, or macOS access. Anyone using the same app profile can select either library. Avoid saving secrets. The built-in filter cannot recognize all private text.
 
 The [Hermes comparison](docs/HERMES-ROADMAP.md#phase-22--evaluate-memory-and-learning) found no additional benefit for the tested workflow. No permanent Hermes connection is required.
+
+## Phase 23 — Morning briefing
+
+**Workspace → Morning briefing** shows the schedule, companion check-in and latest draft. [Set up the optional Hermes companion](docs/HERMES-ROADMAP.md#phase-23--schedule-a-morning-briefing) separately on each Mac. Choose **Enable briefing** to allow scheduled BBC World News requests. No Workspace account is required. The calendar is sample data. Refresh reads local status only. **Disable briefing** hides the draft and prevents future runs. No desktop actions happen automatically.

@@ -337,6 +337,13 @@ function memory() {
 function workspace() {
   return `<section class="page" id="workspace" hidden>
   ${header('Workspace', 'Read the next seven days or find a message to reply to.')}
+  <section class="panel form-panel" aria-labelledby="briefing-heading">
+    <div class="button-row"><h2 id="briefing-heading">Morning briefing</h2><button class="soft push" id="briefing-refresh" type="button">Refresh</button></div>
+    <p class="hint">Uses a sample calendar. Enabling the briefing allows the separate Hermes companion to fetch public news over the network. Drafts are for review only.</p>
+    <div role="status" id="briefing-status"></div>
+    <div class="button-row"><button class="soft" id="briefing-toggle" type="button" disabled>Enable briefing</button></div>
+    <div id="briefing-draft" hidden></div>
+  </section>
   <div id="workspace-search" class="panel form-panel" hidden><form class="button-row" id="inbox"><input id="mail-search" placeholder="Search Gmail" aria-label="Search Gmail"><button class="soft">${icon('envelope-simple')} Find mail</button><button class="primary" data-action="calendar" type="button">${icon('calendar-blank')} Next 7 days</button></form></div>
   <div id="workspace-setup">${empty('lock-key', 'Mail and calendar', 'Enable Workspace to search Gmail, see your week and prepare a reply for review.')}<button class="soft" data-tab="connections" data-destination="integrations">Connect Workspace ${icon('arrow-right')}</button></div>
   <div id="matches" aria-live="polite"></div>

@@ -163,6 +163,9 @@ const fixtures = (opts = 'light') => {
     for (const id of listeners) callbacks[id]({ payload: { kind, payload: structuredClone(payload) } })
   }
   window.lab = { disconnectPhone: () => { phone = false }, calls, fire, state, step, card, signed: new Set(), tests: [] }
+  lab.briefing = {
+    configured: false, enabled: false, at: '07:00', timezone: 'America/Chicago', last_tick: null, draft: null,
+  }
   let pendingLogin, resolveLogin, rejectLogin
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: surface } },
@@ -367,6 +370,8 @@ const fixtures = (opts = 'light') => {
         fire('dataset', d)
         return d
       }
+      if (op === 'briefing_enabled') lab.briefing.enabled = data.enabled
+      if (op === 'briefing' || op === 'briefing_enabled') return structuredClone(lab.briefing)
       if (op === 'workspace')
         return [
           { subject: 'Workshop booking', when: '2026-12-01T19:02:01Z', to: 'guest@example.org', id: 'abc' },
@@ -2100,7 +2105,38 @@ const run = async (engine) => {
         await page.waitForSelector('[data-action=forget]', { state: 'hidden' })
         await tab('workspace')
         assert(await page.isHidden('#inbox'))
+        await page.waitForFunction(() => document.querySelector('#briefing-status').textContent.includes('hermes-briefing.py'))
+        assert(await page.isDisabled('#briefing-toggle'))
+        assert.equal((await calls('briefing_enabled')).length, 0)
         await snap('workspace-setup')
+        await page.evaluate(() => {
+          lab.briefing.configured = true
+          lab.briefing.last_tick = Math.floor(Date.now() / 1000)
+          lab.briefing.draft = {
+            day: '2026-12-29', calendar: ['09:00 <button>Sample meeting</button>'],
+            news: [{ title: '<img src=x> Sample', url: 'https://example.invalid/news' }], missing: [],
+          }
+        })
+        await click('#briefing-refresh')
+        await click('#briefing-toggle')
+        await page.waitForSelector('#briefing-draft')
+        const briefingDraft = page.locator('#briefing-draft')
+        assert.match(await briefingDraft.textContent(), /Pending review.*Sample calendar.*<button>Sample meeting.*Public news.*<img src=x> Sample.*example.invalid/)
+        assert.equal(await briefingDraft.locator('a,button,img').count(), 0)
+        await snap('briefing-review')
+        await page.evaluate(() => {
+          lab.briefing.last_tick -= 240
+          Object.assign(lab.briefing.draft, { day: '2001-01-01', news: [], missing: ['news'] })
+        })
+        await click('#briefing-refresh')
+        await page.waitForFunction(() => document.querySelector('#briefing-status').textContent.includes('Run the Hermes companion'))
+        assert.match(await briefingDraft.textContent(), /Stale draft.*Partial draft · Missing news.*Sample meeting/)
+        await click('#briefing-toggle')
+        await page.waitForFunction(() => document.querySelector('#briefing-status').textContent.startsWith('Off'))
+        assert(await briefingDraft.isHidden())
+        assert.deepEqual((await calls('briefing_enabled')).map((x) => x.data), [{ enabled: true }, { enabled: false }])
+        assert.deepEqual((await calls('briefing')).at(-1).data, {})
+        checks.push(name + ' morning briefing setup, inert review, partial draft and disable')
         await click('#workspace-setup button')
         assert(await page.isVisible('#allow-workspace'))
         await click('#allow-workspace + .switch')

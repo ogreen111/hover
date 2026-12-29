@@ -167,6 +167,7 @@ export function consoleUI(ctx) {
       if (panel === 'check') config.checkHover().catch((e) => notify(e, true))
       config.probe().catch((e) => notify(e, true))
     }
+    if (name === 'workspace') void briefing()
     if (name === 'code' && proposal) handoff.received(goal, proposal)
     if (goal) {
       const input = {
@@ -553,6 +554,64 @@ export function consoleUI(ctx) {
       : $('#find-note').value.trim()
         ? empty('stack', 'No matching notes', 'Try a different word or phrase.')
         : empty('stack', 'Keep a detail handy', 'Save a preference or a fact to find it here later.')
+  }
+  let briefingRequest = 0
+  let changingBriefing = false
+  const toggleBriefing = $('#briefing-toggle')
+  const refreshBriefing = $('#briefing-refresh')
+  refreshBriefing.onclick = () => briefing()
+  toggleBriefing.onclick = (event) => {
+    if (event.isTrusted) void briefing(toggleBriefing.dataset.enabled !== 'true')
+  }
+  async function briefing(change) {
+    if (changingBriefing) return
+    const request = ++briefingRequest
+    changingBriefing = change !== undefined
+    toggleBriefing.disabled = refreshBriefing.disabled = true
+    const status = $('#briefing-status')
+    const review = $('#briefing-draft')
+    review.hidden = true
+    review.replaceChildren()
+    status.textContent = 'Checking briefing…'
+    try {
+      const state = changingBriefing ? await send('briefing_enabled', { enabled: change }) : await send('briefing', {})
+      if (request !== briefingRequest) return
+      const { configured, enabled, at, timezone, last_tick, draft } = state
+      const notes = [`${enabled ? 'Enabled' : 'Off'} · Daily at ${at} ${timezone}.`]
+      if (!configured) notes.push('Set up the optional Hermes companion with scripts/hermes-briefing.py.')
+      else if (enabled && (!last_tick || Date.now() / 1000 - last_tick > 3 * 60))
+        notes.push('No recent check-in. Run the Hermes companion.')
+      if (enabled && !draft) notes.push('No draft yet.')
+      status.textContent = notes.join(' ')
+      toggleBriefing.dataset.enabled = String(enabled)
+      toggleBriefing.textContent = enabled ? 'Disable briefing' : 'Enable briefing'
+      toggleBriefing.disabled = !configured && !enabled
+      if (!enabled || !draft) return
+      const today = new Intl.DateTimeFormat('sv-SE', { timeZone: timezone }).format(new Date())
+      const line = (tag, text) => {
+        const node = document.createElement(tag)
+        node.textContent = text
+        review.append(node)
+      }
+      line('b', `${draft.day} · Pending review${draft.day < today ? ' · Stale draft' : ''}`)
+      if (draft.missing.length) line('p', 'Partial draft · Missing ' + draft.missing.join(', '))
+      if (!draft.missing.includes('calendar')) {
+        line('h3', 'Sample calendar')
+        if (!draft.calendar.length) line('p', 'No events.')
+        for (const event of draft.calendar) line('p', event)
+      }
+      if (!draft.missing.includes('news')) {
+        line('h3', 'Public news')
+        for (const item of draft.news) line('p', item.title + ' · ' + item.url)
+      }
+      review.hidden = false
+    } catch (error) {
+      if (request !== briefingRequest) return
+      status.textContent = 'Could not verify briefing status. Refresh to try again.'
+      if (changingBriefing) notify(error, true)
+    } finally {
+      if (request === briefingRequest) changingBriefing = refreshBriefing.disabled = false
+    }
   }
   function workspace(enabled) {
     if (enabled === workspaceEnabled) return

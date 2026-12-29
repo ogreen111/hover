@@ -1600,6 +1600,14 @@ impl Desktop {
                     .await);
             }
             _ if label != "console" => bail!("Open the console for this control"),
+            "briefing" => return crate::briefing::status(&rt.dir),
+            "briefing_enabled" => {
+                let enabled = data["enabled"].as_bool().context("Expected enabled flag")?;
+                if enabled {
+                    rt.preferences().require_network()?;
+                }
+                return crate::briefing::set_enabled(&rt.dir, enabled);
+            }
             "ui_ack" => rt.ui.ack(arg(&data, "reqId")?, data["acked"] == true)?,
             "history" => return Ok(json!(rt.store.history()?)),
             "clear" => rt.store.clear_journal()?,
