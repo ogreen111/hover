@@ -431,7 +431,9 @@ impl Run<'_> {
             if let Some(places) = plan.pending_places() {
                 let question = format!("Which forecast should I compare for {places} before saving in Notes? Say today, tomorrow, or a range like through Saturday.");
                 if let Some(chat) = self.chat {
-                    chat.lock().unwrap().comparison_places = Some((Instant::now(), places));
+                    // Any stop, including a voice cancellation, invalidates the next reply.
+                    chat.lock().unwrap().comparison_places =
+                        Some((Instant::now(), places, self.engine.stop_events.subscribe()));
                 }
                 return Ok(json!({"answer": question, "speech_summary": question}));
             }

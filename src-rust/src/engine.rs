@@ -1533,7 +1533,7 @@ pub(crate) struct Chat {
     prepared_brief: Option<brief::Checkpoint>,
     call_search: Option<String>,
     forecast: Option<(Instant, crate::weather::Plan)>,
-    comparison_places: Option<(Instant, String)>,
+    comparison_places: Option<(Instant, String, tokio::sync::watch::Receiver<()>)>,
     paused_apps: Option<launch::AppPlan>,
     paused_site: Option<post_tabs::site::Checkpoint>,
     /// A request that is waiting for an answer to Hover's question.
@@ -1546,6 +1546,14 @@ struct Resumed {
     answer: Option<(String, String)>,
 }
 impl Chat {
+    pub(crate) fn take_comparison_reply(&mut self, reply: &str) -> Option<String> {
+        let (at, places, stops) = self.comparison_places.take()?;
+        if stops.has_changed().unwrap_or(true) || at.elapsed() >= Duration::from_secs(300) {
+            return None;
+        }
+        crate::weather::comparison::follow_up(&places, reply)
+    }
+
     fn retry_request(said: &str) -> bool {
         static AGAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?i)^(?:(?:try|do|run) (?:it |that |this )?(?:again|once more|one more time)|retry(?: it| that)?|again|one more time)$").unwrap()
@@ -2384,11 +2392,8 @@ impl Runtime {
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         let goal = chat
-            .and_then(|state| state.lock().unwrap().comparison_places.take())
-            .filter(|(at, _)| {
-                direct.is_none() && origin != Origin::Mcp && at.elapsed() < Duration::from_secs(300)
-            })
-            .and_then(|(_, places)| crate::weather::comparison::follow_up(&places, &goal))
+            .and_then(|state| state.lock().unwrap().take_comparison_reply(&goal))
+            .filter(|_| direct.is_none() && origin != Origin::Mcp)
             .unwrap_or(goal);
         let typed = goal.trim();
         let previous_site = chat.and_then(|chat| chat.lock().unwrap().paused_site.take());

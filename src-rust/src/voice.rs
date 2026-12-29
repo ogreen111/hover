@@ -1959,9 +1959,13 @@ mod tests {
         *rt.mode.lock().unwrap() = Mode::Guide;
         let voice = Voice::default();
         let (call, _rx) = active_call(&voice, &rt);
-        let question = voice.tool(&rt, &call, "both", "run_desktop_task", json!({
+        let comparison = json!({
             "goal":"Compare weather in New Hartford, New York and Charleston, South Carolina and put the information in notes."
-        })).await.unwrap();
+        });
+        let question = voice
+            .tool(&rt, &call, "both", "run_desktop_task", comparison.clone())
+            .await
+            .unwrap();
         assert!(question["answer"]
             .as_str()
             .unwrap()
@@ -1985,6 +1989,20 @@ mod tests {
             let preview = voice.tool(&rt, &call, id, "run_desktop_task", json!({"goal":goal})).await.unwrap_or_else(|err| panic!("{id}: {err}"));
             assert!(preview.to_string().contains("Apple Notes"), "{id}: {preview}");
         }
+        voice
+            .tool(&rt, &call, "again", "run_desktop_task", comparison)
+            .await
+            .unwrap();
+        let chat = voice.call.lock().unwrap().as_ref().unwrap().chat.clone();
+        voice
+            .tool(&rt, &call, "cancel", STOP, json!({}))
+            .await
+            .unwrap();
+        assert!(chat
+            .lock()
+            .unwrap()
+            .take_comparison_reply("tomorrow")
+            .is_none());
     }
 
     #[tokio::test]
