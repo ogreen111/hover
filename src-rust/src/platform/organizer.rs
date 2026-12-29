@@ -75,6 +75,17 @@ fn note_html(text: &str) -> String {
     format!("<div>{body}</div>")
 }
 
+fn matches_readback(expected: &str, stdout: &[u8], note: bool) -> bool {
+    // osascript terminates its output with LF. Notes may also end its
+    // plaintext with a paragraph break after the enclosing HTML div.
+    let Some(actual) = stdout.strip_suffix(b"\n") else {
+        return false;
+    };
+    let expected = expected.as_bytes();
+    actual == expected
+        || (note && matches!(actual.strip_prefix(expected), Some(b"\n" | b"\r" | b"\r\n")))
+}
+
 pub(super) async fn create(item: &OrganizerItem) -> Result<()> {
     let mut command = Command::new("/usr/bin/osascript");
     // End option parsing before passing any user text, including leading "-e".
@@ -113,9 +124,14 @@ pub(super) async fn create(item: &OrganizerItem) -> Result<()> {
     // osascript diagnostics, which can contain private text.
     // Dropping the task must also stop a script waiting for app launch or permission.
     let output = command.kill_on_drop(true).output().await?;
-    let actual = output.stdout.strip_suffix(b"\n");
+
     ensure!(
-        output.status.success() && actual == Some(expected.as_bytes()),
+        output.status.success()
+            && matches_readback(
+                expected,
+                &output.stdout,
+                matches!(item, OrganizerItem::Note(_))
+            ),
         "Could not verify creation. Check the destination app before trying again."
     );
     Ok(())
@@ -124,6 +140,32 @@ pub(super) async fn create(item: &OrganizerItem) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_allow_one_final_paragraph_break_only() {
+        let expected = "NWS forecast (F). Saturday low 22 vs 40.";
+        for ending in ["", "\n", "\r", "\r\n"] {
+            assert!(matches_readback(
+                expected,
+                format!("{expected}{ending}\n").as_bytes(),
+                true
+            ));
+        }
+        for output in [
+            format!("{expected}\n\n\n"),
+            format!("{expected} \n"),
+            format!("{expected} extra\n"),
+            "NWS forecast (F).\n".into(),
+            expected.into(),
+        ] {
+            assert!(!matches_readback(expected, output.as_bytes(), true));
+        }
+        assert!(!matches_readback(
+            expected,
+            format!("{expected}\n\n").as_bytes(),
+            false
+        ));
+    }
 
     #[test]
     fn notes_render_markup_as_text() {
