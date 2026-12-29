@@ -1533,6 +1533,7 @@ pub(crate) struct Chat {
     prepared_brief: Option<brief::Checkpoint>,
     call_search: Option<String>,
     forecast: Option<(Instant, crate::weather::Plan)>,
+    comparison_places: Option<(Instant, String)>,
     paused_apps: Option<launch::AppPlan>,
     paused_site: Option<post_tabs::site::Checkpoint>,
     /// A request that is waiting for an answer to Hover's question.
@@ -2382,6 +2383,13 @@ impl Runtime {
         // exists. Observe both stop paths across that gap.
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
+        let goal = chat
+            .and_then(|state| state.lock().unwrap().comparison_places.take())
+            .filter(|(at, _)| {
+                direct.is_none() && origin != Origin::Mcp && at.elapsed() < Duration::from_secs(300)
+            })
+            .and_then(|(_, places)| crate::weather::comparison::follow_up(&places, &goal))
+            .unwrap_or(goal);
         let typed = goal.trim();
         let previous_site = chat.and_then(|chat| chat.lock().unwrap().paused_site.take());
         let previous_forecast = chat

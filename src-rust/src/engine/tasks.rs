@@ -427,6 +427,15 @@ impl Run<'_> {
         if let Task::Invalid(message) = task {
             bail!(message)
         }
+        if let Task::WeatherNote(plan) = &task {
+            if let Some(places) = plan.pending_places() {
+                let question = format!("Which forecast should I compare for {places} before saving in Notes? Say today, tomorrow, or a range like through Saturday.");
+                if let Some(chat) = self.chat {
+                    chat.lock().unwrap().comparison_places = Some((Instant::now(), places));
+                }
+                return Ok(json!({"answer": question, "speech_summary": question}));
+            }
+        }
         if let Task::Fill(entries) = task {
             let (labels, values) = entries.into_iter().unzip();
             return self.browser_fields(c, labels, Some(values)).await;

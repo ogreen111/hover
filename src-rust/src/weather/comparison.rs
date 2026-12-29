@@ -4,7 +4,26 @@ use time::format_description::well_known::Rfc3339;
 
 pub(crate) struct Comparison {
     cities: [Place; 2],
-    request: Request,
+    request: Option<Request>,
+}
+
+impl Comparison {
+    pub(crate) fn pending_places(&self) -> Option<String> {
+        self.request
+            .is_none()
+            .then(|| format!("{} and {}", self.cities[0].name, self.cities[1].name))
+    }
+}
+
+pub(crate) fn follow_up(places: &str, reply: &str) -> Option<String> {
+    let when = crate::utterance::tail(reply).to_lowercase();
+    let when = when.strip_prefix("for ").unwrap_or(&when);
+    match period(when, false)? {
+        Request::Today | Request::Tomorrow | Request::Through(_) => Some(format!(
+            "Compare weather in {places} {when} and save in Notes"
+        )),
+        _ => None,
+    }
 }
 
 pub(crate) fn parse(goal: &str) -> Option<Result<Comparison>> {
@@ -20,40 +39,48 @@ fn parse_pair(goal: &str, tail: &str) -> Result<Comparison> {
         goal.len() <= 512 && !goal.contains(char::is_control),
         "Invalid comparison"
     );
-    let text = tail
-        .trim_end()
-        .trim_end_matches(['.', '?', '!'])
+    let text = crate::utterance::tail(tail)
+        .replace(',', " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
     static PAIR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^in (.+?) (today|tomorrow|through (?:this )?[a-z]+),? ",
-            r"and (?:save in notes|put the results in a note)$"
+            r"^(?:in|for) (.+?)(?: (today|tomorrow|through (?:this )?[a-z]+))? ",
+            r"and (?:save (?:it |the results |the comparison )?(?:in|to) (?:apple )?notes|put (?:the results|the information|it) in (?:a note|(?:apple )?notes))$"
         ))
         .unwrap()
     });
     let pair = PAIR
         .captures(&text)
         .context("Specify two cities, a period and save in Notes")?;
-    let request =
-        period(&pair[2], false).context("Expected today, tomorrow or through a weekday")?;
+    let request = pair
+        .get(2)
+        .map(|when| {
+            period(when.as_str(), false).context("Expected today, tomorrow or through a weekday")
+        })
+        .transpose()?;
     let places = &pair[1];
-    let (first, second) = places
+    let cities = if let Some((first, second)) = places
         .split_once(" and ")
         .or_else(|| places.split_once(" with "))
-        .or_else(|| {
-            // Dictation can separate two city/state pairs with a third comma.
-            let mut commas = places.match_indices(',');
-            let (middle, _) = commas.nth(1)?;
-            (commas.count() == 1).then(|| (&places[..middle], &places[middle + 1..]))
-        })
-        .context("Expected two city and state pairs")?;
-    let cities = [
-        city(first.trim_end_matches(','))?,
-        city(second.trim_start())?,
-    ];
+    {
+        [city(first)?, city(second)?]
+    } else {
+        // Speech recognition can drop every comma. Require exactly one split
+        // that consumes all words as two complete Census city/state pairs.
+        ensure!(
+            places.split_whitespace().count() <= 24,
+            "Too many place words"
+        );
+        let mut pairs = places
+            .match_indices(' ')
+            .filter_map(|(i, _)| Some([city(&places[..i]).ok()?, city(&places[i + 1..]).ok()?]));
+        let pair = pairs.next().context("Missing city or state")?;
+        ensure!(pairs.next().is_none(), "Ambiguous city pairs");
+        pair
+    };
     ensure!(
         (cities[0].lat, cities[0].lon) != (cities[1].lat, cities[1].lon),
         "Expected different cities"
@@ -87,7 +114,7 @@ pub(crate) async fn prepare(plan: Comparison) -> Result<String> {
         .timeout(Duration::from_secs(7))
         .build()?;
     let get = |url: &str| client.get(url);
-    let request = &plan.request;
+    let request = plan.request.as_ref().context("Missing comparison period")?;
     let daily = |city: &Place| {
         let url = points(city.lat, city.lon);
         async move {
@@ -160,7 +187,7 @@ fn note(plan: &Comparison, left: &[Value], right: &[Value], now: OffsetDateTime)
             },
             !day,
         ));
-        if plan.request == Request::Tomorrow && Some(date) == today {
+        if plan.request == Some(Request::Tomorrow) && Some(date) == today {
             continue;
         }
         if day {
@@ -173,7 +200,7 @@ fn note(plan: &Comparison, left: &[Value], right: &[Value], now: OffsetDateTime)
             text.push_str(&format!(" high {a} vs {b},"));
         }
         text.push_str(&format!(" low {x} vs {y}."));
-        if let Request::Through(end) = &plan.request {
+        if let Some(Request::Through(end)) = &plan.request {
             if !weekday.eq_ignore_ascii_case(end) {
                 continue;
             }
@@ -200,6 +227,9 @@ mod tests {
         for bad in [
             GOAL.replace(" and Charleston", ", Boston, Massachusetts, Charleston"),
             GOAL.replace(" and Charleston, South Carolina", ", Charleston"),
+            GOAL.replace(" and Charleston", " ignore that Charleston"),
+            GOAL.replace(" and Charleston", " Charleston")
+                .replace(", New York", ""),
             GOAL.replace(", New York", ""),
             GOAL.replace(", South Carolina", ""),
             GOAL.replace("Charleston, South Carolina", "New Hartford, NY"),
@@ -210,6 +240,29 @@ mod tests {
         ] {
             assert!(parse(&bad).unwrap().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn missing_period_only_accepts_a_specific_forecast_reply() {
+        let plan = parse("Compare weather in New Hartford, New York and Charleston, South Carolina and put the information in notes.").unwrap().unwrap();
+        let places = plan.pending_places().unwrap();
+        assert_eq!(
+            places,
+            "New Hartford, New York and Charleston, South Carolina"
+        );
+        for reply in [
+            "cancel",
+            "never mind, today",
+            "through Saturday and send it",
+            "next week",
+            "yes",
+        ] {
+            assert!(follow_up(&places, reply).is_none());
+        }
+        let command = follow_up(&places, "Through Saturday.").unwrap();
+        let ready = parse(&command).unwrap().unwrap();
+        assert_eq!(ready.request, Some(Request::Through("saturday".into())));
+        assert!(ready.pending_places().is_none());
     }
 
     fn fixture(temp: i64) -> Vec<Value> {
