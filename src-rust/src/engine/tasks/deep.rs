@@ -68,42 +68,20 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         return None;
     };
     let topic = topic.replace(", ", " ");
-    // Preserve Maine's postal abbreviation after a named location, while
-    // keeping relative requests like "near me" out of paid searches.
-    let privacy_text = topic
-        .strip_suffix(" ME")
-        .filter(|prefix| {
-            !matches!(
-                prefix
-                    .split_whitespace()
-                    .next_back()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "near" | "around" | "by" | "for" | "to" | "from" | "in" | "with"
-            )
-        })
-        .unwrap_or(&topic);
+    // Filter relative location phrases, not names or individual words in
+    // public subjects. The shared topic parser rejects command clauses.
+    static RELATIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:(?:near|around|by|from|close to|next to|nearest to)[ -]+",
+            r"(?:me|here|my|our)|(?:my|our)[ -]+(?:hotel|location|office|home|house|",
+            r"address|workplace|school|neighborhood|postcode|zip|inbox|files|contacts|",
+            r"notes|messages|emails|calendar|documents|records|accounts))\b"
+        ))
+        .unwrap()
+    });
     if !brief_goal::public_topic(&topic)
         || text.contains(char::is_control)
-        || privacy_text
-            .to_ascii_lowercase()
-            .split([' ', '-'])
-            .any(|s| {
-                matches!(
-                    s,
-                    "my" | "me"
-                        | "here"
-                        | "our"
-                        | "send"
-                        | "submit"
-                        | "delete"
-                        | "email"
-                        | "then"
-                        | "also"
-                        | "save"
-                )
-            })
+        || RELATIVE.is_match(&topic)
     {
         return Some(invalid);
     }
@@ -405,7 +383,26 @@ mod tests {
             parse("Compare five restaurants in Portland, ME using Google Places"),
             Some(Task::Report(_))
         ));
-        for text in ["near me", "near ME", "around me"] {
+        for subject in [
+            "email marketing",
+            "My Chemical Romance",
+            "open source software",
+        ] {
+            assert!(matches!(
+                parse(&format!(
+                    "Deep research {subject} and save a report in Notes"
+                )),
+                Some(Task::Report(_))
+            ));
+        }
+        for text in [
+            "near me",
+            "near ME",
+            "around me",
+            "near my hotel",
+            "by our office",
+            "and email my contacts",
+        ] {
             assert!(matches!(
                 parse(&format!(
                     "Compare five restaurants {text} using Google Places"
