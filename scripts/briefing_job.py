@@ -151,7 +151,7 @@ def prepare(folder, now=datetime.datetime.now, research=research_topics):
                     task.finish("cancelled", "none")
                     return
                 publish(final, {"day": today.isoformat(), **draft})
-                task.finish("completed" if results else "failed", "none")
+                task.finish("completed" if draft["news"] else "failed", "none")
 
 
 if __name__ == "__main__":

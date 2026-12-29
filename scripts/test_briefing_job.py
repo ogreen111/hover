@@ -23,6 +23,12 @@ class BriefingJob(unittest.TestCase):
         self.settings.write_text('{"local_only":false}')
         self.draft = self.folder / "draft.json"
 
+    def test_empty_feeds_record_failure_and_preserve_calendar(self):
+        prepare(self.folder, research=lambda cancelled: {"World": [], "Technology": []})
+        record, = (self.folder / "tasks").glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["state"], "failed")
+        self.assertTrue(json.loads(self.draft.read_text())["calendar"])
+
     def test_concurrent_ticks_and_next_day(self):
         calls = []
 
