@@ -738,7 +738,7 @@ impl Run<'_> {
                 let t = self.ticket;
                 tokio::task::spawn_blocking(move || {
                     ensure!(lock.live(t), "Window action stopped");
-                    dev.window_action(action, display_id, expected)
+                    dev.window_action(action, display_id, expected, &lock, t)
                 })
                 .await??
             }

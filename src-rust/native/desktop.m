@@ -3422,7 +3422,8 @@ int rd_set_volume(int mode, int value) {
     return (int)roundf(next * 100.0f);
 }
 // action: 1=left, 2=right, 3=maximize, 4=center, 5=minimize, 6=move_display
-bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay) {
+bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay,
+                      bool (*live)(const void *), const void *context) {
     @autoreleasepool {
         if (!AXIsProcessTrusted() || pid <= 0 || !wid)
             return false;
@@ -3433,8 +3434,13 @@ bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay)
         if (!target || [top()[@"id"] unsignedIntValue] != wid) { CFRelease(app); return false; }
         AXUIElementRef window = (__bridge AXUIElementRef)target;
         allowSlowAction(window);
+        BOOL (^current)(void) = ^BOOL{
+            NSDictionary *now = top();
+            return [now[@"pid"] intValue] == pid && [now[@"id"] unsignedIntValue] == wid &&
+                   [attribute(app, @"AXFocusedWindow") isEqual:target] && live(context);
+        };
         if (action == 5) {
-            bool ok = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
+            bool ok = current() && AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
             CFRelease(app);
             return ok;
         }
@@ -3477,14 +3483,42 @@ bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay)
             CFRelease(app);
             return false;
         }
+        // macOS may acknowledge a move before applying it, or constrain a
+        // resize at the old position. Keep the original window and work area.
+        CGRect goal = {pos, sz};
         AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &pos);
-        bool ok = posVal && AXUIElementSetAttributeValue(window, kAXPositionAttribute, posVal) == kAXErrorSuccess;
-        if (posVal) CFRelease(posVal);
-        if (ok && setSize) {
-            AXValueRef szVal = AXValueCreate(kAXValueCGSizeType, &sz);
-            ok = szVal && AXUIElementSetAttributeValue(window, kAXSizeAttribute, szVal) == kAXErrorSuccess;
-            if (szVal) CFRelease(szVal);
+        AXValueRef szVal = setSize ? AXValueCreate(kAXValueCGSizeType, &sz) : NULL;
+        bool ok = false;
+        for (int attempt = 0; attempt < 3 && posVal && (!setSize || szVal); attempt++) {
+            if (!current() || AXUIElementSetAttributeValue(window, kAXPositionAttribute, posVal) != kAXErrorSuccess)
+                break;
+            if (setSize && (!current() ||
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute, szVal) != kAXErrorSuccess))
+                break;
+            int stable = 0;
+            for (int poll = 0; poll < 5; poll++) {
+                usleep(40000);
+                if (!current()) goto finished;
+                // Missing position is not evidence of a window at (0, 0).
+                id point = attribute(window, @"AXPosition");
+                id size = attribute(window, @"AXSize");
+                CGRect actual;
+                if (!point || !size ||
+                    CFGetTypeID((__bridge CFTypeRef)point) != AXValueGetTypeID() ||
+                    CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID() ||
+                    !AXValueGetValue((__bridge AXValueRef)point, kAXValueCGPointType, &actual.origin) ||
+                    !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &actual.size) ||
+                    CGRectIsEmpty(actual)) goto finished;
+                stable = nearlySameFrame(actual, goal) ? stable + 1 : 0;
+                if (stable == 2) {
+                    ok = true;
+                    goto finished;
+                }
+            }
         }
+    finished:
+        if (posVal) CFRelease(posVal);
+        if (szVal) CFRelease(szVal);
         CFRelease(app);
         return ok;
     }

@@ -319,6 +319,8 @@ impl DesktopDriver for BrowserLabDriver {
         action: &str,
         display: Option<u32>,
         _expected: Option<(u32, u64)>,
+        _lock: &Interlock,
+        _ticket: u64,
     ) -> Result<String> {
         self.window_actions
             .lock()

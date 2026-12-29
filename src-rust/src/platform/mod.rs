@@ -732,6 +732,8 @@ pub trait DesktopDriver: Send + Sync + 'static {
         _action: &str,
         _display: Option<u32>,
         _expected: Option<(u32, u64)>,
+        _lock: &Interlock,
+        _ticket: u64,
     ) -> Result<String> {
         anyhow::bail!("Window management is available on macOS")
     }

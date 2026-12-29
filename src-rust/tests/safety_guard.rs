@@ -94,6 +94,8 @@ impl DesktopDriver for FixtureDevice {
         _: &str,
         _: Option<u32>,
         expected: Option<(u32, u64)>,
+        _lock: &Interlock,
+        _ticket: u64,
     ) -> Result<String> {
         assert_eq!(expected, Some((17, 6)));
         self.dispatches.fetch_add(1, SeqCst);

@@ -90,7 +90,14 @@ extern "C" {
     fn rd_open_app(app: *const c_char) -> bool;
     fn rd_hide_app(app: *const c_char) -> bool;
     fn rd_set_volume(mode: i32, value: i32) -> i32;
-    fn rd_window_action(pid: i32, wid: u32, action: i32, target_display: u32) -> bool;
+    fn rd_window_action(
+        pid: i32,
+        wid: u32,
+        action: i32,
+        target_display: u32,
+        live: extern "C" fn(*const c_void) -> bool,
+        context: *const c_void,
+    ) -> bool;
 }
 fn decode<T: DeserializeOwned>(raw: *mut c_char) -> Option<T> {
     if raw.is_null() {
@@ -1483,6 +1490,8 @@ impl DesktopDriver for Native {
         action: &str,
         display: Option<u32>,
         expected: Option<(u32, u64)>,
+        lock: &Interlock,
+        ticket: u64,
     ) -> Result<String> {
         let code = match action {
             "left" => 1,
@@ -1498,9 +1507,24 @@ impl DesktopDriver for Native {
             expected.is_none_or(|target| target == (win.pid, win.id)),
             "The window confirmed with Read screen is no longer in front."
         );
+        extern "C" fn live(context: *const c_void) -> bool {
+            // The native call is synchronous and never retains the context.
+            let (lock, ticket) = unsafe { &*context.cast::<(&Interlock, u64)>() };
+            lock.live(*ticket)
+        }
+        let context = (lock, ticket);
         ensure!(
-            unsafe { rd_window_action(win.pid as i32, win.id as u32, code, display.unwrap_or(0)) },
-            "Could not adjust the active window. Check Accessibility permission."
+            unsafe {
+                rd_window_action(
+                    win.pid as i32,
+                    win.id as u32,
+                    code,
+                    display.unwrap_or(0),
+                    live,
+                    std::ptr::from_ref(&context).cast(),
+                )
+            },
+            "Could not verify the requested window change. Check the window before trying again."
         );
         let label = match action {
             "left" => format!("Tiled {} to the left half.", win.app),
