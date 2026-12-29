@@ -30,14 +30,6 @@ pub(super) fn parse(text: &str) -> Option<Task> {
     }
 
     let topic = m["topic"].trim();
-    let topic = if topic
-        .get(..4)
-        .is_some_and(|s| s.eq_ignore_ascii_case("the "))
-    {
-        &topic[4..]
-    } else {
-        topic
-    };
     // Remove dictation punctuation only for a recognized public city/state pair.
     let normalized;
     let lower = topic.to_lowercase();
@@ -113,7 +105,7 @@ mod tests {
     fn distinguishes_missing_and_explicit_locations() {
         assert!(matches!(
             parse("Find the best restaurants near my hotel, compare their reviews, and save the top five in Notes."),
-            Some(Task::AskPlace { topic, selection: Selection::Ratings(5), textedit: false }) if topic == "best restaurants"
+            Some(Task::AskPlace { topic, selection: Selection::Ratings(5), textedit: false }) if topic == "the best restaurants"
         ));
         assert!(matches!(
             parse("Find restaurants near downtown Charleston, compare their reviews, and save the top three in Notes"),
@@ -153,6 +145,7 @@ mod tests {
         for subject in [
             "cafes near Portland OR",
             "fish and chips restaurants",
+            "The Who",
             "book stores",
             "draft beer",
             "cafes near Reserve LA",
