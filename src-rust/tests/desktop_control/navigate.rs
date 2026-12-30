@@ -1909,10 +1909,20 @@ async fn phase52_loading_item_does_not_block_review_of_other_controls() {
                 rect: item.rect,
             });
         } else {
+            let label = match role {
+                "AXRow" => "Loading...",
+                "AXCell" => "Loading 75%",
+                _ => "Loading",
+            };
             frame.targets[1].role = role.into();
+            frame.targets[1].label = label.into();
+            frame.spans.push(Span {
+                text: label.into(),
+                rect: frame.targets[1].rect,
+            });
             frame.scene_signals.push(Target {
                 role: "AXStaticText".into(),
-                label: "Loading".into(),
+                label: label.into(),
                 rect: frame.targets[1].rect,
                 ..Default::default()
             });

@@ -338,6 +338,13 @@ fn loading(f: &Frame) -> bool {
                     && amount.trim_end_matches('%').parse::<u32>().is_ok()
             })
     };
+    let standalone = |center| {
+        f.window.bounds.contains(center)
+            && !f
+                .targets
+                .iter()
+                .any(|item| item.role != "ocr" && item.rect.contains(center))
+    };
     // File names and ordinary controls can also say "Loading". In a
     // populated window, require a status role or explicit progress text.
     blank(f)
@@ -353,17 +360,15 @@ fn loading(f: &Frame) -> bool {
         || f.scene_signals.iter().any(|signal| {
             matches!(signal.role.as_str(), "AXStatus" | "AXStaticText")
                 && marker(&signal.label)
-                && !f
-                    .targets
-                    .iter()
-                    .any(|item| item.role != "ocr" && item.rect.contains(signal.rect.center()))
+                && signal.rect.valid()
+                && standalone(signal.rect.center())
         })
         || f.spans.iter().any(|span| {
             let text = span.text.trim();
-            span.rect.valid()
-                && f.window.bounds.contains(span.rect.center())
-                && marker(text)
+            marker(text)
                 && (text.ends_with("...") || text.ends_with(['…', '%']))
+                && span.rect.valid()
+                && standalone(span.rect.center())
         })
 }
 
