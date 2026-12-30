@@ -1867,3 +1867,28 @@ async fn phase52_ignores_one_noisy_ocr_frame_between_blank_and_native_reads() {
     assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
     assert!(d.actions().is_empty());
 }
+
+#[tokio::test]
+async fn phase52_loading_names_do_not_mask_a_stable_destination() {
+    for role in ["AXRow", "AXButton", "span"] {
+        let mut frame = view(&["Preferences", "More", "Loading"]);
+        frame.window.app = "Finder".into();
+        if role == "span" {
+            let item = frame.targets.pop().unwrap();
+            frame.spans.push(Span {
+                text: "Please wait".into(),
+                rect: item.rect,
+            });
+        } else {
+            frame.targets[2].role = role.into();
+        }
+        let d = ControlledDriver::new("macos", view(&[]));
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(frame.clone()), Ok(frame)]);
+        let result = navigate(d.clone(), GOAL, true).await.unwrap();
+        assert_eq!(result["located"], true);
+        assert!(d.actions().is_empty());
+    }
+}

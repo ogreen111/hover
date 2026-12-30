@@ -608,8 +608,13 @@ impl Run<'_> {
                     let pending = loading(&fresh);
                     was_blank = blank(&f);
                     allow_extra = waiting || pending || f.source != fresh.source;
-                    stable = !waiting
-                        && !pending
+                    // A file or label named “Loading” must not hide an already
+                    // visible destination. This path can only point, never click.
+                    let can_point = fresh
+                        .targets
+                        .iter()
+                        .any(|t| name(t) == route.destination && visible(&fresh, t));
+                    stable = ((!waiting && !pending) || can_point)
                         && f.source == fresh.source
                         && (first == budget || has_destination(&fresh))
                         && f.content_identity() == fresh.content_identity();
