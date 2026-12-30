@@ -2685,14 +2685,30 @@ bool rd_gesture_target(int pid, const char *role, const char *label, double x, d
         pid_t owner = -1;
         if (status != kAXErrorSuccess || !node || AXUIElementGetPid((__bridge AXUIElementRef)node, &owner) != kAXErrorSuccess || owner != pid)
             return false;
-        NSArray *v = readAttributes((__bridge AXUIElementRef)node);
-        if (v.count < 11 || !CGRectEqualToRect(boundsOf(v[5], v[6]), expected) ||
-            ([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]))
-            return false;
-        NSString *kind = validText(v[0]);
-        if ([kind isEqual:@"AXRadioButton"] && [validText(v[1]) isEqual:@"AXTabButton"])
-            kind = @"AXTabButton";
-        if (![kind isEqual:[NSString stringWithUTF8String:role]]) return false;
+        // A label can be the deepest hit inside a row, cell or link. Never
+        // climb through another actionable control to justify the gesture.
+        NSArray *v = nil;
+        NSString *wanted = [NSString stringWithUTF8String:role];
+        for (int depth = 0; ; depth++) {
+            AXUIElementRef element = (__bridge AXUIElementRef)node;
+            v = readAttributes(element);
+            if (v.count < 11 || ([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]))
+                return false;
+            NSString *kind = validText(v[0]);
+            if ([kind isEqual:@"AXRadioButton"] && [validText(v[1]) isEqual:@"AXTabButton"])
+                kind = @"AXTabButton";
+            if ([kind isEqual:wanted] && CGRectEqualToRect(boundsOf(v[5], v[6]), expected)) break;
+            if (depth >= 8 || ![@[@"AXStaticText", @"AXImage", @"AXGroup", @"AXCell"] containsObject:kind])
+                return false;
+            CFArrayRef actions = NULL;
+            AXError result = AXUIElementCopyActionNames(element, &actions);
+            NSArray *names = CFBridgingRelease(actions);
+            if (result != kAXErrorSuccess || !names || names.count) return false;
+            node = attribute(element, @"AXParent");
+            if (!node || CFGetTypeID((__bridge CFTypeRef)node) != AXUIElementGetTypeID() ||
+                AXUIElementGetPid((__bridge AXUIElementRef)node, &owner) != kAXErrorSuccess || owner != pid)
+                return false;
+        }
         NSString *name = validText(v[2]);
         if (!name.length) name = validText(v[3]);
         if (!name.length) name = validText(v[10]);
