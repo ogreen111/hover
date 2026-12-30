@@ -1638,6 +1638,7 @@ async fn window_monitor_phase44_verifies_pixel_only_changes_without_sharing() {
         .run("visual".into(), VISUAL_WATCH.into(), Origin::Local)
         .await;
     assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    assert_eq!(d.focus_calls.load(SeqCst), 1);
     let events = events.lock().unwrap();
     let updates = events
         .iter()
@@ -1659,6 +1660,29 @@ async fn window_monitor_phase44_verifies_pixel_only_changes_without_sharing() {
         assert!(!trace.contains(forbidden));
     }
     assert_eq!(brain.call_count(), 0);
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+}
+
+#[tokio::test]
+async fn window_monitor_phase44_failed_handoff_never_samples() {
+    let f = scene("Notes", &[("AXButton", "Fixture", 80., 40.)]);
+    let d = ControlledDriver::new("macos", f.clone());
+    *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+    d.focus_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow::anyhow!("Focus changed")));
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .push_back(vec![17; 96 * 96 * 3]);
+    let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run("handoff".into(), VISUAL_WATCH.into(), Origin::Local)
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "Focus changed");
+    assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
     assert!(d.actions().is_empty() && d.launches().is_empty());
 }
 

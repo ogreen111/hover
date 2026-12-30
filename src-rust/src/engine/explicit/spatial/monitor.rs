@@ -250,6 +250,7 @@ impl Run<'_> {
                 );
             }
             let key = (&f.window, &f.document, &f.x_page.url, &f.source);
+            let first_window = context.is_none();
             let original = context.get_or_insert_with(|| {
                 (
                     f.window.clone(),
@@ -335,6 +336,14 @@ impl Run<'_> {
                         lock.live(ticket) && Instant::now() < deadline,
                         "Watch ended."
                     );
+                    // Return command-bar focus once. Never reclaim it during a watch.
+                    if first_window {
+                        device.focus(&window)?;
+                        ensure!(
+                            lock.live(ticket) && Instant::now() < deadline,
+                            "Watch ended."
+                        );
+                    }
                     device.visual_sample(&window)
                 })
                 .await?;
