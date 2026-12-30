@@ -1,6 +1,7 @@
 // User-authored goals only. No model-generated steps or saved workflow replay.
 mod composition;
 mod deep;
+pub(super) mod navigate;
 use super::*;
 use crate::{
     navigation,
@@ -33,6 +34,7 @@ pub(super) enum Task {
     },
     CheckFields(Vec<&'static str>),
     Fill(Vec<(&'static str, String)>),
+    Navigate(navigate::Route),
     Guide(explicit::spatial::Guide),
     Create(OrganizerItem),
     SaveBrief {
@@ -55,6 +57,7 @@ impl Task {
             Self::Site { .. } => "Follow links on the current site",
             Self::CheckFields(_) => "Check empty browser fields",
             Self::Fill(_) => "Review browser fields",
+            Self::Navigate(_) => "Find a control with reviewed navigation",
             Self::Guide(_) => "Inspect window controls",
             Self::SaveBrief { textedit: true, .. } => "Draft research in TextEdit",
             Self::Create(OrganizerItem::Note(_)) | Self::SaveBrief { .. } => "Create an Apple note",
@@ -231,6 +234,12 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
+    if let Some(task) = navigate::parse(text) {
+        return Some(task);
+    }
+    if let Some(task) = explicit::spatial::plan(text) {
+        return Some(task);
+    }
     if let Some(task) = deep::parse(text) {
         return Some(task);
     }
@@ -521,7 +530,11 @@ impl Run<'_> {
 
     pub(super) fn update_progress(&self, status: &str, detail: &str) {
         if let Some((completed, total)) = self.progress {
-            self.engine.event("plan_progress",json!({"req_id":self.id,"completed":completed,"total":total,"status":status,"detail":detail}));
+            let mut progress = json!({"req_id":self.id,"completed":completed,"total":total,"status":status,"detail":detail});
+            if status == "watching" && self.watch_steerable() {
+                progress["steerable"] = json!(true);
+            }
+            self.engine.event("plan_progress", progress);
         }
     }
 
@@ -627,6 +640,9 @@ impl Run<'_> {
         }
         if let Task::CheckFields(labels) = task {
             return self.browser_fields(c, labels, None).await;
+        }
+        if let Task::Navigate(route) = task {
+            return self.navigate_window(c, route).await;
         }
         if let Task::Guide(guide) = task {
             return self.guide_window(c, guide).await;

@@ -474,3 +474,92 @@ Hover compares consecutive observations of the same window and document boundary
 From the checkout with the Rust toolchain and dependencies installed, run `python3 scripts/phase28-benchmark.py`. It runs the real task router against deterministic desktop fixtures, reports counts and pass rates for mapping, locating, safe stops and previews, and exits nonzero if a group is missing, ignored or failing. Use `cd src-rust && cargo test --offline --locked --test desktop_control phase28_` for individual failures. The fixtures represent Safari, Finder, Notes, TextEdit, Excel, Outlook and Teams. They do not open those applications. A passing safe stop means Hover declined an unsafe or ambiguous request.
 
 For a native check on a logged-in Mac with existing Accessibility permission, run `cd src-rust && cargo test --offline --locked --test desktop_control phase13_native_fixture -- --ignored`. The test reads a temporary Cocoa window by process ID and checks a field, a menu, a gear and duplicate Export buttons. It never types or clicks. The Phase 13 Vision checks above remain separate. No benchmark requires real documents or provider credentials.
+
+## Phase 29 — Plan steps in the active window
+
+Bring the target window forward. In **Safety** mode with **Read the active window** enabled, type one of these requests or use an active voice call. **Try a task → Plan how to fill out this form** fills in the command for you. Guide and Dry Run preview the inspection without reading the window.
+
+| Request | What Hover checks |
+| --- | --- |
+| “Plan how to search for football” | Finds a search field and checks for a search button. If only a search icon is visible, the plan stops at revealing the box. Ask again after the window changes. |
+| “Plan how to fill out this form” | Lists up to eight visible editable fields from top to bottom, left to right on the same row. Repeated roles in one area are numbered. Search fields are skipped. A document boundary, when available, excludes browser controls outside the page. |
+| “Plan how to open settings” | Looks for a gear, Settings or Preferences control and ends with a check before making changes. |
+| “Plan how to open the Format menu” | Looks for a single visible menu or menu button with the requested name. |
+| “Plan steps to switch to the Home tab” | Matches an accessible tab by its exact name, ignoring case. |
+
+These commands return numbered suggestions. Hover checks that the mapped controls agree across consecutive observations of the same window. It does not verify the outcome of a suggested action. Plans send no mouse or keyboard input, launch no apps, and cannot be replayed. Unsupported goals with the two planning prefixes stop locally. Hover stops for missing or ambiguous targets, overlapping fields and unstable layouts. A form plan uses positions and roles. It cannot infer which fields are required or group separate forms on a page.
+
+The planner uses local accessibility data and omits field values, observed labels and search terms from the steps. The original request may still appear in conversation history. A voice provider can process the spoken request and reply. Remote MCP commands cannot use this feature.
+
+From `src-rust`, run `cargo test --offline --locked --test desktop_control phase29_` for the offline cases. The Phase 28 native fixture command also checks plans for a form, a settings button and a named menu against a temporary Mac window.
+
+## Phases 30–40 — Reviewed navigation on Mac
+
+Bring the intended window forward. In Safety mode with **Read the active window** enabled, type **Navigate in this window to Settings** in Hover's command bar or console. The **Find Settings in this window** starter fills in that command. Guide and Dry Run show the proposed inspection without reading the window. Voice, MCP and YOLO cannot run this route.
+
+### Navigate to a control
+
+- **Phase 30.** Hover looks for an accessible control with the requested name, including common gear, search and overflow symbols. If it is hidden, Hover can propose a single visible disclosure button such as More, Show sidebar or All tools. You review every click. The app inspects the changed window and decides what to try next. It points to the destination and leaves it untouched.
+- **Phase 32.** Hover waits briefly for a loading or moving view to settle. It needs two matching observations. A dialog, protected control, partial scan or untrusted instruction stops the route. Close the dialog yourself and request a fresh route.
+- **Phase 34.** For an unfamiliar path, try **Navigate in this window to Preferences via Tools then Options**. Use the exact button labels. Hover checks for Preferences first and after each reviewed click. It stops early if the destination appears. Each review applies to one button. Up to five intermediate buttons are supported. A named route never falls back to an unrequested button.
+
+The intermediate controls must be accessible buttons. Menus that open a separate window, controls drawn only as pixels, and changing page titles may interrupt navigation. A destination can be located without being clickable. Check its role and location before taking action.
+
+### Transfer a selection between apps (Phase 31)
+
+Select a short line of non-sensitive text and type one of these requests.
+
+- **Copy the selected text from Preview to a new Apple note.**
+- **Copy the selected text from Preview to a new reminder.**
+- **Copy the selected text from Notes to a new reminder.**
+
+Read the review card before approving. The destination may sync with other devices. Hover reads the selection twice, checks the same source window and selection again after review, and requests a single verified write. It never uses the clipboard or automatically retries an uncertain write. The Mac must expose the selection through Accessibility in a supported text field or text area. Scanned pages and many PDF selections lack that support.
+
+### Learn from saved workflows (Phase 33)
+
+With recovery learning enabled, a unique record of more verified successes can break a tie between saved workflows with identical request text. A recent miss removes that advantage. Two consecutive misses pause automatic matching. Saved workflows remain hints for planning. They cannot grant approval. Turning learning off removes the outcome advantage without deleting the workflows.
+
+### Navigation reliability and safety
+
+| Phase | Check |
+| --- | --- |
+| 35 | Duplicate controls stop the route. Try **Navigate in this window to Export in the top right**. The location uses thirds of the window. Clipped controls and static text cannot complete the route. |
+| 36 | The process, window, title, bounds, observation source, available page URL and document boundary are checked throughout. A reviewed Show sidebar or Expand sidebar click can resize the document pane. Hover must verify the new boundary again. |
+| 37 | After approval, Hover checks the target and observation again before dispatch. A moved button, changed source, duplicate, dialog or unsafe observation invalidates the click. |
+| 38 | A repeated button or view stops the route. An unrelated update cannot advance to another already-visible button when the original control remains. Hover never retries a click with an uncertain result. |
+| 39 | Stop invalidates pending approvals. Rejecting a card ends the route. An old approval cannot authorize another step. |
+| 40 | Run `python3 scripts/phase40-benchmark.py` from the checkout. The offline benchmark checks Phases 28–40 and fails on missing groups, ignored cases or test failures. |
+
+The matrix is one test with 21 synthetic routes across Safari, Finder, Notes, TextEdit, Excel, Outlook and Teams layouts. It checks destination position, clicks and approval counts. It does not launch these apps or measure real-world completion rates. The separate native fixture command under Phase 28 also checks gear recognition and a duplicate Export button on a temporary Cocoa window. It does not click the live desktop.
+
+### On-screen guidance and changing direction
+
+Ask **Show me how to open settings**, **Show me how to search**, **Show me how to fill out this form** or **Show me how to open the Format menu** by typing or during active voice control. The **Try a task** panel includes a search example. In Safety mode with **Read the active window** enabled, Hover checks the window twice and highlights the first verified control. You perform the steps. **Plan how to** gives the same instructions without a highlight.
+
+During a reviewed **Navigate in this window** route, choose **Change target**, enter a visible control name such as **Export in the top right**, and choose **Find instead**. Hover skips the pending click and checks the same window again. It only points to the replacement. It does not undo or repeat completed steps. A missing or ambiguous target stops the route. To request a different path with intermediate buttons, cancel and start a new route.
+
+### Watch a window while you work
+
+Use Safety mode and enable **Read the active window**. Type **Watch for the Preview button** in Hover or say it during an active voice call. Hover checks the foreground window locally for up to 20 seconds. It points once the same visible control matches twice. Stop ends the watch.
+
+To switch apps first, try **Open Notes and show me how to search**. Hover accepts one supported app and checks the launched window before highlighting anything. This can bring an existing window to the foreground. Guide and Dry Run only preview the request.
+
+For a walkthrough, try **Guide me to the More button then the Options button then the Preview button**. You reveal each new control yourself. Each highlight shows its position in the sequence. Use two to five distinct named buttons, links, tabs, checkboxes, switches or menu items. The whole sequence shares the 20-second limit. If a later control is already visible, point to it directly. Hover does not verify that you clicked or that your task succeeded.
+
+A watch stops on changed window identity, title, bounds, available page URL, document boundary, dialog, unsafe content or ambiguous matches. It does not send mouse or keyboard input. The local watch uses Accessibility. An active voice call still uses its configured provider.
+
+For reviewed navigation, type **Find Settings in this window** or **Take me to Preferences in this window via Tools then Options**. These use the same review rules as **Navigate in this window**. The offline benchmark also checks coaching, watching, changing targets and these alternative phrasings.
+
+### Window monitoring and live corrections
+
+Type **Watch this window for changes** to monitor the foreground window locally for one minute. For a different duration, type **Watch this window for changes for 2 minutes**. Use one to five whole minutes. Hover reports additions and removals by control type and area after two matching Accessibility reads. It ignores label-only changes. The compact widget shows progress. Stop cancels monitoring. The monitor sends no input and does not stream video or report field values.
+
+During a short control watch, use the widget’s **+** button and type **Watch for the Preview button instead**. This replaces the remaining steps with one target. The window and original deadline stay fixed. Hover needs two fresh matches. During a voice call, the same correction works if the provider delivers it while the watch is still active. A correction cannot start a new task or approve a click.
+
+### Numbered form fields and reviewed navigation
+
+On Mac, try **Number the fields in this form**. Hover briefly outlines up to eight eligible fields together after checking that their locations are stable. Search boxes are excluded. Keep the fields inside one display’s work area. The numbers do not type, submit, or grant permission to fill the form.
+
+Type **Open Notes and find Settings in this window** to bring a supported app forward and look for a destination there. For a specific route, try **Open Safari then take me to Preferences in this window via Tools then Options** if those controls exist. Hover checks the app and window, reviews intermediate clicks and leaves the destination untouched. Use **Change target** on an eligible approval card to replace the destination without approving the pending click.
+
+For isolated Mac checks, run `bash scripts/check-review-window.sh` for approval cards and `bash scripts/check-review-window.sh --overlay` for numbered markers and single highlights. These use test windows. The offline benchmark uses simulated routes. Neither verifies a live provider or a real account workflow.

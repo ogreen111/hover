@@ -1,7 +1,7 @@
 use crate::model::{Rect, Target};
 
 // Native capture already excludes disabled controls. Target has no enabled flag.
-pub(super) fn describe(
+pub(in crate::engine) fn describe(
     target: &Target,
     bounds: Rect,
     document: Option<Rect>,

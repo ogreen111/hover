@@ -2299,6 +2299,10 @@ dialog dt {
 .confirm-card .review-heading {
   white-space: nowrap;
 }
+#navigation-target {
+  height: 36px;
+  padding-block: 6px;
+}
 .confirm-card .risk {
   align-self: start;
 }
@@ -2312,6 +2316,28 @@ dialog dt {
 [data-surface='overlay'] {
   pointer-events: none;
   background: transparent;
+}
+.field-markers > div {
+  position: absolute;
+  overflow: hidden;
+  border-radius: 4px;
+  box-shadow:
+    inset 0 0 0 1px var(--theme-background),
+    inset 0 0 0 3px var(--theme-accent),
+    inset 0 0 0 4px var(--theme-background);
+}
+.field-markers span {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  width: min(18px, 100%);
+  height: min(18px, 100%);
+  border-bottom-left-radius: 5px;
+  background: var(--theme-foreground);
+  color: var(--theme-background);
+  font: 700 13px/1 var(--mono);
 }
 .reticle {
   position: absolute;

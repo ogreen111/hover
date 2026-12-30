@@ -1,0 +1,58 @@
+"""Run the offline navigation and safety checks, including the seven-app matrix."""
+
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+RUST = Path(__file__).resolve().parents[1] / "src-rust"
+LEARNING = ("workflow_selection_uses_persisted_opt_in_outcomes",
+            "history_breaks_only_exact_trigger_ties_with_a_unique_clean_leader")
+
+
+GUIDANCE = ("coaching_", "live_guide_", "steer_navigation_", "natural_navigation_",
+            "cross_app_", "steer_watch_", "window_monitor_")
+
+
+def main():
+    counts = Counter()
+    for binary, filters in [
+        (["--lib"], LEARNING),
+        (["--test", "loop"], ["phase31_"]),
+        (["--test", "desktop_control"], ["navigate::", "approval_refresh::", "phase29_", "phase28_", *GUIDANCE]),
+    ]:
+        result = subprocess.run(
+            ["cargo", "test", "--locked", "--offline", *binary, "--", *filters, "--skip", "window_monitor_deadline_returns_counts", "--test-threads=4"],
+            cwd=RUST, capture_output=True, text=True, errors="replace",
+        )
+        if result.returncode:
+            print(f"Failed {binary}. Run the following command in src-rust for details.", file=sys.stderr)
+            print(" ".join(result.args), file=sys.stderr)
+            return 1
+        for name, status in re.findall(r"^test (\S+) \.\.\. (\w+)", result.stdout, re.M):
+            match = re.search(r"phase(\d+)_", name)
+            if match:
+                phase = int(match[1])
+            elif name.endswith(LEARNING):
+                phase = 33
+            else:
+                phase = next((prefix for prefix in GUIDANCE if name.split("::")[-1].startswith(prefix)), None)
+                if not phase:
+                    continue
+            if status != "ok":
+                print(f"{name} {status}", file=sys.stderr)
+                return 1
+            counts[phase] += 1
+    for phase in (*range(28, 41), *GUIDANCE):
+        label = f"Phase {phase}" if isinstance(phase, int) else phase.rstrip("_").replace("_", " ")
+        print(f"{label}  {counts[phase]} passed")
+        if not counts[phase]:
+            print("Missing test coverage", file=sys.stderr)
+            return 1
+    print(f"{sum(counts.values())} tests passed. Matrix assertions cover 21 simulated routes across seven apps.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

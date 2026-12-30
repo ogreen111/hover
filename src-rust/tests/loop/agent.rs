@@ -22,6 +22,8 @@ struct Device {
 
     selection: Option<&'static str>,
     selection_reads: AtomicUsize,
+    preview_selection: bool,
+    changed_after_review: bool,
     change_selection: bool,
     scroll_sources: Vec<&'static str>,
     sensitive_title: bool,
@@ -205,7 +207,14 @@ impl DesktopDriver for Device {
         );
         let read = self.observations.fetch_add(1, SeqCst) + 1;
         if self.selection.is_some() && self.destinations.lock().unwrap().is_empty() {
-            return self.window.observe(pixels);
+            let mut frame = self.window.observe(pixels)?;
+            if self.preview_selection {
+                frame.window.app = "Preview".into();
+            }
+            if self.replaced_from.is_some_and(|from| read >= from) {
+                frame.window.id += 1;
+            }
+            return Ok(frame);
         }
         if self.mac_launch
             && (read <= self.missing_reads
@@ -574,7 +583,8 @@ impl DesktopDriver for Device {
     fn selected_text(&self, w: &WindowInfo) -> Result<String> {
         assert_eq!((w.pid, w.id), (17, 6));
         let n = self.selection_reads.fetch_add(1, SeqCst);
-        Ok(if n > 0 && self.change_selection {
+        let changed = (n > 0 && self.change_selection) || (n >= 2 && self.changed_after_review);
+        Ok(if changed {
             "different"
         } else {
             self.selection.unwrap()
@@ -5098,6 +5108,116 @@ async fn phase7_requires_desktop_access_before_starting() {
     assert!(lab.run(TWO_APPS).await.is_err());
     assert_eq!(lab.launches(), 0);
     assert_eq!(lab.d.observations.load(SeqCst), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase31_transfer_reviews_and_saves_once() {
+    for (source, target, kind, route) in [
+        ("Preview", "Apple note", "Note", "transfer.note"),
+        ("Notes", "reminder", "Reminder", "transfer.reminder"),
+        ("Preview", "reminder", "Reminder", "transfer.reminder"),
+    ] {
+        let goal = format!("Copy the selected text from {source} to a new {target}.");
+        let preview = preview::preview(&goal, Default::default());
+        assert_eq!((preview.route, preview.detail.as_str()), (route, source));
+        assert!(preview.reads_screen);
+        let lab = launch_edit(Device {
+            selection: Some("Check the forecast"),
+            preview_selection: source == "Preview",
+            existing_editor: true,
+            ..Default::default()
+        });
+        let job = lab.start(&goal, Origin::Local);
+        let card = lab.review().await;
+        assert!(card.label.contains(source) && card.details.contains("Check the forecast"));
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 2);
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = job.await.unwrap().unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 4);
+        assert_eq!(
+            *lab.d.items.lock().unwrap(),
+            [format!(r#"{kind}("Check the forecast")"#)]
+        );
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+        assert!(!result.to_string().contains("Check the forecast"));
+        assert!(!serde_json::to_string(&lab.rt.store.history().unwrap())
+            .unwrap()
+            .contains("Check the forecast"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase31_transfer_rechecks_before_writing_and_never_retries() {
+    for case in ["decline", "window", "selection", "uncertain"] {
+        let lab = launch_edit(Device {
+            selection: Some("Check the forecast"),
+            replaced_from: (case == "window").then_some(2),
+            changed_after_review: case == "selection",
+            uncertain_item: case == "uncertain",
+            ..Default::default()
+        });
+        let job = lab.start(
+            "Copy selected text from Notes to a new reminder",
+            Origin::Local,
+        );
+        let card = lab.review().await;
+        lab.rt.respond(&card.nonce, case != "decline").unwrap();
+        assert!(job.await.unwrap().is_err());
+        assert_eq!(
+            lab.d.items.lock().unwrap().len(),
+            usize::from(case == "uncertain")
+        );
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase31_transfer_restricts_origin_mode_and_selection() {
+    let lab = launch_edit(Device {
+        selection: Some("hello"),
+        ..Default::default()
+    });
+    let goal = "Copy selected text from Notes to a new reminder";
+    assert!(lab
+        .rt
+        .run_local_voice("spoken".into(), goal.into())
+        .await
+        .is_err());
+    assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
+
+    for (origin, mode, target, text) in [
+        (Origin::Voice, Mode::Drive, "reminder", "hello"),
+        (Origin::Mcp, Mode::Drive, "reminder", "hello"),
+        (Origin::Local, Mode::DryRun, "reminder", "hello"),
+        (Origin::Local, Mode::Yolo, "reminder", "hello"),
+        (Origin::Local, Mode::Drive, "Apple note", "hello"),
+        (Origin::Local, Mode::Drive, "reminder and send it", "hello"),
+        (
+            Origin::Local,
+            Mode::Drive,
+            "reminder",
+            "password is private",
+        ),
+    ] {
+        let lab = launch_edit(Device {
+            selection: Some(text),
+            ..Default::default()
+        });
+        *lab.rt.mode.lock().unwrap() = mode;
+        let goal = format!("Copy selected text from Notes to a new {target}");
+        let result = lab.start(&goal, origin).await.unwrap();
+        assert_eq!(result.is_ok(), mode == Mode::DryRun);
+        if text == "hello" {
+            assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
+        }
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -16,8 +16,9 @@
       style.visibility === 'visible' && style.opacity !== '0'
   }
   try {
+    const navigation = card.req_id === 'navigation'
     const deadline = performance.now() + 3000
-    while ($('#action-title')?.textContent !== card.label || $('#review-context')?.textContent !== card.details) {
+    while ($('#action-title')?.textContent !== card.label || $('#review-context')?.textContent !== (navigation ? card.context : card.details)) {
       check(performance.now() < deadline, 'Timed out waiting for exact title and details')
       await new Promise((resolve) => setTimeout(resolve, 30))
     }
@@ -28,16 +29,26 @@
     const approve = $('[data-action="approve"]')
     const field = card.req_id === 'field'
     check(innerWidth === 424 && innerHeight === 226, 'Unexpected approval window size')
-    check(visible($('#action-title')) && visible(context) && context.classList.contains('expanded') &&
-      details.getAttribute('aria-expanded') === 'true', 'Approval details are not expanded and visible')
-    check(visible($('#risk-score')) && $('#risk-score').textContent === (field ? 'Form entry' : 'New tab'),
+    check(visible($('#action-title')) && visible(context) && context.classList.contains('expanded') === !navigation &&
+      details.getAttribute('aria-expanded') === String(!navigation), 'Wrong approval detail state')
+    check(visible($('#risk-score')) && $('#risk-score').textContent === (navigation ? '15% risk' : field ? 'Form entry' : 'New tab'),
       'Incorrect approval badge')
     check(document.activeElement === cancel, 'Cancel is not focused')
-    for (const button of [details, cancel, approve]) {
+    const change = $('[data-action="change-target"]')
+    check(change.hidden === !navigation, 'Incorrect change target visibility')
+    const buttons = [details, cancel, approve]
+    if (navigation) {
+      buttons.push(change)
+      check(visible($('.timer')) && change.getBoundingClientRect().right <= $('.timer').getBoundingClientRect().left,
+        'Change target obscures countdown')
+      change.click()
+      check($('#navigation-target').hidden, 'Untrusted click opened destination editor')
+    }
+    for (const button of buttons) {
       check(!button.disabled && visible(button) && button.scrollWidth <= button.clientWidth &&
         button.scrollHeight <= button.clientHeight, 'Approval button disabled, hidden or clipped')
     }
-    if (!field) {
+    if (!field && !navigation) {
       check(context.scrollHeight > context.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(context).overflowY),
         'Long link is not scrollable')
     }

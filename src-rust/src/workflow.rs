@@ -344,7 +344,10 @@ pub(crate) fn repeat_key(request: &str, steps: &[WorkflowStep]) -> String {
 
 pub(crate) const PAUSE_AFTER: i64 = 2;
 
-pub(crate) fn matched<'a>(current: &str, saved: &'a [Workflow]) -> Option<&'a Workflow> {
+pub(crate) fn matched<'a>(
+    current: &str,
+    saved: &'a [(Workflow, i64, i64)],
+) -> Option<&'a Workflow> {
     let current_terms = terms(current);
     let current_verb = action_word(current);
     if current_terms.is_empty() {
@@ -352,8 +355,9 @@ pub(crate) fn matched<'a>(current: &str, saved: &'a [Workflow]) -> Option<&'a Wo
     }
     let mut ranked: Vec<_> = saved
         .iter()
-        .filter(|workflow| action_word(&workflow.request) == current_verb)
-        .filter_map(|workflow| {
+        .filter(|(workflow, _, _)| action_word(&workflow.request) == current_verb)
+        .filter_map(|candidate| {
+            let workflow = &candidate.0;
             let earlier = terms(&workflow.request);
             if [
                 "not", "except", "exclude", "only", "without", "instead", "unpinned",
@@ -373,7 +377,7 @@ pub(crate) fn matched<'a>(current: &str, saved: &'a [Workflow]) -> Option<&'a Wo
             }
             let common = earlier.intersection(&current_terms).count();
             if common == earlier.len() && common == current_terms.len() {
-                return Some((1., workflow));
+                return Some((1., candidate));
             }
             if common < 3 || common * 3 < earlier.len() * 2 || common * 3 < current_terms.len() * 2
             {
@@ -381,16 +385,32 @@ pub(crate) fn matched<'a>(current: &str, saved: &'a [Workflow]) -> Option<&'a Wo
             }
             Some((
                 2. * common as f32 / (earlier.len() + current_terms.len()) as f32,
-                workflow,
+                candidate,
             ))
         })
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    match ranked.as_slice() {
-        [(score, _), (runner_up, _), ..] if score - runner_up < 0.08 => None,
-        [(_, workflow), ..] => Some(*workflow),
-        _ => None,
+    let &(best, (workflow, _, misses)) = ranked.first()?;
+    if ranked.get(1).is_none_or(|(score, _)| best - score >= 0.08) {
+        return (*misses < PAUSE_AFTER).then_some(workflow);
     }
+
+    // Term sets lose order and numbers. Only an exact trigger can win an
+    // ambiguous match on history, and a recent miss removes that advantage.
+    let mut leader = None;
+    let mut most_wins = 0;
+    for (_, (workflow, wins, misses)) in ranked {
+        if *misses != 0 || *wins == 0 || !workflow.request.eq_ignore_ascii_case(current) {
+            continue;
+        }
+        if *wins > most_wins {
+            most_wins = *wins;
+            leader = Some(workflow);
+        } else if *wins == most_wins {
+            leader = None;
+        }
+    }
+    leader
 }
 
 fn action_word(text: &str) -> String {
@@ -468,15 +488,16 @@ mod tests {
             page_link_steps(true, true, false),
             &Redactor::default(),
         );
+        let candidates = [(saved.clone(), 0, 0)];
         let library = [saved];
         assert!(matched(
             "Open every post on my feed in a brand new tab, excluding any pinned posts.",
-            &library
+            &candidates
         )
         .is_some());
         assert!(matched(
             "Open up each non-pinned post in my feed in new tabs",
-            &library
+            &candidates
         )
         .is_some());
         for goal in [
@@ -485,7 +506,7 @@ mod tests {
             "Open every post on this feed in a new tab",
             "Open every unpinned post on this feed in a new window",
         ] {
-            assert!(matched(goal, &library).is_none(), "{goal}");
+            assert!(matched(goal, &candidates).is_none(), "{goal}");
         }
         let name = library[0].name.clone();
         for goal in [
@@ -499,8 +520,45 @@ mod tests {
         }
         assert!(named("Run my Unknown workflow", &library).is_none());
         assert!(named(&format!("What is the {name} workflow"), &library).is_none());
-        let ambiguous = [library[0].clone(), library[0].clone()];
+        let ambiguous = [candidates[0].clone(), candidates[0].clone()];
         assert!(matched(&library[0].request, &ambiguous).is_none());
+    }
+
+    #[test]
+    fn history_breaks_only_exact_trigger_ties_with_a_unique_clean_leader() {
+        let goal = "Open 2 reports in tabs";
+        let candidate = |name: &str, request: &str, wins, misses| {
+            let mut saved = Workflow::from_run(
+                request,
+                page_link_steps(false, false, false),
+                &Redactor::default(),
+            );
+            saved.name = name.into();
+            (saved, wins, misses)
+        };
+        let mut saved = [
+            candidate("A", goal, 1, 0),
+            candidate("B", goal, 3, 0),
+            candidate("C", goal, 100, 1),
+            candidate("D", goal, 100, PAUSE_AFTER),
+            candidate("E", "Open 20 reports in tabs", 100, 0),
+        ];
+        assert_eq!(matched(goal, &saved).unwrap().name, "B");
+        saved.reverse();
+        assert_eq!(matched(goal, &saved).unwrap().name, "B");
+        saved[4].1 = 3;
+        assert!(matched(goal, &saved).is_none());
+        for changed in [
+            "Open 3 reports in tabs",
+            "Open tabs in 2 reports",
+            "Open 2 reports in windows",
+            "Open only 2 reports in tabs",
+            "Close 2 reports in tabs",
+        ] {
+            assert!(matched(changed, &saved).is_none(), "{changed}");
+        }
+        assert!(matched(goal, &[candidate("A", goal, 8, 1)]).is_some());
+        assert!(matched(goal, &[candidate("A", goal, 8, 2)]).is_none());
     }
 
     #[test]

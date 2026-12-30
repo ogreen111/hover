@@ -2,7 +2,7 @@ use super::{json, tasks::Task, Duration, Mode, Run, Session, Value};
 use crate::engine::screen_map::{self, Query};
 use crate::navigation;
 use regex::Regex;
-use std::sync::LazyLock;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use crate::{
     guard,
@@ -73,12 +73,202 @@ fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Targ
     Ok(target)
 }
 
+enum Watch {
+    Off,
+    Control,
+    Changes(u64),
+}
+
+type Layout = BTreeMap<(&'static str, &'static str), usize>;
+
+fn layout(frame: &Frame) -> Layout {
+    let mut counts = Layout::new();
+    for target in &frame.targets {
+        if let Some((kind, area)) =
+            screen_map::layout::describe(target, frame.window.bounds, frame.document)
+        {
+            // Icon classifications can depend on the label. Ignore those distinctions.
+            let role = if target.role.eq_ignore_ascii_case("AXButton")
+                || target.role.eq_ignore_ascii_case("button")
+            {
+                "button"
+            } else {
+                kind
+            };
+            *counts.entry((role, area)).or_default() += 1;
+        }
+    }
+    counts
+}
+
+#[derive(Default)]
+struct Changes {
+    baseline: Option<Layout>,
+    updates: usize,
+    added: usize,
+    removed: usize,
+}
+
+impl Changes {
+    fn verify(&mut self, before: &Frame, current: &Frame) -> Option<String> {
+        let next = layout(current);
+        if self.baseline.as_ref() == Some(&next) || layout(before) != next {
+            return None;
+        }
+        let previous = self.baseline.replace(next)?;
+        let next = self.baseline.as_ref().unwrap();
+        let mut details = Vec::new();
+        for (from, to, action, total) in [
+            (&previous, next, "added", &mut self.added),
+            (next, &previous, "removed", &mut self.removed),
+        ] {
+            for (&(role, area), &count) in to {
+                let n = count.saturating_sub(*from.get(&(role, area)).unwrap_or(&0));
+                if n > 0 {
+                    *total += n;
+                    if details.len() < 3 {
+                        details.push(format!("{role} ({area}) {action} ×{n}"));
+                    } else if details.len() == 3 {
+                        details.push("…".into());
+                    }
+                }
+            }
+        }
+        self.updates += 1;
+        Some(format!(
+            "Change {}. {}. Total added {}, removed {}.",
+            self.updates,
+            details.join(", "),
+            self.added,
+            self.removed
+        ))
+    }
+
+    fn finish(&self) -> Result<Value> {
+        ensure!(self.baseline.is_some(), "Could not verify a stable layout.");
+        Ok(
+            json!({"verified":true,"executed":false,"changes":self.updates,
+            "added":self.added,"removed":self.removed,
+            "answer":format!("Watch ended. Verified layout changes: {}. Controls added: {}. Controls removed: {}. No input sent.", self.updates, self.added, self.removed)}),
+        )
+    }
+}
+
 pub(in crate::engine) struct Guide {
     app: Option<&'static str>,
     label: Option<String>,
     region: String,
     visual: bool,
     query: Query,
+    watch: Watch,
+    next: std::collections::VecDeque<String>,
+}
+
+pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
+    let request = crate::utterance::core(text).to_lowercase();
+    if request.starts_with("watch this window") {
+        let minutes = match request.strip_prefix("watch this window for changes") {
+            Some("" | " for 1 minute" | " for one minute") => 1,
+            Some(" for 2 minutes" | " for two minutes") => 2,
+            Some(" for 3 minutes" | " for three minutes") => 3,
+            Some(" for 4 minutes" | " for four minutes") => 4,
+            Some(" for 5 minutes" | " for five minutes") => 5,
+            _ => {
+                return Some(Task::Invalid(
+                    "Watch this window for changes for 1 to 5 whole minutes.",
+                ))
+            }
+        };
+        return Some(Task::Guide(Guide {
+            app: None,
+            label: None,
+            region: String::new(),
+            visual: false,
+            query: Query::All,
+            watch: Watch::Changes(minutes),
+            next: Default::default(),
+        }));
+    }
+    // Resolve the entire request before launching anything. Planning alone never launches an app.
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^open (.+?),? (?:and then |and |then )((?:show me how to|watch for|guide me to) .+)$",
+        )
+        .unwrap()
+    });
+    let (app, request) = if let Some(parts) = OPEN.captures(&request) {
+        let Some(app) = navigation::application(&parts[1]) else {
+            return Some(Task::Invalid("Name one supported app to inspect."));
+        };
+        (Some(app), parts.get(2)?.as_str())
+    } else {
+        (None, request.as_str())
+    };
+    if request.starts_with("watch for ") || request.starts_with("guide me to ") {
+        let invalid = Task::Invalid("Try “Watch for the Preview button” or “Guide me to the More button then the Preview button”.");
+        let single = request.starts_with("watch for ");
+        let names = request
+            .strip_prefix("watch for ")
+            .or_else(|| request.strip_prefix("guide me to "))?;
+        let mut labels = names
+            .split(" then ")
+            .take(6)
+            .map(|s| s.strip_prefix("the ").unwrap_or(s).to_owned())
+            .collect::<std::collections::VecDeque<_>>();
+        if (single && labels.len() != 1) || (!single && !(2..=5).contains(&labels.len())) {
+            return Some(invalid);
+        }
+        static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (?:button|link|tab|checkbox|switch|menu item)$").unwrap()
+        });
+        if labels.iter().enumerate().any(|(i, s)| {
+            !CONTROL.is_match(s)
+                || labels.iter().take(i).any(|prev| prev == s)
+                || guard::danger(s)
+                || guard::injected(s)
+        }) {
+            return Some(invalid);
+        }
+        return Some(Task::Guide(Guide {
+            app,
+            label: labels.pop_front(),
+            region: String::new(),
+            visual: false,
+            query: Query::All,
+            watch: Watch::Control,
+            next: labels,
+        }));
+    }
+    let mut words = request.split_whitespace();
+    let coach = match words.next()? {
+        "plan" if matches!(words.next()?, "how" | "steps") => false,
+        "show"
+            if words.next()?.eq_ignore_ascii_case("me")
+                && words.next()?.eq_ignore_ascii_case("how") =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    if !words.next()?.eq_ignore_ascii_case("to") {
+        return None;
+    }
+    let request = words.collect::<Vec<_>>().join(" ");
+    let Some(goal) = screen_map::Goal::parse(&request) else {
+        if coach {
+            return Some(Task::Invalid("Try “Show me how to search”, “Show me how to fill out this form”, “Show me how to open settings”, or name a menu or tab."));
+        }
+        return Some(Task::Invalid("Try “Plan how to search”, “Plan how to fill out this form”, “Plan how to open settings”, or name a menu or tab."));
+    };
+    Some(Task::Guide(Guide {
+        app,
+        label: None,
+        region: String::new(),
+        watch: Watch::Off,
+        next: Default::default(),
+        visual: false,
+        query: Query::Plan { goal, coach },
+    }))
 }
 
 pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
@@ -87,6 +277,8 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
             app: None,
             label: None,
             region: String::new(),
+            watch: Watch::Off,
+            next: Default::default(),
             visual: false,
             query,
         }));
@@ -120,6 +312,8 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
     Some(Task::Guide(Guide {
         app,
         query: Query::All,
+        watch: Watch::Off,
+        next: Default::default(),
         visual: m.get(2).is_some(),
         label: m.get(2).or_else(|| m.get(3)).map(|s| s.as_str().to_owned()),
         region: m.get(4).map_or_else(String::new, |s| {
@@ -176,10 +370,10 @@ impl Run<'_> {
     pub(in crate::engine) async fn guide_window(
         &mut self,
         c: &Session<'_>,
-        guide: Guide,
+        mut guide: Guide,
     ) -> Result<Value> {
         guide.query.validate(&c.k.redactor)?;
-        if let Some(label) = &guide.label {
+        for label in guide.label.iter().chain(guide.next.iter()) {
             ensure!(
                 !c.k.redactor.secret(label) && !guard::injected(label),
                 "Use a plain control label."
@@ -189,7 +383,36 @@ impl Run<'_> {
             || "Inspect the active window".to_owned(),
             |app| format!("Open and verify {app}"),
         );
-        let second = if guide.visual {
+        let watching = !matches!(guide.watch, Watch::Off);
+        let monitoring = matches!(guide.watch, Watch::Changes(_));
+        let description;
+        let second = if let Watch::Changes(minutes) = guide.watch {
+            ensure!(
+                self.origin == super::Origin::Local,
+                "Ask to watch this window locally."
+            );
+            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            description = format!("Watch this window locally for layout changes for {minutes} {unit} or until stopped, without sending input");
+            description.as_str()
+        } else if watching {
+            "Watch this window for up to 20 seconds and highlight matching controls without clicking"
+        } else if matches!(
+            guide.query,
+            Query::Plan {
+                goal: screen_map::Goal::NumberFields,
+                ..
+            }
+        ) {
+            ensure!(
+                self.engine.device.supports().platform == "macos",
+                "Field numbering requires Mac."
+            );
+            "Verify and number up to eight visible form fields without editing them"
+        } else if matches!(guide.query, Query::Plan { coach: true, .. }) {
+            "Verify the controls, highlight the first one and suggest steps without sending input"
+        } else if matches!(guide.query, Query::Plan { .. }) {
+            "Verify the controls and suggest steps without sending input"
+        } else if guide.visual {
             "Check visible text twice locally without clicking"
         } else if guide.label.is_some() || guide.query.is_find() {
             "Verify and point to one control without clicking"
@@ -210,9 +433,17 @@ impl Run<'_> {
                 "Screen recording access is required to locate visible text."
             );
         }
+        let mut steps = vec![first.as_str(), second];
+        steps.extend(
+            guide
+                .next
+                .iter()
+                .map(|_| "Verify and highlight the next control"),
+        );
+        let mut total = steps.len();
         self.engine
-            .event("plan", json!({"req_id":self.id,"steps":[first,second]}));
-        self.report(0, 2, "running", &first);
+            .event("plan", json!({"req_id":self.id,"steps":steps}));
+        self.report(0, total, "running", &first);
         let mut expected = None;
         if let Some(app) = guide.app {
             ensure!(
@@ -233,7 +464,45 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         let mut previous: Option<Frame> = None;
-        for attempt in 0..3 {
+        let mut changes = Changes::default();
+        let seconds = match guide.watch {
+            Watch::Changes(minutes) => minutes * 60,
+            _ => 20,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+        // A watch only observes and points. The user must be able to reveal controls.
+        if watching {
+            self.engine.lock.hands_off(self.ticket);
+        }
+        let mut highlights = 0;
+        let mut match_after = 0;
+        for attempt in 0.. {
+            if !monitoring && attempt == if watching { 50 } else { 3 } {
+                break;
+            }
+            if monitoring && std::time::Instant::now() >= deadline {
+                break;
+            }
+            if watching {
+                tokio::time::timeout_at(deadline.into(), self.ready())
+                    .await
+                    .context("Watch expired.")??;
+                if monitoring || expected.is_some() {
+                    let device = self.engine.device.clone();
+                    let front = tokio::task::spawn_blocking(move || device.observe_front_window())
+                        .await?
+                        .filter(|&(pid, id)| pid != 0 && id != 0)
+                        .context("Cannot verify the active window.")?;
+                    ensure!(
+                        expected.is_none_or(|pin| pin == front),
+                        "Focus changed. Watch stopped."
+                    );
+                    expected = Some(front);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
             self.check_drive_mode()?;
             let f = if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
                 self.ready().await?;
@@ -260,6 +529,42 @@ impl Run<'_> {
                     && !f.targets.iter().any(|t| t.protected),
                 "Cannot verify a complete, safe window."
             );
+            if watching {
+                let device = self.engine.device.clone();
+                let window = f.window.clone();
+                tokio::task::spawn_blocking(move || device.check_dialog(&window)).await??;
+                self.check_drive_mode()?;
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            // Keep the window pin and deadline, discard the old route and its match evidence.
+            let replacement = if matches!(guide.watch, Watch::Control) {
+                self.engine.take_watch(self.ticket)
+            } else {
+                None
+            };
+            let redirected = replacement.is_some();
+            if let Some(label) = replacement {
+                // This read may already have been underway when the correction arrived.
+                match_after = attempt + 2;
+                guide.label = Some(label);
+                guide.next.clear();
+                total = highlights + 2;
+                steps.truncate(total);
+                steps[total - 1] = "Verify and highlight the replacement control";
+                self.engine
+                    .event("plan", json!({"req_id":self.id,"steps":steps}));
+            }
+            if watching {
+                for next in &guide.next {
+                    ensure!(
+                        locate(&f, next, "")?.is_none(),
+                        "A later control is already visible. Point to it directly."
+                    );
+                }
+            }
             if guide.visual && attempt == 0 {
                 self.report(1, 2, "running", second);
                 previous = Some(f);
@@ -268,7 +573,7 @@ impl Run<'_> {
             let current = guide
                 .label
                 .as_ref()
-                .filter(|_| !guide.visual)
+                .filter(|_| !guide.visual && !redirected)
                 .map(|label| locate(&f, label, &guide.region))
                 .transpose()?
                 .flatten();
@@ -276,11 +581,16 @@ impl Run<'_> {
                 ensure!(
                     before.window == f.window
                         && before.document == f.document
+                        && before.x_page.url == f.x_page.url
                         && (guide.visual || before.source == f.source),
                     "Window changed during inspection."
                 );
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
-                if let Some(label) = &guide.label {
+                if monitoring {
+                    if let Some(detail) = changes.verify(before, &f) {
+                        self.report(1, total, "watching", &detail);
+                    }
+                } else if let Some(label) = &guide.label {
                     if guide.visual {
                         let (parts, rect) = visual_match(&f, label, &guide.region)?;
                         if attempt == 2 {
@@ -306,9 +616,11 @@ impl Run<'_> {
                             );
                         }
                     } else if let Some(b) = current {
-                        if locate(before, label, &guide.region)? == Some(b) {
+                        if attempt >= match_after
+                            && locate(before, label, &guide.region)? == Some(b)
+                        {
                             let area = super::position(f.window.bounds, b.rect);
-                            self.step = 2;
+                            self.step = highlights + 1;
                             self.log(
                                 "point",
                                 "Verified a visible control",
@@ -317,9 +629,23 @@ impl Run<'_> {
                                 None,
                                 Some(b.rect),
                             )?;
-                            self.report(2, 2, "running", "Control verified");
+                            highlights += 1;
+                            if let Some(next) = guide.next.pop_front() {
+                                guide.label = Some(next);
+                                self.offer_watch();
+                                self.report(
+                                    highlights + 1,
+                                    total,
+                                    "watching",
+                                    "Check the highlighted control. Waiting for the next control",
+                                );
+                                previous = Some(f);
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                continue;
+                            }
+                            self.report(total, total, "running", "Control verified");
                             return Ok(
-                                json!({"located":true,"verified":true,"area":area,"answer":format!("Look at the {area} of the window. Nothing clicked.")}),
+                                json!({"located":true,"verified":true,"highlights":highlights,"executed":false,"area":area,"answer":format!("Look at the {area} of the window. Nothing clicked.")}),
                             );
                         }
                     }
@@ -327,6 +653,37 @@ impl Run<'_> {
                     let items = guide.query.read(&f)?;
                     if !items.is_empty() && items == guide.query.read(before)? {
                         self.step = 2;
+                        if let Query::Plan { goal, coach } = &guide.query {
+                            let (steps, controls) = goal.steps(&items, f.document)?;
+                            let mut answer = String::from("Suggested steps. No actions taken.");
+                            for (i, step) in steps.iter().enumerate() {
+                                answer.push_str(&format!("\n{}. {step}", i + 1));
+                            }
+                            let mut reply = json!({"verified":true,"executed":false,"steps":steps,"answer":answer});
+                            if matches!(goal, screen_map::Goal::NumberFields) {
+                                let rects = controls
+                                    .iter()
+                                    .map(|item| item.target.rect)
+                                    .collect::<Vec<_>>();
+                                self.engine.event("field_markers", json!({"rects":rects}));
+                                reply["fields"] = json!(rects.len());
+                            } else if *coach {
+                                let first = controls[0];
+                                self.step = 1;
+                                self.log(
+                                    "point",
+                                    "Verified the first suggested control",
+                                    first.area,
+                                    None,
+                                    None,
+                                    Some(first.target.rect),
+                                )?;
+                                reply["located"] = json!(true);
+                                reply["area"] = json!(first.area);
+                            }
+                            self.report(2, 2, "running", "Plan ready");
+                            return Ok(reply);
+                        }
                         if guide.query.is_find() {
                             let (rect, role, area, evidence) = screen_map::point(&items);
                             let answer = if evidence == "nearby_label" {
@@ -352,6 +709,37 @@ impl Run<'_> {
                     }
                 }
             }
+            if watching {
+                if monitoring {
+                    if attempt == 0 {
+                        self.report(1, total, "watching", second);
+                    }
+                } else {
+                    self.offer_watch();
+                }
+                if !monitoring && (redirected || attempt % 10 == 0) {
+                    self.report(
+                        highlights + 1,
+                        total,
+                        "watching",
+                        if redirected {
+                            "Checking the new control in this window"
+                        } else if highlights > 0 {
+                            "Waiting for the next control"
+                        } else {
+                            "Watching this window for the requested control"
+                        },
+                    );
+                }
+                expected = Some((f.window.pid, f.window.id));
+                previous = Some(f);
+                tokio::time::sleep(
+                    Duration::from_millis(400)
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                )
+                .await;
+                continue;
+            }
             if attempt == 2 {
                 break;
             }
@@ -373,6 +761,14 @@ impl Run<'_> {
             previous = Some(f);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        if monitoring {
+            self.check_drive_mode()?;
+            ensure!(self.engine.lock.live(self.ticket), "Stopped");
+            let result = changes.finish()?;
+            self.report(2, 2, "running", "Watch ended");
+            return Ok(result);
+        }
+        ensure!(!watching, "Watch ended. No input sent.");
         anyhow::bail!("Could not confirm a stable, unambiguous result. Nothing clicked.")
     }
 }

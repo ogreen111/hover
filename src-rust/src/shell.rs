@@ -804,6 +804,19 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             send(app, "widget", kind, &payload);
             return;
         }
+        #[cfg(target_os = "macos")]
+        "field_markers" => {
+            hide(app, "overlay");
+            if show_fields(app, &payload).is_err() {
+                send(
+                    app,
+                    "widget",
+                    "notice",
+                    &json!({"message":"Keep the form on one display to see field numbers."}),
+                );
+            }
+            return;
+        }
         "label" if OVERLAY => {
             if let Some(w) = app.get_webview_window("overlay") {
                 let _ = w.set_size(LogicalSize::new(380., 74.));
@@ -882,6 +895,72 @@ pub fn show_target(app: &AppHandle, rect: Rect, payload: &Value) {
             _ => 850,
         },
     );
+}
+
+// Accessibility and the Mac webview both use logical points. Never clamp a
+// marker onto a different field or stretch an overlay across displays.
+#[cfg(target_os = "macos")]
+fn field_bounds(rects: &[Rect], area: Rect) -> Option<Rect> {
+    if !(1..=8).contains(&rects.len()) || !area.valid() {
+        return None;
+    }
+    let (mut x, mut y) = (area.x + area.w, area.y + area.h);
+    let (mut right, mut bottom) = (area.x, area.y);
+    for r in rects {
+        if !r.valid()
+            || r.x < area.x
+            || r.y < area.y
+            || r.x + r.w > area.x + area.w
+            || r.y + r.h > area.y + area.h
+        {
+            return None;
+        }
+        x = x.min(r.x.floor());
+        y = y.min(r.y.floor());
+        right = right.max((r.x + r.w).ceil());
+        bottom = bottom.max((r.y + r.h).ceil());
+    }
+    Some(Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_fields(app: &AppHandle, payload: &Value) -> Result<()> {
+    let mut rects: Vec<Rect> = serde_json::from_value(payload["rects"].clone())?;
+    let bounds = app
+        .available_monitors()?
+        .iter()
+        .find_map(|monitor| {
+            let a = monitor.work_area();
+            let d = monitor.scale_factor();
+            field_bounds(
+                &rects,
+                Rect {
+                    x: a.position.x as f64 / d,
+                    y: a.position.y as f64 / d,
+                    w: a.size.width as f64 / d,
+                    h: a.size.height as f64 / d,
+                },
+            )
+        })
+        .context("Form is not within a single display")?;
+    let win = app
+        .get_webview_window("overlay")
+        .context("Overlay unavailable")?;
+    for rect in &mut rects {
+        rect.x -= bounds.x;
+        rect.y -= bounds.y;
+    }
+    win.set_size(LogicalSize::new(bounds.w, bounds.h))?;
+    win.set_position(tauri::LogicalPosition::new(bounds.x, bounds.y))?;
+    send(app, "overlay", "field_markers", &json!({"rects":rects}));
+    win.show()?;
+    retire_overlay(app, 4700);
+    Ok(())
 }
 
 fn retire_overlay(app: &AppHandle, ms: u64) {
@@ -1064,7 +1143,11 @@ impl Desktop {
         }
         if label == "confirm" {
             return match op {
-                "card" => Ok(json!(rt.card())),
+                "card" => Ok(rt.review_payload()),
+                "redirect_navigation" => {
+                    rt.redirect_navigation(arg(&data, "nonce")?, arg(&data, "destination")?)?;
+                    Ok(json!({"acked":true}))
+                }
                 "review" => {
                     rt.respond(arg(&data, "nonce")?, data["allow"] == true)?;
                     Ok(json!({"acked":true}))
@@ -1299,6 +1382,7 @@ impl Desktop {
             "hide" => {
                 hide(app, label);
             }
+            "steer_watch" => rt.steer_watch(arg(&data, "id")?, arg(&data, "goal")?)?,
             "stop" => rt.stop_task(),
             "resume" => {
                 ensure!(rt.resume(), "There is no paused run")
@@ -2446,6 +2530,44 @@ pub fn run() {
 }
 #[cfg(test)]
 mod profile_tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn field_markers_stay_inside_one_display() {
+        use super::{field_bounds, Rect};
+        let area = Rect {
+            x: -1440.,
+            y: 30.,
+            w: 1440.,
+            h: 870.,
+        };
+        let first = Rect {
+            x: -900.5,
+            y: 80.,
+            w: 200.,
+            h: 20.,
+        };
+        let last = Rect {
+            x: -300.,
+            y: 200.25,
+            w: 250.,
+            h: 22.,
+        };
+        assert_eq!(
+            field_bounds(&[first, last], area),
+            Some(Rect {
+                x: -901.,
+                y: 80.,
+                w: 851.,
+                h: 143.
+            })
+        );
+        for x in [-1500., -100., f64::NAN] {
+            assert!(field_bounds(&[first, Rect { x, ..last }], area).is_none());
+        }
+        assert!(field_bounds(&[first; 9], area).is_none());
+        assert!(field_bounds(&[], area).is_none());
+    }
+
     #[test]
     fn a_late_dismiss_leaves_a_newer_card_up() {
         use super::dismiss_card;

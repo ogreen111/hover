@@ -164,16 +164,17 @@ export function widget() {
 </div>`
 }
 export function overlay() {
-  return `<h1 class="screen-reader">Current target</h1><div class="reticle"><i></i><i></i><i></i><i></i><span></span></div><div class="label" hidden></div>`
+  return `<h1 class="screen-reader">Current target</h1><div class="reticle"><i></i><i></i><i></i><i></i><span></span></div><div class="label" hidden></div><div class="field-markers" role="status" aria-label="Form fields"></div>`
 }
 export function confirm() {
   const pauseHint = 'If input pauses the task, choose Resume in the Hover widget. The original approval timer still applies.'
   return `<section class="confirm-card" role="alertdialog" aria-labelledby="action-title" aria-describedby="review-context reason risk-score">
-  <div class="review-heading">${icon('shield-warning')} Review action <button data-action="details" type="button" class="details" aria-expanded="false" aria-controls="review-context">Details</button><span class="timer" role="timer"></span></div>
+  <div class="review-heading">${icon('shield-warning')} Review action <button data-action="details" type="button" class="details" aria-expanded="false" aria-controls="review-context">Details</button><button data-action="change-target" type="button" class="details" hidden disabled>Change target</button><span class="timer" role="timer"></span></div>
   <h1 id="action-title">Waiting for a target</h1>
   <div id="review-context" role="region" aria-label="Action details"></div>
-  <div class="risk"><span id="reason">Check the request before continuing.</span><b id="risk-score"></b></div>
-  <div class="review-actions"><button data-action="cancel" class="soft" disabled>Cancel</button><button data-action="approve" class="primary" title="${pauseHint}" aria-description="${pauseHint}" disabled>Approve once ${icon('arrow-right')}</button></div>
+  <input id="navigation-target" aria-label="New destination" aria-describedby="reason" placeholder="Settings or Export in the top right" autocomplete="off" hidden disabled>
+  <div class="risk"><span id="reason" role="status">Check the request before continuing.</span><b id="risk-score"></b></div>
+  <div class="review-actions"><button data-action="cancel" class="soft" disabled>Cancel</button><button data-action="approve" class="primary" title="${pauseHint}" aria-description="${pauseHint}" disabled>Approve once ${icon('arrow-right')}</button><button data-action="redirect" class="primary" hidden disabled>Find instead</button></div>
 </section>`
 }
 export const fireIcon = '<img class="fire-icon" src="./firecrawl.png" alt="">'
@@ -212,6 +213,9 @@ const setup = `<section class="intro" id="setup" hidden>
 const starters = `<div class="starters">
   <h2>Try a task</h2>
   <button data-starter="Open Notes"><span>${icon('cursor-click')}</span><b>Open an app to test Hover</b><small>First step</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Find Settings in this window"><span>${icon('cursor-click')}</span><b>Find Settings in this window</b><small>Review clicks</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Show me how to search"><span>${icon('monitor')}</span><b>Show me how to search</b><small>Highlight first step</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Plan how to fill out this form"><span>${icon('monitor')}</span><b>Plan how to fill out this form</b><small>Read only</small>${icon('arrow-up-left')}</button>
   <button data-starter="Show me the controls"><span>${icon('monitor')}</span><b>Map controls in the active window</b><small>Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Go on YouTube and search for AI agents"><span>${icon('cursor-click')}</span><b>Control your browser or apps</b><small>Desktop</small>${icon('arrow-up-left')}</button>
   <button data-starter="Create a Nano Banana image of an obsidian minimalist desk at golden hour"><span>${icon('image-square')}</span><b>Create a Nano Banana image in Studio</b><small>Studio</small>${icon('arrow-up-left')}</button>

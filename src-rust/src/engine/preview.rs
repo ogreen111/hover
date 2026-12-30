@@ -42,7 +42,9 @@ pub(super) fn task_preview(task: &tasks::Task) -> Preview {
         reads_screen: task.browser()
             || matches!(
                 task,
-                tasks::Task::Guide(_) | tasks::Task::SaveBrief { textedit: true, .. }
+                tasks::Task::Guide(_)
+                    | tasks::Task::Navigate(_)
+                    | tasks::Task::SaveBrief { textedit: true, .. }
             ),
         ..fixed("desktop.task", task.label())
     }
@@ -161,10 +163,10 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if post_tabs::unresolved_tab_follow_up(goal) {
         return fixed("browser.close_unresolved", "");
     }
-    if let Some(source) = agent::transfer_source(goal) {
+    if let Some((source, destination)) = agent::transfer_source(goal) {
         return Preview {
             reads_screen: true,
-            ..fixed("transfer.textedit", source)
+            ..fixed(destination.route(), source)
         };
     }
     if launch::resume_request(goal) || launch::restore_request(goal) {

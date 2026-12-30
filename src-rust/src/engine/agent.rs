@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(super) struct ActionChecks {
     pub(super) seek: bool,
+    pub(super) steerable: bool,
     joined: bool,
     transfer: Option<&'static str>,
     tabs: Option<crate::platform::ChromeClose>,
@@ -117,16 +118,38 @@ pub(super) fn brief_request(goal: &str) -> Option<BriefRequest<'_>> {
     Some(BriefRequest::Search(text[9..9 + query.len()].trim()))
 }
 
-pub(super) fn transfer_source(goal: &str) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Destination {
+    TextEdit,
+    Note,
+    Reminder,
+    Unsupported,
+}
+
+impl Destination {
+    pub(super) fn route(self) -> &'static str {
+        match self {
+            Self::TextEdit => "transfer.textedit",
+            Self::Note => "transfer.note",
+            Self::Reminder => "transfer.reminder",
+            Self::Unsupported => "transfer.unsupported",
+        }
+    }
+}
+
+pub(super) fn transfer_source(goal: &str) -> Option<(&'static str, Destination)> {
     let lower = crate::utterance::tail(goal).to_ascii_lowercase();
     let command = lower.strip_prefix("please ").unwrap_or(&lower);
     let rest = command
         .strip_prefix("copy the selected text from ")
         .or_else(|| command.strip_prefix("copy selected text from "))?;
     Some(match rest {
-        "notes to a new textedit document" => "Notes",
-        "preview to a new textedit document" => "Preview",
-        _ => "",
+        "notes to a new textedit document" => ("Notes", Destination::TextEdit),
+        "preview to a new textedit document" => ("Preview", Destination::TextEdit),
+        "preview to a new apple note" | "preview to a new note" => ("Preview", Destination::Note),
+        "notes to a new reminder" => ("Notes", Destination::Reminder),
+        "preview to a new reminder" => ("Preview", Destination::Reminder),
+        _ => ("", Destination::Unsupported),
     })
 }
 
@@ -667,11 +690,18 @@ impl Run<'_> {
         &mut self,
         c: &Session<'_>,
         source: &'static str,
+        destination: Destination,
     ) -> Result<Value> {
-        ensure!(!source.is_empty(), "Copy a selection from Notes or Preview to a new TextEdit document as a single request.");
+        use crate::platform::OrganizerItem;
+        let target = match destination {
+            Destination::TextEdit => "TextEdit document",
+            Destination::Note => "Apple note",
+            Destination::Reminder => "reminder",
+            Destination::Unsupported => bail!("Copy one selection from Preview to a new Apple note, or from Notes or Preview to a new reminder or TextEdit document."),
+        };
         if matches!(self.mode, Mode::DryRun | Mode::Guide) {
             return Ok(
-                json!({"message":format!("Preview · Copy selected text from {source} to a new TextEdit document after review. No selection read."),"needs_drive":true}),
+                json!({"message":format!("Preview · Copy selected text from {source} to a new {target} after review. No selection read."),"needs_drive":true}),
             );
         }
         ensure!(
@@ -685,8 +715,25 @@ impl Run<'_> {
         self.via = "Direct · Selection transfer".into();
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
-        let text = self.read_selection(c, source).await?;
-        self.write_document(c, source, text).await
+        if destination == Destination::TextEdit {
+            let text = self.read_selection(c, source).await?;
+            return self.write_document(c, source, text).await;
+        }
+        let (window, text) = self.checked_selection(c, source, false, None).await?;
+        let item = match destination {
+            Destination::Note => OrganizerItem::Note(text),
+            Destination::Reminder => OrganizerItem::Reminder(text),
+            _ => unreachable!(),
+        };
+        let label = format!("Copy selection from {source} to a new {target}");
+        let (context, details, deadline) = self.review_item(c, &label, &item).await?;
+        let (_, current) = self
+            .checked_selection(c, source, false, Some(&window))
+            .await?;
+        ensure!(current == details, "Selection changed. No item created.");
+        self.check_drive_mode()?;
+        self.engine.device.require_control()?;
+        self.write_item(&item, context, 3, deadline).await
     }
 
     pub(super) async fn read_selection(
@@ -694,9 +741,20 @@ impl Run<'_> {
         c: &Session<'_>,
         source: &'static str,
     ) -> Result<String> {
+        Ok(self.checked_selection(c, source, true, None).await?.1)
+    }
+
+    async fn checked_selection(
+        &mut self,
+        c: &Session<'_>,
+        source: &'static str,
+        textedit: bool,
+        expected: Option<&WindowInfo>,
+    ) -> Result<(WindowInfo, String)> {
         let frame = self.agent_observation(false, None).await?;
         ensure!(
-            frame.window.app == source
+            expected.is_none_or(|window| *window == frame.window)
+                && frame.window.app == source
                 && frame.window.pid != 0
                 && frame.window.id != 0
                 && !guard::sensitive_window(&frame.window)
@@ -708,9 +766,9 @@ impl Run<'_> {
             "Focus an unprotected {source} document and select a short line first."
         );
         let dev = self.engine.device.clone();
-        let text = tokio::task::spawn_blocking(move || -> Result<String> {
+        let (window, text) = tokio::task::spawn_blocking(move || -> Result<_> {
             ensure!(
-                dev.textedit_stopped(),
+                !textedit || dev.textedit_stopped(),
                 "Quit TextEdit before copying to a new document."
             );
             let text = dev.selected_text(&frame.window)?;
@@ -718,7 +776,7 @@ impl Run<'_> {
                 text == dev.selected_text(&frame.window)?,
                 "Selection changed. No text sent."
             );
-            Ok(text)
+            Ok((frame.window, text))
         })
         .await??;
         ensure!(
@@ -731,7 +789,7 @@ impl Run<'_> {
                     .all(|ch| ch.is_alphanumeric() || " ,.!?'’:-".contains(ch)),
             "Select a short, single line of plain text without sensitive information."
         );
-        Ok(text)
+        Ok((window, text))
     }
 
     async fn write_document(
@@ -1591,6 +1649,7 @@ impl Run<'_> {
                         joined,
                         tabs: before_tabs.clone(),
                         seek: false,
+                        steerable: false,
                         transfer: None,
                     },
                 )
@@ -1816,6 +1875,7 @@ impl Run<'_> {
             joined,
             tabs,
             seek,
+            steerable,
             transfer,
         }: ActionChecks,
     ) -> Result<Option<Value>> {
@@ -1884,7 +1944,7 @@ impl Run<'_> {
             };
             self.log("review", &title, reason, Some(f), Some(pick), Some(rect))?;
             let waiting = Instant::now();
-            let deadline = self.review(card).await?;
+            let deadline = self.review_with_redirect(card, steerable).await?;
             if let Some(t) = self.tick.as_mut() {
                 *t += waiting.elapsed()
             }
@@ -1916,6 +1976,8 @@ impl Run<'_> {
                         && !latest.source.contains("(partial)")
                         && !latest.targets.iter().any(|t| t.protected);
                     if safe && matches!(action.gesture, Gesture::Click) && deadline.is_some() {
+                        // The content digest does not identify how the control was observed.
+                        ensure!(latest.source == f.source, "{MOVED}");
                         if let Some(rect) = explicit::shifted_control(f, latest, &action.target) {
                             return Err(explicit::Shifted(rect).into());
                         }

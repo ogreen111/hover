@@ -2,6 +2,7 @@ import { safe } from './layout.js'
 
 const labels = {
   running: 'Running',
+  watching: 'Watching',
   recovering: 'Recovering',
   paused: 'Paused',
   complete: 'Complete',
@@ -31,6 +32,15 @@ export function planProgress(box) {
 
   function summary() {
     return progress && `${labels[progress.status]} · ${progress.completed}/${progress.total}`
+  }
+
+  function watchId() {
+    if (progress?.status !== 'watching' || progress.steerable !== true) return null
+    return typeof id === 'string' && id.length <= 100 && id.trim() === id ? id : null
+  }
+
+  function watchDetail() {
+    return progress?.status === 'watching' && typeof progress.detail === 'string' ? progress.detail : ''
   }
 
   function start(requestId) {
@@ -76,5 +86,5 @@ export function planProgress(box) {
     return true
   }
 
-  return { start, update, finish, summary }
+  return { start, update, finish, summary, watchId, watchDetail }
 }

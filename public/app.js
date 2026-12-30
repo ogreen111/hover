@@ -77,6 +77,7 @@ let noticeTimer,
   reviewId,
   reviewExpires,
   reviewTimer,
+  editingTarget = false,
   confirmed = false,
   widgetView = 'compose',
   restTimer,
@@ -204,7 +205,6 @@ function setWidgetView(next, native = false) {
   controls.classList.toggle('first-use', next === 'welcome')
   $('.welcome-line').hidden = next !== 'welcome'
   controls.classList.toggle('expanded', expanded)
-  $('#goal').placeholder = expanded && feedItems.length ? 'Follow up' : 'Ask anything'
   controls.classList.toggle('compact', next === 'compact')
   $('#widget-drawer').hidden = !expanded
   $('.feed-toggle').setAttribute('aria-pressed', String(expanded))
@@ -369,7 +369,7 @@ function renderFeed() {
   }
   const el = $('#widget-feed')
   if (!el) return
-  if (widgetView === 'expanded') $('#goal').placeholder = feedItems.length ? 'Follow up' : 'Ask anything'
+  if (widgetView === 'expanded') updatePrompt()
   const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 32
   el.innerHTML = feedItems.length
     ? feedItems
@@ -689,8 +689,25 @@ function ask(title, body, action) {
     d.showModal()
   })
 }
+function activeWatch() {
+  const id = plan.watchId()
+  return state?.state === 'running' && (!currentReq || currentReq === id) ? id : null
+}
+function updateWatchButton(button, live) {
+  const steerable = !!activeWatch()
+  button.hidden = !steerable && (state.state !== 'idle' || !!live)
+  button.title = steerable ? 'Change watch target' : 'New request'
+  button.setAttribute('aria-label', button.title)
+}
+function updatePrompt() {
+  const field = $('#goal')
+  if (activeWatch()) field.placeholder = 'Watch for the Preview button instead'
+  else if (main) field.placeholder = 'What would you like to do?'
+  else field.placeholder = widgetView === 'expanded' && feedItems.length ? 'Follow up' : 'Ask anything'
+}
 function renderStatus() {
   if (!state) return
+  updatePrompt()
   const status = state.state || 'idle'
   const live = floating ? voice?.open : connected
   document.body.dataset.status = status
@@ -711,7 +728,7 @@ function renderStatus() {
             : setupStatus || (state?.needs ? 'Set up a model' : 'Ready'),
       review: 'Review action',
       paused: 'Paused by input',
-      running: plan.summary() || statusStep || 'Working',
+      running: (floating && widgetView === 'compact' && plan.watchDetail()) || plan.summary() || statusStep || 'Working',
     }[status] || 'Ready'
   const compact = floating && widgetView === 'compact'
   const showResult = compact && status === 'idle' && !live && !!compactResult
@@ -811,7 +828,7 @@ function renderStatus() {
       model.querySelector('small').textContent = engine
     }
     $('.mini-end').hidden = !live || status !== 'idle'
-    $('.new-request').hidden = status !== 'idle' || !!live
+    updateWatchButton($('.new-request'), live)
     $('.summary-open').title = showResult ? line : mode + ' · Show conversation'
     $('.mini-status').classList.toggle('issue', showResult && compactError)
     $('.mini-status').hidden = status === 'idle' && !live && !setupStatus && !compact
@@ -1190,6 +1207,40 @@ function answer(payload) {
       setWidgetView('expanded')
   }
 }
+let draftWatch = null
+function trackWatchDraft() {
+  const goal = $('#goal').value.trim()
+  if (!/^watch for /i.test(goal)) draftWatch = null
+  else if (!draftWatch) draftWatch = activeWatch()
+}
+async function submitComposer() {
+  const input = $('#goal')
+  const draft = input.value
+  const goal = draft.trim()
+  if (!/^watch\s+for\s+.*\s+instead\b/is.test(goal)) {
+    draftWatch = null
+    return run()
+  }
+  const id = activeWatch()
+  if (!id || (draftWatch && draftWatch !== id)) {
+    notify('That watch is no longer available.')
+    return
+  }
+  if (
+    !/^watch for the [\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item) instead$/iu.test(goal) ||
+    / then /i.test(goal)
+  ) {
+    notify('Name one control, like “Watch for the Preview button instead”.')
+    return
+  }
+  draftWatch = id
+  await send('steer_watch', { id, goal })
+  if (input.value === draft && draftWatch === id) {
+    input.value = ''
+    draftWatch = null
+    fitDraft()
+  }
+}
 async function run(previewId = '', listing = '', spoken = null) {
   dictation?.silence()
   const input = $('#goal')
@@ -1308,6 +1359,7 @@ function renderClocks(step) {
 }
 function displayReview(card) {
   if (!card || card.nonce === reviewId) return
+  editingTarget = false
   reviewId = card.nonce
   reviewExpires = Number.isFinite(card.expires) ? card.expires : 0
   confirmed = false
@@ -1315,6 +1367,14 @@ function displayReview(card) {
   $('#action-title').title = plain(card.label)
   const details = $('[data-action="details"]'),
     context = $('#review-context')
+  const change = $('[data-action="change-target"]'),
+    target = $('#navigation-target'),
+    find = $('[data-action="redirect"]'),
+    approve = $('[data-action="approve"]')
+  change.hidden = card.steerable !== true
+  target.value = ''
+  target.hidden = find.hidden = true
+  context.hidden = approve.hidden = false
   details.hidden = !card.details
   function expand(open) {
     details.textContent = open ? 'Summary' : 'Details'
@@ -1343,7 +1403,7 @@ function displayReview(card) {
     card.details?.startsWith('Open in a new tab · https://')
   const report = card.rect?.w === 0 && card.rect?.h === 0 &&
     ['Research budget', 'Google Maps comparison'].includes(card.context)
-  $('[data-action="approve"]').firstChild.textContent =
+  approve.firstChild.textContent =
     report && card.context === 'Google Maps comparison' ? 'Done ' : 'Approve once '
   const showDetails = report || formEntry || newTab || question || snapshot ||
     /^(Type in |Drag |Create item · |Open results · )/.test(card.details)
@@ -1357,6 +1417,46 @@ function displayReview(card) {
   else if (question) score.textContent = 'External request'
   else if (card.details?.startsWith('Create item · ')) score.textContent = 'Saved item'
   else score.textContent = Math.round(card.probability * 100) + '% risk'
+  score.hidden = false
+  const active = () => card.nonce === reviewId && !confirmed && Date.now() < reviewExpires
+  let destination = ''
+  const valid = () => destination !== '' && destination === target.value.trim() && !/(^|\s)via(\s|$)/i.test(destination)
+  change.onclick = (e) => {
+    if (!e.isTrusted || card.steerable !== true || editingTarget || !active()) return
+    editingTarget = true
+    expand(false)
+    change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
+    target.hidden = find.hidden = false
+    $('#action-title').textContent = $('#action-title').title = 'Change target'
+    $('#reason').textContent = 'Find instead skips the pending click. Enter one destination without a “via” path.'
+    tick()
+    target.focus()
+  }
+  async function redirect(e) {
+    if (!e.isTrusted || !editingTarget || !active() || !valid()) return
+    confirmed = true
+    tick()
+    try {
+      await send('redirect_navigation', { nonce: card.nonce, destination })
+    } catch {
+      if (reviewId !== card.nonce) return
+      confirmed = false
+      $('#reason').textContent = 'Could not change the target. Check the destination or cancel.'
+      tick()
+      target.focus()
+    }
+  }
+  find.onclick = redirect
+  target.oninput = (e) => {
+    if (!e.isTrusted || !editingTarget || !active()) return
+    destination = target.value.trim()
+    find.disabled = !valid()
+  }
+  target.onkeydown = (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return
+    e.preventDefault()
+    if (!e.repeat) return redirect(e)
+  }
   clearInterval(reviewTimer)
   function tick() {
     const milliseconds = reviewExpires - Date.now()
@@ -1366,7 +1466,10 @@ function displayReview(card) {
       Math.max(0, Math.min(100, milliseconds / 450)) + '%',
     )
     $('.timer').textContent = remaining > 0 ? remaining + 's' : 'Expired'
-    for (const b of all('button')) b.disabled = confirmed || remaining <= 0
+    const locked = confirmed || remaining <= 0
+    for (const b of all('button')) b.disabled = locked || b.hidden
+    target.disabled = locked || !editingTarget
+    find.disabled = target.disabled || !valid()
     if (remaining <= 0) clearInterval(reviewTimer)
   }
   reviewTimer = setInterval(tick, 200)
@@ -1374,32 +1477,49 @@ function displayReview(card) {
   $('[data-action="cancel"]').focus({ preventScroll: true })
 }
 async function review(allow) {
-  if (!reviewId || confirmed || Date.now() >= reviewExpires) return
+  if (!reviewId || confirmed || (allow && editingTarget) || Date.now() >= reviewExpires) return
   confirmed = true
   const nonce = reviewId
-  all('button').forEach((b) => (b.disabled = true))
+  all('button, #navigation-target').forEach((b) => (b.disabled = true))
   try {
     await send('review', { nonce, allow })
   } catch {
     if (reviewId === nonce) $('#reason').textContent = 'This approval is no longer active.'
   }
 }
+function renderOverlay(kind, payload) {
+  const markers = $('.field-markers')
+  markers.replaceChildren()
+  $('.reticle').hidden = kind !== 'focus_target'
+  $('.label').hidden = kind !== 'label'
+  if (kind === 'label') {
+    $('.label').textContent = plain(payload.message)
+  } else if (kind === 'focus_target') {
+    $('.reticle span').textContent = String(payload.step || 1).padStart(2, '0')
+    $('.reticle').dataset.phase = payload.phase
+  } else if (kind === 'field_markers') {
+    const rects = payload?.rects
+    if (!Array.isArray(rects) || !rects.length || rects.length > 8) return
+    const nodes = []
+    for (const rect of rects) {
+      const { x, y, w, h } = rect ?? {}
+      if (![x, y, w, h].every(Number.isFinite) || x < 0 || y < 0 || w <= 0 || h <= 0) return
+      const marker = document.createElement('div')
+      marker.style.left = x + 'px'
+      marker.style.top = y + 'px'
+      marker.style.width = w + 'px'
+      marker.style.height = h + 'px'
+      const badge = document.createElement('span')
+      badge.textContent = String(nodes.length + 1)
+      marker.append(badge)
+      nodes.push(marker)
+    }
+    markers.replaceChildren(...nodes)
+  }
+}
 function event(kind, payload) {
   if (kind === 'theme') return applyTheme(payload)
-  if (surface === 'overlay') {
-    if (kind === 'label' || kind === 'focus_target') {
-      const isLabel = kind === 'label'
-      $('.reticle').hidden = isLabel
-      $('.label').hidden = !isLabel
-      if (isLabel) {
-        $('.label').textContent = plain(payload.message)
-        return
-      }
-      $('.reticle span').textContent = String(payload.step || 1).padStart(2, '0')
-      $('.reticle').dataset.phase = payload.phase
-    }
-    return
-  }
+  if (surface === 'overlay') return renderOverlay(kind, payload)
   if (surface === 'confirm') {
     if (kind === 'review') displayReview(payload)
     return
@@ -1831,9 +1951,10 @@ async function init() {
     })
     compose()
   }
+  $('#goal').addEventListener('input', trackWatchDraft)
   $('#composer').onsubmit = (e) => {
     e.preventDefault()
-    protect(null, run)
+    protect(null, submitComposer)
   }
   document.addEventListener('click', (e) => {
     const link = e.target.closest('.markdown-message a[href]')

@@ -1181,6 +1181,8 @@ async fn windows_tile_approval_cannot_move_a_replacement_or_cancelled_window() {
                 for _ in 0..200 {
                     if let Some(card) = rt.card() {
                         assert_eq!(card.label, "Tile window right");
+                        assert!(rt.redirect_navigation(&card.nonce, "Help").is_err());
+                        assert_eq!(rt.card().unwrap().nonce, card.nonce);
                         assert!(d.tiles.lock().unwrap().is_empty());
                         if case == "replacement" {
                             d.steady_frame.lock().unwrap().window.id += 1;
@@ -2481,6 +2483,7 @@ async fn check_vision_point(frames: &[Frame], area: &str, expected: Rect) -> Res
 async fn phase13_native_fixture() -> Result<()> {
     let (frames, _fixture) = native_fixture_frames(false)?;
     screen_map::native_checks(&frames).await?;
+    navigate::native_checks(&frames).await?;
     let driver = ControlledDriver::new("macos", frames[0].clone());
     let brain = ScriptedBrain::new(vec![]);
     let (rt, _, _profile) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
@@ -2803,3 +2806,64 @@ mod chrome;
 
 #[path = "desktop_control/screen_map.rs"]
 mod screen_map;
+
+#[path = "desktop_control/approval_refresh.rs"]
+mod approval_refresh;
+
+#[path = "desktop_control/navigate.rs"]
+mod navigate;
+
+#[tokio::test]
+async fn steer_watch_requires_active_id_and_two_new_matching_reads() {
+    let mut f = phase13_window();
+    f.targets.truncate(1);
+    f.targets[0].label = "Preview".into();
+    let d = ControlledDriver::new("macos", f.clone());
+    *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(f.clone()), Ok(f.clone()), Ok(f.clone()), Ok(f)]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let goal = "Watch for the Preview button instead";
+    assert!(rt.steer_watch("w", goal).is_err());
+    let (result, ()) = tokio::join!(
+        rt.run(
+            "w".into(),
+            "Watch for the Options button".into(),
+            Origin::Local
+        ),
+        async {
+            for _ in 0..150 {
+                if events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, v)| v["steerable"] == true)
+                {
+                    assert!(rt.steer_watch("wrong", goal).is_err());
+                    for bad in [
+                        "Open Notes and watch for the Preview button instead",
+                        "Watch for the Delete button instead",
+                        "Click Preview",
+                        "Watch for the Preview button",
+                        "Watch for the Preview button then Continue button instead",
+                    ] {
+                        assert!(rt.steer_watch("w", bad).is_err(), "{bad}");
+                    }
+                    rt.steer_watch("w", goal).unwrap();
+                    assert!(rt.steer_watch("w", goal).is_err());
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("watch never ready");
+        }
+    );
+    assert_eq!(result.unwrap()["located"], true);
+    assert!(rt.steer_watch("w", goal).is_err());
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

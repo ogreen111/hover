@@ -113,6 +113,22 @@ async fn control(
             probe(&window, &link).map_err(|e| e.to_string())?;
         }
         "probe" if data["ok"] == true && data["nonce"] == "link" => {
+            let navigation = json!({
+                "nonce":"navigation", "req_id":"navigation", "steerable":true,
+                "label":"Click Tools", "context":"Example · Tools",
+                "details":"Click Tools\nExample · Tools", "reason":"Check Tools before continuing.",
+                "rect":{"x":10,"y":10,"w":60,"h":20}, "probability":0.15,
+                "expires":card(false)["expires"]
+            });
+            app.emit_to(
+                "confirm",
+                "desk",
+                json!({"kind":"review","payload":navigation}),
+            )
+            .map_err(|e| e.to_string())?;
+            probe(&window, &navigation).map_err(|e| e.to_string())?;
+        }
+        "probe" if data["ok"] == true && data["nonce"] == "navigation" => {
             #[cfg(target_os = "macos")]
             if std::env::args().any(|arg| arg == "--chrome") {
                 if let Err(error) = check_handoff(&window) {

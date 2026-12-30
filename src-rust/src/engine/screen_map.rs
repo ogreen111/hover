@@ -1,5 +1,7 @@
 //! Read-only descriptions of stable, visible controls. No observed text is returned.
-mod layout;
+pub(super) mod layout;
+mod plan;
+pub(super) use plan::Goal;
 
 use super::{explicit::position, guard, Frame, Rect, Target};
 use anyhow::{ensure, Result};
@@ -10,6 +12,10 @@ use std::{collections::BTreeMap, sync::LazyLock};
 pub(super) enum Query {
     #[default]
     All,
+    Plan {
+        goal: Goal,
+        coach: bool,
+    },
     Group(&'static str),
     Find {
         label: String,
@@ -21,6 +27,12 @@ pub(super) enum Query {
 pub(super) fn parse(text: &str) -> Option<Query> {
     let lower = text.to_lowercase();
     match lower.as_str() {
+        "number the fields in this form" | "number the form fields" | "number these fields" => {
+            return Some(Query::Plan {
+                goal: Goal::NumberFields,
+                coach: false,
+            });
+        }
         "describe this window"
         | "describe the layout of this window"
         | "describe the screen layout"
@@ -80,9 +92,9 @@ fn matches_role(kind: &str, role: &str) -> bool {
 // cannot distinguish a moving or replaced control in the same region.
 #[derive(PartialEq)]
 pub(super) struct Reading<'a> {
-    target: &'a Target,
+    pub(super) target: &'a Target,
     role: &'static str,
-    area: &'static str,
+    pub(super) area: &'static str,
     anchor: Option<Rect>,
 }
 
@@ -119,7 +131,7 @@ impl Query {
             };
             let mut nearby = None;
             match self {
-                Self::All => {}
+                Self::All | Self::Plan { .. } => {}
                 Self::Group(role) if !matches_role(kind, role) => continue,
                 Self::Group(_) => {}
                 Self::Find {
@@ -169,7 +181,12 @@ impl Query {
     }
 
     pub(super) fn validate(&self, redactor: &guard::Redactor) -> Result<()> {
-        if let Self::Find { label, .. } = self {
+        if let Self::Find { label, .. }
+        | Self::Plan {
+            goal: Goal::Named { label, .. },
+            ..
+        } = self
+        {
             ensure!(
                 !redactor.secret(label) && !guard::injected(label),
                 "Use a plain control label."

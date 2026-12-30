@@ -35,6 +35,25 @@ fn point(app: &AppHandle, window: &WebviewWindow, step: u64) -> Result<()> {
 async fn check(app: &AppHandle, window: &WebviewWindow, data: Value) -> Result<()> {
     ensure!(data["ok"] == true, "{}", data["message"]);
     let step = data["step"].as_u64().context("Missing step")?;
+    #[cfg(target_os = "macos")]
+    if step == 3 {
+        let fields: Vec<Rect> = serde_json::from_value(data["fields"].clone())?;
+        ensure!(fields.len() == 2 && window.is_visible()? && !window.is_focused()?);
+        let pos = window.outer_position()?;
+        let scale = window.scale_factor()?;
+        for (i, field) in fields.iter().enumerate() {
+            let expected: Rect = serde_json::from_value(target(app, i as u64 + 1)?["rect"].take())?;
+            ensure!(
+                (pos.x as f64 / scale + field.x - expected.x).abs() <= 1.5
+                    && (pos.y as f64 / scale + field.y - expected.y).abs() <= 1.5
+                    && field.w == expected.w
+                    && field.h == expected.h,
+                "Field marker missed its control"
+            );
+        }
+        println!("Native field markers passed");
+        return point(app, window, 2);
+    }
     let rect: Rect = serde_json::from_value(target(app, step)?["rect"].take())?;
     let css: Rect = serde_json::from_value(data)?;
     let pos = window.outer_position()?;
@@ -59,6 +78,12 @@ async fn check(app: &AppHandle, window: &WebviewWindow, data: Value) -> Result<(
         };
         shell::show_target(app, missing, &json!({"phase":"point","rect":missing}));
         ensure!(!window.is_visible()?, "Stale highlight on missing display");
+        #[cfg(target_os = "macos")]
+        {
+            shell::show_fields(app, &json!({"rects":[rect, target(app, 2)?["rect"]]}))?;
+            window.eval(format!("{}(3)", include_str!("overlay-check.js")))?;
+        }
+        #[cfg(not(target_os = "macos"))]
         point(app, window, 2)?;
     } else {
         ensure!(step == 2);

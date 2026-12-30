@@ -21,6 +21,7 @@ fn scene(app: &str, roles: &[(&str, &str, f64, f64)]) -> Frame {
 
 async fn inspect(frames: Vec<Frame>, goal: &str) -> Result<Value> {
     let driver = ControlledDriver::new("macos", frames.last().unwrap().clone());
+    *driver.front.lock().unwrap() = Some((frames[0].window.pid, frames[0].window.id));
     driver
         .observe_queue
         .lock()
@@ -32,6 +33,13 @@ async fn inspect(frames: Vec<Frame>, goal: &str) -> Result<Value> {
     assert!(driver.launches().is_empty() && driver.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
     assert!(!format!("{:?}", events.lock().unwrap()).contains("PrivateDraft"));
+    if result.is_err() {
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["phase"] == "point"));
+    }
     if let Ok(v) = &result {
         assert!(!v.to_string().contains("PrivateDraft"));
         assert_eq!(v["verified"], true);
@@ -232,10 +240,26 @@ async fn phase28_preview_no_desktop_or_remote_read() {
 
 #[cfg(target_os = "macos")]
 pub(super) async fn native_checks(frames: &[Frame]) -> Result<()> {
+    let numbered = inspect(frames.to_vec(), MARK_FIELDS).await?;
+    assert_eq!(numbered["executed"], false);
+    assert!(numbered["fields"].as_u64().unwrap() > 0);
+    let watch = inspect(frames.to_vec(), WATCH).await?;
+    assert_eq!(watch["area"], "bottom right");
+    assert_eq!(watch["executed"], false);
     let map = inspect(frames.to_vec(), "Describe this window").await?;
     let summary = map["answer"].as_str().unwrap();
     for role in ["menu button", "settings button", "text field"] {
         assert!(summary.contains(role), "missing {role} in {summary}");
+    }
+    for goal in [PHASE29_FORM, PHASE29_SETTINGS, PHASE29_FORMAT] {
+        let plan = inspect(frames.to_vec(), goal).await?;
+        assert_eq!(plan["executed"], false);
+        assert!(plan["steps"].as_array().unwrap().len() >= 2);
+        let request = goal.replacen("Plan how", "Show me how", 1);
+        let coach = inspect(frames.to_vec(), &request).await?;
+        assert_eq!(coach["located"], true);
+        assert_eq!(coach["executed"], false);
+        assert_eq!(coach["steps"], plan["steps"]);
     }
     for goal in [
         "Where is the settings icon?",
@@ -349,4 +373,794 @@ async fn phase28_stop_screen_off() {
     assert_eq!(driver.observe_queue.lock().unwrap().len(), 1);
     assert_eq!(brain.call_count(), 0);
     assert!(driver.actions().is_empty());
+}
+
+const PHASE29_SEARCH: &str = "Plan how to search for football";
+const PHASE29_FORM: &str = "Plan how to fill out this form";
+const PHASE29_SETTINGS: &str = "Plan how to open settings";
+const PHASE29_FORMAT: &str = "Plan how to open the Format menu";
+
+async fn phase29_plan(frame: Frame, goal: &str, locations: &[&str]) -> String {
+    let r = inspect(vec![frame], goal).await.unwrap();
+    assert!(!r.to_string().to_lowercase().contains("football"));
+    let steps = r["steps"].as_array().unwrap();
+    assert!(!steps.is_empty());
+    let mut answer = r["answer"].as_str().unwrap();
+    for &location in locations {
+        let Some((_, rest)) = answer.split_once(location) else {
+            panic!("missing or out-of-order {location} in {}", r["answer"]);
+        };
+        answer = rest;
+    }
+    steps
+        .iter()
+        .map(|step| step.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+#[tokio::test]
+async fn phase29_search_field_button_and_icon_reveal() {
+    let finder = scene("Finder", &[("AXSearchField", "Search", 980., 50.)]);
+    phase29_plan(finder, PHASE29_SEARCH, &["top right"]).await;
+    let safari = scene(
+        "Safari",
+        &[
+            ("AXButton", "Search", 970., 50.),
+            ("AXTextField", "Search", 480., 50.),
+        ],
+    );
+    phase29_plan(safari, PHASE29_SEARCH, &["top center", "top right"]).await;
+    let teams = scene("Microsoft Teams", &[("AXButton", "🔍", 80., 40.)]);
+    phase29_plan(teams, PHASE29_SEARCH, &["top left"]).await;
+}
+
+#[tokio::test]
+async fn phase29_form_follows_visual_order_and_skips_send() {
+    let mut f = scene(
+        "Microsoft Outlook",
+        &[
+            ("AXTextArea", "Body", 90., 600.),
+            ("AXTextField", "Subject", 900., 160.),
+            ("AXButton", "Send", 970., 620.),
+            ("AXTextField", "To", 80., 160.),
+        ],
+    );
+    f.field_values.push("PrivateDraft".into());
+    let order = ["top left", "top right", "bottom left"];
+    let steps = phase29_plan(f, PHASE29_FORM, &order).await;
+    assert!(steps.find(order[0]).unwrap() < steps.find(order[1]).unwrap());
+    assert!(steps.find(order[1]).unwrap() < steps.find(order[2]).unwrap());
+    assert!(!steps.contains("bottom right"));
+}
+
+#[tokio::test]
+async fn phase29_settings_and_named_popup() {
+    for label in ["⚙️", "Settings"] {
+        let f = scene("Microsoft Teams", &[("AXButton", label, 80., 40.)]);
+        phase29_plan(f, PHASE29_SETTINGS, &["top left"]).await;
+    }
+    let f = scene(
+        "Microsoft Excel",
+        &[
+            ("AXPopUpButton", "Share", 970., 40.),
+            ("AXPopUpButton", "Format", 490., 40.),
+        ],
+    );
+    phase29_plan(f, PHASE29_FORMAT, &["top center"]).await;
+}
+
+#[tokio::test]
+async fn phase29_reject_ambiguous_absent_and_unsupported_plans() {
+    let f = scene(
+        "Notes",
+        &[
+            ("AXSearchField", "Search", 80., 40.),
+            ("AXSearchField", "Search", 920., 40.),
+        ],
+    );
+    for goal in [PHASE29_SEARCH, PHASE29_FORMAT, "Plan how to delete a note"] {
+        assert!(inspect(vec![f.clone()], goal).await.is_err(), "{goal}");
+    }
+}
+
+#[tokio::test]
+async fn phase29_reject_protected_and_moving_fields() {
+    let mut f = form();
+    f.targets[0].protected = true;
+    assert!(inspect(vec![f], PHASE29_FORM).await.is_err());
+    let frames = [440., 470., 490.].map(|x| {
+        let mut f = form();
+        f.targets[0].rect.x = x;
+        f
+    });
+    assert!(inspect(frames.into(), PHASE29_FORM).await.is_err());
+}
+
+#[tokio::test]
+async fn phase29_preview_without_observation() {
+    let driver = ControlledDriver::new("macos", form());
+    driver.observe_queue.lock().unwrap().push_back(Ok(form()));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::DryRun, true);
+    for mode in [Mode::Guide, Mode::DryRun] {
+        *rt.mode.lock().unwrap() = mode;
+        for goal in [
+            PHASE29_FORM,
+            "Show me how to fill out this form",
+            WATCH,
+            MONITOR,
+            TOUR,
+        ] {
+            let reply = rt
+                .run(
+                    format!("preview-{mode:?}-{goal}"),
+                    goal.into(),
+                    Origin::Local,
+                )
+                .await
+                .unwrap();
+            assert!(reply["proposed"].is_string());
+        }
+    }
+    assert_eq!(driver.observe_queue.lock().unwrap().len(), 1);
+    assert_eq!(brain.call_count(), 0);
+    assert!(driver.launches().is_empty() && driver.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase29_browser_form_excludes_toolbar_and_separates_repeated_fields() {
+    let mut f = scene(
+        "Safari",
+        &[
+            ("AXTextField", "Address", 80., 20.),
+            ("AXSearchField", "Search", 890., 200.),
+            ("AXTextField", "PrivateDraft", 490., 370.),
+            ("AXTextField", "PrivateDraft", 490., 450.),
+        ],
+    );
+    f.document = Some(Rect {
+        x: 0.,
+        y: 100.,
+        w: 1200.,
+        h: 700.,
+    });
+    let reply = inspect(vec![f], PHASE29_FORM).await.unwrap();
+    let steps = reply["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_ne!(steps[0], steps[1]);
+    assert_eq!(reply["executed"], false);
+    assert!(!reply.to_string().contains("toolbar"));
+}
+
+#[tokio::test]
+async fn phase29_named_tab_and_fresh_observation() {
+    let mut f = scene("Notes", &[("AXTabButton", "PrivateDraft", 80., 20.)]);
+    let first = f.clone();
+    f.targets[0].rect.x = 970.;
+    let r = inspect(
+        vec![first, f.clone(), f],
+        "Please plan steps to switch to the PrivateDraft tab.",
+    )
+    .await
+    .unwrap();
+    assert!(r["answer"].as_str().unwrap().contains("top right"));
+}
+
+#[tokio::test]
+async fn phase29_reject_overlapping_and_sensitive_form_controls() {
+    for f in [
+        scene(
+            "Safari",
+            &[
+                ("AXTextField", "City", 80., 160.),
+                ("AXTextField", "Title", 85., 163.),
+            ],
+        ),
+        scene("Safari", &[("AXTextField", "Password", 80., 160.)]),
+    ] {
+        assert!(inspect(vec![f], PHASE29_FORM).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn phase29_reject_remote_or_screen_disabled_before_inspection() {
+    for (origin, screen) in [(Origin::Mcp, true), (Origin::Local, false)] {
+        for goal in [
+            PHASE29_FORM,
+            "Show me how to fill out this form",
+            WATCH,
+            MONITOR,
+            TOUR,
+        ] {
+            let driver = ControlledDriver::new("macos", form());
+            driver.observe_queue.lock().unwrap().push_back(Ok(form()));
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, screen);
+            assert!(rt.run("blocked".into(), goal.into(), origin).await.is_err());
+            assert_eq!(driver.observe_queue.lock().unwrap().len(), 1);
+            assert_eq!(brain.call_count(), 0);
+            assert!(driver.actions().is_empty() && driver.launches().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase29_search_does_not_pair_page_field_with_toolbar_button() {
+    let mut f = scene(
+        "Safari",
+        &[
+            ("AXSearchField", "Search", 480., 390.),
+            ("AXButton", "Search", 50., 40.),
+        ],
+    );
+    f.document = Some(Rect {
+        x: 0.,
+        y: 100.,
+        w: 1200.,
+        h: 700.,
+    });
+    let steps = phase29_plan(
+        f,
+        "Plan   how to search for football",
+        &["center of document"],
+    )
+    .await;
+    assert!(steps.contains("return") && !steps.contains("toolbar"));
+}
+
+#[tokio::test]
+async fn phase29_unsupported_and_incomplete_requests_stay_local() {
+    for request in [
+        "Plan how to",
+        "Plan steps to",
+        "Plan how to search for football and send the results",
+        "Plan how to open the Delete menu",
+    ] {
+        assert!(inspect(vec![form()], request).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn coaching_points_only_to_the_first_suggested_control() {
+    for (goal, role, label) in [
+        ("search", "AXSearchField", "Search"),
+        ("search", "AXButton", "🔍"),
+        ("fill out this form", "AXTextField", "PrivateDraft"),
+        ("open settings", "AXButton", "⚙️"),
+        ("open the Format menu", "AXPopUpButton", "Format"),
+        (
+            "switch to the PrivateDraft tab",
+            "AXTabButton",
+            "PrivateDraft",
+        ),
+    ] {
+        let other = if role == "AXSearchField" {
+            ("AXButton", "Search", 90., 600.)
+        } else {
+            ("AXTextField", "Body", 90., 600.)
+        };
+        let f = scene("Notes", &[other, (role, label, 900., 40.)]);
+        let rect = f.targets[1].rect;
+        let driver = ControlledDriver::new("macos", f);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let plan = rt
+            .run("plan".into(), format!("Plan how to {goal}"), Origin::Local)
+            .await
+            .unwrap();
+        assert!(plan.get("located").is_none());
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["phase"] == "point"));
+        let reply = rt
+            .run(
+                "coach".into(),
+                format!("Show me how to {goal}"),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["steps"], plan["steps"]);
+        assert_eq!(reply["executed"], false);
+        assert_eq!(reply["verified"], true);
+        assert_eq!(reply["located"], true);
+        assert_eq!(reply["area"], "top right");
+        assert!(reply["answer"].as_str().unwrap().contains("\n1. "));
+        assert!(!reply.to_string().contains("PrivateDraft"));
+        let events = events.lock().unwrap();
+        assert!(!format!("{events:?}").contains("PrivateDraft"));
+        let mut points = events
+            .iter()
+            .filter(|(kind, v)| kind == "step" && v["phase"] == "point");
+        assert_eq!(points.next().unwrap().1["rect"], serde_json::json!(rect));
+        assert!(points.next().is_none());
+        assert_eq!(brain.call_count(), 0);
+        assert!(driver.launches().is_empty() && driver.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn coaching_refuses_unsafe_ambiguous_and_moving_targets() {
+    let f = scene("Notes", &[("AXSearchField", "Search", 80., 40.)]);
+    let mut protected = f.clone();
+    protected.targets[0].protected = true;
+    let mut moved = f.clone();
+    moved.targets[0].rect.x += 10.;
+    let duplicate = scene(
+        "Notes",
+        &[
+            ("AXSearchField", "Search", 80., 40.),
+            ("AXSearchField", "Search", 900., 40.),
+        ],
+    );
+    for frames in [vec![protected], vec![duplicate], vec![f.clone(), moved, f]] {
+        assert!(inspect(frames, "Show me how to search").await.is_err());
+    }
+    for request in [
+        "Show me how to",
+        "Show me how to open the Delete menu",
+        "Show me how to submit this form",
+    ] {
+        assert!(inspect(vec![form()], request).await.is_err());
+    }
+}
+
+const WATCH: &str = "Watch for the Preview button";
+const TOUR: &str = "Guide me to the More button then the Preview button";
+
+#[tokio::test]
+async fn live_guide_waits_for_two_matching_reads_of_a_new_control() {
+    let old = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+    let moving = scene("Notes", &[("AXButton", "Preview", 90., 40.)]);
+    let new = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+    for (goal, count) in [(WATCH, 1), (TOUR, 2)] {
+        let d = ControlledDriver::new("macos", new.clone());
+        *d.front.lock().unwrap() = Some((new.window.pid, new.window.id));
+        d.observe_queue.lock().unwrap().extend(
+            [
+                old.clone(),
+                old.clone(),
+                moving.clone(),
+                new.clone(),
+                new.clone(),
+            ]
+            .into_iter()
+            .map(Ok),
+        );
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let reply = rt
+            .run("tour".into(), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(reply["area"], "top right");
+        assert_eq!(reply["executed"], false);
+        assert!(d.observe_queue.lock().unwrap().is_empty());
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, v)| kind == "plan_progress"
+                && v["status"] == "watching"
+                && v["total"] == count + 1));
+        let steps = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| v["phase"] == "point")
+            .map(|(_, v)| v["step"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(steps, (1..=count).collect::<Vec<_>>());
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn live_guide_rejects_changed_page_ambiguity_and_unsafe_requests() {
+    let old = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+    let mut changed = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+    changed.x_page.url = "https://example.org/other".into();
+    assert!(inspect(vec![old.clone(), changed], WATCH).await.is_err());
+    let both = scene(
+        "Notes",
+        &[
+            ("AXButton", "More", 80., 40.),
+            ("AXButton", "Preview", 960., 40.),
+        ],
+    );
+    assert!(inspect(vec![both], TOUR).await.is_err());
+    for goal in [
+        "Watch for the Delete button",
+        "Guide me to More button then More button",
+        "Guide me to A button then B button then C button then D button then E button then F button",
+        "Watch for More button then Preview button",
+        "Guide me to More then Send",
+        "Watch for the password field",
+    ] {
+        assert!(inspect(vec![old.clone()], goal).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn live_guide_allows_user_input_but_stops_before_reading_another_window() {
+    for (goal, stop) in [
+        (WATCH, true),
+        (WATCH, false),
+        (MONITOR, true),
+        (MONITOR, false),
+    ] {
+        let f = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(f.clone()), Ok(f)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let (result, ()) =
+            tokio::join!(rt.run("watch".into(), goal.into(), Origin::Local), async {
+                for _ in 0..100 {
+                    if d.observe_queue.lock().unwrap().len() == 1 {
+                        rt.lock.input(false, 100);
+                        assert_eq!(rt.lock.state(), "running");
+                        if stop {
+                            rt.stop();
+                        } else {
+                            *d.front.lock().unwrap() = Some((99, 99));
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("watch did not start");
+            });
+        assert!(result.is_err());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["phase"] == "point"));
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn live_guide_three_steps_follow_the_users_reveals() {
+    let frames = ["More", "Options", "Preview"]
+        .into_iter()
+        .flat_map(|label| {
+            let f = scene("Notes", &[("AXButton", label, 80., 40.)]);
+            [f.clone(), f]
+        })
+        .collect();
+    let result = inspect(
+        frames,
+        "Guide me to More button then Options button then Preview button",
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["highlights"], 3);
+    assert_eq!(result["executed"], false);
+}
+
+#[tokio::test]
+async fn coaching_opens_only_the_named_app_and_checks_the_destination() {
+    for (request, mode, launches, succeeds) in [
+        ("Open Notes and show me how to search", Mode::Drive, 1, true),
+        (
+            "Open Notes, then watch for the Preview button",
+            Mode::Drive,
+            1,
+            true,
+        ),
+        (
+            "Open Notes and show me how to search",
+            Mode::DryRun,
+            0,
+            true,
+        ),
+        (
+            "Open Notes and watch for the Delete button",
+            Mode::Drive,
+            0,
+            false,
+        ),
+        (
+            "Open Something Else and show me how to search",
+            Mode::Drive,
+            0,
+            false,
+        ),
+        (
+            "Open Notes and open Safari and show me how to search",
+            Mode::Drive,
+            0,
+            false,
+        ),
+    ] {
+        let f = scene(
+            "Notes",
+            &[
+                ("AXSearchField", "Search", 80., 40.),
+                ("AXButton", "Preview", 960., 40.),
+            ],
+        );
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let reply = rt
+            .run("app-guide".into(), request.into(), Origin::Local)
+            .await;
+        assert_eq!(reply.is_ok(), succeeds, "{request}: {reply:?}");
+        assert_eq!(d.launches().len(), launches, "{request}");
+        if launches > 0 {
+            assert_eq!(d.launches(), ["Notes"]);
+            assert_eq!(reply.unwrap()["located"], true);
+        }
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn coaching_rejects_replaced_window_after_app_launch() {
+    let f = scene("Notes", &[("AXSearchField", "Search", 80., 40.)]);
+    let d = ControlledDriver::new("macos", f.clone());
+    let mut other = f.clone();
+    other.window.id += 1;
+    d.observe_queue.lock().unwrap().extend([Ok(f), Ok(other)]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let result = rt
+        .run(
+            "app-change".into(),
+            "Open Notes and show me how to search".into(),
+            Origin::Local,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(d.launches(), ["Notes"]);
+    assert!(!events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, v)| v["phase"] == "point"));
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+const MONITOR: &str = "Watch this window for changes";
+
+#[tokio::test]
+async fn window_monitor_validates_duration_and_never_reads_in_preview() {
+    for (suffix, mode, valid) in [
+        ("", Mode::Guide, true),
+        (" for 2 minutes", Mode::DryRun, true),
+        (" for 5 minutes", Mode::Guide, true),
+        (" for 0 minutes", Mode::Drive, false),
+        (" for 6 minutes", Mode::Drive, false),
+        (" for 1.5 minutes", Mode::Drive, false),
+        (" for 2 minutes then click Save", Mode::Drive, false),
+    ] {
+        let f = scene("Notes", &[("AXButton", "PrivateDraft", 40., 40.)]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = rt
+            .run(
+                "preview".into(),
+                format!("{MONITOR}{suffix}"),
+                Origin::Local,
+            )
+            .await;
+        assert_eq!(result.is_ok(), valid, "{suffix}: {result:?}");
+        if valid {
+            assert!(result.unwrap()["proposed"]
+                .as_str()
+                .unwrap()
+                .contains("minute"));
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_verifies_changes_once_until_stopped() {
+    let old = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    let renamed = scene("Notes", &[("AXButton", "Search", 80., 40.)]);
+    let transient = scene("Notes", &[("AXTab", "PrivateDraft", 960., 40.)]);
+    let new = scene("Notes", &[("AXLink", "PrivateDraft", 960., 40.)]);
+    let d = ControlledDriver::new("macos", old.clone());
+    *d.front.lock().unwrap() = Some((old.window.pid, old.window.id));
+    d.observe_queue.lock().unwrap().extend(
+        [
+            old.clone(),
+            old.clone(),
+            renamed.clone(),
+            renamed,
+            transient,
+            new.clone(),
+            new.clone(),
+            new,
+            old.clone(),
+            old,
+        ]
+        .into_iter()
+        .map(Ok),
+    );
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run(
+            "monitor".into(),
+            format!("{MONITOR} for 2 minutes"),
+            Origin::Local
+        ),
+        async {
+            for _ in 0..600 {
+                if events.lock().unwrap().iter().any(|(_, v)| {
+                    v["detail"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Change 2."))
+                }) {
+                    rt.stop();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("missing verified updates");
+        }
+    );
+    assert!(result.is_err());
+    let events = events.lock().unwrap();
+    let updates = events
+        .iter()
+        .filter(|(kind, v)| kind == "plan_progress" && v["status"] == "watching")
+        .map(|(_, v)| {
+            assert_eq!(v["completed"], 1);
+            assert_eq!(v["total"], 2);
+            v["detail"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert!(
+        updates[1].contains("link (top right) added")
+            && updates[1].contains("button (top left) removed")
+    );
+    assert!(updates[2].contains("Total added 2, removed 2"));
+    assert!(!format!("{events:?}").contains("PrivateDraft"));
+    assert!(!events
+        .iter()
+        .any(|(_, v)| v["phase"] == "point" || v["steerable"] == true));
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "exercises the full one-minute deadline"]
+async fn window_monitor_deadline_returns_counts() {
+    let old = scene("Notes", &[("AXButton", "PrivateDraft", 40., 40.)]);
+    let new = scene("Notes", &[("AXLink", "PrivateDraft", 960., 40.)]);
+    let started = std::time::Instant::now();
+    let result = inspect(vec![old.clone(), old, new], MONITOR).await.unwrap();
+    assert!(started.elapsed().as_secs() >= 60);
+    assert_eq!(result["changes"], 1);
+    assert_eq!(result["added"], 1);
+    assert_eq!(result["removed"], 1);
+    assert_eq!(result["executed"], false);
+}
+
+#[tokio::test]
+async fn window_monitor_stops_on_unsafe_or_changed_context() {
+    let old = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    for case in 0..5 {
+        let mut changed = old.clone();
+        match case {
+            0 => changed.targets[0].protected = true,
+            1 => changed.x_page.url = "https://example.org/other".into(),
+            2 => changed.window.id += 1,
+            3 => changed.controls_capped = true,
+            _ => changed.source.push_str(" (partial)"),
+        }
+        assert!(inspect(vec![old.clone(), changed], MONITOR).await.is_err());
+    }
+}
+
+const MARK_FIELDS: &str = "Number the fields in this form";
+
+#[tokio::test]
+async fn coaching_numbers_only_stable_form_fields_in_reading_order() {
+    for case in [
+        "safe",
+        "sensitive",
+        "overlap",
+        "moving",
+        "preview",
+        "remote",
+        "many",
+    ] {
+        let mut f = scene(
+            "Notes",
+            &[
+                ("AXTextArea", "PrivateDraft", 100., 420.),
+                ("AXSearchField", "Search", 40., 60.),
+                ("AXTextField", "Subject", 100., 260.),
+            ],
+        );
+        match case {
+            "sensitive" => f.targets[0].protected = true,
+            "overlap" => f.targets[0].rect = f.targets[2].rect,
+            "many" => {
+                for i in 0..7 {
+                    let mut target = f.targets[2].clone();
+                    target.rect.x = 450.;
+                    target.rect.y = 60. + 60. * f64::from(i);
+                    f.targets.push(target);
+                }
+            }
+            _ => {}
+        }
+        let d = ControlledDriver::new("macos", f.clone());
+        if case == "moving" {
+            let mut moved = f.clone();
+            moved.targets[0].rect.x += 35.;
+            d.observe_queue
+                .lock()
+                .unwrap()
+                .extend([Ok(f.clone()), Ok(moved), Ok(f)]);
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let mode = if case == "preview" {
+            Mode::DryRun
+        } else {
+            Mode::Drive
+        };
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let reply = rt
+            .run(
+                "numbers".into(),
+                MARK_FIELDS.into(),
+                if case == "remote" {
+                    Origin::Mcp
+                } else {
+                    Origin::Local
+                },
+            )
+            .await;
+        let events = events.lock().unwrap();
+        let markers = events
+            .iter()
+            .filter(|(kind, _)| kind == "field_markers")
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>();
+        if case == "safe" {
+            let result = reply.unwrap();
+            assert_eq!(result["executed"], false);
+            assert_eq!(markers.len(), 1);
+            let rects = markers[0]["rects"].as_array().unwrap();
+            assert_eq!(rects.len(), 2);
+            assert_eq!(rects[0]["y"], 260.);
+            assert_eq!(rects[1]["y"], 420.);
+            assert!(!result.to_string().contains("PrivateDraft"));
+            assert!(!format!("{events:?}").contains("PrivateDraft"));
+        } else {
+            assert!(markers.is_empty(), "{case}");
+            assert_eq!(reply.is_ok(), case == "preview", "{case}: {reply:?}");
+        }
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
 }

@@ -21,6 +21,20 @@
   function failure() {
     const reticle = $('.reticle')
     if (!reticle) return 'Missing reticle'
+    const fields = [...document.querySelectorAll('.field-markers > div')]
+    if (step === 3) {
+      if (!reticle.hidden || !$('.label').hidden || fields.length !== 2) return 'Missing field markers'
+      data.fields = []
+      for (const [i, field] of fields.entries()) {
+        const badge = field.querySelector('span')
+        if (!visible(field) || !visible(badge) || badge.textContent !== String(i + 1) ||
+            getComputedStyle(field).pointerEvents !== 'none') return 'Invalid field badge'
+        const { x, y, width: w, height: h } = field.getBoundingClientRect()
+        data.fields.push({ x, y, w, h })
+      }
+      return ''
+    }
+    if (fields.length) return 'Stale field markers'
     const r = reticle.getBoundingClientRect()
     Object.assign(data, { x: r.left, y: r.top, w: r.width, h: r.height })
     if (document.body.dataset.surface !== 'overlay' || reticle.dataset.phase !== 'point' ||

@@ -607,6 +607,23 @@ impl Store {
             .map_err(Into::into)
     }
 
+    // Read each payload and its opt-in history in the same snapshot so a
+    // concurrent replacement cannot inherit the previous procedure's wins.
+    pub(crate) fn workflow_candidates(&self) -> Result<Vec<(Workflow, i64, i64)>> {
+        let c = self.conn.lock().unwrap();
+        let mut q = c.prepare_cached(
+            "SELECT w.payload,coalesce(o.verified,0),coalesce(o.unverified,0)
+             FROM workflows w LEFT JOIN recovery_outcomes o
+             ON o.workflow_id=w.rowid AND EXISTS(SELECT 1 FROM recovery_opt_in)",
+        )?;
+        let mut saved = Vec::new();
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))? {
+            let (payload, wins, misses) = row?;
+            saved.push((serde_json::from_str(&payload)?, wins, misses));
+        }
+        Ok(saved)
+    }
+
     pub fn workflows(&self) -> Result<Vec<Workflow>> {
         let c = self.conn.lock().unwrap();
         let mut q = c.prepare_cached("SELECT payload FROM workflows ORDER BY name")?;
@@ -920,6 +937,38 @@ mod recovery_tests {
             )],
             follow_up: vec![],
         }
+    }
+
+    #[test]
+    fn workflow_selection_uses_persisted_opt_in_outcomes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let first = example_workflow();
+        let mut second = first.clone();
+        second.name = "Other".into();
+        store.save_workflow(&first)?;
+        store.save_workflow(&second)?;
+        store.set_recovery_enabled(true)?;
+        store.record_workflow_outcome(&second, true)?;
+        drop(store);
+
+        let store = Store::open(dir.path())?;
+        let selected = || -> Result<Option<String>> {
+            let saved = store.workflow_candidates()?;
+            Ok(crate::workflow::matched("Open Notes", &saved).map(|w| w.name.clone()))
+        };
+        assert_eq!(selected()?, Some(second.name.clone()));
+        store.record_workflow_outcome(&second, false)?;
+        assert_eq!(selected()?, None);
+        store.record_workflow_outcome(&second, false)?;
+        store.record_workflow_outcome(&first, true)?;
+        assert_eq!(selected()?, Some(first.name.clone()));
+        store.record_workflow_outcome(&second, true)?;
+        assert_eq!(selected()?, Some(second.name.clone()));
+        store.set_recovery_enabled(false)?;
+        assert_eq!(selected()?, None);
+        assert_eq!(store.workflows()?.len(), 2);
+        Ok(())
     }
 
     #[test]

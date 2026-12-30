@@ -1,0 +1,470 @@
+//! Find a destination without activating it. Only reviewed navigation buttons
+//! can be pressed, with a fresh observation between steps.
+use super::*;
+
+pub(in crate::engine) struct Route {
+    app: Option<&'static str>,
+    destination: String,
+    via: Vec<String>,
+    region: Option<String>,
+}
+
+const LIMIT: usize = 5;
+
+fn command(label: &str) -> bool {
+    label != "open menu"
+        && [
+            "open ",
+            "launch ",
+            "click ",
+            "type ",
+            "find ",
+            "take me to ",
+            "navigate ",
+        ]
+        .iter()
+        .any(|prefix| label.starts_with(prefix))
+}
+
+// A replacement consumes the pending review without granting a click.
+// Do not include user text in error messages or debug output.
+pub(in crate::engine) struct Redirect(Route);
+impl Redirect {
+    pub(in crate::engine) fn parse(text: &str, redactor: &guard::Redactor) -> Result<Self> {
+        ensure!(
+            text.len() <= 128 && !text.contains(char::is_control) && !redactor.secret(text),
+            "Use a short plain control name."
+        );
+        let Some(Task::Navigate(route)) = parse(&format!("Navigate in this window to {text}"))
+        else {
+            bail!("Name one visible control.");
+        };
+        ensure!(
+            route.app.is_none() && route.via.is_empty() && !command(&route.destination),
+            "Name only the destination."
+        );
+        Ok(Self(route))
+    }
+}
+impl std::fmt::Debug for Redirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Redirect")
+    }
+}
+impl std::fmt::Display for Redirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Navigation target changed.")
+    }
+}
+impl std::error::Error for Redirect {}
+
+pub(super) fn parse(text: &str) -> Option<Task> {
+    let core = crate::utterance::core(text);
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)^open\s+(.+?)\s+(?:and|then)\s+((?:find|take\s+me\s+to)\b.*)$").unwrap()
+    });
+    let (app, request) = if let Some(parts) = OPEN.captures(core) {
+        let invalid = Task::Invalid("Open one known app and name a destination in this window.");
+        let Some(name) = navigation::application(&parts[1]) else {
+            // Leave unrelated site searches to the browser router.
+            return parts[2]
+                .to_lowercase()
+                .contains("this window")
+                .then_some(invalid);
+        };
+        let window = WindowInfo {
+            app: name.into(),
+            ..Default::default()
+        };
+        if text.contains(char::is_control)
+            || guard::sensitive_window(&window)
+            || guard::private_window(&window)
+            || guard::danger(name)
+        {
+            return Some(invalid);
+        }
+        (Some(name), parts.get(2)?.as_str())
+    } else {
+        (None, core)
+    };
+    let mut words = request.split_whitespace();
+    let verb = words.next()?.to_ascii_lowercase();
+    let prefix: &[&str] = match verb.as_str() {
+        "navigate" => &["in", "this", "window"],
+        "take" => &["me", "to"],
+        "find" => &[],
+        _ => return None,
+    };
+    for word in prefix {
+        if !words.next()?.eq_ignore_ascii_case(word) {
+            return None;
+        }
+    }
+    let invalid = Task::Invalid("Name a destination and up to five navigation buttons. Try “Navigate in this window to Preferences via Tools then Options”.");
+    if verb == "navigate" && !words.next().is_some_and(|s| s.eq_ignore_ascii_case("to")) {
+        return Some(invalid);
+    }
+    let rest = words.collect::<Vec<_>>().join(" ").to_lowercase();
+    let (destination, via) = match rest.split_once(" via ") {
+        Some((end, path)) => (
+            end,
+            path.split(" then ").map(str::to_owned).collect::<Vec<_>>(),
+        ),
+        None => (rest.as_str(), vec![]),
+    };
+    // Unscoped Find and Take me to requests belong to other routes.
+    let destination = if verb == "navigate" {
+        destination
+    } else {
+        if destination == "in this window" || destination.ends_with(" in this window via") {
+            return Some(invalid);
+        }
+        let Some(label) = destination.strip_suffix(" in this window") else {
+            return app.map(|_| invalid);
+        };
+        if text.contains(char::is_control) || label.contains(" in this window") {
+            return Some(invalid);
+        }
+        label
+    };
+    let (destination, region) = match destination.rsplit_once(" in the ") {
+        Some((label, area))
+            if matches!(
+                area,
+                "top left"
+                    | "top center"
+                    | "top right"
+                    | "middle left"
+                    | "center"
+                    | "middle right"
+                    | "bottom left"
+                    | "bottom center"
+                    | "bottom right"
+            ) =>
+        {
+            (label, Some(area.to_owned()))
+        }
+        Some(_) => return Some(invalid),
+        None => (destination, None),
+    };
+    if via.len() > LIMIT
+        || std::iter::once(destination)
+            .chain(via.iter().map(String::as_str))
+            .any(|s| {
+                s.is_empty()
+                    || s.len() > 80
+                    || (app.is_some()
+                        && (s.contains("in this window")
+                            || s.split_whitespace()
+                                .any(|w| matches!(w, "and" | "then" | "via"))
+                            || command(s)))
+                    || s.contains(" then ")
+                    || s.contains(" via ")
+                    || s.contains(" and ")
+                    || !s
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || " '-_".contains(ch))
+                    || guard::injected(s)
+            })
+        || via
+            .iter()
+            .enumerate()
+            .any(|(i, s)| guard::danger(s) || s == destination || via[..i].contains(s))
+    {
+        return Some(invalid);
+    }
+    Some(Task::Navigate(Route {
+        app,
+        destination: destination.into(),
+        via,
+        region,
+    }))
+}
+
+struct Pin {
+    window: WindowInfo,
+    document: Option<Rect>,
+    source: String,
+    url: String,
+}
+
+fn check(f: &Frame, pin: &Pin) -> Result<()> {
+    ensure!(
+        f.window == pin.window
+            && f.source == pin.source
+            && f.document == pin.document
+            && f.x_page.url == pin.url
+            && pin.window.pid != 0
+            && pin.window.id != 0
+            && pin.window.bounds.valid()
+            && !f.browser_alert
+            && !f.controls_capped
+            && !f.source.contains("(partial)")
+            && !guard::sensitive_window(&pin.window)
+            && !guard::private_frame(f)
+            && guard::injection_region(f).is_none()
+            && !f.targets.iter().any(|t| t.protected),
+        "The window changed or cannot be checked safely. Navigation stopped."
+    );
+    Ok(())
+}
+
+fn name(t: &Target) -> String {
+    match t.label.trim() {
+        "⚙" | "⚙️" => "settings".into(),
+        "…" | "⋯" => "more".into(),
+        "🔍" | "🔎" => "search".into(),
+        s => s.to_lowercase(),
+    }
+}
+
+fn visible(f: &Frame, t: &Target) -> bool {
+    screen_map::layout::describe(t, f.window.bounds, f.document).is_some()
+}
+
+impl Run<'_> {
+    pub(super) async fn navigate_window(
+        &mut self,
+        c: &Session<'_>,
+        mut route: Route,
+    ) -> Result<Value> {
+        ensure!(
+            self.origin == Origin::Local,
+            "Type navigation requests directly in Hover."
+        );
+        for label in route.via.iter().chain([&route.destination]) {
+            ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
+        }
+        let preview = "Locate the destination, review each intermediate click and stop before activating the destination.";
+        if matches!(self.mode, Mode::DryRun | Mode::Guide) {
+            let preview = match route.app {
+                Some(app) => format!("Open {app}. {preview}"),
+                None => preview.to_owned(),
+            };
+            return Ok(json!({"message":preview,"proposed":preview}));
+        }
+        ensure!(
+            self.mode == Mode::Drive
+                && c.p.screen
+                && self.engine.device.supports().platform == "macos",
+            "Use Safety mode with screen access on Mac."
+        );
+        self.engine
+            .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
+        self.via = "Direct · Reviewed navigation".into();
+        let mut f = if let Some(app) = route.app {
+            self.check_drive_mode()?;
+            self.engine.device.require_control()?;
+            self.sequence_started = true;
+            let launch = self
+                .launch(c, navigation::Navigation::app(app), None, 0., true)
+                .await?;
+            let pid = launch
+                .pid
+                .filter(|&pid| pid != 0 && launch.window != 0)
+                .context("Could not verify the launched window.")?;
+            self.check_drive_mode()?;
+            let frame = self
+                .agent_observation(false, Some((pid, launch.window)))
+                .await?;
+            ensure!(
+                navigation::same_app(app, &frame.window.app),
+                "The launched app changed."
+            );
+            frame
+        } else {
+            self.agent_observation(false, None).await?
+        };
+        let mut pin = Pin {
+            window: f.window.clone(),
+            document: f.document,
+            source: f.source.clone(),
+            url: f.x_page.url.clone(),
+        };
+        let mut redirected = false;
+        let mut used = Vec::new();
+        let mut visited = Vec::new();
+        let mut prior_labels = Vec::new();
+        loop {
+            self.check_drive_mode()?;
+            check(&f, &pin)?;
+            let mut stable = false;
+            for delay in [100, 250, 500] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let fresh = self
+                    .agent_observation(false, Some((pin.window.pid, pin.window.id)))
+                    .await?;
+                check(&fresh, &pin)?;
+                stable =
+                    !fresh.targets.is_empty() && f.content_identity() == fresh.content_identity();
+                f = fresh;
+                if stable {
+                    break;
+                }
+                self.report(
+                    used.len(),
+                    LIMIT + 1,
+                    "recovering",
+                    "Waiting for the window to settle",
+                );
+            }
+            ensure!(stable, "The window is still changing. No further clicks.");
+            self.ready().await?;
+            self.check_drive_mode()?;
+            let dev = self.engine.device.clone();
+            let win = pin.window.clone();
+            tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
+            ensure!(self.engine.lock.live(self.ticket), "Stopped");
+            let mut matches = f.targets.iter().filter(|t| {
+                name(t) == route.destination
+                    && route
+                        .region
+                        .as_ref()
+                        .is_none_or(|area| area == explicit::position(pin.window.bounds, t.rect))
+            });
+            if let Some(target) = matches.next() {
+                ensure!(
+                    matches.next().is_none() && visible(&f, target),
+                    "Destination ambiguous or clipped. Narrow the visible choices."
+                );
+                let area = explicit::position(pin.window.bounds, target.rect);
+                self.log(
+                    "point",
+                    "Destination located",
+                    area,
+                    None,
+                    None,
+                    Some(target.rect),
+                )?;
+                self.report(
+                    used.len() + 1,
+                    used.len() + 1,
+                    "running",
+                    "Destination located",
+                );
+                return Ok(
+                    json!({"verified":true,"located":true,"hops":used.len(),"redirected":redirected,"area":area,"answer":format!("Found the destination in the {area}. I left it untouched.")}),
+                );
+            }
+            ensure!(
+                !redirected,
+                "The new target is not visible here. The pending click was skipped."
+            );
+            ensure!(
+                !f.targets.iter().any(|t| name(t) == route.destination),
+                "The destination is in a different region. Check the requested position."
+            );
+            ensure!(
+                used.len() < LIMIT && !visited.contains(&f.content_identity()),
+                "Navigation limit or repeated view. No further clicks."
+            );
+            visited.push(f.content_identity());
+            let wanted = route.via.get(used.len());
+            ensure!(
+                route.via.is_empty() || wanted.is_some(),
+                "The requested path ended without revealing the destination."
+            );
+            let mut candidates = f.targets.iter().filter(|t| {
+                let n = name(t);
+                match wanted {
+                    Some(w) => *w == n,
+                    None => matches!(
+                        n.as_str(),
+                        "more"
+                            | "more options"
+                            | "show sidebar"
+                            | "show more"
+                            | "open menu"
+                            | "show menu"
+                            | "expand sidebar"
+                            | "all tools"
+                    ),
+                }
+            });
+            let t = candidates
+                .next()
+                .context("No clear next step. Specify a visible navigation button using “via”.")?;
+            let label = name(t);
+            ensure!(!prior_labels.contains(&label), "The previous click did not reveal this button. Check the window before continuing.");
+            ensure!(
+                candidates.next().is_none()
+                    && !used.contains(&label)
+                    && !t.editable
+                    && visible(&f, t)
+                    && matches!(t.role.as_str(), "AXButton" | "button")
+                    && !guard::danger(&t.label)
+                    && !guard::danger(&t.context),
+                "The next navigation button is ambiguous, repeated or unsafe."
+            );
+            let step = Step::new(format!("Click {}", t.label));
+            let pick = agent::window_pick(&t.id);
+            let action = Action::resolve(&f, &step, &pick)?;
+            ensure!(
+                matches!(action.gesture, Gesture::Click) && action.target == *t,
+                "Navigation target changed."
+            );
+            self.step = used.len() + 1;
+            self.report(
+                used.len(),
+                LIMIT + 1,
+                "running",
+                "Review the next navigation button",
+            );
+            self.sequence_started = true;
+            let mut checks = agent::ActionChecks::default();
+            checks.seek = true;
+            checks.steerable = true;
+            match self
+                .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
+                .await
+            {
+                Ok(Some(preview)) => return Ok(preview),
+                Ok(None) => {}
+                Err(error) => {
+                    let redirect = error.downcast::<Redirect>()?;
+                    route = redirect.0;
+                    redirected = true;
+                    self.report(
+                        used.len(),
+                        used.len() + 1,
+                        "running",
+                        "Skipped click. Looking for the new target",
+                    );
+                    self.check_drive_mode()?;
+                    f = self
+                        .agent_observation(false, Some((pin.window.pid, pin.window.id)))
+                        .await?;
+                    continue;
+                }
+            }
+            used.push(label);
+            let (verified, after) = self
+                .verify_agent_action(c, &mut f, &action, &pick, None, true)
+                .await?;
+            ensure!(
+                after.content_identity() != f.content_identity(),
+                "No verified progress. I won't click again."
+            );
+            // A changing counter or unrelated update is not evidence that
+            // the reviewed button worked. Require a newly revealed choice.
+            prior_labels.clear();
+            if !verified {
+                prior_labels.extend(f.targets.iter().map(name));
+            }
+            // A reviewed sidebar disclosure can shrink the content pane.
+            // The next observation must confirm the same new boundary.
+            if matches!(
+                used.last().map(String::as_str),
+                Some("show sidebar" | "expand sidebar")
+            ) {
+                if let Some(rect) = after
+                    .document
+                    .filter(|r| r.valid() && pin.window.bounds.contains(r.center()))
+                {
+                    pin.document = Some(rect);
+                }
+            }
+            f = after;
+        }
+    }
+}

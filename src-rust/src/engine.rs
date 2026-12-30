@@ -67,6 +67,7 @@ mod shopping;
 pub mod tabs;
 mod tasks;
 mod visual_phrase;
+mod watch;
 
 pub(crate) fn is_browser_link_batch(goal: &str) -> bool {
     post_tabs::requested(goal).is_some()
@@ -306,11 +307,27 @@ fn review_expiry() -> i64 {
 
 pub type Sink = Arc<dyn Fn(&str, Value) + Sync + Send>;
 pub const REVIEW_TTL: u64 = 45;
+enum ReviewReply {
+    Cancel,
+    Approve,
+    Redirect(tasks::navigate::Redirect),
+}
+
 struct Pending {
     card: Review,
     ticket: u64,
     created: Instant,
-    answer: oneshot::Sender<bool>,
+    steerable: bool,
+    answer: oneshot::Sender<ReviewReply>,
+}
+impl Pending {
+    fn payload(&self) -> Value {
+        let mut payload = json!(self.card);
+        if self.steerable {
+            payload["steerable"] = Value::Bool(true);
+        }
+        payload
+    }
 }
 #[derive(Clone, Copy)]
 enum DirectTool<'a> {
@@ -369,6 +386,7 @@ struct Run<'a> {
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         self.engine.lock.finish(self.ticket);
+        self.engine.take_watch(self.ticket);
         self.engine.device.release_capture();
         self.engine.dismiss(self.ticket);
         self.engine.event("settled", json!({"req_id":self.id}));
@@ -1537,6 +1555,7 @@ const WINDOW_CHANGED: &str = "The window confirmed with Read screen is no longer
 // Only redacted, bounded user-facing text from this chat reaches models.
 #[derive(Default)]
 pub(crate) struct Chat {
+    watch_ticket: Option<u64>,
     turns: VecDeque<Value>,
     browser_tabs: Option<post_tabs::Batch>,
     pending_browser: Option<PendingBrowser>,
@@ -1672,6 +1691,7 @@ pub struct Runtime {
     pub brain: Arc<dyn Brain>,
     pub sink: Sink,
     pending: Mutex<Option<Pending>>,
+    pending_watch: Mutex<Option<watch::PendingWatch>>,
     recent: Mutex<VecDeque<String>>,
     pub(crate) answer_health: answers::Health,
     chat: Mutex<Chat>,
@@ -1712,6 +1732,7 @@ impl Runtime {
             brain,
             sink,
             pending: Mutex::new(None),
+            pending_watch: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             answer_health: Default::default(),
             chat: Mutex::default(),
@@ -1872,7 +1893,7 @@ impl Runtime {
         self.device.release_capture();
         let old = self.pending.lock().unwrap().take();
         if let Some(p) = old {
-            let _ = p.answer.send(false);
+            let _ = p.answer.send(ReviewReply::Cancel);
         }
         self.changed.notify_waiters();
         self.event("halt", json!({"end_voice":end_voice}));
@@ -1892,8 +1913,34 @@ impl Runtime {
     }
     // This method has no tool or network route. Only the local confirmation window may answer.
     pub fn respond(&self, nonce: &str, allow: bool) -> Result<()> {
+        self.reply_to_review(
+            nonce,
+            if allow {
+                ReviewReply::Approve
+            } else {
+                ReviewReply::Cancel
+            },
+        )
+    }
+
+    pub fn redirect_navigation(&self, nonce: &str, destination: &str) -> Result<()> {
+        let redirect = tasks::navigate::Redirect::parse(destination, &self.secrets().redactor)?;
+        self.reply_to_review(nonce, ReviewReply::Redirect(redirect))
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn review_payload(&self) -> Value {
+        let pending = self.pending.lock().unwrap();
+        pending.as_ref().map_or(Value::Null, Pending::payload)
+    }
+
+    fn reply_to_review(&self, nonce: &str, reply: ReviewReply) -> Result<()> {
         let mut pending = self.pending.lock().unwrap();
         let item = pending.as_ref().context("No pending action")?;
+        ensure!(
+            item.steerable || !matches!(reply, ReviewReply::Redirect(_)),
+            "This action cannot be redirected."
+        );
         ensure!(
             item.card.nonce == nonce && item.created.elapsed().as_secs() < REVIEW_TTL,
             "Approval expired or incorrect"
@@ -1907,17 +1954,19 @@ impl Runtime {
             "dismiss",
             json!({"req_id":item.card.req_id,"nonce":item.card.nonce}),
         );
-        if allow {
+        // Leave review state for either positive response. Only Approve
+        // returns a dispatch deadline to the action that requested review.
+        if !matches!(reply, ReviewReply::Cancel) {
             ensure!(self.lock.approved(item.ticket), "Run cancelled");
             item.answer
-                .send(true)
+                .send(reply)
                 .map_err(|_| anyhow::anyhow!("Approval no longer active"))?;
         } else {
             // Tell the waiting step first, then end the run. Ending the run
             // wakes its cancellation watcher, which can drop the waiting step
             // before the answer is delivered. A refusal has done its job
             // either way, so a step that is already gone is not an error.
-            let _ = item.answer.send(false);
+            let _ = item.answer.send(ReviewReply::Cancel);
             self.lock.finish(item.ticket);
         }
         self.changed.notify_waiters();
@@ -2348,6 +2397,10 @@ impl Runtime {
             .await
     }
     pub(crate) async fn voice_desktop(&self, goal: &str, chat: &Mutex<Chat>) -> Result<Value> {
+        let command = crate::utterance::core(goal).to_lowercase();
+        if command.starts_with("watch for ") && command.ends_with(" instead") {
+            return self.voice_watch_change(chat, goal);
+        }
         self.run_inner(
             Uuid::new_v4().to_string(),
             goal.to_owned(),
@@ -2927,19 +2980,8 @@ impl Runtime {
             && !post_tabs::unresolved_tab_follow_up(goal)
             && post_tabs::close_request(goal).is_none()
         {
-            let saved = self.store.workflows().unwrap_or_default();
-            workflow::matched(&workflow::trigger(goal, &k.redactor), &saved)
-                .filter(|candidate| {
-                    !self
-                        .store
-                        .workflow_outcomes()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|(name, _, misses)| {
-                            name == &candidate.name && *misses >= workflow::PAUSE_AFTER
-                        })
-                })
-                .cloned()
+            let saved = self.store.workflow_candidates().unwrap_or_default();
+            workflow::matched(&workflow::trigger(goal, &k.redactor), &saved).cloned()
         } else {
             None
         };
@@ -3193,6 +3235,9 @@ impl Runtime {
                 }
                 if let Some(task)=task {
                     ensure!(typed==goal && selected_workflow.is_none() && resumed.is_none() && first_look.route=="desktop.task","Ask for this task directly.");
+                    if matches!(task, tasks::Task::Navigate(_)) {
+                        ensure!(!local_voice, "Type navigation requests directly in Hover.");
+                    }
                     if matches!(task, tasks::Task::ResumeSite) {
                         ensure!(origin == Origin::Local, "Type resume site navigation in the same chat.");
                         job.paused_site = previous_site;
@@ -3203,9 +3248,14 @@ impl Runtime {
                     ensure!(typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="research.brief","Type the research brief request directly in Hover.");
                     return job.plan_brief(&ctx,request).await;
                 }
-                if let Some(source)=transfer {
-                    ensure!(origin!=Origin::Mcp && typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route=="transfer.textedit","Ask Hover directly to transfer a selection.");
-                    return job.transfer_selection(&ctx,source).await;
+                if let Some((source, destination))=transfer {
+                    let allowed = if destination == agent::Destination::TextEdit {
+                        origin != Origin::Mcp
+                    } else {
+                        origin == Origin::Local && !local_voice
+                    };
+                    ensure!(allowed && typed==goal && resumed.is_none() && selected_workflow.is_none() && first_look.route==destination.route(),"Ask Hover directly to transfer a selection.");
+                    return job.transfer_selection(&ctx,source,destination).await;
                 }
                 if let Some(plan) = app_plan {
                     let saved = named_request.as_ref().is_some_and(|w|
@@ -4103,7 +4153,10 @@ impl Run<'_> {
             check.await
         }
     }
-    async fn review(&self, mut card: Review) -> Result<Instant> {
+    async fn review(&self, card: Review) -> Result<Instant> {
+        self.review_with_redirect(card, false).await
+    }
+    async fn review_with_redirect(&self, mut card: Review, steerable: bool) -> Result<Instant> {
         // Input can pause the run while a target is being chosen. Wait for
         // Resume, as every other step does, and start the approval clock then.
         loop {
@@ -4116,17 +4169,24 @@ impl Run<'_> {
         let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
         let (tx, rx) = oneshot::channel();
         card.expires = review_expiry();
-        *self.engine.pending.lock().unwrap() = Some(Pending {
+        let pending = Pending {
             card: card.clone(),
             ticket: self.ticket,
             created: Instant::now(),
             answer: tx,
-        });
-        self.engine.event("review", json!(card));
-        let approved = tokio::time::timeout_at(deadline.into(), rx)
+            steerable,
+        };
+        let payload = pending.payload();
+        *self.engine.pending.lock().unwrap() = Some(pending);
+        self.engine.event("review", payload);
+        let reply = tokio::time::timeout_at(deadline.into(), rx)
             .await
             .context("Approval timed out")??;
-        ensure!(approved, "Action cancelled");
+        match reply {
+            ReviewReply::Cancel => bail!("Action cancelled"),
+            ReviewReply::Redirect(redirect) => return Err(redirect.into()),
+            ReviewReply::Approve => {}
+        }
         tokio::time::timeout_at(deadline.into(), self.ready())
             .await
             .context("Approval expired. Repeat the task.")??;
