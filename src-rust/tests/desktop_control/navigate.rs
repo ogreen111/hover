@@ -1957,3 +1957,201 @@ async fn phase52_native_loading_signals_block_more_until_ready() {
         confirm_after_wait(frame).await;
     }
 }
+
+const PHASE53_TITLE: &str = "Navigation Fixture 52";
+
+fn phase53_loading(text: &str) -> Frame {
+    let mut f = view(&[PHASE53_TITLE, text]);
+    f.window.title = PHASE53_TITLE.into();
+    f.source = "Accessibility + Vision".into();
+    for target in &mut f.targets {
+        target.role = "ocr".into();
+    }
+    f.scene_signals.push(Target {
+        role: "AXStaticText".into(),
+        label: text.into(),
+        rect: f.targets[1].rect,
+        ..Default::default()
+    });
+    f
+}
+
+async fn check_phase53_transition(progress: &str, label: &str, changed_window: bool) {
+    let mut native = view(&[label]);
+    native.window.title = PHASE53_TITLE.into();
+    native.targets[0].rect.x = 555.;
+    native.targets[0].rect.y = 382.;
+    if changed_window {
+        native.window.id += 1;
+    }
+    let d = ControlledDriver::new("macos", view(&[]));
+    d.observe_queue.lock().unwrap().extend([
+        Ok(phase53_loading("Loading…")),
+        Ok(phase53_loading(progress)),
+        Ok(native.clone()),
+        Ok(native.clone()),
+        Ok(view(&[])),
+    ]);
+    let (rt, events, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rt.run("route".into(), GOAL.into(), Origin::Local),
+    )
+    .await
+    .expect("navigation stalled or requested a click");
+    assert!(d.actions().is_empty());
+    let events = events.lock().unwrap();
+    let mut points = events
+        .iter()
+        .filter(|(kind, payload)| kind == "step" && payload["phase"] == "point");
+    if changed_window || label == "More" {
+        assert!(result.is_err(), "{result:?}");
+        assert!(points.next().is_none());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
+    } else {
+        assert_eq!(result.unwrap()["located"], true);
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        let (_, point) = points.next().expect("missing destination point");
+        assert_eq!(
+            point["rect"],
+            serde_json::to_value(native.targets[0].rect).unwrap()
+        );
+        assert!(points.next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn phase53_ocr_loading_waits_for_two_native_destination_reads() {
+    check_phase53_transition("Loading…", "Preferences", false).await;
+}
+
+#[tokio::test]
+async fn phase53_changing_ocr_progress_waits_for_two_native_destination_reads() {
+    check_phase53_transition("Loading 75%", "Preferences", false).await;
+}
+
+#[tokio::test]
+async fn phase53_ocr_loading_rejects_changed_window() {
+    check_phase53_transition("Loading…", "Preferences", true).await;
+}
+
+#[tokio::test]
+async fn phase53_ocr_loading_rejects_intermediate_more_only() {
+    check_phase53_transition("Loading…", "More", false).await;
+}
+
+#[tokio::test]
+async fn phase53_split_title_and_plain_loading_without_status_metadata() {
+    for labels in [
+        vec!["Navigation", "Fixture", "52"],
+        vec![PHASE53_TITLE, "Loading"],
+    ] {
+        let mut f = view(&labels);
+        f.window.title = PHASE53_TITLE.into();
+        f.source = "Accessibility + Vision".into();
+        for target in &mut f.targets {
+            target.role = "ocr".into();
+        }
+        let mut native = view(&["Preferences"]);
+        native.window.title = PHASE53_TITLE.into();
+        let d = ControlledDriver::new("macos", view(&[]));
+        d.observe_queue.lock().unwrap().extend([
+            Ok(f.clone()),
+            Ok(f),
+            Ok(native.clone()),
+            Ok(native),
+        ]);
+        assert_eq!(
+            navigate(d.clone(), GOAL, true).await.unwrap()["located"],
+            true
+        );
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase53_unconfirmed_native_destination_never_authorizes_a_click() {
+    for disappears in [true, false] {
+        let mut native = view(&["Preferences"]);
+        native.window.title = PHASE53_TITLE.into();
+        let d = ControlledDriver::new("macos", view(&[]));
+        let mut frames = vec![Ok(phase53_loading("Loading")), Ok(native.clone())];
+        for i in 1..=16 {
+            let mut next = view(&[if disappears { "More" } else { "Preferences" }]);
+            next.window.title = PHASE53_TITLE.into();
+            if !disappears {
+                next.targets[0].rect.x += 10. * i as f64;
+            }
+            frames.push(Ok(next));
+        }
+        d.observe_queue.lock().unwrap().extend(frames);
+        let err = navigate(d.clone(), GOAL, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(if disappears {
+                "destination disappeared"
+            } else {
+                "still changing"
+            }),
+            "{err}"
+        );
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase53_misread_title_requires_a_matching_title_bar_span() {
+    for case in ["title", "window only", "body", "other text"] {
+        let mut f = view(&["Navigatron Ftxture S2"]);
+        f.window.title = PHASE53_TITLE.into();
+        f.window.bounds = Rect {
+            x: 620.,
+            y: 185.,
+            w: 680.,
+            h: 432.,
+        };
+        f.source = "Accessibility + Vision".into();
+        let y = if case == "body" { 300. } else { 193. };
+        f.targets[0].role = "ocr".into();
+        f.targets[0].rect = Rect {
+            x: 641.,
+            y: y + 3.,
+            w: 137.,
+            h: 13.,
+        };
+        f.spans.push(Span {
+            text: PHASE53_TITLE.into(),
+            rect: f.window.bounds,
+        });
+        if case != "window only" {
+            f.spans.push(Span {
+                text: if case == "other text" {
+                    "More"
+                } else {
+                    PHASE53_TITLE
+                }
+                .into(),
+                rect: Rect {
+                    x: 638.,
+                    y,
+                    w: 143.,
+                    h: 16.,
+                },
+            });
+        }
+        let mut native = view(&["Preferences"]);
+        native.window = f.window.clone();
+        native.targets[0].rect.x = 915.;
+        native.targets[0].rect.y = 383.;
+        let d = ControlledDriver::new("macos", native);
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(f.clone()), Ok(f)]);
+        let result = navigate(d.clone(), GOAL, false).await;
+        assert_eq!(result.is_ok(), case == "title", "{case}: {result:?}");
+        assert!(d.actions().is_empty());
+    }
+}

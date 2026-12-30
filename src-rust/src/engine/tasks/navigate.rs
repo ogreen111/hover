@@ -321,13 +321,6 @@ fn check(f: &Frame, pin: &Pin) -> Result<()> {
     Ok(())
 }
 
-// A blank Mac window may expose its title as the only Vision word.
-fn blank(f: &Frame) -> bool {
-    f.targets
-        .iter()
-        .all(|t| t.role == "ocr" && t.label.trim() == f.window.title.trim())
-}
-
 fn loading(f: &Frame) -> bool {
     let marker = |text: &str| {
         let text = text.trim().trim_end_matches(['.', '…']);
@@ -345,9 +338,34 @@ fn loading(f: &Frame) -> bool {
                 .iter()
                 .any(|item| item.role != "ocr" && item.rect.contains(center))
     };
-    // File names and ordinary controls can also say "Loading". In a
-    // populated window, require a status role or explicit progress text.
-    blank(f)
+    // Vision may misread a title. Only trust the small title-bar span,
+    // never the duplicate full-window span carrying the same text.
+    let in_title = |t: &Target| {
+        f.spans.iter().any(|s| {
+            s.text == f.window.title
+                && !s.text.is_empty()
+                && s.rect.valid()
+                && s.rect.y >= f.window.bounds.y
+                && s.rect.y + s.rect.h <= f.window.bounds.y + 32.
+                && s.rect.h < f.window.bounds.h
+                && s.rect.contains(t.rect.center())
+        })
+    };
+    // Vision can split the window title into several words. A title and
+    // progress text alone are still a wait screen, never click candidates.
+    let vision_wait = f.targets.iter().all(|t| t.role == "ocr")
+        && (f.targets.iter().all(|t| marker(&t.label) || in_title(t))
+            || f.targets
+                .iter()
+                .flat_map(|t| t.label.split_whitespace())
+                .eq(f.window.title.split_whitespace())
+            || f.targets
+                .iter()
+                .filter(|t| !marker(&t.label))
+                .flat_map(|t| t.label.split_whitespace())
+                .eq(f.window.title.split_whitespace()));
+    // In populated windows a file or control can also be named "Loading".
+    vision_wait
         || f.targets.iter().any(|t| {
             !t.editable
                 && (f.targets.len() == 1
@@ -593,7 +611,7 @@ impl Run<'_> {
             let has_destination =
                 |frame: &Frame| frame.targets.iter().any(|t| name(t) == route.destination);
             let mut waiting = loading(&f);
-            let mut was_blank = false;
+            let mut previous_vision_wait = false;
             let mut allow_extra = false;
             let mut destination_only = false;
             'settle: for (round, budget) in [100, 250, 500, 400, 400, 400, 400, 400]
@@ -622,11 +640,11 @@ impl Run<'_> {
                         .agent_observation(false, Some((pin.window.pid, pin.window.id)))
                         .await?;
                     // AX is sampled before Vision. A newly painted button may
-                    // appear as one noisy OCR frame between the blank window
+                    // appear as one noisy OCR frame between the loading screen
                     // and its native controls. Never use that text for input.
                     if pin.source == "Accessibility + Vision"
                         && fresh.source == "Accessibility"
-                        && (blank(&f) || was_blank || has_destination(&f))
+                        && (waiting || previous_vision_wait || has_destination(&f))
                         && f.targets.iter().all(|t| t.role == "ocr")
                         && has_destination(&fresh)
                     {
@@ -635,7 +653,7 @@ impl Run<'_> {
                     }
                     check(&fresh, &pin)?;
                     let pending = loading(&fresh);
-                    was_blank = blank(&f);
+                    previous_vision_wait = waiting && f.targets.iter().all(|t| t.role == "ocr");
                     allow_extra = waiting || pending || f.source != fresh.source;
                     // A file or label named “Loading” must not hide an already
                     // visible destination. This path can only point, never click.
