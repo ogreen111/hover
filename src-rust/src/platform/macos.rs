@@ -408,6 +408,7 @@ fn drag_once(
     start: (f64, f64),
     end: (f64, f64),
     hit: impl Fn(f64, f64) -> Result<()>,
+    before_drop: impl FnOnce() -> Result<()>,
     mut mouse: impl FnMut(i32, f64, f64) -> Result<()>,
 ) -> Result<()> {
     let (x, y) = start;
@@ -423,15 +424,17 @@ fn drag_once(
     }
     hit(x, y)?;
     mouse(0, x, y)?;
-    let movement = (1..=steps).try_for_each(|i| -> Result<()> {
-        if i == steps {
-            hit(end.0, end.1)?;
-        }
-        let (a, b) = point(i);
-        mouse(2, a, b)?;
-        thread::sleep(Duration::from_millis(4));
-        Ok(())
-    });
+    let movement = (1..=steps)
+        .try_for_each(|i| -> Result<()> {
+            if i == steps {
+                hit(end.0, end.1)?;
+            }
+            let (a, b) = point(i);
+            mouse(2, a, b)?;
+            thread::sleep(Duration::from_millis(4));
+            Ok(())
+        })
+        .and_then(|_| before_drop());
     if let Err(error) = movement {
         // Never release over an intermediate item. Even if a stopped
         // interlock rejects further movement, mouse-up must still be sent.
@@ -444,7 +447,7 @@ fn drag_once(
 
 #[test]
 fn phase48_drag_preflights_and_releases_only_at_an_endpoint() {
-    for failure in ["blocked", "move", "drop", "none"] {
+    for failure in ["blocked", "move", "drop", "before_drop", "none"] {
         let mut events = Vec::new();
         let visits = std::cell::Cell::new(0);
         let result = drag_once(
@@ -456,6 +459,10 @@ fn phase48_drag_preflights_and_releases_only_at_an_endpoint() {
                     visits.set(visits.get() + 1);
                     ensure!(failure != "drop" || visits.get() == 1);
                 }
+                Ok(())
+            },
+            || {
+                ensure!(failure != "before_drop");
                 Ok(())
             },
             |kind, x, _| {
@@ -1996,6 +2003,10 @@ impl DesktopDriver for Native {
                     (x, y),
                     to.center(),
                     |a, b| check_hit(win, a, b),
+                    || {
+                        check_keys(win)?;
+                        check()
+                    },
                     |kind, a, b| {
                         if kind == 2 {
                             check_keys(win)?;
