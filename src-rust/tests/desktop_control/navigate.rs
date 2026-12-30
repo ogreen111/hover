@@ -1906,6 +1906,12 @@ async fn phase52_loading_item_does_not_block_review_of_other_controls() {
             });
         } else {
             frame.targets[1].role = role.into();
+            frame.scene_signals.push(Target {
+                role: "AXStaticText".into(),
+                label: "Loading".into(),
+                rect: frame.targets[1].rect,
+                ..Default::default()
+            });
         }
         let d = ControlledDriver::new("macos", frame);
         *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, frame| {
@@ -1916,5 +1922,24 @@ async fn phase52_loading_item_does_not_block_review_of_other_controls() {
         let result = navigate(d.clone(), GOAL, true).await.unwrap();
         assert_eq!(result["hops"], 1);
         assert_eq!(d.actions().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn phase52_native_loading_signals_block_more_until_ready() {
+    for (role, text) in [("AXStatus", "Please wait"), ("AXStaticText", "Loading")] {
+        let mut frame = view(&["More"]);
+        let signal = Target {
+            role: role.into(),
+            label: text.into(),
+            rect: button("", text, 300., 120.).rect,
+            ..Default::default()
+        };
+        frame.spans.push(Span {
+            text: text.into(),
+            rect: signal.rect,
+        });
+        frame.scene_signals.push(signal);
+        confirm_after_wait(frame).await;
     }
 }

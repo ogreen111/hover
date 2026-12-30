@@ -350,6 +350,14 @@ fn loading(f: &Frame) -> bool {
                     ))
                 && marker(&t.label)
         })
+        || f.scene_signals.iter().any(|signal| {
+            matches!(signal.role.as_str(), "AXStatus" | "AXStaticText")
+                && marker(&signal.label)
+                && !f
+                    .targets
+                    .iter()
+                    .any(|item| item.role != "ocr" && item.rect.contains(signal.rect.center()))
+        })
         || f.spans.iter().any(|span| {
             let text = span.text.trim();
             marker(text) && (text.ends_with("...") || text.ends_with(['…', '%']))

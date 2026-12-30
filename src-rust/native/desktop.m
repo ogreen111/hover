@@ -2001,7 +2001,12 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                     [pageText addObject:label];
             }
             // Keep status signals separate from clickable or selectable targets.
-            if (monitor && visible && !editable) {
+            // Normal navigation also needs the role of unpunctuated status
+            // text. An untyped span alone might just be a file name.
+            BOOL loadingText = !monitor && label.length && label.length <= 48 &&
+                ([role isEqual:@"AXStaticText"] || [role isEqual:@"AXStatus"]) &&
+                ([label.lowercaseString hasPrefix:@"loading"] || [label.lowercaseString hasPrefix:@"please wait"]);
+            if ((monitor || loadingText) && visible && !editable) {
                 NSString *signal = [sceneRoles containsObject:validText(v[1])] ? validText(v[1]) : role;
                 BOOL text = [signal isEqual:@"AXStaticText"] || [signal isEqual:@"AXStatus"] || [signal isEqual:@"AXAlert"];
                 if ([sceneRoles containsObject:signal] && (!text || (label.length && label.length <= 48)))
