@@ -55,6 +55,9 @@ int main(void) {
         addButton(window.contentView, @"Preview", 548, 32);
         if (![process.arguments containsObject:@"--vision"]) {
             addButton(window.contentView, @"⚙", 290, top);
+            NSTextField *status = [NSTextField labelWithString:@"Loading…"];
+            status.frame = NSMakeRect(40, 80, 100, 24);
+            [window.contentView addSubview:status];
             NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(280, 175, 160, 24)];
             field.placeholderString = @"Subject";
             field.stringValue = @"PrivateDraft";

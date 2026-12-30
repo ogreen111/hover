@@ -552,7 +552,11 @@ For reviewed navigation, type **Find Settings in this window** or **Take me to P
 
 ### Window monitoring and live corrections
 
-Type **Watch this window for changes** to monitor the foreground window locally for one minute. For a different duration, type **Watch this window for changes for 2 minutes**. Use one to five whole minutes. Hover reports additions and removals by control type and area after two matching Accessibility reads. It ignores label-only changes. The compact widget shows progress. Stop cancels monitoring. The monitor sends no input and does not stream video or report field values.
+Type **Watch this window for changes** to monitor the foreground window locally for one minute. For a different duration, type **Watch this window for changes for 2 minutes**. Use one to five whole minutes. In Safety mode with screen access, Hover checks the same window twice before reporting a change. **Stop** ends the watch. Changing windows, an incomplete scan, or protected content ends the watch. Both the watch and one-time overview decline dialogs and sheets, including standalone panels that macOS identifies as dialogs.
+
+On Mac, type **What am I looking at?** for a one-time overview of visible controls by type and area. During a watch, use that question or **What changed?** in the widget to see the latest verified overview or change. The watch can recognize menu and progress controls and a small set of short English status messages such as “Loading…” and “Connection failed”. It ignores ordinary label edits and cannot see changes that the app does not expose through Accessibility.
+
+The Mac watch uses local Accessibility reads without screenshots, input, or model calls. It hides the live answer during verification, retries a temporary read failure up to twice, and requires two fresh matching reads before resuming. The live answers clear when the watch ends. Only summary counts appear in the completion message. Sharing screen text with a model is a separate approval.
 
 During a short control watch, use the widget’s **+** button and type **Watch for the Preview button instead**. This replaces the remaining steps with one target. The window and original deadline stay fixed. Hover needs two fresh matches. During a voice call, the same correction works if the provider delivers it while the watch is still active. A correction cannot start a new task or approve a click.
 

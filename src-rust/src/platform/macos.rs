@@ -72,7 +72,15 @@ extern "C" {
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> i32;
-    fn rd_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, expected: *const c_char) -> *mut c_char;
+    fn rd_ax(
+        pid: i32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        expected: *const c_char,
+        monitor: bool,
+    ) -> *mut c_char;
     fn rd_capture(
         pid: i32,
         wid: u32,
@@ -152,6 +160,7 @@ struct Tree {
     /// The application did not answer, so nothing is known about its fields.
     unread: bool,
     application_as_window: bool,
+    scene_signals: Vec<Target>,
 }
 impl Tree {
     /// A failed read is never a complete, empty window without a password field.
@@ -205,6 +214,7 @@ impl Pixels {
 enum Scan {
     Standard { pixels: bool },
     AccessibilityOnly,
+    Monitor,
 }
 
 impl Scan {
@@ -212,7 +222,7 @@ impl Scan {
         matches!(self, Self::Standard { pixels: true })
     }
     fn ocr(self, frame: &Frame, point: bool) -> bool {
-        self != Self::AccessibilityOnly
+        matches!(self, Self::Standard { .. })
             && !frame.restricted
             && (point || needs_ocr(frame))
             && (self.images() || frame.x_page.text.is_empty())
@@ -300,10 +310,20 @@ fn document_ocr_requires_complete_text_inside_the_field() {
     ));
 }
 
-fn tree(win: &WindowInfo) -> (Tree, f64) {
+fn tree(win: &WindowInfo, monitor: bool) -> (Tree, f64) {
     let b = win.bounds;
     let now = Instant::now();
-    let raw = unsafe { rd_ax(win.pid as i32, b.x, b.y, b.w, b.h, std::ptr::null()) };
+    let raw = unsafe {
+        rd_ax(
+            win.pid as i32,
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            std::ptr::null(),
+            monitor,
+        )
+    };
     let result = if raw.is_null() {
         Tree::read(None)
     } else {
@@ -451,7 +471,7 @@ impl Native {
         let perms = self.permissions();
         let pixels = scan.images();
         ensure!(
-            scan != Scan::AccessibilityOnly || perms.accessibility,
+            matches!(scan, Scan::Standard { .. }) || perms.accessibility,
             "Allow Accessibility for Hover to read window text on this Mac."
         );
         ensure!(
@@ -488,7 +508,10 @@ impl Native {
         };
         let ((ax, ax_ms), capture_result) = thread::scope(|scope| {
             let task = pixels.then(|| scope.spawn(|| capture(&win, false, true)));
-            (tree(&win), task.and_then(|h| h.join().ok()))
+            (
+                tree(&win, scan == Scan::Monitor),
+                task.and_then(|h| h.join().ok()),
+            )
         });
         self.check_window_response(&ax)?;
         if frame.window.title.is_empty() && !ax.title.is_empty() {
@@ -518,6 +541,7 @@ impl Native {
         frame.document = ax.document;
         frame.x_page = ax.x_page;
         frame.targets = ax.targets;
+        frame.scene_signals = ax.scene_signals;
         frame.spans = ax.spans;
         frame.field_values = ax.values;
         frame.blank_textedit = ax.blank_textedit;
@@ -546,7 +570,7 @@ impl Native {
                 );
                 return self.scan_window(scan, display, Some(&current), rescans - 1, point);
             }
-            let (retry, ms) = tree(&win);
+            let (retry, ms) = tree(&win, scan == Scan::Monitor);
             self.check_window_response(&retry)?;
             frame.clocks.ax_scan += ms;
             if retry.secure {
@@ -556,12 +580,14 @@ impl Native {
             if retry.secure
                 || !retry.spans.is_empty()
                 || !retry.targets.is_empty()
+                || !retry.scene_signals.is_empty()
                 || !retry.values.is_empty()
             {
                 mark = retry.mark();
                 frame.document = retry.document;
                 frame.x_page = retry.x_page;
                 frame.targets = retry.targets;
+                frame.scene_signals = retry.scene_signals;
                 frame.spans = retry.spans;
                 frame.field_values = retry.values;
                 frame.blank_textedit = retry.blank_textedit;
@@ -602,12 +628,12 @@ impl Native {
                 Err(_) => frame.source.push_str(" (OCR unavailable)"),
             }
         }
-        if scan == Scan::AccessibilityOnly {
+        if matches!(scan, Scan::AccessibilityOnly | Scan::Monitor) {
             // Do not copy nearby (possibly off-window) labels into controls.
             // The read path checks the full scan before selecting visible text.
             ensure!(
-                !ax.unread,
-                "Accessibility could not read this window. Nothing shared."
+                !ax.unread && (scan != Scan::Monitor || ax.bounds.valid()),
+                super::AX_UNAVAILABLE
             );
         } else {
             grid(&mut frame);
@@ -777,8 +803,11 @@ fn accessibility_only_never_requests_an_image_or_local_ocr() {
     assert!(!text.images() && text.ocr(&frame, false));
     assert!(Scan::Standard { pixels: true }.images());
     assert!(!Scan::AccessibilityOnly.images());
+    assert!(!Scan::Monitor.images());
     for source in ["Accessibility", "Accessibility (partial)"] {
         frame.source = source.into();
+        assert!(!Scan::Monitor.ocr(&frame, false));
+        assert!(!Scan::Monitor.ocr(&frame, true));
         assert!(!Scan::AccessibilityOnly.ocr(&frame, false));
         assert!(!Scan::AccessibilityOnly.ocr(&frame, true));
     }
@@ -1082,6 +1111,16 @@ impl DesktopDriver for Native {
     }
     fn observe_accessibility(&self) -> Result<Frame> {
         self.read_window(Scan::AccessibilityOnly, None)
+    }
+    fn observe_monitor(&self, front: (u32, u64)) -> Result<Frame> {
+        // Another scan may have held the lock while the user switched apps.
+        let _guard = SCAN.lock().unwrap();
+        let expected = top()?;
+        ensure!(
+            (expected.pid, expected.id) == front,
+            "Focus changed. Watch stopped."
+        );
+        self.scan_window(Scan::Monitor, None, Some(&expected), 0, false)
     }
     fn observe_for_point(&self, window: &WindowInfo) -> Result<Frame> {
         let _guard = SCAN.lock().unwrap();
@@ -1505,7 +1544,7 @@ impl DesktopDriver for Native {
         let _guard = SCAN.lock().unwrap();
         let expected = std::ffi::CString::new(url)?;
         let tree: Option<Tree> =
-            decode(unsafe { rd_ax(pid as i32, 0., 0., 0., 0., expected.as_ptr()) });
+            decode(unsafe { rd_ax(pid as i32, 0., 0., 0., 0., expected.as_ptr(), false) });
         let info = self.post_info(pid)?;
         if info.document.is_empty() {
             return Ok(None);

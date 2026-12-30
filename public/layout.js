@@ -88,6 +88,13 @@ const mode = `<div class="modes" role="group" aria-label="Control mode">${Object
   )
   .join('')}</div>`
 const stop = `<button hidden type="button" class="stop" data-action="stop" title="Stop immediately. Press Escape twice." aria-label="Stop Esc ×2">${icon('stop-circle')}Stop <kbd>Esc ×2</kbd></button>`
+const monitorPanel = `<section id="monitor" aria-label="Local window watch" hidden>
+  <div class="button-row">
+    <button type="button" class="soft" data-monitor="overview">What am I looking at?</button>
+    <button type="button" class="soft" data-monitor="lastChange">What changed?</button>
+  </div>
+  <div id="monitor-answer" role="status" aria-atomic="true"></div>
+</section>`
 const mic = button('mic', 'microphone', 'Start voice', 'mic')
 const mute = `<button type="button" class="icon-button mute" data-action="mute" aria-label="Mute microphone" title="Mute microphone" hidden>${icon('microphone')}</button>`
 const status = `<span class="led" aria-hidden="true"></span><span class="status" role="status">Ready</span>`
@@ -134,6 +141,7 @@ export function widget() {
     <div><b>How should Hover act?</b><p>Safety asks before sensitive actions. YOLO shares window labels with your model and skips approval, even for purchases.</p></div>
     <div><button type="button" data-action="start-yolo">Use YOLO</button><button type="button" data-action="keep-drive">Use Safety</button></div>
   </div>
+  ${monitorPanel}
   <div id="widget-banner" class="widget-banner" hidden></div>
   <div id="widget-drawer" class="widget-drawer" hidden>
     ${chatToolbar}
@@ -155,6 +163,8 @@ export function widget() {
     ${chatModel}
     ${wave}<button type="button" class="hold-talk" hidden aria-pressed="false" title="Hold to talk for up to 30 seconds. Release to mute.">Hold to talk</button><div class="compact-timing" hidden></div><button class="latency panel-only" type="button" title="View timing for this step" disabled><span>Ready</span><span class="segments" hidden></span></button>
     ${mute + button('toggle-feed', 'chat-circle-text', 'Toggle conversation and actions', 'panel-only feed-toggle') + button('desktop-access', 'monitor', 'Desktop setup', 'panel-only widget-access') + button('connections', 'plugs-connected', 'Connections', 'panel-only widget-connections') + button('minimize', 'caret-down', 'Minimize controls', 'panel-only') + button('hide', 'x', 'Hide controls', 'panel-only')}
+    <button type="button" class="mini-only monitor-action" data-monitor="overview" title="What am I looking at?" aria-label="Overview · What am I looking at?" hidden>Overview</button>
+    <button type="button" class="mini-only monitor-action" data-monitor="lastChange" title="What changed?" aria-label="Changes · What changed?" hidden>Changes</button>
     ${resume}${stop}
     ${button('mic', 'phone-disconnect', 'End voice session', 'mini-only mini-end')}
     ${button('compose', 'plus', 'New request', 'mini-only new-request')}
@@ -216,6 +226,7 @@ const starters = `<div class="starters">
   <button data-starter="Find Settings in this window"><span>${icon('cursor-click')}</span><b>Find Settings in this window</b><small>Review clicks</small>${icon('arrow-up-left')}</button>
   <button data-starter="Show me how to search"><span>${icon('monitor')}</span><b>Show me how to search</b><small>Highlight first step</small>${icon('arrow-up-left')}</button>
   <button data-starter="Plan how to fill out this form"><span>${icon('monitor')}</span><b>Plan how to fill out this form</b><small>Read only</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Watch this window for changes"><span>${icon('monitor')}</span><b>Watch this window for changes</b><small>Local · Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Show me the controls"><span>${icon('monitor')}</span><b>Map controls in the active window</b><small>Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Go on YouTube and search for AI agents"><span>${icon('cursor-click')}</span><b>Control your browser or apps</b><small>Desktop</small>${icon('arrow-up-left')}</button>
   <button data-starter="Create a Nano Banana image of an obsidian minimalist desk at golden hour"><span>${icon('image-square')}</span><b>Create a Nano Banana image in Studio</b><small>Studio</small>${icon('arrow-up-left')}</button>
@@ -268,6 +279,7 @@ function session() {
      <button class="go" title="Run task" data-action="go" aria-label="Run task">${icon('arrow-up')}</button>
   </form>
   <div class="inline-answer" id="answer" hidden></div>
+  ${monitorPanel}
   <div id="plan" hidden></div>
   ${modelNeeded}
   ${setup}

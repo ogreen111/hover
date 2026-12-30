@@ -328,7 +328,7 @@ static NSDictionary *scanned(NSArray *children) {
     }
     currentApp = @{@"AXFocusedWindow": @{@"AXRole": @"AXWindow", @"AXPosition": at, @"AXSize": extent,
                                          @"AXChildren": items}};
-    char *raw = rd_ax(getpid(), 0, 0, 400, 300, NULL);
+    char *raw = rd_ax(getpid(), 0, 0, 400, 300, NULL, false);
     assert(raw);
     NSDictionary *tree = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw length:strlen(raw)]
                                                          options:0 error:nil];

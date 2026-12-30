@@ -1816,7 +1816,7 @@ bool rd_textedit_stopped(void) {
     }
 }
 
-char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost) {
+char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
             return NULL;
@@ -1877,7 +1877,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             return encoded(@{@"unread": @YES, @"partial": @YES, @"application_as_window": @YES});
         if (!win)
             return unanswered ? encoded(@{@"unread": @YES, @"partial": @YES}) : NULL;
-        static NSSet *controls, *fields, *skipChildren, *containerRoles;
+        static NSSet *controls, *fields, *skipChildren, *containerRoles, *sceneRoles;
         static dispatch_once_t setsOnce;
         dispatch_once(&setsOnce, ^{
             controls = [NSSet setWithArray:@[
@@ -1890,10 +1890,15 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 @"AXMenuBar", @"AXMenu", @"AXScrollBar", @"AXSplitter", @"AXGrowArea",
                 @"AXRuler", @"AXMatte", @"AXStaticText", @"AXImage"
             ]];
+            sceneRoles = [NSSet setWithArray:@[
+                @"AXDialog", @"AXSystemDialog", @"AXSheet", @"AXMenu", @"AXProgressIndicator",
+                @"AXBusyIndicator", @"AXStaticText", @"AXStatus", @"AXAlert"
+            ]];
             containerRoles = [NSSet setWithArray:@[
                 @"AXWindow", @"AXWebArea", @"AXScrollArea", @"AXSplitGroup", @"AXTabGroup", @"AXSheet"
             ]];
         });
+        NSMutableArray *signals = [NSMutableArray new];
         CGRect cullBounds = CGRectInset(bounds, -40, -40);
         NSMutableArray *stack = [NSMutableArray arrayWithObject:win], *targets = [NSMutableArray new],
                        *spans = [NSMutableArray new];
@@ -1988,6 +1993,13 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 if ([role isEqual:@"AXStaticText"] && label.length && pageText.count < 450)
                     [pageText addObject:label];
             }
+            // Keep status signals separate from clickable or selectable targets.
+            if (monitor && visible && !editable) {
+                NSString *signal = [sceneRoles containsObject:validText(v[1])] ? validText(v[1]) : role;
+                BOOL text = [signal isEqual:@"AXStaticText"] || [signal isEqual:@"AXStatus"] || [signal isEqual:@"AXAlert"];
+                if ([sceneRoles containsObject:signal] && (!text || (label.length && label.length <= 48)))
+                    [signals addObject:@{@"role":signal, @"rect":box(r), @"label":text ? label : @""}];
+            }
             if ([controls containsObject:role] && visible &&
                 !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
                 targets.count < 240) {
@@ -2023,6 +2035,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"bounds":box(bounds),
             @"title" : validText(attribute((__bridge AXUIElementRef)win, @"AXTitle")),
             @"targets" : targets,
+            @"scene_signals" : signals,
             @"document" : document ?: NSNull.null,
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
                         @"post_engagement":postEngagement},

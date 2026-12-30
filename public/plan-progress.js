@@ -11,7 +11,7 @@ const labels = {
 
 export function planProgress(box) {
   const finished = new Set()
-  let id, steps, progress
+  let id, steps, progress, monitorId
 
   function render() {
     if (!box) return
@@ -34,9 +34,17 @@ export function planProgress(box) {
     return progress && `${labels[progress.status]} · ${progress.completed}/${progress.total}`
   }
 
-  function watchId() {
-    if (progress?.status !== 'watching' || progress.steerable !== true) return null
+  function watchingId() {
+    if (progress?.status !== 'watching') return null
     return typeof id === 'string' && id.length <= 100 && id.trim() === id ? id : null
+  }
+
+  function watchId() {
+    return progress?.steerable === true && progress.monitor !== true ? watchingId() : null
+  }
+
+  function monitor() {
+    return watchingId() && progress.monitor === true && progress.steerable !== true ? progress : null
   }
 
   function watchDetail() {
@@ -52,6 +60,7 @@ export function planProgress(box) {
     id = requestId
     steps = []
     progress = null
+    monitorId = null
     render()
   }
 
@@ -75,6 +84,7 @@ export function planProgress(box) {
       )
         return false
       progress = event
+      if (monitor()) monitorId = id
     }
     render()
     return true
@@ -86,5 +96,5 @@ export function planProgress(box) {
     return true
   }
 
-  return { start, update, finish, summary, watchId, watchDetail }
+  return { start, update, finish, summary, watchId, watchDetail, monitor, monitorId: () => monitorId }
 }

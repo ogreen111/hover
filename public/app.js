@@ -182,6 +182,7 @@ function setWidgetView(next, native = false) {
   widgetView = next
   waylandSelects?.close({ restore: false })
   const expanded = next === 'expanded'
+  if (!expanded) monitorSelection = null
   const controls = $('.instrument')
   const resting = next === 'rest' || next === 'pebble'
   const bar = next === 'compose' || next === 'welcome'
@@ -693,6 +694,36 @@ function activeWatch() {
   const id = plan.watchId()
   return state?.state === 'running' && (!currentReq || currentReq === id) ? id : null
 }
+function activeMonitor() {
+  const monitor = plan.monitor()
+  return state?.state === 'running' && (!currentReq || currentReq === monitor?.req_id) ? monitor : null
+}
+let monitorSelection = null
+function renderMonitor() {
+  const id = plan.monitorId()
+  if (id && (state?.state === 'idle' || (currentReq && currentReq !== id))) plan.finish(id)
+  const monitor = activeMonitor()
+  if (!monitor || monitor.req_id !== monitorSelection?.id) monitorSelection = null
+  $('#monitor').hidden = !monitor
+  for (const button of all('.monitor-action')) button.hidden = !monitor
+  const field = monitorSelection?.field
+  const value = field && monitor[field]
+  const answer = typeof value === 'string' && value.trim() ? value : 'Waiting for a verified window layout.'
+  const output = $('#monitor-answer')
+  const text = field ? answer : ''
+  if (output.textContent !== text) output.textContent = text
+  for (const button of all('#monitor button')) button.setAttribute('aria-pressed', String(button.dataset.monitor === field))
+}
+function showMonitor(field) {
+  const monitor = activeMonitor()
+  if (!monitor || !['overview', 'lastChange'].includes(field)) return
+  monitorSelection = { id: monitor.req_id, field }
+  renderMonitor()
+}
+function stopTask() {
+  if (plan.finish(plan.monitorId())) renderStatus()
+  return send('stop')
+}
 function updateWatchButton(button, live) {
   const steerable = !!activeWatch()
   button.hidden = !steerable && (state.state !== 'idle' || !!live)
@@ -702,12 +733,14 @@ function updateWatchButton(button, live) {
 function updatePrompt() {
   const field = $('#goal')
   if (activeWatch()) field.placeholder = 'Watch for the Preview button instead'
+  else if (activeMonitor()) field.placeholder = 'Ask about this window locally'
   else if (main) field.placeholder = 'What would you like to do?'
   else field.placeholder = widgetView === 'expanded' && feedItems.length ? 'Follow up' : 'Ask anything'
 }
 function renderStatus() {
   if (!state) return
   updatePrompt()
+  renderMonitor()
   const status = state.state || 'idle'
   const live = floating ? voice?.open : connected
   document.body.dataset.status = status
@@ -1101,6 +1134,7 @@ async function toggleVoice(want) {
 function started({ req_id: id, goal, desktop, widget }) {
   if (!id || seenResults.has(id) || seen(seenPrompts, id)) return
   plan.start(id)
+  renderMonitor()
   clearTimeout(noticeTimer)
   $('#notice').hidden = true
   if (floating) {
@@ -1208,8 +1242,20 @@ function answer(payload) {
   }
 }
 let draftWatch = null
+let draftMonitor = null
+function monitorQuestion(goal) {
+  if (/^what\s+am\s+i\s+looking\s+at[?.!]*$/i.test(goal)) return 'overview'
+  if (/^what\s+changed[?.!]*$/i.test(goal)) return 'lastChange'
+  return null
+}
 function trackWatchDraft() {
   const goal = $('#goal').value.trim()
+  if (monitorSelection && floating && widgetView !== 'expanded') {
+    monitorSelection = null
+    renderMonitor()
+  }
+  if (!goal) draftMonitor = null
+  else draftMonitor ??= plan.monitorId()
   if (!/^watch for /i.test(goal)) draftWatch = null
   else if (!draftWatch) draftWatch = activeWatch()
 }
@@ -1217,6 +1263,25 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  const field = monitorQuestion(goal)
+  if (field && (draftMonitor || plan.monitorId())) {
+    const monitor = activeMonitor()
+    if (!monitor || (draftMonitor && draftMonitor !== monitor.req_id)) {
+      if (plan.monitorId() && (!draftMonitor || draftMonitor === plan.monitorId())) {
+        notify('Rechecking this window. Try again when the watch resumes.')
+      } else {
+        draftMonitor = null
+        notify('That watch ended. Submit again to ask about the current window.')
+      }
+      return
+    }
+    showMonitor(field)
+    input.value = ''
+    draftMonitor = null
+    draftWatch = null
+    return
+  }
+  draftMonitor = null
   if (!/^watch\s+for\s+.*\s+instead\b/is.test(goal)) {
     draftWatch = null
     return run()
@@ -1250,7 +1315,7 @@ async function run(previewId = '', listing = '', spoken = null) {
   if (!rawGoal && !previewId) return
   if (!previewId && /^(stop|pause|cancel)$/i.test(rawGoal)) {
     if (!spoken) input.value = ''
-    await send('stop')
+    await stopTask()
     return
   }
   // A fast Return must use the new model or mode. If the settings write
@@ -1748,6 +1813,7 @@ function event(kind, payload) {
       if (learnedDraft && $('#goal').value === learnedDraft) $('#goal').value = ''
       learnedDraft = null
       plan.start(null)
+      renderMonitor()
       feedVersion++
       if (main) ui.resetConversation()
       lastRequest = null
@@ -1966,6 +2032,11 @@ async function init() {
     const b = e.target.closest('button')
     if (!b || b.closest('#dialog,#connections,#studio')) return
     const { action, mode, perm, openTab } = b.dataset
+    if (b.dataset.monitor && activeMonitor()) {
+      if (floating && widgetView === 'compact') setWidgetView('expanded')
+      showMonitor(b.dataset.monitor)
+      return
+    }
     if (action === 'edit-request') {
       if (!lastRequest || b.dataset.request !== lastRequest.id) return
       const input = $('#goal')
@@ -2108,7 +2179,7 @@ async function init() {
     if (mode && e.isTrusted) protect(null, () => chooseMode(mode, mode === 'yolo' && !state.prefs.onboarded))
     if (action === 'stop') {
       currentReq = ''
-      protect(null, () => send('stop'))
+      protect(null, stopTask)
     }
     if (action === 'resume') protect(null, () => send('resume'))
     if (action === 'console') protect(null, () => showConsole())
@@ -2176,7 +2247,7 @@ async function init() {
       }
       const t = performance.now()
       if (t - lastEsc < 430) {
-        protect(null, () => send('stop'))
+        protect(null, stopTask)
         lastEsc = -1000
       } else lastEsc = t
     }

@@ -240,6 +240,8 @@ async fn phase28_preview_no_desktop_or_remote_read() {
 
 #[cfg(target_os = "macos")]
 pub(super) async fn native_checks(frames: &[Frame]) -> Result<()> {
+    let overview = inspect(frames.to_vec(), "What am I looking at?").await?;
+    assert!(overview["answer"].as_str().unwrap().contains("Loading"));
     let numbered = inspect(frames.to_vec(), MARK_FIELDS).await?;
     assert_eq!(numbered["executed"], false);
     assert!(numbered["fields"].as_u64().unwrap() > 0);
@@ -1028,7 +1030,9 @@ async fn window_monitor_verifies_changes_once_until_stopped() {
     let events = events.lock().unwrap();
     let updates = events
         .iter()
-        .filter(|(kind, v)| kind == "plan_progress" && v["status"] == "watching")
+        .filter(|(kind, v)| {
+            kind == "plan_progress" && v["status"] == "watching" && v["overview"].is_string()
+        })
         .map(|(_, v)| {
             assert_eq!(v["completed"], 1);
             assert_eq!(v["total"], 2);
@@ -1160,6 +1164,170 @@ async fn coaching_numbers_only_stable_form_fields_in_reading_order() {
             assert!(markers.is_empty(), "{case}");
             assert_eq!(reply.is_ok(), case == "preview", "{case}: {reply:?}");
         }
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_recovery_requires_two_fresh_reads_and_has_a_limit() {
+    let unavailable = || {
+        Err(anyhow::anyhow!(
+            "Accessibility could not read this window. Nothing shared."
+        ))
+    };
+    let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    for (reads, success, remaining) in [
+        (
+            vec![Ok(f.clone()), unavailable(), Ok(f.clone()), Ok(f.clone())],
+            true,
+            0,
+        ),
+        (
+            vec![unavailable(), unavailable(), unavailable(), Ok(f.clone())],
+            false,
+            1,
+        ),
+        (
+            vec![Err(anyhow::anyhow!("Permission denied")), Ok(f.clone())],
+            false,
+            1,
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().extend(reads);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt
+            .run(
+                "overview".into(),
+                "What am I looking at?".into(),
+                Origin::Local,
+            )
+            .await;
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), remaining);
+        if let Ok(v) = result {
+            assert!(v["answer"].as_str().unwrap().contains("1 visible control"));
+            assert!(events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, v)| v["status"] == "recovering"));
+        }
+        assert!(d.launches().is_empty() && d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        assert!(!format!("{:?}", events.lock().unwrap()).contains("PrivateDraft"));
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_reports_status_only_changes_then_stops_on_sheet() {
+    let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    let signal = |role: &str, label: &str| {
+        let mut next = f.clone();
+        let mut t = button("", label, 180., 80.);
+        t.role = role.into();
+        next.scene_signals.push(t);
+        next
+    };
+    let loading = signal("AXProgressIndicator", "");
+    let failed = signal("AXStaticText", "Error");
+    let d = ControlledDriver::new("macos", signal("AXSheet", ""));
+    *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+    d.observe_queue.lock().unwrap().extend(
+        [loading.clone(), loading, failed.clone(), failed]
+            .into_iter()
+            .map(Ok),
+    );
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let err = rt
+        .run("status".into(), MONITOR.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dialog"), "{err}");
+    let events = events.lock().unwrap();
+    let updates: Vec<_> = events
+        .iter()
+        .filter(|(_, v)| v["monitor"] == true)
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(updates.len(), 4);
+    assert!(updates[1]["overview"].as_str().unwrap().contains("Loading"));
+    assert!(updates[2]["overview"].is_null() && updates[2]["lastChange"].is_null());
+    assert!(updates[3]["lastChange"]
+        .as_str()
+        .unwrap()
+        .contains("Error appeared"));
+    assert!(!format!("{events:?}").contains("PrivateDraft"));
+    assert!(d.launches().is_empty() && d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn window_monitor_rechecks_focus_and_stop_before_retry() {
+    for stop in [false, true] {
+        let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().extend([
+            Err(anyhow::anyhow!(
+                "Accessibility could not read this window. Nothing shared."
+            )),
+            Ok(f.clone()),
+        ]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let (result, ()) = tokio::join!(
+            rt.run(
+                "recover".into(),
+                "What am I looking at?".into(),
+                Origin::Local
+            ),
+            async {
+                for _ in 0..200 {
+                    if events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, v)| v["status"] == "recovering")
+                    {
+                        if stop {
+                            rt.stop();
+                        } else {
+                            *d.front.lock().unwrap() = Some((f.window.pid, f.window.id + 1));
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                panic!("expected retry");
+            }
+        );
+        assert!(result.is_err());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_questions_require_local_context() {
+    for (goal, origin) in [
+        ("What changed?", Origin::Local),
+        ("What am I looking at?", Origin::Mcp),
+        (MONITOR, Origin::Mcp),
+    ] {
+        let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        assert!(rt.run("blocked".into(), goal.into(), origin).await.is_err());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
         assert!(d.actions().is_empty());
         assert_eq!(brain.call_count(), 0);
     }

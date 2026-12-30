@@ -163,6 +163,9 @@ pub struct Frame {
     /// A serialized frame must never be able to assert this.
     #[serde(skip)]
     pub controls_capped: bool,
+    /// Noninteractive Accessibility evidence. Never part of the planner or action index.
+    #[serde(skip)]
+    pub scene_signals: Vec<Target>,
 }
 impl Frame {
     pub fn index(&mut self) -> Result<()> {

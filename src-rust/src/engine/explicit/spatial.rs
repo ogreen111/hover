@@ -73,7 +73,11 @@ fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Targ
     Ok(target)
 }
 
+mod monitor;
+mod scene;
+
 enum Watch {
+    Overview,
     Off,
     Control,
     Changes(u64),
@@ -101,59 +105,6 @@ fn layout(frame: &Frame) -> Layout {
     counts
 }
 
-#[derive(Default)]
-struct Changes {
-    baseline: Option<Layout>,
-    updates: usize,
-    added: usize,
-    removed: usize,
-}
-
-impl Changes {
-    fn verify(&mut self, before: &Frame, current: &Frame) -> Option<String> {
-        let next = layout(current);
-        if self.baseline.as_ref() == Some(&next) || layout(before) != next {
-            return None;
-        }
-        let previous = self.baseline.replace(next)?;
-        let next = self.baseline.as_ref().unwrap();
-        let mut details = Vec::new();
-        for (from, to, action, total) in [
-            (&previous, next, "added", &mut self.added),
-            (next, &previous, "removed", &mut self.removed),
-        ] {
-            for (&(role, area), &count) in to {
-                let n = count.saturating_sub(*from.get(&(role, area)).unwrap_or(&0));
-                if n > 0 {
-                    *total += n;
-                    if details.len() < 3 {
-                        details.push(format!("{role} ({area}) {action} ×{n}"));
-                    } else if details.len() == 3 {
-                        details.push("…".into());
-                    }
-                }
-            }
-        }
-        self.updates += 1;
-        Some(format!(
-            "Change {}. {}. Total added {}, removed {}.",
-            self.updates,
-            details.join(", "),
-            self.added,
-            self.removed
-        ))
-    }
-
-    fn finish(&self) -> Result<Value> {
-        ensure!(self.baseline.is_some(), "Could not verify a stable layout.");
-        Ok(
-            json!({"verified":true,"executed":false,"changes":self.updates,
-            "added":self.added,"removed":self.removed,
-            "answer":format!("Watch ended. Verified layout changes: {}. Controls added: {}. Controls removed: {}. No input sent.", self.updates, self.added, self.removed)}),
-        )
-    }
-}
-
 pub(in crate::engine) struct Guide {
     app: Option<&'static str>,
     label: Option<String>,
@@ -166,13 +117,20 @@ pub(in crate::engine) struct Guide {
 
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let request = crate::utterance::core(text).to_lowercase();
-    if request.starts_with("watch this window") {
+    if request == "what changed" {
+        return Some(Task::Invalid(
+            "Start “Watch this window for changes” first. No previous window is saved.",
+        ));
+    }
+    let overview = request == "what am i looking at";
+    if overview || request.starts_with("watch this window") {
         let minutes = match request.strip_prefix("watch this window for changes") {
             Some("" | " for 1 minute" | " for one minute") => 1,
             Some(" for 2 minutes" | " for two minutes") => 2,
             Some(" for 3 minutes" | " for three minutes") => 3,
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
+            _ if overview => 0,
             _ => {
                 return Some(Task::Invalid(
                     "Watch this window for changes for 1 to 5 whole minutes.",
@@ -185,7 +143,11 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             region: String::new(),
             visual: false,
             query: Query::All,
-            watch: Watch::Changes(minutes),
+            watch: if overview {
+                Watch::Overview
+            } else {
+                Watch::Changes(minutes)
+            },
             next: Default::default(),
         }));
     }
@@ -383,17 +345,20 @@ impl Run<'_> {
             || "Inspect the active window".to_owned(),
             |app| format!("Open and verify {app}"),
         );
-        let watching = !matches!(guide.watch, Watch::Off);
-        let monitoring = matches!(guide.watch, Watch::Changes(_));
-        let description;
-        let second = if let Watch::Changes(minutes) = guide.watch {
+        let watching = matches!(guide.watch, Watch::Control);
+        if matches!(guide.watch, Watch::Overview | Watch::Changes(_)) {
             ensure!(
                 self.origin == super::Origin::Local,
-                "Ask to watch this window locally."
+                "Ask about this window locally."
             );
+        }
+        let description;
+        let second = if let Watch::Changes(minutes) = guide.watch {
             let unit = if minutes == 1 { "minute" } else { "minutes" };
             description = format!("Watch this window locally for layout changes for {minutes} {unit} or until stopped, without sending input");
             description.as_str()
+        } else if matches!(guide.watch, Watch::Overview) {
+            "Describe visible controls and status locally without sending input"
         } else if watching {
             "Watch this window for up to 20 seconds and highlight matching controls without clicking"
         } else if matches!(
@@ -464,12 +429,12 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         let mut previous: Option<Frame> = None;
-        let mut changes = Changes::default();
-        let seconds = match guide.watch {
-            Watch::Changes(minutes) => minutes * 60,
-            _ => 20,
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+        match guide.watch {
+            Watch::Overview => return self.monitor_window(None).await,
+            Watch::Changes(minutes) => return self.monitor_window(Some(minutes)).await,
+            _ => {}
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         // A watch only observes and points. The user must be able to reveal controls.
         if watching {
             self.engine.lock.hands_off(self.ticket);
@@ -477,17 +442,14 @@ impl Run<'_> {
         let mut highlights = 0;
         let mut match_after = 0;
         for attempt in 0.. {
-            if !monitoring && attempt == if watching { 50 } else { 3 } {
-                break;
-            }
-            if monitoring && std::time::Instant::now() >= deadline {
+            if attempt == if watching { 50 } else { 3 } {
                 break;
             }
             if watching {
                 tokio::time::timeout_at(deadline.into(), self.ready())
                     .await
                     .context("Watch expired.")??;
-                if monitoring || expected.is_some() {
+                if expected.is_some() {
                     let device = self.engine.device.clone();
                     let front = tokio::task::spawn_blocking(move || device.observe_front_window())
                         .await?
@@ -586,11 +548,7 @@ impl Run<'_> {
                     "Window changed during inspection."
                 );
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
-                if monitoring {
-                    if let Some(detail) = changes.verify(before, &f) {
-                        self.report(1, total, "watching", &detail);
-                    }
-                } else if let Some(label) = &guide.label {
+                if let Some(label) = &guide.label {
                     if guide.visual {
                         let (parts, rect) = visual_match(&f, label, &guide.region)?;
                         if attempt == 2 {
@@ -710,14 +668,8 @@ impl Run<'_> {
                 }
             }
             if watching {
-                if monitoring {
-                    if attempt == 0 {
-                        self.report(1, total, "watching", second);
-                    }
-                } else {
-                    self.offer_watch();
-                }
-                if !monitoring && (redirected || attempt % 10 == 0) {
+                self.offer_watch();
+                if redirected || attempt % 10 == 0 {
                     self.report(
                         highlights + 1,
                         total,
@@ -760,13 +712,6 @@ impl Run<'_> {
             expected = Some((f.window.pid, f.window.id));
             previous = Some(f);
             tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if monitoring {
-            self.check_drive_mode()?;
-            ensure!(self.engine.lock.live(self.ticket), "Stopped");
-            let result = changes.finish()?;
-            self.report(2, 2, "running", "Watch ended");
-            return Ok(result);
         }
         ensure!(!watching, "Watch ended. No input sent.");
         anyhow::bail!("Could not confirm a stable, unambiguous result. Nothing clicked.")

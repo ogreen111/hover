@@ -1,6 +1,7 @@
 use crate::{guard::Interlock, model::*};
 use anyhow::{ensure, Result};
 use std::sync::Arc;
+pub(crate) const AX_UNAVAILABLE: &str = "Accessibility could not read this window. Nothing shared.";
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -511,6 +512,13 @@ pub trait DesktopDriver: Send + Sync + 'static {
     /// Never fall back to observe(false), which may capture pixels for local OCR.
     fn observe_accessibility(&self) -> Result<Frame> {
         anyhow::bail!("Read screen via Accessibility is available on Mac only.")
+    }
+    fn observe_monitor(&self, _front: (u32, u64)) -> Result<Frame> {
+        if self.supports().platform == "macos" {
+            self.observe_accessibility()
+        } else {
+            self.observe(false)
+        }
     }
     fn textedit_stopped(&self) -> bool {
         false

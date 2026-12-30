@@ -3163,6 +3163,37 @@ button:hover > .iris { transform: scale(1.06); }
   border-radius: 16px;
 }
 .compact .mini-only { display: inline-flex; flex-shrink: 0; }
+.compact .monitor-action {
+  align-items: center;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--theme-accent) 12%, transparent);
+  font-size: 12px;
+}
+.compact .monitor-action:hover, #monitor button[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--theme-accent) 24%, transparent);
+}
+#monitor {
+  order: 1;
+  padding: 5px 10px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+#monitor .button-row { flex-wrap: wrap; gap: 5px; }
+#monitor button { height: 29px; padding: 0 8px; }
+#monitor-answer:not(:empty) { margin-top: 5px; }
+.compact #monitor, .instrument:not(.expanded) #monitor .button-row,
+.instrument:not(.expanded) #monitor:has(#monitor-answer:empty) { display: none; }
+.instrument:not(.expanded):not(.compact) #monitor {
+  position: absolute;
+  inset: 3px 42px auto;
+  max-height: 38px;
+  overflow: auto;
+  background: var(--theme-background);
+  border-radius: 10px;
+  z-index: 2;
+}
 .compact .mini-status {
   flex: 1;
   height: 100%;

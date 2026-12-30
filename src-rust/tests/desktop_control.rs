@@ -195,6 +195,9 @@ impl DesktopDriver for ControlledDriver {
         anyhow::ensure!(!self.dialog.load(SeqCst), "Unexpected dialog");
         Ok(())
     }
+    fn observe_accessibility(&self) -> Result<Frame> {
+        self.observe(false)
+    }
     fn observe_for_point(&self, window: &WindowInfo) -> Result<Frame> {
         assert_ne!(window.id, 0);
         self.point_scans.fetch_add(1, SeqCst);
@@ -2567,7 +2570,15 @@ fn native_fixture_frames(vision: bool) -> Result<(Vec<Frame>, FixtureWindow)> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     extern "C" {
-        fn rd_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, expected: *const c_char) -> *mut c_char;
+        fn rd_ax(
+            pid: i32,
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+            expected: *const c_char,
+            monitor: bool,
+        ) -> *mut c_char;
         fn rd_capture(
             pid: i32,
             wid: u32,
@@ -2623,7 +2634,17 @@ fn native_fixture_frames(vision: bool) -> Result<(Vec<Frame>, FixtureWindow)> {
         for _ in 0..2 {
             std::thread::sleep(std::time::Duration::from_millis(150));
             anyhow::ensure!(child.try_wait()?.is_none(), "Fixture exited early");
-            let ptr = unsafe { rd_ax(child.id() as i32, b.x, b.y, b.w, b.h, std::ptr::null()) };
+            let ptr = unsafe {
+                rd_ax(
+                    child.id() as i32,
+                    b.x,
+                    b.y,
+                    b.w,
+                    b.h,
+                    std::ptr::null(),
+                    !vision,
+                )
+            };
             anyhow::ensure!(
                 !ptr.is_null(),
                 "Cannot read fixture. Check Accessibility access."
@@ -2653,6 +2674,7 @@ fn native_fixture_frames(vision: bool) -> Result<(Vec<Frame>, FixtureWindow)> {
                     )
                 },
                 targets: serde_json::from_value(tree["targets"].take())?,
+                scene_signals: serde_json::from_value(tree["scene_signals"].take())?,
                 source: "Accessibility".into(),
                 ..Default::default()
             };

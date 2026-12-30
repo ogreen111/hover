@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
+import { consoleView, widget } from '../public/layout.js'
 import { planProgress } from '../public/plan-progress.js'
 
 const event = { req_id: 'a', completed: 1, total: 2, status: 'running', detail: 'Checking' }
@@ -202,4 +203,132 @@ test('compact steering keeps compose reachable only while a watch can take a cor
   ui.updateWatchButton(button, false)
   assert.equal(button.title, 'New request')
   assert.equal(button.hidden, false)
+})
+
+const monitor = { ...event, status: 'watching', monitor: true, overview: 'Two buttons.', lastChange: 'One added.' }
+
+function monitoring(goal = 'What changed?') {
+  const ui = watching(goal)
+  const panel = {}, answer = {}, compact = [{}, {}]
+  ui.plan.update('plan_progress', monitor)
+  ui.$ = selector => ({ '#goal': ui.input, '#monitor': panel, '#monitor-answer': answer })[selector]
+  ui.all = selector => selector === '.monitor-action' ? compact : []
+  ui.renderStatus = ui.renderMonitor
+  ui.floating = false
+  ui.trackWatchDraft()
+  ui.renderMonitor()
+  return Object.assign(ui, { panel, answer, compact })
+}
+
+test('window questions use only local progress, never steering, requests or chat', async () => {
+  for (const [goal, answer] of [['  WHAT am I looking at? ', monitor.overview], ['What changed', monitor.lastChange]]) {
+    const ui = monitoring(goal)
+    assert.equal(ui.activeWatch(), null)
+    assert.equal(ui.panel.hidden, false)
+    assert.ok(ui.compact.every(b => !b.hidden))
+    ui.run = () => assert.fail('started a request')
+    await ui.submitComposer()
+    assert.equal(ui.input.value, '')
+    assert.equal(ui.answer.textContent, answer)
+    assert.deepEqual(ui.calls, [])
+  }
+})
+
+test('answers follow only verified fields on the current monitor and clear on recovery', () => {
+  const ui = monitoring()
+  ui.showMonitor('overview')
+  assert.equal(ui.answer.textContent, monitor.overview)
+  ui.showMonitor('lastChange')
+  assert.equal(ui.answer.textContent, monitor.lastChange)
+  ui.plan.update('plan_progress', { ...monitor, lastChange: undefined, overview: undefined })
+  ui.renderMonitor()
+  assert.match(ui.answer.textContent, /Waiting/)
+  ui.plan.update('plan_progress', { ...monitor, lastChange: '<b>Added</b>' })
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, '<b>Added</b>')
+  ui.plan.update('plan_progress', { ...monitor, status: 'recovering' })
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.panel.hidden, true)
+  assert.ok(ui.compact.every(b => b.hidden))
+  ui.plan.update('plan_progress', monitor)
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, '')
+})
+
+test('finished, superseded and stale monitor drafts cannot escape to another job', async () => {
+  for (const change of [
+    ui => { ui.plan.finish('a'); ui.state.state = 'idle'; ui.currentReq = '' },
+    ui => { ui.currentReq = 'b' },
+    ui => { ui.plan.start('b'); ui.currentReq = 'b'; ui.plan.update('plan_progress', { ...monitor, req_id: 'b' }) },
+    ui => { ui.plan.update('plan_progress', { ...monitor, status: 'stopped' }) },
+    ui => { ui.state.state = 'idle' },
+  ]) {
+    const ui = monitoring()
+    ui.showMonitor('overview')
+    change(ui)
+    ui.renderMonitor()
+    assert.equal(ui.answer.textContent, '')
+    assert.equal(ui.plan.update('plan_progress', monitor), false)
+    ui.run = () => assert.fail('stale draft started a request')
+    await ui.submitComposer()
+    assert.equal(ui.input.value, 'What changed?')
+    assert.deepEqual(ui.calls, [])
+  }
+})
+
+test('Stop retires even a recovering monitor before late progress arrives', async () => {
+  for (const status of ['watching', 'recovering']) {
+    const ui = monitoring('stop')
+    ui.showMonitor('overview')
+    ui.plan.update('plan_progress', { ...monitor, status })
+    await ui.submitComposer()
+    assert.equal(ui.answer.textContent, '')
+    assert.equal(ui.plan.update('plan_progress', monitor), false)
+    assert.deepEqual(ui.calls, [['stop', undefined, undefined]])
+  }
+})
+
+test('only explicit window monitors expose summaries', () => {
+  const plan = planProgress(null)
+  plan.start('a')
+  for (const change of [{ monitor: 'true' }, { monitor: false }, { steerable: true }, { status: 'running' }]) {
+    plan.update('plan_progress', { ...monitor, ...change })
+    assert.equal(plan.monitor(), null)
+  }
+})
+
+test('window watch is opt-in with named compact and expanded actions and a separate status', () => {
+  assert.match(consoleView(), /data-starter="Watch this window for changes"/)
+  for (const html of [widget(), consoleView()]) {
+    assert.match(html, /id="monitor-answer" role="status"/)
+    assert.match(html, /data-monitor="overview">What am I looking at\?/)
+    assert.match(html, /data-monitor="lastChange">What changed\?/)
+    assert.match(html, /data-action="stop"/)
+  }
+  assert.match(widget(), /mini-only monitor-action" data-monitor="overview"[^>]*aria-label="Overview · What am I looking at\?"/)
+  assert.match(widget(), /mini-only monitor-action" data-monitor="lastChange"[^>]*aria-label="Changes · What changed\?"/)
+})
+
+test('a different request leaves the current monitor running and visible', async () => {
+  const ui = monitoring('Open Notes')
+  await ui.submitComposer()
+  assert.equal(ui.plan.monitorId(), 'a')
+  assert.equal(ui.panel.hidden, false)
+  assert.equal(ui.input.value, 'Open Notes')
+  assert.deepEqual(ui.calls, [])
+})
+
+test('questions during recovery wait for the same watch to resume', async () => {
+  const ui = monitoring()
+  let notice
+  ui.notify = message => { notice = message }
+  ui.plan.update('plan_progress', { ...monitor, status: 'recovering' })
+  await ui.submitComposer()
+  assert.match(notice, /Rechecking/)
+  assert.equal(ui.input.value, 'What changed?')
+  ui.plan.update('plan_progress', monitor)
+  await ui.submitComposer()
+  assert.equal(ui.answer.textContent, monitor.lastChange)
+  assert.deepEqual(ui.calls, [])
 })
