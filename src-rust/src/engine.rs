@@ -712,8 +712,17 @@ fn blocked_editor_summary(mut f: Frame) -> Option<String> {
     Some(answer)
 }
 
+static AX_READ: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^read\s+screen\s+via\s+accessibility\b").unwrap()
+});
+
+fn accessibility_read(goal: &str) -> bool {
+    let text = crate::utterance::core(goal);
+    AX_READ.find(text).is_some_and(|m| m.end() == text.len())
+}
+
 fn screen_question(goal: &str) -> bool {
-    if displays::screen_question(goal) {
+    if accessibility_read(goal) || displays::screen_question(goal) {
         return true;
     }
     // Match standalone requests only. Leave instructions following a look
@@ -1991,15 +2000,21 @@ impl Runtime {
         self.observe_on(pixels, None).await
     }
     async fn observe_on(&self, pixels: bool, display: Option<u32>) -> Result<Frame> {
+        self.observe_with(move |dev| match display {
+            Some(id) => dev.observe_display(id, pixels),
+            None => dev.observe(pixels),
+        })
+        .await
+    }
+    async fn observe_with(
+        &self,
+        read_window: impl Fn(&dyn DesktopDriver) -> Result<Frame> + Send + Copy + 'static,
+    ) -> Result<Frame> {
         let start = Instant::now();
         let mut attempt = 0;
         let mut f = loop {
             let dev = self.device.clone();
-            let read = tokio::task::spawn_blocking(move || match display {
-                Some(id) => dev.observe_display(id, pixels),
-                None => dev.observe(pixels),
-            })
-            .await?;
+            let read = tokio::task::spawn_blocking(move || read_window(dev.as_ref())).await?;
             match read {
                 // A loading page or a resizing window can change halfway
                 // through one read. Reading sends no input, so look again.
@@ -2161,9 +2176,17 @@ impl Runtime {
             Some(target) => Some(self.display_relative(target, reference).await?),
             None => None,
         };
-        let capture = self
-            .observe_on(p.pixels, display.as_ref().map(|d| d.id))
-            .await;
+        let ax_only = accessibility_read(q);
+        let capture = if ax_only {
+            ensure!(
+                local_detail && display.is_none(),
+                "Type Read screen via Accessibility directly in Hover."
+            );
+            self.observe_with(|dev| dev.observe_accessibility()).await
+        } else {
+            self.observe_on(p.pixels, display.as_ref().map(|d| d.id))
+                .await
+        };
         self.device.release_capture();
         let mut f = capture?;
         if f.restricted || guard::private_frame(&f) {
@@ -2217,10 +2240,33 @@ impl Runtime {
             }
             bail!("{base}");
         }
+        // Check all fields, labels and text for private or untrusted content
+        // above, including anything outside the visible portion of the window.
+        if ax_only {
+            ensure!(
+                f.jpeg.is_empty()
+                    && f.visual_digest.is_empty()
+                    && !f
+                        .targets
+                        .iter()
+                        .any(|t| matches!(t.role.as_str(), "ocr" | "grid")),
+                "Could not verify an Accessibility-only read. Nothing shared."
+            );
+            ensure!(!f.source.contains("(partial)"),
+                "Accessibility returned an incomplete scan. Wait for the window to settle. Nothing shared.");
+            let bounds = f.window.bounds;
+            f.spans.retain(|s| {
+                s.rect.valid() && bounds.contains(s.rect.center()) && !s.text.trim().is_empty()
+            });
+            ensure!(
+                !f.targets.is_empty() || !f.spans.is_empty(),
+                "Accessibility found no visible text or controls in this window. Nothing shared."
+            );
+        }
         // A capture stream can stop normally after a snapshot. Even with
         // images requested, the platform may only return window text. A
         // locally obtained image can still be withheld by redaction.
-        let model_failure = if !p.pixels {
+        let model_failure = if ax_only || !p.pixels {
             READ_MODEL_TEXT
         } else if f.jpeg.is_empty() {
             READ_MODEL_NO_IMAGE
@@ -2240,7 +2286,8 @@ impl Runtime {
         // Only the explicit local command gets this confirmation. Never
         // re-observe after approval. The card itself can change focus.
         if let Some(job) = run.filter(|_| {
-            local_detail && crate::utterance::core(q).eq_ignore_ascii_case("read screen")
+            local_detail
+                && (ax_only || crate::utterance::core(q).eq_ignore_ascii_case("read screen"))
         }) {
             let clean = |s: &str| {
                 s.chars()
@@ -2267,7 +2314,9 @@ impl Runtime {
                 Vessel::Local => "local model",
                 Vessel::Compatible => "configured API",
             };
-            let content = if f.jpeg.is_empty() {
+            let content = if ax_only {
+                "Accessibility text only"
+            } else if f.jpeg.is_empty() {
                 "Text only"
             } else {
                 "Text and image"
@@ -2290,7 +2339,7 @@ impl Runtime {
             .await?;
             ensure!(
                 self.preferences() == p,
-                "Settings changed. Repeat Read screen."
+                "Settings changed. Repeat the same read command."
             );
             // Bind the exact approved capture, even if the card took focus.
             // A rejected replacement never changes the previous restriction.
@@ -2810,6 +2859,12 @@ impl Runtime {
         } else {
             direct
         };
+        if AX_READ.is_match(crate::utterance::core(typed)) {
+            ensure!(
+                origin == Origin::Local && accessibility_read(typed),
+                "Type Read screen via Accessibility by itself in Hover."
+            );
+        }
         let chat =
             chat.filter(|_| !matches!(direct, Some(DirectTool::LocalRead | DirectTool::Clock(_))));
         let resumed = if let Some(chat) = chat.filter(|_| direct.is_none() && origin != Origin::Mcp)
@@ -3392,7 +3447,9 @@ impl Runtime {
             job.log(
                 "stopped",
                 &k.redactor.display(&e.to_string()),
-                if e.to_string() == guard::MODEL_BLOCK {
+                if let Some(change) = e.downcast_ref::<agent::TypingChange>() {
+                    change.0
+                } else if e.to_string() == guard::MODEL_BLOCK {
                     "Model · possible instructions"
                 } else {
                     ""

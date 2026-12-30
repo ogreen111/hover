@@ -8,8 +8,15 @@ export function desktopAccess(permissions = {}) {
   return { missing, reconnecting, ready: !missing.length && !reconnecting }
 }
 
+const CAPTURE_UNAVAILABLE = 'Screen capture unavailable. Check Screen Recording permission.'
+
 export function accessPrompt(state, issue = '', setup = false) {
   const p = state.permissions || {}
+  // Keep the text-only alternative visible in the compact bar. An empty
+  // Accessibility scan is not evidence that Input Monitoring is missing.
+  if (!setup && ((issue === CAPTURE_UNAVAILABLE && !state.prefs.pixels && p.accessibility) ||
+      /^Accessibility (?:returned an incomplete scan|could not read this window|found no visible text)/.test(issue)))
+    return { steps: [], label: '', hint: '' }
   const desktop =
     setup ||
     /screen access|screen context|active window|accessibility|input monitor|desktop (access|control|setup)/i.test(
@@ -111,6 +118,8 @@ export function desktopHint(message) {
     case 'Missing or ambiguous control':
     case 'Missing or ambiguous control. Several controls share that label. Specify the row, such as ‘click Open in the Budget row’.':
       return 'Name the row, section or window with the control, exactly as it appears on screen.'
+    case CAPTURE_UNAVAILABLE:
+      return 'Accessibility returned no controls, so Hover tried to read text from a local image. On Mac, type “Read screen via Accessibility” to skip image capture.'
     case 'Input monitor unavailable':
     case 'Desktop control is reconnecting. Restart Hover if the input monitor stays offline.':
       return 'Open Desktop setup. Check Accessibility and Input Monitoring. If both are on, fully quit and reopen Hover.'

@@ -131,6 +131,10 @@ To click or type in other apps on macOS, open **Desktop setup** from the mode me
 
 **Desktop control stopped after approval?** An approval card covers one action. Both Safety and YOLO need a working input monitor so you can interrupt Hover. If Desktop setup stays on **Reconnecting input**, fully quit and reopen the same copy of Hover. To isolate a voice issue, try typing **Scroll down** with a regular, scrollable page in front and check Activity.
 
+**Typing stopped after review?** Check the message or open **Activity** and find the stopped step. Before typing, Hover checks the window again. Even with images off, a change to the title, field, nearby controls or visible text can invalidate your approval. **Field match changed** means Hover could no longer match the same field in the scan. **Other controls changed** can appear even if the draft looks untouched. Hover discards that step without typing or retrying it.
+
+Keep Safety on. Check the draft and recipient first. Wait for the app to finish updating, keep the window in place and close any suggestions. To test, use a disposable draft with a short sample and ask for typing only. If it stops again, report just the category, app and version. Leave out screenshots, logs and message contents. [Test details `V47`](docs/VERIFICATION.md#records)
+
 **Chrome or dense pages asking for approval on every scroll?** Check **Connections > Check Hover > Desktop control**. If it says **Accessibility available**, leave that permission alone. In Safety mode, Hover now handles direct local window scrolls without repeated cards on non-sensitive, non-private windows across apps whenever the accessibility scan answered cleanly and found no protected or flagged content (including dense pages over 240 controls). If a page still could not be scanned, wait for it to settle and try again. **Approve once** covers just that scroll. Sensitive windows, private windows, clicks, typing and connected MCP clients keep their full review rules. [Test details V32](docs/VERIFICATION.md#records)
 
 <details>
@@ -201,7 +205,18 @@ Bring a disposable document to the front. Type **Read screen** in Hover. Check t
 
 **Approve once** shares the captured view shown by that card. Switching windows while the card is open does not replace it. Private windows and unsafe content can still stop the read locally. This confirmation applies to the typed **Read screen** command, including YOLO. [Test details `V39`](docs/VERIFICATION.md#records)
 
-**Keep working in that window.** After you approve **Read screen**, keep the same window in front for typed actions like **Type a draft here**, **Scroll down** or **Click Send**. If another window takes its place, even in the same app, Hover stops before sharing that other view with the model or sending input to it. To change targets, bring the new window forward and approve **Read screen** again. Cancelling keeps the previous target. A read never approves a click or keystroke.
+**Read without Screen Recording on Mac.** Turn on **Read the active window** in Hover and allow macOS Accessibility. Bring the window forward and type **Read screen via Accessibility** by itself. Look for **Accessibility text only** on the approval card. This one read skips screenshots and OCR even if images are enabled. Approving shares the redacted window title, available text and control labels with the listed model. The app may expose only part of the page. If the scan is incomplete or contains no visible text or controls, Hover stops. [Test details `V48`](docs/VERIFICATION.md#records)
+
+<details>
+<summary>See the Accessibility approval card</summary>
+
+![Hover asks to share Accessibility text only from a sample Notes window with Codex CLI.](docs/img/confirm-accessibility.png)
+
+</details>
+
+**Why can a normal text-only read ask for Screen Recording?** Turning off **Include window images** keeps images out of the model request. A normal **Read screen** can still use a local picture to recognize text when Accessibility returns too few controls. The Accessibility command applies only to that read. Other commands can still use OCR.
+
+**Keep working in that window.** After you approve either read, keep the same window in front for typed actions like **Type a draft here**, **Scroll down** or **Click Send**. If another window takes its place, even in the same app, Hover stops before sharing that other view with the model or sending input to it. To change targets, bring the new window forward and approve the same read command again. Cancelling keeps the previous target. A read never approves a click or keystroke.
 
 This check tracks the window in memory for the current chat. Tabs, documents and recipients inside it can change, so check them before sending. Changing chats, restarting Hover or changing connection settings can clear the target. Voice, connected tools, explicit app launches and dedicated browser commands use their own targeting rules. [Test details `V46`](docs/VERIFICATION.md#records)
 

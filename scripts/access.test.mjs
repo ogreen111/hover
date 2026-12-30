@@ -150,3 +150,14 @@ test('macOS source runs still require restarting for Screen Recording and stale 
   assert.match(stale.hint, /Restart Hover/)
   assert.match(stale.hint, /Input Monitoring/)
 })
+
+test('capture permission help offers a read without OCR only for the known error', () => {
+  const error = 'Screen capture unavailable. Check Screen Recording permission.'
+  assert.match(desktopHint(error), /Read screen via Accessibility/)
+  const mac = state({ accessibility: true })
+  assert.equal(accessPrompt(mac, error).label, '')
+  assert.equal(accessPrompt(mac, 'Accessibility found no visible text or controls in this window. Nothing shared.').label, '')
+  mac.prefs.pixels = true
+  assert.equal(accessPrompt(mac, error).label, 'Check Screen Recording')
+  assert.equal(desktopHint(error + ' private text'), '')
+})

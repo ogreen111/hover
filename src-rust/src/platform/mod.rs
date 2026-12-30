@@ -508,6 +508,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_for_point(&self, _window: &WindowInfo) -> Result<Frame> {
         self.observe(false)
     }
+    /// Never fall back to observe(false), which may capture pixels for local OCR.
+    fn observe_accessibility(&self) -> Result<Frame> {
+        anyhow::bail!("Read screen via Accessibility is available on Mac only.")
+    }
     fn textedit_stopped(&self) -> bool {
         false
     }
