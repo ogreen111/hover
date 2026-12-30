@@ -1422,7 +1422,12 @@ async fn pending_review(rt: &Runtime) -> Review {
 }
 
 async fn manual_navigation(case: &str) -> Result<Value> {
-    let d = ControlledDriver::new("macos", view(&["More"]));
+    let label = if case.starts_with("sidebar") {
+        "Show sidebar"
+    } else {
+        "More"
+    };
+    let d = ControlledDriver::new("macos", view(&[label]));
     *d.front.lock().unwrap() = Some((50, 500));
     *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
         assert_eq!(a.target.label, "Show sidebar");
@@ -1462,6 +1467,16 @@ async fn manual_navigation(case: &str) -> Result<Value> {
                 "screen" => rt.prefs.write().unwrap().screen = false,
                 "changed site" => frame.x_page.url = "https://example.org".into(),
                 "next" => frame = view(&["Show sidebar"]),
+                "sidebar" | "sidebar replaced" | "unrelated resize" => {
+                    frame.document = Some(Rect {
+                        x: 210.,
+                        w: 990.,
+                        ..frame.window.bounds
+                    });
+                    if case == "sidebar replaced" {
+                        frame.window.title = "Another document".into();
+                    }
+                }
                 "destination" => (),
                 _ => unreachable!(),
             }
@@ -1485,6 +1500,9 @@ async fn manual_navigation(case: &str) -> Result<Value> {
 
 #[tokio::test]
 async fn phase50_manual_destination_retires_pending_click() {
+    assert!(manual_navigation("sidebar").await.is_ok());
+    assert!(manual_navigation("sidebar replaced").await.is_err());
+    assert!(manual_navigation("unrelated resize").await.is_err());
     let result = manual_navigation("destination").await.unwrap();
     assert_eq!(result["hops"], 0);
     assert_eq!(result["manualSteps"], 1);

@@ -733,7 +733,7 @@ impl Run<'_> {
                 next_named += 1;
             }
             used.push(label);
-            if taken_over {
+            let after = if taken_over {
                 manual += 1;
                 self.update_progress("running", "Checking what changed after your step");
                 self.check_drive_mode()?;
@@ -754,24 +754,24 @@ impl Run<'_> {
                 // Only a newly visible choice can continue this route. Never
                 // dispatch the skipped step or count it as a Hover click.
                 prior_labels = f.targets.iter().map(name).collect();
-                f = self
-                    .agent_observation(false, Some((pin.window.pid, pin.window.id)))
+                self.agent_observation(false, Some((pin.window.pid, pin.window.id)))
+                    .await?
+            } else {
+                let (verified, after) = self
+                    .verify_agent_action(c, &mut f, &action, &pick, None, true)
                     .await?;
-                continue;
-            }
-            let (verified, after) = self
-                .verify_agent_action(c, &mut f, &action, &pick, None, true)
-                .await?;
-            ensure!(
-                after.content_identity() != f.content_identity(),
-                "No verified progress. I won't click again."
-            );
-            // A changing counter or unrelated update is not evidence that
-            // the reviewed button worked. Require a newly revealed choice.
-            prior_labels.clear();
-            if !verified {
-                prior_labels.extend(f.targets.iter().map(name));
-            }
+                ensure!(
+                    after.content_identity() != f.content_identity(),
+                    "No verified progress. I won't click again."
+                );
+                // A changing counter or unrelated update is not evidence that
+                // the reviewed button worked. Require a newly revealed choice.
+                prior_labels.clear();
+                if !verified {
+                    prior_labels.extend(f.targets.iter().map(name));
+                }
+                after
+            };
             // A reviewed sidebar disclosure can shrink the content pane.
             // The next observation must confirm the same new boundary.
             if matches!(
