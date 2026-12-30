@@ -4,6 +4,7 @@ use super::*;
 
 pub(in crate::engine) struct Route {
     app: Option<&'static str>,
+    explicit_navigation: bool,
     destination: String,
     via: Vec<String>,
     region: Option<String>,
@@ -175,6 +176,7 @@ pub(super) fn parse(text: &str) -> Option<Task> {
     }
     Some(Task::Navigate(Route {
         app,
+        explicit_navigation: verb == "navigate",
         destination: destination.into(),
         via,
         region,
@@ -229,7 +231,12 @@ impl Run<'_> {
         mut route: Route,
     ) -> Result<Value> {
         ensure!(
-            self.origin == Origin::Local,
+            self.origin == Origin::Local
+                || (self.origin == Origin::Voice
+                    && self.chat.is_some()
+                    && route.explicit_navigation
+                    && route.app.is_none()
+                    && !route.via.is_empty()),
             "Type navigation requests directly in Hover."
         );
         for label in route.via.iter().chain([&route.destination]) {

@@ -1,4 +1,4 @@
-// These controls can cancel work or replace a watch label. They cannot start a task.
+// These controls can cancel work or redirect a single pending target. They cannot start a task.
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6,10 +6,48 @@ pub(super) enum Interruption {
     Stop,
     Silence,
     Watch(String),
+    Destination(String),
+    Target(String),
+}
+
+// Capture before waiting for transcription or scheduling provider work.
+// Never look up a newer target when a delayed correction runs.
+#[derive(Clone, Default)]
+pub(super) enum Steering {
+    #[default]
+    None,
+    Watch(u64),
+    Route(String),
+}
+
+impl Steering {
+    pub(super) fn active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) fn capture(rt: &Runtime, chat: &Mutex<Chat>) -> Self {
+        if let Some(ticket) = rt.voice_watch_ticket(chat) {
+            Self::Watch(ticket)
+        } else {
+            rt.voice_route_nonce(chat).map_or(Self::None, Self::Route)
+        }
+    }
+}
+
+pub(crate) fn is_correction(text: &str, active: bool) -> bool {
+    matches!(
+        Interruption::parse_for(text, active),
+        Some(Interruption::Watch(_) | Interruption::Destination(_) | Interruption::Target(_))
+    )
 }
 
 impl Interruption {
+    #[cfg(test)]
     pub(super) fn parse(text: &str) -> Option<Self> {
+        Self::parse_for(text, false)
+    }
+
+    pub(super) fn parse_for(text: &str, active: bool) -> Option<Self> {
         if text.len() > 4096 {
             return None;
         }
@@ -32,6 +70,30 @@ impl Interruption {
         }
         if matches!(command, "stop speaking" | "stop talking" | "pause speaking") {
             return Some(Self::Silence);
+        }
+        // Outside a watch or review these may be ordinary search or travel requests.
+        if active {
+            let without_instead = command.strip_suffix(" instead").unwrap_or(command);
+            if let Some(label) = without_instead
+                .strip_prefix("change the destination to ")
+                .or_else(|| without_instead.strip_prefix("change destination to "))
+            {
+                return Some(Self::Destination(label.into()));
+            }
+            if let Some(label) = without_instead
+                .strip_prefix("change the target to ")
+                .or_else(|| without_instead.strip_prefix("change target to "))
+            {
+                return Some(Self::Target(label.into()));
+            }
+            if let Some(target) = command.strip_suffix(" instead") {
+                if let Some(label) = target
+                    .strip_prefix("find ")
+                    .or_else(|| target.strip_prefix("look for "))
+                {
+                    return Some(Self::Target(label.into()));
+                }
+            }
         }
         let label = if let Some(label) = command.strip_prefix("change the watch to ") {
             label.trim_end_matches(" instead")
@@ -61,9 +123,15 @@ impl Interruption {
     }
 
     pub(super) fn tool(name: &str, args: &Value) -> Option<Self> {
+        Self::tool_for(name, args, &Steering::None)
+    }
+
+    pub(super) fn tool_for(name: &str, args: &Value, steering: &Steering) -> Option<Self> {
         match name {
             STOP => Some(Self::Stop),
-            "run_desktop_task" => Self::parse(crate::tools::argument(name, args).ok()?),
+            "run_desktop_task" => {
+                Self::parse_for(crate::tools::argument(name, args).ok()?, steering.active())
+            }
             _ => None,
         }
     }
@@ -72,26 +140,52 @@ impl Interruption {
         Self::tool(call["name"].as_str()?, &call["args"])
     }
 
-    pub(super) fn apply(self, rt: &Runtime, id: &str, chat: &Mutex<Chat>) -> Result<Value> {
+    pub(super) fn apply(
+        self,
+        rt: &Runtime,
+        id: &str,
+        chat: &Mutex<Chat>,
+        steering: &Steering,
+    ) -> Result<Value> {
         rt.event(
             "voice",
             json!({"type":"interrupt","id":id,"playbackOnly":self == Self::Silence}),
         );
-        match self {
-            Self::Silence => {
+        match (self, steering) {
+            (Self::Silence, _) => {
                 Ok(json!({"answer":"Speech interrupted. Keep listening without replying."}))
             }
-            Self::Watch(goal) => rt.voice_watch_change(chat, &goal),
-            Self::Stop => {
+            (Self::Watch(goal), Steering::Watch(ticket)) => {
+                rt.change_voice_watch_at(Some(*ticket), &goal)
+            }
+            (Self::Target(label), Steering::Watch(ticket)) => {
+                rt.change_voice_watch_at(Some(*ticket), &format!("watch for {label} instead"))
+            }
+            (Self::Destination(label) | Self::Target(label), Steering::Route(nonce)) => {
+                rt.change_voice_route_at(chat, Some(nonce), &label)
+            }
+            (Self::Stop, _) => {
                 rt.stop_task();
                 rt.cancel_pending_browser(chat);
                 Ok(json!({"stopped":true}))
             }
+            _ => bail!("No matching control watch or navigation review."),
         }
     }
 }
 
 impl Voice {
+    pub(super) fn steering(&self, rt: &Runtime, id: &str) -> Steering {
+        let chat = self
+            .call
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.id == id && c.ready)
+            .map(|c| c.chat.clone());
+        chat.map_or(Steering::None, |chat| Steering::capture(rt, &chat))
+    }
+
     // Only finalized, turn-matched user speech reaches here. Never dispatch
     // arbitrary transcript text as a tool or treat a correction as approval.
     pub(super) fn transcribed_control(
@@ -99,7 +193,7 @@ impl Voice {
         rt: &Runtime,
         id: &str,
         control: Interruption,
-        watch: Option<u64>,
+        steering: &Steering,
     ) -> Result<Value> {
         let chat = {
             let state = self.call.lock().unwrap();
@@ -112,27 +206,60 @@ impl Voice {
         if control == Interruption::Stop {
             self.permit(id, "", STOP)?;
         }
-        if let Interruption::Watch(goal) = &control {
-            if watch.is_none()
-                || watch != rt.voice_watch_ticket(&chat)
-                || self
-                    .restriction
-                    .as_ref()
-                    .is_some_and(|check| !check("run_desktop_task", &json!({"goal":goal})))
-            {
-                return Ok(json!({"error":"No matching control watch."}));
+        let goal = match &control {
+            Interruption::Watch(goal) => goal.clone(),
+            Interruption::Destination(label) | Interruption::Target(label) => {
+                format!("change the target to {label}")
             }
-            return Ok(rt
-                .change_voice_watch_at(watch, goal)
-                .unwrap_or_else(|_| json!({"error":"Could not change this watch."})));
+            _ => return control.apply(rt, id, &chat, steering),
+        };
+        if self
+            .restriction
+            .as_ref()
+            .is_some_and(|check| !check("run_desktop_task", &json!({"goal":goal})))
+        {
+            return Ok(json!({"error":"Corrections unavailable for this call."}));
         }
-        control.apply(rt, id, &chat)
+        Ok(control.apply(rt, id, &chat, steering).unwrap_or_else(
+            |_| json!({"error":"Could not change this target. Check the current watch or review."}),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase45_explicit_corrections_leave_ordinary_requests_alone() {
+        for goal in [
+            "Actually, change destination to Preview.",
+            "Change the destination to Preview",
+        ] {
+            assert_eq!(
+                Interruption::parse_for(goal, true),
+                Some(Interruption::Destination("preview".into()))
+            );
+        }
+        for goal in [
+            "No, look for Preview instead!",
+            "Actually, find Preview instead.",
+            "Hover, change target to Preview",
+        ] {
+            assert_eq!(
+                Interruption::parse_for(goal, true),
+                Some(Interruption::Target("preview".into()))
+            );
+        }
+        for goal in [
+            "Find Preview in this window",
+            "What if I change the destination to Preview?",
+            "Stop",
+            "Use sources instead",
+        ] {
+            assert!(!is_correction(goal, true));
+        }
+    }
+
     #[test]
     fn phase42_controls_are_whole_utterances() {
         for cue in [

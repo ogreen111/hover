@@ -77,6 +77,7 @@ async fn receipt_audio(
 // with its own function declaration, not in a spoken checklist.
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "For Navigate in this window to requests, forward the full route once to run_desktop_task. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
     "Use the available tools to carry out requests. For a desktop task or follow-up, call run_desktop_task with the speaker's goal, constraints and references in their own words. Pass references to earlier actions verbatim. ",
     "If speech sounds like 'read screen' (for example 'greet screen', 'reed screen', or 'read the screen'), call inspect_screen rather than run_desktop_task. ",
     "For Apple Notes, Reminders, Calendar events, browser searches followed by opening results, or research briefs, pass the exact request once to run_desktop_task, including the destination. Never split it into a separate search and typing action. Wait for the user to request delivery of a prepared brief. ",
@@ -413,7 +414,7 @@ struct Captions {
     response_id: Option<String>,
     previous_response: Option<String>,
     response_ended: bool,
-    watch_at_start: Option<u64>,
+    steering: Steering,
     transcribing: Option<String>,
     held_desktop_calls: Vec<Value>,
     stop_deadline: Option<tokio::time::Instant>,
@@ -536,7 +537,13 @@ impl Captions {
             return Ok(());
         }
         self.apply_spoken_image_ratio(&mut calls);
-        owner.schedule_batch(rt.clone(), id, &calls, self.stopped_response)?;
+        owner.schedule_batch(
+            rt.clone(),
+            id,
+            &calls,
+            self.stopped_response,
+            Some(&self.steering),
+        )?;
         self.stopped_response |= calls
             .iter()
             .any(|call| Interruption::from_call(call) == Some(Interruption::Stop));
@@ -552,7 +559,7 @@ impl Captions {
         if !calls.is_empty() {
             // schedule_batch always executes Stop first. Answer all other
             // outstanding IDs as cancelled without dispatching their actions.
-            owner.schedule_batch(rt.clone(), id, &calls, true)?;
+            owner.schedule_batch(rt.clone(), id, &calls, true, Some(&self.steering))?;
         }
         Ok(())
     }
@@ -646,6 +653,11 @@ impl Captions {
         };
         match kind {
             "input_audio_buffer.speech_started" => {
+                // Repeated starts must flush speculative tools without binding
+                // an old utterance to a newly opened review.
+                if self.transcribing.as_deref() != Some(item) {
+                    self.steering = owner.steering(rt, id);
+                }
                 self.transcribing = Some(item.to_owned());
                 self.abandon_pending(owner, rt, id)?;
                 self.voice_change = None;
@@ -654,13 +666,6 @@ impl Captions {
                     self.previous_response = Some(id);
                 }
                 self.response_ended = false;
-                self.watch_at_start = owner
-                    .call
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .filter(|c| c.id == id && c.ready)
-                    .and_then(|c| rt.voice_watch_ticket(&c.chat));
                 self.local_task = None;
                 self.spoken_image_ratio = None;
                 self.dispatched.clear();
@@ -701,9 +706,12 @@ impl Captions {
                         && crate::fish::voice_request(text).is_some())
                     .then(|| item.to_owned());
                     if !failed && !item.is_empty() && item.len() <= 180 {
-                        if let Some(control) = Interruption::parse(text) {
+                        // A review that opened mid-sentence can block a stray correction,
+                        // but only the original snapshot can authorize a redirect.
+                        let active = self.steering.active() || owner.steering(rt, id).active();
+                        if let Some(control) = Interruption::parse_for(text, active) {
                             let outcome =
-                                owner.transcribed_control(rt, id, control, self.watch_at_start)?;
+                                owner.transcribed_control(rt, id, control, &self.steering)?;
                             if let Some(message) = outcome["error"].as_str() {
                                 rt.event("notice", json!({"message":message}));
                             }
@@ -1580,16 +1588,20 @@ mod tests {
         events: std::sync::mpsc::Receiver<Value>,
     }
     fn lab() -> Lab {
-        use crate::{engine::Network, platform::Native, settings::Prefs};
+        lab_with(Arc::new(crate::platform::Native), false)
+    }
+    fn lab_with(device: Arc<dyn crate::platform::DesktopDriver>, screen: bool) -> Lab {
+        use crate::{engine::Network, settings::Prefs};
         let dir = tempfile::tempdir().unwrap();
         let (tx, events) = std::sync::mpsc::channel();
         let rt = Arc::new(
             Runtime::new(
                 dir.path().into(),
-                Arc::new(Native),
+                device,
                 Keys::default(),
                 Prefs {
                     voice: Speech::FishRealtime,
+                    screen,
                     embedding: false,
                     ..Prefs::default()
                 },
@@ -1634,6 +1646,249 @@ mod tests {
                 .try_iter()
                 .map(|v| v["type"].as_str().unwrap_or_default().to_owned())
                 .collect()
+        }
+    }
+
+    fn navigation_lab() -> Lab {
+        use crate::model::{Frame, Mode, Rect, Target, WindowInfo};
+        use crate::voice::tests::desktop_fixture::Tabs;
+        let mut frame = Frame {
+            window: WindowInfo {
+                pid: 50,
+                id: 500,
+                app: "Fixture".into(),
+                bounds: Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: 1200.,
+                    h: 800.,
+                },
+                ..Default::default()
+            },
+            source: "Accessibility".into(),
+            targets: ["More", "Preview"]
+                .iter()
+                .enumerate()
+                .map(|(i, label)| Target {
+                    role: "AXButton".into(),
+                    label: label.to_string(),
+                    rect: Rect {
+                        x: 60. + 900. * i as f64,
+                        y: 50.,
+                        w: 90.,
+                        h: 36.,
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        frame.index().unwrap();
+        let lab = lab_with(
+            Arc::new(Tabs {
+                frame: Some(frame),
+                ids: Mutex::new(vec![]),
+                background: false.into(),
+                widget_on_browser: true.into(),
+            }),
+            true,
+        );
+        *lab.rt.mode.lock().unwrap() = Mode::Drive;
+        lab
+    }
+
+    #[tokio::test]
+    async fn phase45_voice_redirect_only_consumes_its_own_live_review() {
+        use crate::model::{Mode, Origin};
+        let lab = navigation_lab();
+        let rt = &lab.rt;
+        let chat = Mutex::new(Chat::default());
+        let other = Mutex::new(Chat::default());
+        let goal = "Navigate in this window to Preferences via More";
+        *rt.mode.lock().unwrap() = Mode::Yolo;
+        assert!(rt.voice_desktop(goal, &chat).await.is_err());
+        *rt.mode.lock().unwrap() = Mode::Drive;
+        for blocked in [
+            "Find Preferences in this window via More",
+            "Open Notes and find Preferences in this window via More",
+            "Navigate in this window to More",
+            "Navigate in this window to Preferences via Delete",
+        ] {
+            assert!(rt.voice_desktop(blocked, &chat).await.is_err(), "{blocked}");
+        }
+        assert!(rt
+            .voice_desktop("Actually, change the watch to More.", &chat)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("correction"));
+        let mut previous = None;
+        for local in [false, false, true] {
+            let run = async {
+                if local {
+                    rt.run("local".into(), goal.into(), Origin::Local).await
+                } else {
+                    rt.voice_desktop(goal, &chat).await
+                }
+            };
+            let steer = async {
+                loop {
+                    if let Some(card) = rt.card() {
+                        let nonce = Some(card.nonce.as_str());
+                        assert_eq!(rt.voice_route_nonce(&other), None);
+                        assert!(rt.change_voice_route_at(&other, nonce, "More").is_err());
+                        assert!(rt
+                            .change_voice_route_at(&chat, previous.as_deref(), "More")
+                            .is_err());
+                        if local {
+                            assert_eq!(rt.voice_route_nonce(&chat), None);
+                            assert!(rt.change_voice_route_at(&chat, nonce, "More").is_err());
+                            rt.respond(&card.nonce, false).unwrap();
+                            return;
+                        }
+                        assert_eq!(rt.voice_route_nonce(&chat).as_deref(), nonce);
+                        for invalid in ["", "Delete", "Open Safari", "Help via Tools"] {
+                            assert!(rt.change_voice_route_at(&chat, nonce, invalid).is_err());
+                        }
+                        rt.change_voice_route_at(&chat, nonce, "More").unwrap();
+                        assert!(rt.respond(&card.nonce, true).is_err());
+                        assert_eq!(rt.voice_route_nonce(&chat), None);
+                        previous = Some(card.nonce);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (result, ()) =
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, steer) })
+                    .await
+                    .unwrap();
+            if local {
+                assert!(result.is_err());
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result["redirected"], true);
+                assert_eq!(result["hops"], 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phase45_provider_correction_cancels_siblings_without_approving_input() {
+        let mut lab = navigation_lab();
+        let task =
+            |id: &str, goal: &str| json!({"id":id,"name":"run_desktop_task","args":{"goal":goal}});
+        let run = lab.owner.tool(
+            &lab.rt,
+            &lab.id,
+            "route",
+            "run_desktop_task",
+            json!({"goal":"Navigate in this window to Preferences via More"}),
+        );
+        let correct = async {
+            while lab.rt.card().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            for (calls, ambiguous) in [
+                (
+                    [
+                        task("a", "Find Preview instead"),
+                        task("b", "Find More instead"),
+                    ],
+                    true,
+                ),
+                (
+                    [task("c", "Find Preview instead"), task("d", "Click More")],
+                    false,
+                ),
+            ] {
+                lab.owner.schedule(lab.rt.clone(), &lab.id, &calls).unwrap();
+                let reply = lab.replies.recv().await.unwrap();
+                let results = &reply["toolResponse"]["functionResponses"];
+                assert!(results[1]["response"]["error"].is_string());
+                if ambiguous {
+                    assert!(results[0]["response"]["error"].is_string());
+                    assert!(lab.rt.card().is_some());
+                } else {
+                    assert!(results[0]["response"]["answer"].is_string());
+                }
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, correct) })
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap()["redirected"], true);
+    }
+
+    #[tokio::test]
+    async fn phase45_final_speech_changes_only_the_review_present_at_speech_start() {
+        let lab = navigation_lab();
+        let mut state = Captions::default();
+        let start = |item| json!({"type":"input_audio_buffer.speech_started","item_id":item});
+        let end = |item, text| json!({"type":"conversation.item.input_audio_transcription.completed","item_id":item,"transcript":text});
+        lab.feed(&mut state, start("early")).unwrap();
+        let run = lab.owner.tool(
+            &lab.rt,
+            &lab.id,
+            "route",
+            "run_desktop_task",
+            json!({"goal":"Navigate in this window to Preferences via More"}),
+        );
+        let correct = async {
+            let card = loop {
+                if let Some(card) = lab.rt.card() {
+                    break card;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            lab.feed(&mut state, start("early")).unwrap();
+            lab.feed(&mut state, end("early", "Change the target to Preview"))
+                .unwrap();
+            assert!(state.interruption.as_ref().unwrap()["error"].is_string());
+            assert_eq!(lab.rt.card().unwrap().nonce, card.nonce);
+            lab.feed(&mut state, start("new")).unwrap();
+            lab.feed(&mut state, end("old", "Find More instead"))
+                .unwrap();
+            assert_eq!(lab.rt.card().unwrap().nonce, card.nonce);
+            lab.feed(
+                &mut state,
+                end(
+                    "new",
+                    "Actually, change the target to Preview in the top right.",
+                ),
+            )
+            .unwrap();
+            assert!(state.interruption.as_ref().unwrap()["answer"].is_string());
+            assert!(lab.rt.respond(&card.nonce, true).is_err());
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, correct) })
+            .await
+            .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result["redirected"], true);
+        assert_eq!(result["hops"], 0);
+        assert_eq!(result["area"], "top right");
+    }
+
+    #[tokio::test]
+    async fn phase45_idle_search_followups_remain_conversation() {
+        let lab = lab();
+        for text in [
+            "Find cheaper flights instead",
+            "Look for a blue one instead",
+            "Actually, change the destination to Dallas.",
+            "Change the target to 50 percent",
+        ] {
+            let mut state = Captions::default();
+            assert!(!crate::voice::is_correction(text, false));
+            assert!(Interruption::tool("run_desktop_task", &json!({"goal":text})).is_none());
+            lab.feed(
+                &mut state,
+                json!({"type":"input_audio_buffer.speech_started","item_id":"a"}),
+            )
+            .unwrap();
+            lab.feed(&mut state, json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":text})).unwrap();
+            assert!(state.interruption.is_none());
         }
     }
 

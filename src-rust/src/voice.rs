@@ -21,8 +21,9 @@ pub mod catalog;
 mod dial;
 mod duplex;
 mod interrupt;
+pub(crate) use interrupt::is_correction;
 mod realtime;
-use interrupt::Interruption;
+use interrupt::{Interruption, Steering};
 
 // Keep the six-tool transports honest about which tools exist. Configure a
 // session only. This never edits the user's published Fish agent or tools.
@@ -39,6 +40,7 @@ pub(crate) fn instructions(native: bool) -> String {
     };
     format!(concat!(
         "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "For Navigate in this window to requests, forward the full route once to run_desktop_task. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
         "Act on requests using the available tools as needed. Use run_desktop_task for desktop actions and follow-ups, including opening apps, browsing and shopping. ",
         "Pass start a briefing, briefing status and cancel my briefing verbatim to run_desktop_task. ",
         "For deep research reports, requests comparing reviews and prices, or Google Places comparisons, pass the full request verbatim to run_desktop_task. Wait for the user to review all spending and saving. Never repeat a paid lookup automatically. ",
@@ -980,7 +982,8 @@ impl Voice {
             name
         };
         let permit = self.permit(id, call_id, name)?;
-        self.invoke(rt, id, permit, name, args).await
+        let steering = Steering::capture(rt, &permit.chat);
+        self.invoke(rt, id, permit, name, args, &steering).await
     }
     /// The reply for a tool call that the webview passes to its provider. A
     /// refusal carries a fixed reason, never a window title or a raw error.
@@ -1004,6 +1007,7 @@ impl Voice {
         permit: Permit,
         name: &str,
         args: Value,
+        steering: &Steering,
     ) -> Result<Value> {
         let native_tools = permit.native;
         if name == STOP {
@@ -1035,12 +1039,12 @@ impl Voice {
             // Keep this turn out of the desktop interlock while ASR selects the voice.
             return Ok(json!({"message":"Hover handles its own voice setting on this call."}));
         }
-        if let Some(control) = Interruption::tool(name, &args) {
+        if let Some(control) = Interruption::tool_for(name, &args, steering) {
             ensure!(
                 self.current(id) && !permit.cancel.is_cancelled(),
                 "Inactive session"
             );
-            return control.apply(rt, id, &permit.chat);
+            return control.apply(rt, id, &permit.chat, steering);
         }
         let _session = rt.session()?;
         let summary = tool_ui_summary(rt, name, &args);
@@ -1107,7 +1111,7 @@ impl Voice {
     // Reserve IDs synchronously, before reading another server frame. A
     // cancellation can arrive while a prior tool is still awaiting review.
     fn schedule(&self, rt: Arc<Runtime>, id: &str, calls: &[Value]) -> Result<()> {
-        self.schedule_batch(rt, id, calls, false)
+        self.schedule_batch(rt, id, calls, false, None)
     }
 
     fn schedule_batch(
@@ -1116,6 +1120,7 @@ impl Voice {
         id: &str,
         calls: &[Value],
         stopped_response: bool,
+        at_start: Option<&Steering>,
     ) -> Result<()> {
         let sender = self
             .call
@@ -1128,11 +1133,16 @@ impl Voice {
         let stops = calls
             .iter()
             .any(|call| Interruption::from_call(call) == Some(Interruption::Stop));
+        let steering = at_start.cloned().unwrap_or_else(|| self.steering(&rt, id));
         // A correction never authorizes a sibling action in the same response.
-        let mut corrections = calls
-            .iter()
-            .enumerate()
-            .filter(|(_, call)| Interruption::from_call(call).is_some());
+        let mut corrections = calls.iter().enumerate().filter(|(_, call)| {
+            Interruption::tool_for(
+                call["name"].as_str().unwrap_or(""),
+                &call["args"],
+                &steering,
+            )
+            .is_some()
+        });
         let correction = corrections.next().map(|(index, _)| index);
         let ambiguous = corrections.next().is_some();
         if stops {
@@ -1189,7 +1199,7 @@ impl Voice {
                             continue;
                         }
                         let cancel = permit.cancel.clone();
-                        let answer = owner.invoke(&rt, &id, permit, &name, args).await;
+                        let answer = owner.invoke(&rt, &id, permit, &name, args, &steering).await;
                         match (cancel.is_cancelled(), answer_cancelled) {
                             (true, true) => cancelled(),
                             (true, false) => continue,
@@ -1743,7 +1753,7 @@ mod tests {
             "searched"
         );
     }
-    mod desktop_fixture {
+    pub(super) mod desktop_fixture {
         use super::*;
         use crate::{
             guard::Interlock,
@@ -1752,7 +1762,7 @@ mod tests {
         };
 
         use std::sync::atomic::{AtomicBool, Ordering};
-        pub(super) struct Tabs {
+        pub(in crate::voice) struct Tabs {
             pub frame: Option<Frame>,
             pub ids: Mutex<Vec<u64>>,
             pub background: AtomicBool,
@@ -2091,13 +2101,13 @@ mod tests {
         })
         .await
         .unwrap();
-        let redirect = |ticket| {
+        let redirect = |ticket: Option<u64>| {
             voice
                 .transcribed_control(
                     &rt,
                     &call,
                     Interruption::parse("No, the Preview button instead.").unwrap(),
-                    ticket,
+                    &ticket.map_or(Steering::None, Steering::Watch),
                 )
                 .unwrap()
         };

@@ -1565,6 +1565,7 @@ const WINDOW_CHANGED: &str = "The window confirmed with Read screen is no longer
 #[derive(Default)]
 pub(crate) struct Chat {
     watch_ticket: Option<u64>,
+    route_nonce: Option<String>,
     turns: VecDeque<Value>,
     browser_tabs: Option<post_tabs::Batch>,
     pending_browser: Option<PendingBrowser>,
@@ -1935,6 +1936,35 @@ impl Runtime {
     pub fn redirect_navigation(&self, nonce: &str, destination: &str) -> Result<()> {
         let redirect = tasks::navigate::Redirect::parse(destination, &self.secrets().redactor)?;
         self.reply_to_review(nonce, ReviewReply::Redirect(redirect))
+    }
+
+    pub(crate) fn voice_route_nonce(&self, chat: &Mutex<Chat>) -> Option<String> {
+        let nonce = chat.lock().unwrap().route_nonce.clone()?;
+        let pending = self.pending.lock().unwrap();
+        let item = pending.as_ref()?;
+        (item.steerable
+            && item.card.nonce == nonce
+            && item.created.elapsed().as_secs() < REVIEW_TTL
+            && !item.answer.is_closed()
+            && self.lock.belongs(item.ticket)
+            && self.lock.state() == "review")
+            .then_some(nonce)
+    }
+
+    pub(crate) fn change_voice_route_at(
+        &self,
+        chat: &Mutex<Chat>,
+        nonce: Option<&str>,
+        destination: &str,
+    ) -> Result<Value> {
+        let nonce = nonce.context("No navigation review to change.")?;
+        ensure!(
+            self.voice_route_nonce(chat).as_deref() == Some(nonce),
+            "This navigation review ended."
+        );
+        ensure!(!guard::danger(destination), "Use a safe control name.");
+        self.redirect_navigation(nonce, destination)?;
+        Ok(json!({"answer":"Requested a new navigation target. No input sent."}))
     }
 
     #[cfg(feature = "desktop")]
@@ -2450,6 +2480,13 @@ impl Runtime {
         if command.starts_with("watch for ") && command.ends_with(" instead") {
             return self.voice_watch_change(chat, goal);
         }
+        ensure!(
+            !crate::voice::is_correction(
+                goal,
+                self.voice_watch_ticket(chat).is_some() || self.voice_route_nonce(chat).is_some()
+            ),
+            "A correction needs an active watch or navigation review."
+        );
         self.run_inner(
             Uuid::new_v4().to_string(),
             goal.to_owned(),
@@ -4226,6 +4263,11 @@ impl Run<'_> {
         let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
         let (tx, rx) = oneshot::channel();
         card.expires = review_expiry();
+        if steerable && self.origin == Origin::Voice {
+            if let Some(chat) = self.chat {
+                chat.lock().unwrap().route_nonce = Some(card.nonce.clone());
+            }
+        }
         let pending = Pending {
             card: card.clone(),
             ticket: self.ticket,

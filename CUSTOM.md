@@ -495,7 +495,7 @@ From `src-rust`, run `cargo test --offline --locked --test desktop_control phase
 
 ## Phases 30–40 — Reviewed navigation on Mac
 
-Bring the intended window forward. In Safety mode with **Read the active window** enabled, type **Navigate in this window to Settings** in Hover's command bar or console. The **Find Settings in this window** starter fills in that command. Guide and Dry Run show the proposed inspection without reading the window. Voice, MCP and YOLO cannot run this route.
+Bring the intended window forward. In Safety mode with **Read the active window** enabled, type **Navigate in this window to Settings** in Hover's command bar or console. The **Find Settings in this window** starter fills in that command. Guide and Dry Run show the proposed inspection without reading the window. MCP and YOLO cannot run this route. Voice requires a named intermediate button as described in Phase 45.
 
 ### Navigate to a control
 
@@ -587,6 +587,16 @@ Use **Stop speaking** during a reply to cut the audio and keep the call, microph
 During **Watch for the Options button**, try **Actually, the Preview button instead** or **Change the watch to the Preview button**. Hover checks one replacement in the original window under the original deadline. This discards any remaining guidance steps and requires two fresh matches. It cannot click, type, change windows or approve a pending action.
 
 Fish Realtime can handle these controls on a matching final user transcript. Other voice services depend on the provider forwarding the request while the watch is still active. Partial captions never trigger these local controls. Fish Realtime briefly holds incoming tool requests for transcription, up to two seconds for ordinary actions and half a second for a provider stop request. The longer local **Watch this window for changes** remains separate from spoken control guidance.
+
+### Phase 45 — Correct a target during a voice call
+
+On Mac, use Safety mode with **Read the active window** enabled. In a voice call, say **Navigate in this window to Preferences via More**. Use the actual button labels in your window. If Preferences is visible, Hover reports its location. Otherwise Hover asks before clicking More.
+
+While that review is open, say **Actually, find Preview instead** or **Change the target to Preview in the top right**. Hover skips the pending click, checks the same window again and reports the location of one matching control. It stops if the destination is missing or ambiguous. The old approval no longer works. Earlier approved steps stay in effect.
+
+During a short **Watch for** task, say **Change the target to the Preview button**. The watch keeps its original deadline. A correction cannot approve an action, open another app or start a different task.
+
+Fish Realtime checks the final transcript against the watch or review active when speech began. Other providers match the active target when Hover receives the tool request. Without a pending watch or navigation review, requests like “Find cheaper flights instead” or “Change the destination to Dallas” remain ordinary conversation. If the card stays open, use **Change target** or cancel. Requests to open an app first, typed routes and long window monitors remain separate.
 
 ### Numbered form fields and reviewed navigation
 

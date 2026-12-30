@@ -18,7 +18,7 @@ GUIDANCE = ("coaching_", "live_guide_", "steer_navigation_", "natural_navigation
 def main():
     counts = Counter()
     for binary, filters in [
-        (["--lib"], LEARNING),
+        (["--lib"], (*LEARNING, "phase45_")),
         (["--test", "loop"], ["phase31_"]),
         (["--test", "desktop_control"], ["navigate::", "approval_refresh::", "phase29_", "phase28_", *GUIDANCE]),
     ]:
@@ -44,7 +44,7 @@ def main():
                 print(f"{name} {status}", file=sys.stderr)
                 return 1
             counts[phase] += 1
-    for phase in (*range(28, 41), *GUIDANCE):
+    for phase in (*range(28, 41), 45, *GUIDANCE):
         label = f"Phase {phase}" if isinstance(phase, int) else phase.rstrip("_").replace("_", " ")
         print(f"{label}  {counts[phase]} passed")
         if not counts[phase]:
