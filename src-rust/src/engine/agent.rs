@@ -2179,6 +2179,7 @@ impl Run<'_> {
             if let Some(expected) = tabs {
                 return dev.press_chrome_close(&latest.window, None, &expected, &lock, t);
             }
+            let mut endpoint = None;
             if seek || direct_gesture {
                 let sequence = lock.sequence();
                 dev.check_dialog(&latest.window)?;
@@ -2188,6 +2189,9 @@ impl Run<'_> {
                         let drop = hits.next().context("Missing drop target.")?;
                         ensure!(hits.next().is_none(), "Ambiguous drop target.");
                         dev.check_gesture_target(&latest.window, drop)?;
+                        endpoint = Some(drop);
+                    } else if matches!(a.gesture, Gesture::Double) {
+                        endpoint = Some(&a.target);
                     }
                     dev.check_gesture_target(&latest.window, &a.target)?;
                 }
@@ -2200,7 +2204,7 @@ impl Run<'_> {
                     "Approval expired. No click sent."
                 );
             }
-            dev.dispatch(&latest.window, &a, &lock, t)
+            dev.dispatch_with_endpoint(&latest.window, &a, &lock, t, endpoint)
         })
         .await??;
         f.clocks.dispatch = elapsed(start);

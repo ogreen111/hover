@@ -547,6 +547,18 @@ pub trait DesktopDriver: Send + Sync + 'static {
         lock: &Interlock,
         ticket: u64,
     ) -> Result<()>;
+    // For a reviewed multi-event gesture, retain the expected final control
+    // so the native driver can recheck it after the first event.
+    fn dispatch_with_endpoint(
+        &self,
+        window: &WindowInfo,
+        action: &Action,
+        lock: &Interlock,
+        ticket: u64,
+        _endpoint: Option<&Target>,
+    ) -> Result<()> {
+        self.dispatch(window, action, lock, ticket)
+    }
     fn visible_text_matches(&self, _window: &WindowInfo, _area: Rect, _text: &str) -> bool {
         false
     }

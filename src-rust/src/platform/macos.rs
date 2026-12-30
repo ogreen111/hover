@@ -403,7 +403,7 @@ fn needs_pointer(gesture: &Gesture) -> bool {
 }
 
 // Check the path before mouse-down. During a drag the app may draw a drag
-// image under the pointer, so verify focus and the drop site ahead of it.
+// image under the pointer. Stop if it obscures the final drop site.
 fn drag_once(
     start: (f64, f64),
     end: (f64, f64),
@@ -1942,6 +1942,16 @@ impl DesktopDriver for Native {
         Ok(None)
     }
     fn dispatch(&self, win: &WindowInfo, action: &Action, lock: &Interlock, t: u64) -> Result<()> {
+        self.dispatch_with_endpoint(win, action, lock, t, None)
+    }
+    fn dispatch_with_endpoint(
+        &self,
+        win: &WindowInfo,
+        action: &Action,
+        lock: &Interlock,
+        t: u64,
+        endpoint: Option<&Target>,
+    ) -> Result<()> {
         let check = || -> Result<()> {
             ensure!(lock.live(t), "Input stopped");
             Ok(())
@@ -1959,6 +1969,13 @@ impl DesktopDriver for Native {
         } else {
             check_keys(win).map_err(crate::platform::BeforeInput)?;
         }
+        let check_endpoint = |a, b| -> Result<()> {
+            check_hit(win, a, b)?;
+            if let Some(target) = endpoint {
+                self.check_gesture_target(win, target)?;
+            }
+            check()
+        };
         let mouse = |kind, x, y, n| -> Result<()> {
             if kind != 1 {
                 check()?;
@@ -1983,7 +2000,7 @@ impl DesktopDriver for Native {
             Gesture::Double => {
                 click(1)?;
                 thread::sleep(Duration::from_millis(20));
-                check_hit(win, x, y).and_then(|_| click(2)).context(
+                check_endpoint(x, y).and_then(|_| click(2)).context(
                     "The first click was sent. The double-click was interrupted. Check the app.",
                 )?;
             }
@@ -2004,8 +2021,8 @@ impl DesktopDriver for Native {
                     to.center(),
                     |a, b| check_hit(win, a, b),
                     || {
-                        check_keys(win)?;
-                        check()
+                        let (a, b) = to.center();
+                        check_endpoint(a, b)
                     },
                     |kind, a, b| {
                         if kind == 2 {
