@@ -2319,6 +2319,11 @@ dialog dt {
 .review-actions .primary {
   flex: 1;
 }
+.review-actions [data-action="take-over"]:not([hidden]),
+.review-actions [data-action="take-over"]:not([hidden]) ~ [data-action="approve"] {
+  flex: 1 0 auto;
+  padding-inline: 9px;
+}
 [data-surface='overlay'] {
   pointer-events: none;
   background: transparent;

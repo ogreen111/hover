@@ -42,7 +42,7 @@ function reviewUI() {
     })
     return elements.get(selector)
   }
-  const buttons = ['change-target', 'cancel', 'approve', 'redirect', 'details'].map(action => $(`[data-action="${action}"]`))
+  const buttons = ['change-target', 'cancel', 'take-over', 'resume-navigation', 'approve', 'redirect', 'details'].map(action => $(`[data-action="${action}"]`))
   const ui = { $, all: () => buttons, plain: String, reviewId: null, reviewExpires: null, reviewTimer: null, confirmed: false, editingTarget: false,
     clearInterval() {}, setInterval(fn) { ui.tick = fn } }
   runInNewContext(displaySource + '\n' + source, ui)
@@ -85,7 +85,7 @@ test('An approval expiring between countdown ticks cannot send a decision', asyn
   const sent = []
   const card = {
     reviewId: 'expired', reviewExpires: 1000, confirmed: false, editingTarget: false,
-    Date: { now: () => 1000 }, all: () => [],
+    Date: { now: () => 1000 }, $: () => ({}), all: () => [],
     send: (_, data) => sent.push(data),
   }
   runInNewContext(source, card)
@@ -191,4 +191,98 @@ test('Cancel closes an edited review without sending a destination', async () =>
   await ui.review(false)
   await ui.$('[data-action="redirect"]').onclick(trusted)
   assert.deepEqual(sent, [['review', { nonce: 'one', allow: false }]])
+})
+
+const offer = { ...navigation, takeover: true }
+const manual = { nonce: 'two', manual: true, expires: offer.expires, label: offer.label }
+
+test('Manual navigation requires a trusted action and a fresh waiting card before resume', async () => {
+  const ui = reviewUI()
+  const { $ } = ui
+  const sent = []
+  ui.send = (op, data) => sent.push([op, { ...data }])
+  const takeover = $('[data-action="take-over"]')
+  const resume = $('[data-action="resume-navigation"]')
+  const approve = $('[data-action="approve"]')
+  const change = $('[data-action="change-target"]')
+  ui.displayReview({ ...offer, nonce: 'ordinary', takeover: 'true' })
+  assert.equal(takeover.hidden, true)
+  await takeover.onclick(trusted)
+  ui.displayReview(offer)
+  assert.equal(takeover.hidden, false)
+  assert.equal(takeover.disabled, false)
+  assert.equal(approve.hidden, false)
+  assert.equal(resume.hidden, true)
+  const take = takeover.onclick
+  await take({ isTrusted: false })
+  await resume.onclick(trusted)
+  assert.deepEqual(sent, [])
+  await take(trusted)
+  await take(trusted)
+  await ui.review(true)
+  ui.displayReview({ ...manual, nonce: offer.nonce })
+  assert.equal(resume.hidden, true)
+  ui.displayReview(manual)
+  ui.tick()
+  assert.equal(ui.reviewExpires, offer.expires)
+  assert.match($('#reason').textContent, /same window.*resume/i)
+  for (const button of [approve, change, takeover]) {
+    assert.equal(button.hidden, true)
+    assert.equal(button.disabled, true)
+  }
+  assert.equal(resume.hidden, false)
+  assert.equal(resume.disabled, false)
+  await take(trusted)
+  await ui.review(true)
+  const proceed = resume.onclick
+  await proceed({ isTrusted: false })
+  await proceed(trusted)
+  await proceed(trusted)
+  ui.displayReview({ ...navigation, nonce: 'three' })
+  await proceed(trusted)
+  assert.equal(resume.hidden, true)
+  assert.equal(approve.disabled, false)
+  assert.equal(change.hidden, false)
+  await ui.review(true)
+  assert.deepEqual(sent, [
+    ['take_over_navigation', { nonce: 'one' }],
+    ['resume_navigation', { nonce: 'two' }],
+    ['review', { nonce: 'three', allow: true }],
+  ])
+})
+
+test('Editing, cancellation and expiry block handoff actions and late failures leave new cards alone', async () => {
+  const ui = reviewUI()
+  const { $ } = ui
+  const sent = []
+  let reject
+  ui.send = (op, data) => {
+    sent.push([op, { ...data }])
+    if (op !== 'review') return new Promise((_, fail) => { reject = fail })
+  }
+  ui.displayReview(offer)
+  const take = $('[data-action="take-over"]')
+  $('[data-action="change-target"]').onclick(trusted)
+  assert.equal(take.hidden, true)
+  await take.onclick(trusted)
+  ui.displayReview({ ...offer, nonce: 'pending' })
+  const pending = take.onclick(trusted)
+  ui.displayReview(manual)
+  const reason = $('#reason').textContent
+  reject(new Error('private'))
+  await pending
+  assert.equal($('#reason').textContent, reason)
+  await ui.review(false)
+  const resume = $('[data-action="resume-navigation"]')
+  await resume.onclick(trusted)
+  ui.displayReview({ ...manual, nonce: 'expired' })
+  ui.reviewExpires = Date.now()
+  await resume.onclick(trusted)
+  ui.tick()
+  assert.equal(resume.disabled, true)
+  assert.equal($('.timer').textContent, 'Expired')
+  assert.deepEqual(sent, [
+    ['take_over_navigation', { nonce: 'pending' }],
+    ['review', { nonce: 'two', allow: false }],
+  ])
 })

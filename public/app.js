@@ -1450,14 +1450,20 @@ function displayReview(card) {
   $('#action-title').title = plain(card.label)
   const details = $('[data-action="details"]'),
     context = $('#review-context')
+  const manual = card.manual === true
   const change = $('[data-action="change-target"]'),
+    takeover = $('[data-action="take-over"]'),
+    resume = $('[data-action="resume-navigation"]'),
     target = $('#navigation-target'),
     find = $('[data-action="redirect"]'),
     approve = $('[data-action="approve"]')
-  change.hidden = card.steerable !== true
+  change.hidden = manual || card.steerable !== true
+  takeover.hidden = manual || card.takeover !== true
+  resume.hidden = !manual
   target.value = ''
   target.hidden = find.hidden = true
-  context.hidden = approve.hidden = false
+  context.hidden = false
+  approve.hidden = manual
   details.hidden = !card.details
   function expand(open) {
     details.textContent = open ? 'Summary' : 'Details'
@@ -1468,7 +1474,7 @@ function displayReview(card) {
     context.tabIndex = open ? 0 : -1
   }
   details.onclick = (e) => {
-    if (e.isTrusted) expand(!context.classList.contains('expanded'))
+    if (e.isTrusted && card.nonce === reviewId) expand(!context.classList.contains('expanded'))
   }
   // An app can give a real button the same name as either model request.
   const question =
@@ -1491,30 +1497,50 @@ function displayReview(card) {
   const showDetails = report || formEntry || newTab || question || snapshot ||
     /^(Type in |Drag |Create item · |Open results · )/.test(card.details)
   expand(!!card.details && showDetails)
-  $('#reason').textContent = plain(card.reason)
+  $('#reason').textContent = manual
+    ? 'Do this step in the same window, then select Resume navigation.'
+    : plain(card.reason)
   const score = $('#risk-score')
-  if (report) score.textContent = card.context === 'Research budget' ? 'Paid lookup' : 'View only'
+  if (manual) score.textContent = ''
+  else if (report) score.textContent = card.context === 'Research budget' ? 'Paid lookup' : 'View only'
   else if (formEntry) score.textContent = 'Form entry'
   else if (newTab) score.textContent = 'New tab'
   else if (snapshot) score.textContent = 'Screen read'
   else if (question) score.textContent = 'External request'
   else if (card.details?.startsWith('Create item · ')) score.textContent = 'Saved item'
   else score.textContent = Math.round(card.probability * 100) + '% risk'
-  score.hidden = false
+  score.hidden = manual
   const active = () => card.nonce === reviewId && !confirmed && Date.now() < reviewExpires
   let destination = ''
   const valid = () => destination !== '' && destination === target.value.trim() && !/(^|\s)via(\s|$)/i.test(destination)
   change.onclick = (e) => {
-    if (!e.isTrusted || card.steerable !== true || editingTarget || !active()) return
+    if (!e.isTrusted || manual || card.steerable !== true || editingTarget || !active()) return
     editingTarget = true
     expand(false)
-    change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
+    takeover.hidden = change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
     target.hidden = find.hidden = false
     $('#action-title').textContent = $('#action-title').title = 'Change target'
     $('#reason').textContent = 'Find instead skips the pending click. Enter one destination without a “via” path.'
     tick()
     target.focus()
   }
+  async function handoff(e, button, operation) {
+    if (!e.isTrusted || button.hidden || editingTarget || !active()) return
+    confirmed = true
+    tick()
+    try {
+      await send(operation, { nonce: card.nonce })
+    } catch {
+      if (reviewId !== card.nonce) return
+      confirmed = false
+      $('#reason').textContent = manual
+        ? 'Could not resume navigation. Try again or cancel.'
+        : 'Could not hand over navigation. Try again or cancel.'
+      tick()
+    }
+  }
+  takeover.onclick = (e) => handoff(e, takeover, 'take_over_navigation')
+  resume.onclick = (e) => handoff(e, resume, 'resume_navigation')
   async function redirect(e) {
     if (!e.isTrusted || !editingTarget || !active() || !valid()) return
     confirmed = true
@@ -1542,6 +1568,7 @@ function displayReview(card) {
   }
   clearInterval(reviewTimer)
   function tick() {
+    if (card.nonce !== reviewId) return
     const milliseconds = reviewExpires - Date.now()
     const remaining = Math.ceil(milliseconds / 1000)
     $('.confirm-card').style.setProperty(
@@ -1560,7 +1587,8 @@ function displayReview(card) {
   $('[data-action="cancel"]').focus({ preventScroll: true })
 }
 async function review(allow) {
-  if (!reviewId || confirmed || (allow && editingTarget) || Date.now() >= reviewExpires) return
+  if (!reviewId || confirmed || Date.now() >= reviewExpires) return
+  if (allow && (editingTarget || $('[data-action="approve"]').hidden)) return
   confirmed = true
   const nonce = reviewId
   all('button, #navigation-target').forEach((b) => (b.disabled = true))

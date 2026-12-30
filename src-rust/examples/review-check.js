@@ -1,6 +1,6 @@
 (async (card) => {
   const $ = (selector) => document.querySelector(selector)
-  const data = { nonce: card.nonce, ok: false }
+  const data = { nonce: card.nonce, expires: card.expires, ok: false }
   let message = 'Approval card did not appear'
   function check(ok, failure) {
     if (!ok) {
@@ -17,8 +17,11 @@
   }
   try {
     const navigation = card.req_id === 'navigation'
+    const manual = card.manual === true
+    const takeover = $('[data-action="take-over"]')
+    const resume = $('[data-action="resume-navigation"]')
     const deadline = performance.now() + 3000
-    while ($('#action-title')?.textContent !== card.label || $('#review-context')?.textContent !== (navigation ? card.context : card.details)) {
+    while ((manual && resume?.hidden) || $('#action-title')?.textContent !== card.label || $('#review-context')?.textContent !== (navigation ? card.context : card.details)) {
       check(performance.now() < deadline, 'Timed out waiting for exact title and details')
       await new Promise((resolve) => setTimeout(resolve, 30))
     }
@@ -31,13 +34,21 @@
     check(innerWidth === 424 && innerHeight === 226, 'Unexpected approval window size')
     check(visible($('#action-title')) && visible(context) && context.classList.contains('expanded') === !navigation &&
       details.getAttribute('aria-expanded') === String(!navigation), 'Wrong approval detail state')
-    check(visible($('#risk-score')) && $('#risk-score').textContent === (navigation ? '15% risk' : field ? 'Form entry' : 'New tab'),
+    if (!manual) check(visible($('#risk-score')) && $('#risk-score').textContent === (navigation ? '15% risk' : field ? 'Form entry' : 'New tab'),
       'Incorrect approval badge')
     check(document.activeElement === cancel, 'Cancel is not focused')
     const change = $('[data-action="change-target"]')
-    check(change.hidden === !navigation, 'Incorrect change target visibility')
-    const buttons = [details, cancel, approve]
-    if (navigation) {
+    check(change.hidden === (!navigation || manual), 'Incorrect change target visibility')
+    check(takeover.hidden === !card.takeover && resume.hidden === !manual && approve.hidden === manual,
+      'Wrong navigation actions')
+    const buttons = [details, cancel, manual ? resume : approve]
+    if (manual) {
+      check(visible($('.timer')) && visible($('#reason')) && $('#reason').textContent.includes('Resume navigation'),
+        'Missing resume guidance')
+      resume.click()
+    } else if (navigation) {
+      buttons.push(takeover)
+      takeover.click()
       buttons.push(change)
       check(visible($('.timer')) && change.getBoundingClientRect().right <= $('.timer').getBoundingClientRect().left,
         'Change target obscures countdown')
@@ -53,7 +64,7 @@
         'Long link is not scrollable')
     }
     approve.click()
-    check(!approve.disabled && !cancel.disabled && document.activeElement === cancel,
+    check(approve.disabled === manual && !cancel.disabled && document.activeElement === cancel,
       'Untrusted approval click changed the controls')
     if (field) {
       while ($('.timer').textContent !== 'Expired') {

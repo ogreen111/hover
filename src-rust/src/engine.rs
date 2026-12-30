@@ -311,20 +311,38 @@ enum ReviewReply {
     Cancel,
     Approve,
     Redirect(tasks::navigate::Redirect),
+    ResumeNavigation,
+}
+
+#[derive(PartialEq)]
+enum ReviewKind {
+    Standard,
+    VoiceNavigation,
+    Navigation,
+    Manual,
 }
 
 struct Pending {
     card: Review,
     ticket: u64,
     created: Instant,
-    steerable: bool,
+    kind: ReviewKind,
+    progress: Option<(usize, usize)>,
     answer: oneshot::Sender<ReviewReply>,
 }
 impl Pending {
     fn payload(&self) -> Value {
         let mut payload = json!(self.card);
-        if self.steerable {
+        if matches!(
+            self.kind,
+            ReviewKind::Navigation | ReviewKind::VoiceNavigation
+        ) {
             payload["steerable"] = Value::Bool(true);
+        }
+        if self.kind == ReviewKind::Navigation {
+            payload["takeover"] = Value::Bool(true);
+        } else if self.kind == ReviewKind::Manual {
+            payload["manual"] = Value::Bool(true);
         }
         payload
     }
@@ -1937,6 +1955,40 @@ impl Runtime {
         )
     }
 
+    // Exchange the capability without leaving REVIEW. Manual input must not
+    // unpause or dispatch the reviewed action, even if a late approval arrives.
+    pub fn take_over_navigation(&self, nonce: &str) -> Result<()> {
+        let (payload, progress) = {
+            let mut pending = self.pending.lock().unwrap();
+            let item = pending.as_mut().context("No pending navigation")?;
+            ensure!(
+                item.kind == ReviewKind::Navigation
+                    && item.card.nonce == nonce
+                    && item.created.elapsed().as_secs() < REVIEW_TTL
+                    && self.lock.belongs(item.ticket)
+                    && self.lock.state() == "review"
+                    && !item.answer.is_closed(),
+                "This navigation step is no longer available."
+            );
+            item.kind = ReviewKind::Manual;
+            item.card.nonce = Uuid::new_v4().to_string();
+            (item.payload(), item.progress)
+        };
+        // Retire the old card even if Stop or expiry wins the race with
+        // rendering its replacement. The shell checks both nonces.
+        self.event("dismiss", json!({"req_id":payload["req_id"],"nonce":nonce}));
+        if let Some((completed, total)) = progress {
+            self.event("plan_progress", json!({"req_id":payload["req_id"],"completed":completed,
+                "total":total,"status":"paused","detail":"Your turn. Resume navigation when ready."}));
+        }
+        self.event("review", payload);
+        Ok(())
+    }
+
+    pub fn resume_navigation(&self, nonce: &str) -> Result<()> {
+        self.reply_to_review(nonce, ReviewReply::ResumeNavigation)
+    }
+
     pub fn redirect_navigation(&self, nonce: &str, destination: &str) -> Result<()> {
         let redirect = tasks::navigate::Redirect::parse(destination, &self.secrets().redactor)?;
         self.reply_to_review(nonce, ReviewReply::Redirect(redirect))
@@ -1946,7 +1998,7 @@ impl Runtime {
         let nonce = chat.lock().unwrap().route_nonce.clone()?;
         let pending = self.pending.lock().unwrap();
         let item = pending.as_ref()?;
-        (item.steerable
+        (item.kind == ReviewKind::VoiceNavigation
             && item.card.nonce == nonce
             && item.created.elapsed().as_secs() < REVIEW_TTL
             && !item.answer.is_closed()
@@ -1980,10 +2032,24 @@ impl Runtime {
     fn reply_to_review(&self, nonce: &str, reply: ReviewReply) -> Result<()> {
         let mut pending = self.pending.lock().unwrap();
         let item = pending.as_ref().context("No pending action")?;
-        ensure!(
-            item.steerable || !matches!(reply, ReviewReply::Redirect(_)),
-            "This action cannot be redirected."
-        );
+        match &reply {
+            ReviewReply::Cancel => {}
+            ReviewReply::ResumeNavigation => ensure!(
+                item.kind == ReviewKind::Manual,
+                "No manual step is waiting."
+            ),
+            ReviewReply::Approve => ensure!(
+                item.kind != ReviewKind::Manual,
+                "Manual steps cannot be approved."
+            ),
+            ReviewReply::Redirect(_) => ensure!(
+                matches!(
+                    item.kind,
+                    ReviewKind::Navigation | ReviewKind::VoiceNavigation
+                ),
+                "This action cannot be redirected."
+            ),
+        }
         ensure!(
             item.card.nonce == nonce && item.created.elapsed().as_secs() < REVIEW_TTL,
             "Approval expired or incorrect"
@@ -1997,7 +2063,7 @@ impl Runtime {
             "dismiss",
             json!({"req_id":item.card.req_id,"nonce":item.card.nonce}),
         );
-        // Leave review state for either positive response. Only Approve
+        // Leave review state on continuation. Only Approve
         // returns a dispatch deadline to the action that requested review.
         if !matches!(reply, ReviewReply::Cancel) {
             ensure!(self.lock.approved(item.ticket), "Run cancelled");
@@ -4283,7 +4349,12 @@ impl Run<'_> {
             ticket: self.ticket,
             created: Instant::now(),
             answer: tx,
-            steerable,
+            progress: self.progress,
+            kind: match (steerable, self.origin) {
+                (true, Origin::Local) => ReviewKind::Navigation,
+                (true, Origin::Voice) => ReviewKind::VoiceNavigation,
+                _ => ReviewKind::Standard,
+            },
         };
         let payload = pending.payload();
         *self.engine.pending.lock().unwrap() = Some(pending);
@@ -4294,6 +4365,7 @@ impl Run<'_> {
         match reply {
             ReviewReply::Cancel => bail!("Action cancelled"),
             ReviewReply::Redirect(redirect) => return Err(redirect.into()),
+            ReviewReply::ResumeNavigation => return Err(tasks::navigate::ManualStep.into()),
             ReviewReply::Approve => {}
         }
         tokio::time::timeout_at(deadline.into(), self.ready())

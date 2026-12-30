@@ -186,7 +186,7 @@ export function confirm() {
   <div id="review-context" role="region" aria-label="Action details"></div>
   <input id="navigation-target" aria-label="New destination" aria-describedby="reason" placeholder="Settings or Export in the top right" autocomplete="off" hidden disabled>
   <div class="risk"><span id="reason" role="status">Check the request before continuing.</span><b id="risk-score"></b></div>
-  <div class="review-actions"><button data-action="cancel" class="soft" disabled>Cancel</button><button data-action="approve" class="primary" title="${pauseHint}" aria-description="${pauseHint}" disabled>Approve once ${icon('arrow-right')}</button><button data-action="redirect" class="primary" hidden disabled>Find instead</button></div>
+  <div class="review-actions"><button data-action="cancel" class="soft" disabled>Cancel</button><button data-action="take-over" class="soft" hidden disabled>I’ll do this step</button><button data-action="resume-navigation" class="primary" hidden disabled>Resume navigation</button><button data-action="approve" class="primary" title="${pauseHint}" aria-description="${pauseHint}" disabled>Approve once ${icon('arrow-right')}</button><button data-action="redirect" class="primary" hidden disabled>Find instead</button></div>
 </section>`
 }
 export const fireIcon = '<img class="fire-icon" src="./firecrawl.png" alt="">'

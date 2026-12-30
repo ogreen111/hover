@@ -1410,3 +1410,151 @@ async fn phase48_same_window_obstruction_blocks_both_endpoints() {
         assert!(result.is_err() && d.actions().is_empty(), "{label}");
     }
 }
+
+async fn pending_review(rt: &Runtime) -> Review {
+    for _ in 0..300 {
+        if let Some(card) = rt.card() {
+            return card;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no review");
+}
+
+async fn manual_navigation(case: &str) -> Result<Value> {
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    *d.front.lock().unwrap() = Some((50, 500));
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
+        assert_eq!(a.target.label, "Show sidebar");
+        *f = view(&["Preferences"]);
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(rt.run("manual".into(), GOAL.into(), Origin::Local), async {
+        let old = pending_review(&rt).await;
+        assert!(rt.resume_navigation(&old.nonce).is_err());
+        rt.take_over_navigation(&old.nonce).unwrap();
+        rt.lock.event(false);
+        assert_eq!(rt.lock.state(), "review");
+        assert!(!rt.resume());
+        let manual = rt.card().unwrap();
+        assert_ne!(manual.nonce, old.nonce);
+        assert_eq!(manual.expires, old.expires);
+        for nonce in [&old.nonce, &manual.nonce] {
+            assert!(rt.respond(nonce, true).is_err());
+            assert!(rt.redirect_navigation(nonce, "Help").is_err());
+            assert!(rt.take_over_navigation(nonce).is_err());
+        }
+        assert!(rt.resume_navigation(&old.nonce).is_err());
+        if case == "cancel" {
+            rt.respond(&manual.nonce, false).unwrap();
+        } else if case == "stop" {
+            rt.stop();
+        } else {
+            let mut frame = view(&["Preferences"]);
+            match case {
+                "unchanged" => frame = view(&["More"]),
+                "unsafe" => frame.browser_alert = true,
+                "protected" => frame.targets[0].protected = true,
+                "window" => frame.window.id += 1,
+                "focus" => *d.front.lock().unwrap() = Some((55, 501)),
+                "dialog" => d.dialog.store(true, SeqCst),
+                "screen" => rt.prefs.write().unwrap().screen = false,
+                "changed site" => frame.x_page.url = "https://example.org".into(),
+                "next" => frame = view(&["Show sidebar"]),
+                "destination" => (),
+                _ => unreachable!(),
+            }
+            *d.steady_frame.lock().unwrap() = frame;
+            rt.resume_navigation(&manual.nonce).unwrap();
+        }
+        assert!(rt.resume_navigation(&manual.nonce).is_err());
+        if case == "next" {
+            let next = pending_review(&rt).await;
+            assert_ne!(next.nonce, old.nonce);
+            assert_ne!(next.nonce, manual.nonce);
+            assert!(d.actions().is_empty());
+            rt.respond(&next.nonce, true).unwrap();
+        }
+    });
+    assert_eq!(brain.call_count(), 0);
+    assert!(d.launches().is_empty());
+    assert_eq!(d.actions().len(), usize::from(case == "next"));
+    result
+}
+
+#[tokio::test]
+async fn phase50_manual_destination_retires_pending_click() {
+    let result = manual_navigation("destination").await.unwrap();
+    assert_eq!(result["hops"], 0);
+    assert_eq!(result["manualSteps"], 1);
+}
+
+#[tokio::test]
+async fn phase50_new_disclosure_requires_fresh_approval() {
+    let result = manual_navigation("next").await.unwrap();
+    assert_eq!(result["hops"], 1);
+    assert_eq!(result["manualSteps"], 1);
+}
+
+#[tokio::test]
+async fn phase50_unchanged_unsafe_wrong_window_or_cancel_stops_navigation() {
+    for case in [
+        "unchanged",
+        "unsafe",
+        "protected",
+        "window",
+        "focus",
+        "dialog",
+        "screen",
+        "changed site",
+        "cancel",
+        "stop",
+    ] {
+        assert!(manual_navigation(case).await.is_err(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn phase50_ordinary_gesture_cannot_be_taken_over() {
+    let d = ControlledDriver::new("macos", view(&["Tools"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run("gesture".into(), DOUBLE_TOOLS.into(), Origin::Local),
+        async {
+            let card = pending_review(&rt).await;
+            assert!(rt.take_over_navigation(&card.nonce).is_err());
+            assert!(rt.resume_navigation(&card.nonce).is_err());
+            rt.respond(&card.nonce, false).unwrap();
+        }
+    );
+    assert!(result.is_err());
+    assert_eq!(brain.call_count(), 0);
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "uses the real 45-second approval window"]
+async fn manual_handoff_keeps_the_original_review_deadline() {
+    use std::time::Duration;
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+    let run = rt.run("expire".into(), GOAL.into(), Origin::Local);
+    let (result, nonce) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(reflexdesk::engine::REVIEW_TTL + 3), run),
+        async {
+            let first = pending_review(&rt).await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            rt.take_over_navigation(&first.nonce).unwrap();
+            rt.card().unwrap().nonce
+        }
+    );
+    assert!(result
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("timed out"));
+    assert!(rt.card().is_none() && rt.resume_navigation(&nonce).is_err());
+    assert!(d.actions().is_empty());
+}

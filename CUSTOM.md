@@ -632,6 +632,14 @@ The outlines fade after a few seconds. For 30 seconds from the original map, typ
 
 Keep the controls on one display. If the window or controls change, a dialog appears, or a marker is covered, make a fresh map. Hover checks the window on each request. It does not continuously track movement between requests. The numbers are for guidance only. Hover never clicks, types or grants approval through a marker. Guide and Dry Run preview the request without reading the window.
 
+### Phase 50 — Take over a navigation step
+
+On Mac in Safety mode, type **Navigate in this window to Preferences via More then Options**. Substitute the labels in your window. When Hover asks to click More, choose **I’ll do this step**. Wait for **Resume navigation** to appear, then open More yourself in the same window.
+
+Select **Resume navigation** before the original 45-second countdown ends. Hover checks the window again. If Preferences is now visible, Hover points to it. If Options has appeared, Hover offers a new review before clicking it. The skipped click cannot be approved or replayed. Manual steps count toward the existing navigation limit.
+
+**Cancel**, **Stop**, or a timeout ends navigation. Hover also stops if the window or page changes, a dialog blocks the view or it cannot verify progress. Actions already taken stay in effect. Takeover is available on typed navigation reviews, including adaptive and cross-app routes. Voice, direct gestures and other approvals keep their existing controls.
+
 ### Numbered form fields and reviewed navigation
 
 On Mac, try **Number the fields in this form**. Hover briefly outlines up to eight eligible fields together after checking that their locations are stable. Search boxes are excluded. Keep the fields inside one display’s work area. The numbers do not type, submit, or grant permission to fill the form.

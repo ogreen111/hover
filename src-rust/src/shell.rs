@@ -708,11 +708,17 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                 }
                 if let Ok(win) = guard_window(&handle) {
                     if position(&handle, &win, card.rect, true).is_ok() {
-                        *state.shown_card.lock().unwrap() = Some(card.nonce);
+                        *state.shown_card.lock().unwrap() = Some(card.nonce.clone());
                         send(&handle, "confirm", "review", &payload);
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        if win.show().is_ok() {
+                            let _ = win.set_focus();
+                            return;
+                        }
                     }
+                }
+                // Never strand a manual handoff without Resume or Cancel.
+                if payload["manual"] == true {
+                    let _ = state.rt.respond(&card.nonce, false);
                 }
             });
             return;
@@ -1157,6 +1163,14 @@ impl Desktop {
         if label == "confirm" {
             return match op {
                 "card" => Ok(rt.review_payload()),
+                "take_over_navigation" => {
+                    rt.take_over_navigation(arg(&data, "nonce")?)?;
+                    Ok(json!({"acked":true}))
+                }
+                "resume_navigation" => {
+                    rt.resume_navigation(arg(&data, "nonce")?)?;
+                    Ok(json!({"acked":true}))
+                }
                 "redirect_navigation" => {
                     rt.redirect_navigation(arg(&data, "nonce")?, arg(&data, "destination")?)?;
                     Ok(json!({"acked":true}))

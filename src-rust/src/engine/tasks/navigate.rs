@@ -72,6 +72,16 @@ impl std::fmt::Display for Redirect {
 }
 impl std::error::Error for Redirect {}
 
+// Like a redirect, this exits the action before it can reach dispatch.
+#[derive(Debug)]
+pub(in crate::engine) struct ManualStep;
+impl std::fmt::Display for ManualStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Navigation step handed to the user.")
+    }
+}
+impl std::error::Error for ManualStep {}
+
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
     if core
@@ -328,7 +338,8 @@ enum Outcome {
     Located {
         area: &'static str,
         redirected: bool,
-        clicks: usize,
+        steps: usize,
+        manual: usize,
     },
     Preview(Value),
 }
@@ -401,6 +412,7 @@ impl Run<'_> {
                 .event("plan", json!({"req_id":self.id,"steps":steps}));
         }
         let mut hops = 0;
+        let mut manual_steps = 0;
         let mut replans = 0;
         for (i, route) in routes.into_iter().enumerate() {
             self.ready().await?;
@@ -439,18 +451,20 @@ impl Run<'_> {
             } else {
                 self.agent_observation(false, None).await?
             };
-            let (area, redirected, clicks) = match self
-                .locate_control(c, route, f, hops, across, &mut replans)
+            let (area, redirected, steps, manual) = match self
+                .locate_control(c, route, f, hops + manual_steps, across, &mut replans)
                 .await?
             {
                 Outcome::Preview(value) => return Ok(value),
                 Outcome::Located {
                     area,
                     redirected,
-                    clicks,
-                } => (area, redirected, clicks),
+                    steps,
+                    manual,
+                } => (area, redirected, steps, manual),
             };
-            hops += clicks;
+            hops += steps - manual;
+            manual_steps += manual;
             let completed = if redirected { i } else { i + 1 };
             if across {
                 if redirected {
@@ -483,6 +497,11 @@ impl Run<'_> {
                     });
                 }
             }
+            if manual_steps > 0 {
+                result["manualSteps"] = json!(manual_steps);
+                let noun = if manual_steps == 1 { "step" } else { "steps" };
+                answer.push_str(&format!(" You took over {manual_steps} {noun}."));
+            }
             result["answer"] = json!(answer);
             return Ok(result);
         }
@@ -506,11 +525,16 @@ impl Run<'_> {
         };
         let mut redirected = false;
         let mut used = Vec::new();
+        let mut manual = 0;
         let mut next_named = 0;
         let mut visited = Vec::new();
         let mut prior_labels = Vec::new();
         loop {
             self.check_drive_mode()?;
+            ensure!(
+                self.engine.prefs.read().unwrap().screen,
+                "Screen access disabled."
+            );
             check(&f, &pin)?;
             let mut stable = false;
             for delay in [100, 250, 500] {
@@ -543,6 +567,10 @@ impl Run<'_> {
             let win = pin.window.clone();
             tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
             ensure!(self.engine.lock.live(self.ticket), "Stopped");
+            ensure!(
+                self.engine.prefs.read().unwrap().screen,
+                "Screen access disabled."
+            );
             let mut matches = f.targets.iter().filter(|t| {
                 name(t) == route.destination
                     && route
@@ -575,7 +603,8 @@ impl Run<'_> {
                 return Ok(Outcome::Located {
                     area,
                     redirected,
-                    clicks: used.len(),
+                    steps: used.len(),
+                    manual,
                 });
             }
             ensure!(
@@ -667,12 +696,13 @@ impl Run<'_> {
             checks.seek = true;
             checks.replan = replan;
             checks.steerable = true;
-            match self
+            let taken_over = match self
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
                 .await
             {
                 Ok(Some(preview)) => return Ok(Outcome::Preview(preview)),
-                Ok(None) => {}
+                Ok(None) => false,
+                Err(error) if error.is::<ManualStep>() => true,
                 Err(error) => {
                     let redirect = error.downcast::<Redirect>()?;
                     route = redirect.0;
@@ -696,13 +726,39 @@ impl Run<'_> {
                         .await?;
                     continue;
                 }
-            }
+            };
             if replan {
                 *replans += 1;
             } else if wanted.is_some() {
                 next_named += 1;
             }
             used.push(label);
+            if taken_over {
+                manual += 1;
+                self.update_progress("running", "Checking what changed after your step");
+                self.check_drive_mode()?;
+                ensure!(
+                    self.engine.prefs.read().unwrap().screen,
+                    "Screen access disabled."
+                );
+                let dev = self.engine.device.clone();
+                let win = pin.window.clone();
+                tokio::task::spawn_blocking(move || {
+                    ensure!(
+                        dev.observe_front_window() == Some((win.pid, win.id)),
+                        "Return to the original window before resuming navigation."
+                    );
+                    dev.check_dialog(&win)
+                })
+                .await??;
+                // Only a newly visible choice can continue this route. Never
+                // dispatch the skipped step or count it as a Hover click.
+                prior_labels = f.targets.iter().map(name).collect();
+                f = self
+                    .agent_observation(false, Some((pin.window.pid, pin.window.id)))
+                    .await?;
+                continue;
+            }
             let (verified, after) = self
                 .verify_agent_action(c, &mut f, &action, &pick, None, true)
                 .await?;
