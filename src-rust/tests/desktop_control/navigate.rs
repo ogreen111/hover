@@ -963,3 +963,228 @@ async fn phase46_discovered_clicks_share_one_budget_across_apps() {
     );
     assert_eq!(d.actions().len(), 5);
 }
+
+const ADAPT: &str = "Navigate adaptively in this window to Preferences via Tools then Options";
+const ADAPT_APPS: &str =
+    "Navigate adaptively across apps: find Search in Notes then find Downloads in Safari via Tools";
+
+#[tokio::test]
+async fn phase47_retries_missing_name_then_discovers_after_path_ends() {
+    let d = ControlledDriver::new("macos", view(&["Options", "More"]));
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
+        *f = match a.target.label.as_str() {
+            "More" => view(&["Tools", "Show menu"]),
+            "Tools" => view(&["Options"]),
+            "Options" => view(&["Show sidebar"]),
+            "Show sidebar" => view(&["Preferences"]),
+            _ => panic!("off route"),
+        };
+    }));
+    let r = navigate(d.clone(), ADAPT, true).await.unwrap();
+    let actions = d.actions();
+    assert_eq!(
+        actions
+            .iter()
+            .map(|a| a.target.label.as_str())
+            .collect::<Vec<_>>(),
+        ["More", "Tools", "Options", "Show sidebar"]
+    );
+    assert_eq!(r["located"], true);
+    assert_eq!(r["hops"], 4);
+    assert_eq!(r["replans"], 2);
+}
+
+#[tokio::test]
+async fn phase47_no_implicit_or_unsafe_fallback() {
+    let strict = format!("{GOAL} via Tools then Options");
+    let mut clipped = view(&["Tools", "More"]);
+    clipped.targets[0].rect.x = -2.;
+    let mut unsafe_step = view(&["Tools", "More"]);
+    unsafe_step.targets[0].context = "Delete account".into();
+    for (goal, frame) in [
+        (strict.as_str(), view(&["More"])),
+        (ADAPT, view(&["Tools", "Tools", "More"])),
+        (ADAPT, unsafe_step),
+        (ADAPT, clipped),
+        (ADAPT, view(&["More", "Show sidebar"])),
+        (
+            "Navigate adaptively in this window to Preferences via Tools then More",
+            view(&["More"]),
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", frame);
+        assert!(navigate(d.clone(), goal, true).await.is_err());
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase47_cancel_or_redirect_discovery_review() {
+    for stop in [true, false] {
+        let d = ControlledDriver::new("macos", view(&["More", "Help"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let (result, ()) =
+            tokio::join!(rt.run("route".into(), ADAPT.into(), Origin::Local), async {
+                for _ in 0..300 {
+                    if let Some(card) = rt.card() {
+                        assert!(card.reason.contains("Extra navigation step"));
+                        if stop {
+                            rt.stop();
+                        } else {
+                            rt.redirect_navigation(&card.nonce, "Help").unwrap();
+                        }
+                        assert!(rt.respond(&card.nonce, true).is_err());
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("no discovery review");
+            });
+        if stop {
+            assert!(result.is_err());
+        } else {
+            let r = result.unwrap();
+            assert_eq!(r["redirected"], true);
+            assert_eq!(r["hops"], 0);
+            assert_eq!(r["replans"], 0);
+        }
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase47_multi_app_retries_tools_after_review() {
+    let d = ControlledDriver::new("macos", safari(&["More"]));
+    queue_notes(&d);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
+        *f = match a.target.label.as_str() {
+            "More" => safari(&["Tools"]),
+            "Tools" => safari(&["Downloads"]),
+            _ => panic!("off route"),
+        };
+    }));
+    let r = run_route(d, ADAPT_APPS, true, &["Notes", "Safari"])
+        .await
+        .unwrap();
+    assert_eq!(r["appsCompleted"], 2);
+    assert_eq!(r["hops"], 2);
+    assert_eq!(r["replans"], 1);
+}
+
+#[tokio::test]
+async fn phase47_two_extra_clicks_and_five_total() {
+    for (goal, expected) in [
+        (ADAPT.to_owned(), 2),
+        (format!("{ADAPT} then Advanced then View"), 5),
+    ] {
+        let d = ControlledDriver::new("macos", view(&["More"]));
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+            let next = match a.target.label.as_str() {
+                "More" if expected == 2 => "Show sidebar",
+                "More" => "Tools",
+                "Tools" => "Options",
+                "Options" => "Advanced",
+                "Advanced" => "View",
+                "View" => "Show sidebar",
+                "Show sidebar" => "Show menu",
+                _ => panic!("off route"),
+            };
+            *f = view(&[next]);
+        }));
+        assert!(navigate(d.clone(), &goal, true).await.is_err());
+        assert_eq!(d.actions().len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn phase47_preview_and_invalid_input_never_observe_or_launch() {
+    for (goal, mode, origin) in [
+        (ADAPT, Mode::DryRun, Origin::Local),
+        (ADAPT_APPS, Mode::Guide, Origin::Local),
+        (ADAPT, Mode::Drive, Origin::Voice),
+        (ADAPT, Mode::Yolo, Origin::Local),
+        (
+            "Navigate adaptively in this window to Preferences via Tools in this window",
+            Mode::Drive,
+            Origin::Local,
+        ),
+        (ADAPT_APPS, Mode::Drive, Origin::Mcp),
+        (
+            "Navigate adaptively in this window to Preferences",
+            Mode::Drive,
+            Origin::Local,
+        ),
+        (
+            "Navigate adaptively across apps: find Search in Notes then find Downloads in Safari",
+            Mode::Drive,
+            Origin::Local,
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Preferences"]));
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .push_back(Ok(view(&["Preferences"])));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let r = rt.run("route".into(), goal.into(), origin).await;
+        assert_eq!(
+            r.is_ok(),
+            matches!(mode, Mode::DryRun | Mode::Guide),
+            "{goal}: {r:?}"
+        );
+        assert_eq!(brain.call_count(), 0);
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.launches().is_empty() && d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase47_extra_click_budget_survives_app_handoff() {
+    let first = app_view("Notes", &["More"]);
+    let d = ControlledDriver::new("macos", first.clone());
+    queue_visit(&d, first);
+    let driver = Arc::downgrade(&d);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+        *f = match a.target.label.as_str() {
+            "More" => {
+                let found = app_view("Notes", &["Search"]);
+                driver
+                    .upgrade()
+                    .unwrap()
+                    .observe_queue
+                    .lock()
+                    .unwrap()
+                    .extend([Ok(found.clone()), Ok(found.clone()), Ok(found)]);
+                safari(&["Show sidebar"])
+            }
+            "Show sidebar" => safari(&["Show menu"]),
+            _ => panic!("third discovery click"),
+        };
+    }));
+    let goal = "Navigate adaptively across apps: find Search in Notes via Menu then find Downloads in Safari via Tools";
+    let error = run_route(d.clone(), goal, true, &["Notes", "Safari"])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Located 1 of 2"), "{error}");
+    assert_eq!(d.actions().len(), 2);
+}
+
+#[tokio::test]
+async fn phase47_unnamed_leg_counts_disclosure_and_stops_on_destination() {
+    let d = ControlledDriver::new("macos", safari(&["More"]));
+    queue_notes(&d);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
+        assert_eq!(a.target.label, "More");
+        *f = safari(&["Downloads", "Options"]);
+    }));
+    let goal = "Navigate adaptively across apps: find Search in Notes via Tools then find Downloads in Safari";
+    let r = run_route(d.clone(), goal, true, &["Notes", "Safari"])
+        .await
+        .unwrap();
+    assert_eq!(r["appsCompleted"], 2);
+    assert_eq!(r["replans"], 1);
+    assert_eq!(d.actions().len(), 1);
+}

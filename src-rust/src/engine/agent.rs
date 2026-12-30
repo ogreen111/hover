@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct ActionChecks {
     pub(super) seek: bool,
     pub(super) steerable: bool,
+    pub(super) replan: bool,
     joined: bool,
     transfer: Option<&'static str>,
     tabs: Option<crate::platform::ChromeClose>,
@@ -1715,6 +1716,7 @@ impl Run<'_> {
                         tabs: before_tabs.clone(),
                         seek: false,
                         steerable: false,
+                        replan: false,
                         transfer: None,
                     },
                 )
@@ -1941,6 +1943,7 @@ impl Run<'_> {
             tabs,
             seek,
             steerable,
+            replan,
             transfer,
         }: ActionChecks,
     ) -> Result<Option<Value>> {
@@ -1985,6 +1988,12 @@ impl Run<'_> {
             _ => bail!("No clear action was identified. No input sent."),
         }
         engine.device.require_control()?;
+        let verdict = match verdict {
+            Verdict::Confirm(reason) if replan => Verdict::Confirm(format!(
+                "Extra navigation step. The next control is missing. {reason}"
+            )),
+            other => other,
+        };
         let deadline = if let Verdict::Confirm(reason) = &verdict {
             let card = Review {
                 nonce: Uuid::new_v4().to_string(),

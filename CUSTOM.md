@@ -604,6 +604,14 @@ On Mac, enable **Read the active window** in Safety mode. Choose **Find controls
 
 Name two to four different supported apps. Hover checks the whole request first, then opens each app in order and points to its destination without clicking it. To specify intermediate buttons, try **Navigate across apps: find Search in Notes then find Downloads in Safari via Tools then Options**. Button names must match visible controls. Each intermediate click requires review, with a maximum of five clicks across all apps. Hover stops if it loses the expected window, cannot verify a unique destination or runs out of safe steps. **Change target** skips the pending click, looks in the current window and cancels the remaining app visits. Stopping leaves previously opened apps and approved clicks in place.
 
+### Phase 47 — Replan when a control is missing
+
+In Safety mode on Mac with **Read the active window** enabled, type **Navigate adaptively in this window to Preferences via Tools**. If Tools is hidden, Hover can propose a single visible button such as **More** or **Show sidebar**. Look for **Extra navigation step** on the review card. After approval, Hover checks the same window again for Preferences and then Tools. If the named path ends and the destination is still missing, Hover can propose another step. It never clicks the destination.
+
+For multiple apps, try **Navigate adaptively across apps: find Search in Notes then find Downloads in Safari via Tools**. Every button outside the named path counts toward the two extra clicks, including buttons in an app without a **via** path. The request allows five reviewed clicks in total. Once the destination appears, Hover leaves it untouched and skips any remaining buttons for that app. Multiple possible buttons, unsafe controls, lost focus or a repeated view stop navigation. **Change target** skips the pending click and ends the original route.
+
+Use **Navigate** without **adaptively** to keep named paths strict. Adaptive requests require typed local input and at least one named intermediate button. Guide and Dry Run preview the route without reading windows or launching apps.
+
 ### Numbered form fields and reviewed navigation
 
 On Mac, try **Number the fields in this form**. Hover briefly outlines up to eight eligible fields together after checking that their locations are stable. Search boxes are excluded. Keep the fields inside one display’s work area. The numbers do not type, submit, or grant permission to fill the form.

@@ -57,6 +57,9 @@ impl Task {
             Self::Site { .. } => "Follow links on the current site",
             Self::CheckFields(_) => "Check empty browser fields",
             Self::Fill(_) => "Review browser fields",
+            Self::Navigate(routes) if routes.iter().any(|r| r.adaptive) => {
+                "Find controls with reviewed alternatives"
+            }
             Self::Navigate(routes) if routes.len() > 1 => "Find controls across apps",
             Self::Navigate(_) => "Find a control with reviewed navigation",
             Self::Guide(_) => "Inspect window controls",

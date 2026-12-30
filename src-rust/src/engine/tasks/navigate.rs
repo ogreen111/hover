@@ -6,12 +6,14 @@ use crate::engine::launch::Handoff;
 pub(in crate::engine) struct Route {
     app: Option<&'static str>,
     explicit_navigation: bool,
+    pub(super) adaptive: bool,
     destination: String,
     via: Vec<String>,
     region: Option<String>,
 }
 
 const LIMIT: usize = 5;
+const REPLAN_LIMIT: usize = 2;
 
 fn command(label: &str) -> bool {
     label != "open menu"
@@ -26,6 +28,14 @@ fn command(label: &str) -> bool {
         ]
         .iter()
         .any(|prefix| label.starts_with(prefix))
+}
+
+fn invalid_route_label(label: &str) -> bool {
+    label.contains("in this window")
+        || label
+            .split_whitespace()
+            .any(|w| matches!(w, "and" | "then" | "via"))
+        || command(label)
 }
 
 // A replacement consumes the pending review without granting a click.
@@ -74,6 +84,40 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
+        if let Some(rest) = normalized.strip_prefix("navigate adaptively") {
+            let invalid = Task::Invalid("Name a route with at least one button. Try “Navigate adaptively in this window to Preferences via Tools”.");
+            if text.contains(char::is_control) {
+                return Some(invalid);
+            }
+            let plan = if let Some(legs) = rest
+                .strip_prefix(" across apps: ")
+                .or_else(|| rest.strip_prefix(" across apps "))
+            {
+                across(legs)
+            } else if rest.starts_with(" in this window to ") {
+                single(&format!("Navigate{rest}"))
+            } else {
+                None
+            };
+            let Some(Task::Navigate(mut routes)) = plan else {
+                return Some(invalid);
+            };
+            if routes.iter().all(|r| r.via.is_empty())
+                || routes.iter().any(|r| {
+                    guard::danger(&r.destination)
+                        || std::iter::once(&r.destination)
+                            .chain(&r.via)
+                            .any(|label| invalid_route_label(label))
+                })
+            {
+                return Some(invalid);
+            }
+            for route in &mut routes {
+                // Every unlisted click shares the request budget, even in an app without a via path.
+                route.adaptive = true;
+            }
+            return Some(Task::Navigate(routes));
+        }
         if let Some(rest) = normalized.strip_prefix("navigate across apps") {
             let invalid = Task::Invalid("Name two to four different apps and up to five navigation buttons. Try “Navigate across apps: find Search in Notes then find Downloads in Safari”.");
             if text.contains(char::is_control) || !rest.starts_with([' ', ':']) {
@@ -213,11 +257,7 @@ fn single(text: &str) -> Option<Task> {
             .any(|s| {
                 s.is_empty()
                     || s.len() > 80
-                    || (app.is_some()
-                        && (s.contains("in this window")
-                            || s.split_whitespace()
-                                .any(|w| matches!(w, "and" | "then" | "via"))
-                            || command(s)))
+                    || (app.is_some() && invalid_route_label(s))
                     || s.contains(" then ")
                     || s.contains(" via ")
                     || s.contains(" and ")
@@ -236,6 +276,7 @@ fn single(text: &str) -> Option<Task> {
     Some(Task::Navigate(vec![Route {
         app,
         explicit_navigation: verb == "navigate",
+        adaptive: false,
         destination: destination.into(),
         via,
         region,
@@ -300,9 +341,11 @@ impl Run<'_> {
     ) -> Result<Value> {
         let total = routes.len();
         let across = total > 1;
+        let adaptive = routes.iter().any(|r| r.adaptive);
         ensure!(
             self.origin == Origin::Local
                 || (self.origin == Origin::Voice
+                    && !adaptive
                     && self.chat.is_some()
                     && matches!(routes.as_slice(), [route] if route.explicit_navigation && route.app.is_none() && !route.via.is_empty())),
             "Type navigation requests directly in Hover."
@@ -326,6 +369,11 @@ impl Run<'_> {
                 ),
                 Some(app) => format!("Open {app}. {preview}"),
                 None => preview.to_owned(),
+            };
+            let preview = if adaptive {
+                format!("{preview} Review up to two extra navigation buttons across the entire request, within the five-click limit.")
+            } else {
+                preview
             };
             return Ok(json!({"message":preview,"proposed":preview}));
         }
@@ -353,6 +401,7 @@ impl Run<'_> {
                 .event("plan", json!({"req_id":self.id,"steps":steps}));
         }
         let mut hops = 0;
+        let mut replans = 0;
         for (i, route) in routes.into_iter().enumerate() {
             self.ready().await?;
             if across {
@@ -390,15 +439,17 @@ impl Run<'_> {
             } else {
                 self.agent_observation(false, None).await?
             };
-            let (area, redirected, clicks) =
-                match self.locate_control(c, route, f, hops, across).await? {
-                    Outcome::Preview(value) => return Ok(value),
-                    Outcome::Located {
-                        area,
-                        redirected,
-                        clicks,
-                    } => (area, redirected, clicks),
-                };
+            let (area, redirected, clicks) = match self
+                .locate_control(c, route, f, hops, across, &mut replans)
+                .await?
+            {
+                Outcome::Preview(value) => return Ok(value),
+                Outcome::Located {
+                    area,
+                    redirected,
+                    clicks,
+                } => (area, redirected, clicks),
+            };
             hops += clicks;
             let completed = if redirected { i } else { i + 1 };
             if across {
@@ -422,6 +473,16 @@ impl Run<'_> {
                 };
                 answer = format!("{summary} {answer}");
             }
+            if adaptive {
+                result["replans"] = json!(replans);
+                if replans > 0 {
+                    answer.push_str(if replans == 1 {
+                        " I used one extra step."
+                    } else {
+                        " I used two extra steps."
+                    });
+                }
+            }
             result["answer"] = json!(answer);
             return Ok(result);
         }
@@ -435,6 +496,7 @@ impl Run<'_> {
         mut f: Frame,
         prior: usize,
         across: bool,
+        replans: &mut usize,
     ) -> Result<Outcome> {
         let mut pin = Pin {
             window: f.window.clone(),
@@ -444,6 +506,7 @@ impl Run<'_> {
         };
         let mut redirected = false;
         let mut used = Vec::new();
+        let mut next_named = 0;
         let mut visited = Vec::new();
         let mut prior_labels = Vec::new();
         loop {
@@ -532,14 +595,22 @@ impl Run<'_> {
                 "Navigation limit or repeated view. No further clicks."
             );
             visited.push(f.content_identity());
-            let wanted = route.via.get(used.len());
+            // An extra disclosure consumes a click, never a named waypoint.
+            // Even an unusable exact match must go through the strict checks below.
+            let wanted = route.via.get(next_named);
+            let replan =
+                route.adaptive && !wanted.is_some_and(|w| f.targets.iter().any(|t| name(t) == *w));
             ensure!(
-                route.via.is_empty() || wanted.is_some(),
+                !replan || *replans < REPLAN_LIMIT,
+                "Reached the two-step replanning limit. No further clicks."
+            );
+            ensure!(
+                route.via.is_empty() || wanted.is_some() || replan,
                 "The requested path ended without revealing the destination."
             );
             let mut candidates = f.targets.iter().filter(|t| {
                 let n = name(t);
-                match wanted {
+                match wanted.filter(|_| !replan) {
                     Some(w) => *w == n,
                     None => matches!(
                         n.as_str(),
@@ -558,6 +629,10 @@ impl Run<'_> {
                 .next()
                 .context("No clear next step. Specify a visible navigation button using “via”.")?;
             let label = name(t);
+            ensure!(
+                !replan || !route.via.contains(&label),
+                "Cannot skip ahead to a later named button."
+            );
             ensure!(!prior_labels.contains(&label), "The previous click did not reveal this button. Check the window before continuing.");
             ensure!(
                 candidates.next().is_none()
@@ -577,19 +652,20 @@ impl Run<'_> {
                 "Navigation target changed."
             );
             self.step = prior + used.len() + 1;
-            if across {
-                self.update_progress("running", "Review the next navigation button");
+            let detail = if replan {
+                "Review an extra step to reveal the missing control"
             } else {
-                self.report(
-                    used.len(),
-                    LIMIT + 1,
-                    "running",
-                    "Review the next navigation button",
-                );
+                "Review the next navigation button"
+            };
+            if across {
+                self.update_progress("running", detail);
+            } else {
+                self.report(used.len(), LIMIT + 1, "running", detail);
             }
             self.sequence_started = true;
             let mut checks = agent::ActionChecks::default();
             checks.seek = true;
+            checks.replan = replan;
             checks.steerable = true;
             match self
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
@@ -620,6 +696,11 @@ impl Run<'_> {
                         .await?;
                     continue;
                 }
+            }
+            if replan {
+                *replans += 1;
+            } else if wanted.is_some() {
+                next_named += 1;
             }
             used.push(label);
             let (verified, after) = self
