@@ -32,12 +32,16 @@ class Task:
         self.id = identifier or uuid4().hex
         self.record = self.jobs / (self.id + ".json")
         self.stop = self.jobs / (self.id + ".cancel")
+        self.research = {}
         self.outcome = ("failed", "none", None)
 
     def write(self, state, delivery, result=None):
-        publish(self.record, dict(id=self.id, origin=self.origin, kind=self.kind, state=state,
-                                  delivery=delivery, at=int(time.time()),
-                                  result=result if self.origin == "desktop" else None))
+        record = dict(id=self.id, origin=self.origin, kind=self.kind, state=state,
+                      delivery=delivery, at=int(time.time()),
+                      result=result if self.origin == "desktop" else None)
+        if self.research:
+            record["research"] = self.research
+        publish(self.record, record)
 
     def __enter__(self):
         self.jobs.mkdir(mode=0o700, exist_ok=True)

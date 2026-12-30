@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import time
 
+from briefing_research import ResearchError
+
 
 TIMEOUT = 45
 INSTRUCTIONS = ("Answer the question concisely using only the Wikipedia excerpts. "
@@ -21,9 +23,40 @@ URL = re.compile(r"(?i)://|\bwww\.")
 LINK = re.compile(r"https://en\.wikipedia\.org/\?curid=[1-9][0-9]{0,18}")
 
 
+def _provider_error(message):
+    # Classify locally. Never put CLI output in messages, exceptions or task records.
+    text = str(message).lower()
+    for code, markers in (
+        ("rate_limit", ("rate limit", "rate_limit", "usage limit", "quota", "too many requests", "http 429")),
+        ("auth", ("not logged in", "sign in", "unauthorized", "authentication", "invalid api key")),
+        ("timeout", ("timed out", "timeout")),
+        ("connection", ("connection reset", "connection refused", "stream disconnected", "econnreset")),
+        ("temporary", ("service unavailable", "temporarily unavailable", "bad gateway", "overloaded_error")),
+    ):
+        if any(marker in text for marker in markers):
+            return ResearchError(code)
+    return ResearchError("unavailable")
+
+
+def _exit_error(out, err):
+    # A partial answer may mention a timeout. Only inspect provider error events.
+    for line in reversed(out.splitlines()):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict):
+            if event.get("type") in ("turn.failed", "error"):
+                return _provider_error(event.get("error") or event.get("message"))
+            if event.get("type") == "result" and event.get("is_error") is True:
+                return _provider_error(event.get("result"))
+    return _provider_error(err)
+
+
 def _run(args, env, cwd, prompt, cancelled):
     if cancelled():
         raise ValueError
+    checking_login = not prompt
     deadline = time.monotonic() + (TIMEOUT if prompt else min(8, TIMEOUT))
     proc = subprocess.Popen(args, env=env, cwd=cwd, start_new_session=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -34,10 +67,16 @@ def _run(args, env, cwd, prompt, cancelled):
             except subprocess.TimeoutExpired:
                 prompt = None  # communicate resumes the original write.
                 continue
-            if proc.returncode or cancelled():
+            if cancelled():
                 raise ValueError
+            if proc.returncode:
+                if checking_login:
+                    raise ResearchError("auth")
+                raise _exit_error(out, err)
             return out, err
-        raise ValueError
+        if cancelled():
+            raise ValueError
+        raise ResearchError("timeout")
     finally:
         if proc.returncode is None:
             with suppress(ProcessLookupError):
@@ -55,13 +94,13 @@ def _claude(run, prompt):
     status = json.loads(run([*flags, "auth", "status", "--json"])[0])
     if (status.get("loggedIn") is not True or status.get("authMethod") != "claude.ai"
             or status.get("apiProvider") != "firstParty" or status.get("apiKeySource") not in (None, "none")):
-        raise ValueError
+        raise ResearchError("auth")
     out, _ = run(["-p", *flags, "--no-session-persistence", "--strict-mcp-config",
                   "--tools", "", "--disable-slash-commands", "--permission-mode", "dontAsk",
                   "--max-turns", "1", "--system-prompt", INSTRUCTIONS, "--output-format", "json"], prompt)
     result = json.loads(out)
     if result["type"] != "result" or result["subtype"] != "success" or result["is_error"] is not False:
-        raise ValueError
+        raise _provider_error(result.get("result", ""))
     return result["result"]
 
 
@@ -72,7 +111,7 @@ def _codex(run, prompt):
         flags.extend(["--disable", feature])
     out, err = run([*flags, "login", "status"])
     if (out + err).strip().lower() != b"logged in using chatgpt":
-        raise ValueError
+        raise ResearchError("auth")
     out, _ = run(["exec", "--no-subagents", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
                   "--sandbox", "read-only", "--json", "-c", 'web_search="disabled"',
                   "-c", 'forced_login_method="chatgpt"', "-c", "project_doc_max_bytes=0",
@@ -81,7 +120,7 @@ def _codex(run, prompt):
     for line in out.splitlines():
         event = json.loads(line)
         if event["type"] in ("error", "turn.failed"):
-            raise ValueError
+            raise _provider_error(event.get("error") or event.get("message"))
         if event["type"] in ("item.started", "item.completed"):
             item = event["item"]
             if item["type"] not in ("reasoning", "agent_message"):
@@ -111,24 +150,30 @@ def synthesize(provider, query, sources, cancelled) -> str:
             links.append(link)
         prompt = INSTRUCTIONS + "\n" + json.dumps({"question": query, "excerpts": excerpts})
         if SECRET.search(prompt):
-            raise ValueError
+            raise ResearchError("blocked")
         home = str(Path.home())
         path = f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         executable = shutil.which(provider, path=path)
         if not executable:
-            raise ValueError
+            raise ResearchError("missing_cli")
         env = {"HOME": home, "USER": pwd.getpwuid(os.getuid()).pw_name, "PATH": path, "LANG": "en_US.UTF-8"}
         with tempfile.TemporaryDirectory() as cwd:
             def run(args, data=b""):
                 return _run([executable, *args], env, cwd, data, cancelled)
 
             answer = (_claude if provider == "claude" else _codex)(run, prompt.encode())
-        if not isinstance(answer, str) or not answer.strip() or URL.search(answer) or SECRET.search(answer):
+        if not isinstance(answer, str) or not answer.strip():
             raise ValueError
+        if URL.search(answer) or SECRET.search(answer):
+            raise ResearchError("blocked")
         # Keep dotted names readable without Telegram auto-linking generated domains.
         answer = re.sub(r"(?<=\w)\.(?=[^\W\d_])", ".\u200b", answer)
         footer = "\n\nSources\n" + "\n".join(links)
         body = answer.strip().encode("utf-16-le")[:2 * (3800 - len(footer))]
         return body.decode("utf-16-le", errors="ignore").rstrip() + footer
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError, subprocess.SubprocessError):
-        raise ValueError("AI synthesis unavailable") from None
+    except ResearchError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        raise ResearchError("unavailable") from None
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        raise ResearchError("invalid_response") from None

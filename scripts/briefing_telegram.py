@@ -15,6 +15,7 @@ from briefing_conversation import Conversation, HELP, Plan
 from briefing_delivery import Delivery
 from briefing_weather import forecast
 from briefing_job import news_allowed
+from briefing_research import ResearchError, attempt, failure_message
 from briefing_tasks import Task, run_task
 
 
@@ -120,13 +121,23 @@ def listen(account, call, allowed, folder):
                     if not scheduled and not cancelled():
                         send(f"Starting {kind}. Use /status or /cancel.")
                     if not cancelled():
-                        if kind == "weather" and not plan.query:
+                        if kind == "research":
+                            report = task.research = {}
+                            sources = attempt(report, "wikipedia",
+                                              lambda: run_task(kind, plan.query, cancelled), cancelled)
+                            result = sources
+                            if plan.provider:
+                                result = attempt(report, plan.provider,
+                                                 lambda: synthesize(plan.provider, plan.query, sources, cancelled),
+                                                 cancelled)
+                        elif kind == "weather" and not plan.query:
                             result = forecast(plan.cities, plan.period, cancelled)
                         else:
                             result = run_task(kind, plan.query, cancelled)
-                        if plan.provider and not cancelled():
-                            result = synthesize(plan.provider, plan.query, result, cancelled)
                         state = "completed"
+                except ResearchError:
+                    state = "failed"
+                    result = failure_message(report)
                 except (ValueError, OSError, HTTPException):
                     state = "failed"
                     result = f"{(plan.provider or kind).capitalize()} unavailable."

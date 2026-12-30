@@ -85,6 +85,26 @@ class Synthesis(unittest.TestCase):
         self.assertTrue(result.startswith("Node.\u200bjs and ASP.\u200bNET"))
         self.assertTrue(result.endswith(LINK))
 
+    def test_safe_failure_codes(self):
+        for status, model, code in (
+                (process(CLAUDE), process(b"", b"connection reset secret", 1), "connection"),
+                (process(CLAUDE), process(b"", b"rate limit reached secret", 1), "rate_limit"),
+                (process(CLAUDE), process(answer("https://example.org")), "blocked"),
+                (process(b'{"loggedIn":false}', code=1), None, "auth"),
+                (process(CLAUDE), process(b"not JSON"), "invalid_response")):
+            with self.subTest(code=code):
+                self.launch.side_effect = [status, model]
+                with self.assertRaises(ValueError) as caught:
+                    self.run_ai()
+                self.assertEqual(str(caught.exception), code)
+
+    def test_codex_structured_service_error(self):
+        event = {"type": "turn.failed", "error": {"message": "503 Service Unavailable"}}
+        for exit_code in (0, 1):
+            self.launch.side_effect = [process(err=CODEX), process(json.dumps(event).encode(), code=exit_code)]
+            with self.assertRaisesRegex(ValueError, "^temporary$"):
+                self.run_ai("codex")
+
     def test_invalid_request_never_starts(self):
         for provider, sources in (("auto", SOURCES), ("claude", SOURCES + "&other"),
                                   ("codex", SOURCES.replace("wikipedia.org", "example.org"))):

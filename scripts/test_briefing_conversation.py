@@ -124,7 +124,7 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("No matching", self.sent[-1])
         synth.side_effect = ValueError
         self.exchange(["/codex solar power", "wait"])
-        self.assertEqual(self.sent[-1], "Codex unavailable.")
+        self.assertIn("Codex unavailable after 1 attempt.", self.sent[-1])
         self.assertEqual(synth.call_count, 2)
 
     @patch("briefing_telegram.run_task", return_value="News")

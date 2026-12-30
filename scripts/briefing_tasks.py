@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 from briefing_job import Task, news_allowed, publish, research_topics
 from briefing_message import format_briefing
+from briefing_research import ResearchError
 from briefing_sources import _plain
 
 
@@ -18,6 +19,13 @@ def _get(host, path, **params):
         connection.request("GET", path + "?" + urlencode(params),
                            headers={"User-Agent": "HoverBriefing/1.0 (https://github.com/ogreen111/hover)"})
         response = connection.getresponse()
+        if host == "en.wikipedia.org":
+            if response.status == 429:
+                raise ResearchError("rate_limit")
+            if response.status in (408, 500, 502, 503, 504):
+                if response.getheader("Retry-After") is not None:
+                    raise ResearchError("deferred")
+                raise ResearchError("temporary")
         if response.status != 200:
             raise ValueError
         data = response.read(512001)
@@ -62,13 +70,24 @@ def run_task(kind, query, cancelled):
         if kind == "research":
             data = _get("en.wikipedia.org", "/w/api.php", action="query", format="json",
                         list="search", srsearch=query, srlimit=3)
+            code = data.get("error", {}).get("code")
+            if code in ("ratelimited", "maxlag"):
+                raise ResearchError("rate_limit")
+            if data["query"]["search"] == []:
+                raise ResearchError("no_results")
             rows = [f"{_plain(item['title'])[:150]}\n{_plain(item['snippet'])[:340]}\n"
                     f"https://en.wikipedia.org/?curid={int(item['pageid'])}"
                     for item in data["query"]["search"][:3]]
             if rows:
                 return "Wikipedia\n" + "\n\n".join(rows)
-    except (HTTPException, OSError, KeyError, AttributeError, TypeError, ValueError):
-        pass
+    except ResearchError:
+        raise
+    except (HTTPException, OSError):
+        if kind == "research":
+            raise
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+        if kind == "research":
+            raise ResearchError("invalid_response") from None
     raise ValueError("No public result available")
 
 
