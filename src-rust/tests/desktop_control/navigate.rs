@@ -1892,3 +1892,29 @@ async fn phase52_loading_names_do_not_mask_a_stable_destination() {
         assert!(d.actions().is_empty());
     }
 }
+
+#[tokio::test]
+async fn phase52_loading_item_does_not_block_review_of_other_controls() {
+    for role in ["AXRow", "AXButton", "AXLink", "AXCell", "span"] {
+        let mut frame = view(&["More", "Loading"]);
+        frame.window.app = "Finder".into();
+        if role == "span" {
+            let item = frame.targets.pop().unwrap();
+            frame.spans.push(Span {
+                text: item.label,
+                rect: item.rect,
+            });
+        } else {
+            frame.targets[1].role = role.into();
+        }
+        let d = ControlledDriver::new("macos", frame);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, frame| {
+            assert_eq!(a.target.label, "More");
+            *frame = view(&["Preferences"]);
+            frame.window.app = "Finder".into();
+        }));
+        let result = navigate(d.clone(), GOAL, true).await.unwrap();
+        assert_eq!(result["hops"], 1);
+        assert_eq!(d.actions().len(), 1);
+    }
+}

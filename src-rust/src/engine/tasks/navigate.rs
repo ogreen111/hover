@@ -338,9 +338,22 @@ fn loading(f: &Frame) -> bool {
                     && amount.trim_end_matches('%').parse::<u32>().is_ok()
             })
     };
+    // File names and ordinary controls can also say "Loading". In a
+    // populated window, require a status role or explicit progress text.
     blank(f)
-        || f.targets.iter().any(|t| !t.editable && marker(&t.label))
-        || f.spans.iter().any(|span| marker(&span.text))
+        || f.targets.iter().any(|t| {
+            !t.editable
+                && (f.targets.len() == 1
+                    || matches!(
+                        t.role.as_str(),
+                        "AXStaticText" | "AXStatus" | "AXProgressIndicator" | "AXBusyIndicator"
+                    ))
+                && marker(&t.label)
+        })
+        || f.spans.iter().any(|span| {
+            let text = span.text.trim();
+            marker(text) && (text.ends_with("...") || text.ends_with(['…', '%']))
+        })
 }
 
 fn name(t: &Target) -> String {

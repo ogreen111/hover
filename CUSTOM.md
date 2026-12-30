@@ -656,6 +656,6 @@ When a Mac window is loading, Hover keeps its usual waits while the control list
 
 ### Phase 52 — Wait for delayed Mac controls
 
-Try **Navigate in this window to Preferences** while the window is opening. If the control list is empty, contains only a recognized window title, or shows **Loading**, **Loading 75%** or **Please wait**, Hover reports that it is waiting. It allows up to two extra seconds of scheduled waits per step. Window reads add time. Stop cancels the wait.
+Try **Navigate in this window to Preferences** while the window is opening. If the control list is empty, contains only a recognized window title, or shows **Loading**, **Loading 75%** or **Please wait**, Hover reports that it is waiting. In a populated window Hover looks for a status role or explicit progress text, so an ordinary item named **Loading** does not block other controls. It allows up to two extra seconds of scheduled waits per step. Window reads add time. Stop cancels the wait.
 
 Hover needs two matching observations. If the destination is already visible, Hover can point to it even when another item is named **Loading**. It cannot approve a click while waiting. If Vision initially sees an empty window or the requested destination and Accessibility then exposes the destination directly, Hover can point to that destination after two native reads. This transition cannot authorize a click. A changed window, document or URL still stops the route. A page with ordinary controls and no recognized loading message can still appear ready before all content arrives.
