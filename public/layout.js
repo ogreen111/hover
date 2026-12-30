@@ -212,6 +212,7 @@ const setup = `<section class="intro" id="setup" hidden>
 const starters = `<div class="starters">
   <h2>Try a task</h2>
   <button data-starter="Open Notes"><span>${icon('cursor-click')}</span><b>Open an app to test Hover</b><small>First step</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Show me the controls"><span>${icon('monitor')}</span><b>Map controls in the active window</b><small>Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Go on YouTube and search for AI agents"><span>${icon('cursor-click')}</span><b>Control your browser or apps</b><small>Desktop</small>${icon('arrow-up-left')}</button>
   <button data-starter="Create a Nano Banana image of an obsidian minimalist desk at golden hour"><span>${icon('image-square')}</span><b>Create a Nano Banana image in Studio</b><small>Studio</small>${icon('arrow-up-left')}</button>
   <button data-starter="label Hello"><span>${icon('lightning')}</span><b>Show a label on my screen</b><small>Works offline</small>${icon('arrow-up-left')}</button>

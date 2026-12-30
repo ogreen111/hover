@@ -1913,6 +1913,18 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
+        frame.targets.push(Target {
+            role: "AXTextField".into(),
+            label: "Subject".into(),
+            editable: true,
+            rect: Rect {
+                x: 500.,
+                y: 380.,
+                w: 180.,
+                h: 30.,
+            },
+            ..Default::default()
+        });
         frame.index().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let rt = Runtime::new(
@@ -1949,6 +1961,11 @@ mod tests {
         assert_eq!(point["located"], true);
         assert_eq!(point["verified"], true);
         assert_eq!(point["area"], "top right");
+        let fields = run("fields", "Show me the form fields").await.unwrap();
+        assert!(fields["answer"].as_str().unwrap().contains("text field"));
+        assert!(!fields.to_string().contains("Subject"));
+        let subject = run("subject", "Where is the Subject field?").await.unwrap();
+        assert_eq!(subject["area"], "center");
         let error = run("fill", "Fill the City field with Charleston")
             .await
             .unwrap_err();

@@ -53,6 +53,17 @@ int main(void) {
         addButton(window.contentView, @"Export", 32, top);
         addButton(window.contentView, @"Export", 548, top);
         addButton(window.contentView, @"Preview", 548, 32);
+        if (![process.arguments containsObject:@"--vision"]) {
+            addButton(window.contentView, @"⚙", 290, top);
+            NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(280, 175, 160, 24)];
+            field.placeholderString = @"Subject";
+            field.stringValue = @"PrivateDraft";
+            [window.contentView addSubview:field];
+            NSPopUpButton *menu = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(40, 175, 130, 28)
+                                                            pullsDown:NO];
+            [menu addItemWithTitle:@"Format"];
+            [window.contentView addSubview:menu];
+        }
         [window center];
 
         dispatch_async(dispatch_get_main_queue(), ^{

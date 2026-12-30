@@ -62,6 +62,7 @@ pub mod preview;
 mod ranking;
 #[cfg(feature = "desktop")]
 mod retail;
+mod screen_map;
 mod shopping;
 pub mod tabs;
 mod tasks;

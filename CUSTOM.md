@@ -450,3 +450,27 @@ Use **Workspace → Background tasks** or say “Start a briefing”, “Briefin
 ## Phase 27 — Private Telegram conversations
 
 Ask for weather in two cities, follow up with “What about tomorrow?” and request a note draft. Use `/claude topic` or `/codex topic` for an explicit subscription summary of Wikipedia results. Daily BBC headlines are optional and start off. See the [conversation guide](docs/HERMES-ROADMAP.md#phase-27--private-conversations-and-morning-delivery) for examples and privacy limits.
+
+## Phase 28 — Understand the active window
+
+In **Safety** mode, enable **Connections → Desktop access → Read the active window**. Bring the intended window forward. Type a request in Hover, choose **Map controls in the active window** under **Try a task**, or use an active voice session. Guide and Dry Run preview the inspection without reading the window.
+
+| Try this | Expected result |
+| --- | --- |
+| “Describe the layout of this window” | Counts by role and location. Where the app exposes a document boundary, positions inside the document are relative to that document. Controls above it are grouped as toolbar controls. |
+| “Show me the form fields” | Text fields, text areas, search fields and combo boxes, with no field contents. |
+| “Show me the menus” or “Show me the icons” | Only visible menu controls or buttons with a recognized name or symbol. Hover does not open a menu. |
+| “Where is the settings icon?” | A highlight for one matching control, including a gear symbol. |
+| “Where is the Subject field?” | An exact accessible label or a generic field with a single nearby label immediately above or to its left. The answer identifies a nearby-label inference. |
+| “Where is the Title field in the top right?” | A window-relative region narrows duplicate matches. |
+| “Point to the Format menu button” | A highlight for a matching menu button without opening it. |
+
+The new inspection commands run locally and send no keyboard or mouse input. The map reports roles and positions, omitting window titles, raw labels and values. A live voice provider can still process the spoken request and reply. Remote MCP requests cannot run these inspections. This feature does not add Telegram desktop control.
+
+Hover compares consecutive observations of the same window and document boundary. It can read a third time if controls move. Ambiguous targets, incomplete scans, protected windows and untrusted instructions stop inspection. An unchanged number of controls alone is insufficient. The map relies on accessible controls. It cannot identify arbitrary unlabeled graphics or prove that a control accepts clicks. For visible words outside the accessibility tree try “Point to the text River Road in the middle right” using the existing local Vision path.
+
+### Reproduce the computer-control benchmark
+
+From the checkout with the Rust toolchain and dependencies installed, run `python3 scripts/phase28-benchmark.py`. It runs the real task router against deterministic desktop fixtures, reports counts and pass rates for mapping, locating, safe stops and previews, and exits nonzero if a group is missing, ignored or failing. Use `cd src-rust && cargo test --offline --locked --test desktop_control phase28_` for individual failures. The fixtures represent Safari, Finder, Notes, TextEdit, Excel, Outlook and Teams. They do not open those applications. A passing safe stop means Hover declined an unsafe or ambiguous request.
+
+For a native check on a logged-in Mac with existing Accessibility permission, run `cd src-rust && cargo test --offline --locked --test desktop_control phase13_native_fixture -- --ignored`. The test reads a temporary Cocoa window by process ID and checks a field, a menu, a gear and duplicate Export buttons. It never types or clicks. The Phase 13 Vision checks above remain separate. No benchmark requires real documents or provider credentials.

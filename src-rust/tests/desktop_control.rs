@@ -2480,6 +2480,7 @@ async fn check_vision_point(frames: &[Frame], area: &str, expected: Rect) -> Res
 #[ignore = "requires a logged-in Mac desktop with Accessibility already granted"]
 async fn phase13_native_fixture() -> Result<()> {
     let (frames, _fixture) = native_fixture_frames(false)?;
+    screen_map::native_checks(&frames).await?;
     let driver = ControlledDriver::new("macos", frames[0].clone());
     let brain = ScriptedBrain::new(vec![]);
     let (rt, _, _profile) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
@@ -2799,3 +2800,6 @@ fn phase13_chrome_fields() -> Result<()> {
 #[cfg(target_os = "macos")]
 #[path = "desktop_control/chrome.rs"]
 mod chrome;
+
+#[path = "desktop_control/screen_map.rs"]
+mod screen_map;

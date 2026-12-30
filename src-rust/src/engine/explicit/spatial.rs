@@ -1,7 +1,8 @@
 use super::{json, tasks::Task, Duration, Mode, Run, Session, Value};
+use crate::engine::screen_map::{self, Query};
 use crate::navigation;
 use regex::Regex;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::sync::LazyLock;
 
 use crate::{
     guard,
@@ -77,9 +78,19 @@ pub(in crate::engine) struct Guide {
     label: Option<String>,
     region: String,
     visual: bool,
+    query: Query,
 }
 
 pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
+    if let Some(query) = screen_map::parse(text) {
+        return Some(Task::Guide(Guide {
+            app: None,
+            label: None,
+            region: String::new(),
+            visual: false,
+            query,
+        }));
+    }
     static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"(?i)^(?:open (.+?),? (?:and |then |and then ))?",
@@ -108,6 +119,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
     };
     Some(Task::Guide(Guide {
         app,
+        query: Query::All,
         visual: m.get(2).is_some(),
         label: m.get(2).or_else(|| m.get(3)).map(|s| s.as_str().to_owned()),
         region: m.get(4).map_or_else(String::new, |s| {
@@ -160,22 +172,13 @@ fn visual_match(f: &Frame, label: &str, region: &str) -> Result<(Vec<Rect>, Rect
     Ok((parts, rect))
 }
 
-fn layout(f: &Frame) -> BTreeMap<&'static str, BTreeMap<&'static str, usize>> {
-    let mut areas = BTreeMap::new();
-    for (t, role) in visible(f) {
-        let area = super::position(f.window.bounds, t.rect);
-        let counts = areas.entry(area).or_insert_with(BTreeMap::new);
-        *counts.entry(role).or_default() += 1;
-    }
-    areas
-}
-
 impl Run<'_> {
     pub(in crate::engine) async fn guide_window(
         &mut self,
         c: &Session<'_>,
         guide: Guide,
     ) -> Result<Value> {
+        guide.query.validate(&c.k.redactor)?;
         if let Some(label) = &guide.label {
             ensure!(
                 !c.k.redactor.secret(label) && !guard::injected(label),
@@ -188,7 +191,7 @@ impl Run<'_> {
         );
         let second = if guide.visual {
             "Check visible text twice locally without clicking"
-        } else if guide.label.is_some() {
+        } else if guide.label.is_some() || guide.query.is_find() {
             "Verify and point to one control without clicking"
         } else {
             "Compare two reads of the visible controls"
@@ -321,31 +324,31 @@ impl Run<'_> {
                         }
                     }
                 } else {
-                    let regions = layout(&f);
-                    if !regions.is_empty() && regions == layout(before) {
-                        let summary = regions
-                            .iter()
-                            .map(|(area, counts)| {
-                                let items = counts
-                                    .iter()
-                                    .map(|(&role, &n)| {
-                                        let suffix = match (n, role) {
-                                            (1, _) => "",
-                                            (_, "checkbox" | "switch") => "es",
-                                            _ => "s",
-                                        };
-                                        format!("{n} {role}{suffix}")
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                format!("{area} ({items})")
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                    let items = guide.query.read(&f)?;
+                    if !items.is_empty() && items == guide.query.read(before)? {
+                        self.step = 2;
+                        if guide.query.is_find() {
+                            let (rect, role, area, evidence) = screen_map::point(&items);
+                            let answer = if evidence == "nearby_label" {
+                                format!("A {role} is near the matching label in the {area}. Nothing clicked.")
+                            } else {
+                                format!("Look for the {role} in the {area}. Nothing clicked.")
+                            };
+                            self.log(
+                                "point",
+                                "Verified a visible control",
+                                area,
+                                None,
+                                None,
+                                Some(rect),
+                            )?;
+                            self.report(2, 2, "running", "Control verified");
+                            return Ok(
+                                json!({"verified":true,"located":true,"area":area,"evidence":evidence,"answer":answer}),
+                            );
+                        }
                         self.report(2, 2, "running", "Layout verified");
-                        return Ok(
-                            json!({"verified":true,"answer":format!("I found these controls in the window. {summary}.")}),
-                        );
+                        return Ok(json!({"verified":true,"answer":screen_map::summary(&items)}));
                     }
                 }
             }
