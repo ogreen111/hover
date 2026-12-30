@@ -1204,13 +1204,13 @@ test('A Fish call explains why it ended and shows a dropped connection', async (
   assert.match(states.at(-1), /^Fish Audio disconnected/)
 })
 
-function audioDevices(t) {
+function audioDevices(t, clock) {
   const saved = ['AudioContext', 'AudioWorkletNode', 'MediaStream', 'RTCPeerConnection'].map((name) => [
     name, globalThis[name],
   ])
   t.after(() => { for (const [name, value] of saved) globalThis[name] = value })
   let now = 0
-  t.mock.method(performance, 'now', () => (now += WARM_MS))
+  t.mock.method(performance, 'now', clock ?? (() => (now += WARM_MS)))
   globalThis.AudioContext = class {
     audioWorklet = { addModule: async () => {} }
     async resume() {}
@@ -1227,6 +1227,78 @@ function audioDevices(t) {
   return async () => ({ ...media, getAudioTracks: media.getTracks })
 }
 
+test('Live PCM becomes ready on the first successful eligible send', async (t) => {
+  let now = 0
+  const capture = audioDevices(t, () => now)
+  for (const service of ['gemini', 'gemini4', 'fish_realtime']) {
+    now = 0
+    const events = []
+    const voice = new Conversation(async (op, data) => {
+      if (op === 'voice_open') return { id: data.id }
+      if (op === 'voice_input') events.push([data.kind, now])
+      return true
+    }, (status) => events.push([status, now]), capture)
+    t.after(() => voice.end())
+    await voice.start({ voice: service })
+    const frame = () => voice.node.port.onmessage({ data: new Int16Array([10]) })
+    now = TRANSIENT_MS - 1
+    frame()
+    now = TRANSIENT_MS
+    voice.player.active = () => service === 'gemini4'
+    frame()
+    await Promise.resolve()
+    if (service === 'gemini4') {
+      assert(!voice.ready)
+      now += 20
+      voice.player.active = () => false
+      frame()
+      await Promise.resolve()
+    }
+    assert(voice.ready)
+    const first = now
+    now += 20
+    frame()
+    await Promise.resolve()
+    assert.deepEqual(events, [
+      ['Calibrating microphone', 0], ['audio', first], ['Ready · speak now', first], ['audio', now],
+    ])
+    await voice.end()
+  }
+})
+
+test('Buffered PCM waits for connection and a successful send from the current call', async (t) => {
+  let now = 0
+  const capture = audioDevices(t, () => now)
+  for (const outcome of ['sent', 'failed', 'cancelled']) {
+    now = 0
+    const joining = deferred(), sending = deferred(), events = []
+    const voice = new Conversation((op) => {
+      if (op === 'voice_open') return joining.promise
+      if (op === 'voice_input') return sending.promise
+      return Promise.resolve()
+    }, (status) => events.push(status), capture)
+    t.after(() => voice.end())
+    const opening = voice.start({ voice: 'gemini' })
+    await new Promise(setImmediate)
+    now = TRANSIENT_MS
+    voice.node.port.onmessage({ data: new Int16Array([10]) })
+    assert.equal(voice.stream.pending.length, 1)
+    assert(!voice.ready)
+    now = 700
+    joining.resolve({ id: 'call' })
+    await opening
+    assert(!voice.ready)
+    if (outcome === 'cancelled') await voice.end()
+    if (outcome === 'failed') sending.reject(Error('closed'))
+    else sending.resolve(true)
+    await new Promise(setImmediate)
+    assert.equal(voice.ready, outcome === 'sent')
+    assert.equal(events.includes('Ready · speak now'), outcome === 'sent')
+    if (outcome === 'failed') assert.equal(events.at(-1), 'Audio channel closed')
+    await voice.end()
+  }
+})
+
 test('A caller can interrupt a spoken Realtime result, and mute then ends that turn', async (t) => {
   const capture = audioDevices(t)
   t.mock.timers.enable({ apis: ['setInterval'] })
@@ -1235,6 +1307,7 @@ test('A caller can interrupt a spoken Realtime result, and mute then ends that t
     const voice = new Conversation(async (op, data) => {
       if (op === 'voice_open') return { id: data.id }
       if (op === 'voice_input') kinds.push(data.kind)
+      return true
     }, () => {}, capture)
     await voice.start({ voice: service })
     const speak = () => voice.node.port.onmessage({ data: new Int16Array([10]) })
@@ -1243,11 +1316,49 @@ test('A caller can interrupt a spoken Realtime result, and mute then ends that t
     assert.deepEqual(kinds, service === 'gemini' ? [] : ['audio'])
     voice.workflowReceipt = null
     speak()
+    await Promise.resolve()
     kinds.length = 0
     await voice.toggleMute()
     t.mock.timers.tick(20)
     assert.deepEqual(kinds, [service === 'gemini' ? 'end' : 'audio'])
     await voice.end()
+  }
+})
+
+test('Gemini waits if playback starts while the first packet is in flight', async (t) => {
+  const capture = audioDevices(t)
+  const sending = deferred()
+  const voice = new Conversation(async (op, data) => {
+    if (op === 'voice_open') return { id: data.id }
+    return sending.promise
+  }, () => {}, capture)
+  t.after(() => voice.end())
+  await voice.start({ voice: 'gemini' })
+  const frame = () => voice.node.port.onmessage({ data: new Int16Array([10]) })
+  frame()
+  voice.player.active = () => true
+  sending.resolve(true)
+  await new Promise(setImmediate)
+  assert(!voice.ready)
+  voice.player.active = () => false
+  frame()
+  await new Promise(setImmediate)
+  assert(voice.ready)
+})
+
+test('Discarded microphone packets do not signal readiness', async (t) => {
+  const capture = audioDevices(t)
+  let queued = false
+  const voice = new Conversation(async (op, data) => {
+    if (op === 'voice_open') return { id: data.id }
+    return queued
+  }, () => {}, capture)
+  t.after(() => voice.end())
+  await voice.start({ voice: 'gemini' })
+  for (queued of [false, true]) {
+    voice.node.port.onmessage({ data: new Int16Array([10]) })
+    await Promise.resolve()
+    assert.equal(!!voice.ready, queued)
   }
 })
 

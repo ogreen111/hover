@@ -1576,3 +1576,67 @@ async fn manual_handoff_keeps_the_original_review_deadline() {
     assert!(rt.card().is_none() && rt.resume_navigation(&nonce).is_err());
     assert!(d.actions().is_empty());
 }
+
+#[tokio::test]
+async fn phase51_confirms_controls_after_a_loading_view() {
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    d.observe_queue.lock().unwrap().extend([
+        Ok(view(&[])),
+        Ok(view(&[])),
+        Ok(view(&["Preferences"])),
+        Ok(view(&["Preferences"])),
+        Ok(view(&[])),
+    ]);
+    let start = std::time::Instant::now();
+    let result = navigate(d.clone(), GOAL, true).await.unwrap();
+    println!("Loading to confirmed destination: {:?}", start.elapsed());
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert_eq!(result["located"], true);
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase51_moving_destination_requires_a_stable_pair() {
+    for unsafe_last in [false, true] {
+        let mut final_view = view(&["Preferences"]);
+        final_view.targets[0].rect.x = 820.;
+        let mut last = final_view.clone();
+        last.browser_alert = unsafe_last;
+        let d = ControlledDriver::new("macos", last);
+        d.observe_queue.lock().unwrap().extend([
+            Ok(view(&[])),
+            Ok(view(&["More"])),
+            Ok(view(&["Preferences"])),
+            Ok(final_view),
+        ]);
+        let result = navigate(d.clone(), GOAL, true).await;
+        assert_eq!(result.is_ok(), !unsafe_last, "{result:?}");
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase51_unsettled_controls_exhaust_the_read_budget_without_clicks() {
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    for x in 1..=7 {
+        let mut f = view(&["Preferences"]);
+        f.targets[0].rect.x = 80. * x as f64;
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+    }
+    let error = navigate(d.clone(), GOAL, true).await.unwrap_err();
+    assert!(error.to_string().contains("still changing"), "{error}");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase51_intermediate_buttons_keep_the_original_backoff() {
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    for labels in [&[][..], &["Tools"], &["Help"], &["More"], &["More"]] {
+        d.observe_queue.lock().unwrap().push_back(Ok(view(labels)));
+    }
+    let error = navigate(d.clone(), GOAL, true).await.unwrap_err();
+    assert!(error.to_string().contains("still changing"), "{error}");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert!(d.actions().is_empty());
+}

@@ -142,9 +142,12 @@ impl Session {
                     ),
                     "Audio only"
                 );
-                voice.input(field("id")?, kind, field("value")?)?;
-                if matches!(kind, "audio" | "duplex_audio") {
+                let accepted = voice.input(field("id")?, kind, field("value")?)?;
+                if accepted && matches!(kind, "audio" | "duplex_audio") {
                     self.stats.lock().unwrap()["pcm_input"] = json!(true);
+                }
+                if kind == "audio" {
+                    return Ok(json!(accepted));
                 }
             }
             "voice_tool" => {

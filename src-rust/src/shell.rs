@@ -1692,7 +1692,10 @@ impl Desktop {
                         "Remove private values"
                     );
                 }
-                self.voice.input(arg(&data, "id")?, k, value)?;
+                let accepted = self.voice.input(arg(&data, "id")?, k, value)?;
+                if k == "audio" {
+                    return Ok(json!(accepted));
+                }
             }
             "voice_tool" if label == "widget" => {
                 ensure!(

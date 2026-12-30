@@ -537,17 +537,37 @@ impl Run<'_> {
             );
             check(&f, &pin)?;
             let mut stable = false;
-            for delay in [100, 250, 500] {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                let fresh = self
-                    .agent_observation(false, Some((pin.window.pid, pin.window.id)))
-                    .await?;
-                check(&fresh, &pin)?;
-                stable =
-                    !fresh.targets.is_empty() && f.content_identity() == fresh.content_identity();
-                f = fresh;
-                if stable {
-                    break;
+            // Only the destination can finish early. A partially loaded list of
+            // intermediate buttons must not trigger an earlier click review.
+            let has_destination =
+                |frame: &Frame| frame.targets.iter().any(|t| name(t) == route.destination);
+            'settle: for budget in [100, 250, 500] {
+                let first = if budget > 100 && has_destination(&f) {
+                    100
+                } else {
+                    budget
+                };
+                for delay in [first, budget - first] {
+                    if delay == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    self.check_drive_mode()?;
+                    ensure!(
+                        self.engine.prefs.read().unwrap().screen,
+                        "Screen access disabled."
+                    );
+                    let fresh = self
+                        .agent_observation(false, Some((pin.window.pid, pin.window.id)))
+                        .await?;
+                    check(&fresh, &pin)?;
+                    stable = !fresh.targets.is_empty()
+                        && (first == budget || has_destination(&fresh))
+                        && f.content_identity() == fresh.content_identity();
+                    f = fresh;
+                    if stable {
+                        break 'settle;
+                    }
                 }
                 if across {
                     self.update_progress("recovering", "Waiting for the window to settle");

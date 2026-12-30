@@ -256,7 +256,14 @@ export class Conversation {
         const stream = (this.stream = new LiveInput((data) => {
           if (epoch !== this.epoch || this.muted) return
           this.unfinished = true
-          this.send('voice_input', { id: this.id, kind: 'audio', value: bytes64(data) }).catch(() => {
+          // A buffered frame can be the first successful send when joining finishes.
+          this.send('voice_input', { id: this.id, kind: 'audio', value: bytes64(data) }).then((queued) => {
+            if (!queued || epoch !== this.epoch || this.ready || this.muted) return
+            if (!realtime && (this.workflowReceipt || this.player.active())) return
+            clearTimeout(this.setupTimer)
+            this.ready = true
+            this.update('Ready · speak now')
+          }).catch(() => {
             if (epoch === this.epoch) this.end('Audio channel closed')
           })
         }))
@@ -267,11 +274,6 @@ export class Conversation {
           if (!echoSafe(elapsed, !realtime && this.player.active())) return
           this.level = Math.min(1, Math.sqrt(data.reduce((sum, n) => sum + n * n, 0) / data.length) / 6000)
           stream.frame(data)
-          if (!this.ready && stream.connected && elapsed >= (realtime ? TRANSIENT_MS : WARM_MS)) {
-            clearTimeout(this.setupTimer)
-            this.ready = true
-            this.update('Ready · speak now')
-          }
         }
         source.connect(node)
         if (source !== this.direct?.leveler) this.source = source

@@ -869,9 +869,10 @@ impl Voice {
         }
         Ok(result)
     }
-    pub fn input(&self, id: &str, kind: &str, payload: &str) -> Result<()> {
+    /// False means the packet was dropped during reconnect or backpressure.
+    pub fn input(&self, id: &str, kind: &str, payload: &str) -> Result<bool> {
         if kind.starts_with("duplex_") {
-            return self.duplex_input(id, kind, payload);
+            return self.duplex_input(id, kind, payload).map(|()| true);
         }
         let sender = {
             let state = self.call.lock().unwrap();
@@ -884,7 +885,7 @@ impl Voice {
                     matches!(kind, "audio" | "end" | "interrupt"),
                     "Voice reconnecting"
                 );
-                return Ok(());
+                return Ok(false);
             }
             state
                 .as_ref()
@@ -916,8 +917,8 @@ impl Voice {
         };
         match sender.try_send(value) {
             // A slow network loses a little sound. It must not end the call.
-            Err(mpsc::error::TrySendError::Full(_)) if kind == "audio" => Ok(()),
-            sent => sent.context("Voice channel is busy"),
+            Err(mpsc::error::TrySendError::Full(_)) if kind == "audio" => Ok(false),
+            sent => sent.context("Voice channel is busy").map(|()| true),
         }
     }
 
@@ -1676,7 +1677,7 @@ mod tests {
         let (id, mut sent) = lab.connected();
         lab.voice.set_link(&id, false).unwrap();
         for kind in ["audio", "end", "interrupt"] {
-            lab.voice.input(&id, kind, "").unwrap();
+            assert!(!lab.voice.input(&id, kind, "").unwrap());
         }
         assert!(lab.voice.input(&id, "text", "hello").is_err());
         assert!(sent.try_recv().is_err());
@@ -2873,9 +2874,9 @@ mod tests {
         let lab = AudioLab::new();
         let (id, _rx) = lab.connected();
         for _ in 0..2 {
-            lab.voice.input(&id, "audio", "dGVzdA==").unwrap();
+            assert!(lab.voice.input(&id, "audio", "dGVzdA==").unwrap());
         }
-        assert!(lab.voice.input(&id, "audio", "dGVzdA==").is_ok());
+        assert!(!lab.voice.input(&id, "audio", "dGVzdA==").unwrap());
         assert!(lab.voice.input(&id, "text", "hello").is_err());
         assert!(lab.voice.input(&id, "audio", &"a".repeat(16001)).is_err());
         assert!(lab.voice.input(&id, "bogus", "").is_err());
