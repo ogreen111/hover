@@ -1059,7 +1059,16 @@ async fn window_monitor_deadline_returns_counts() {
     let old = scene("Notes", &[("AXButton", "PrivateDraft", 40., 40.)]);
     let new = scene("Notes", &[("AXLink", "PrivateDraft", 960., 40.)]);
     let started = std::time::Instant::now();
-    let result = inspect(vec![old.clone(), old, new], MONITOR).await.unwrap();
+    // A stable first overview followed by constant changes is still a
+    // successful session even though the final sample cannot be published.
+    let mut shifting = vec![old.clone(), old.clone()];
+    shifting.extend([new.clone(), old.clone()].into_iter().cycle().take(160));
+    let (result, follow) = tokio::join!(
+        inspect(vec![old.clone(), old, new], MONITOR),
+        inspect(shifting, FOLLOW)
+    );
+    assert_eq!(follow.unwrap()["executed"], false);
+    let result = result.unwrap();
     assert!(started.elapsed().as_secs() >= 60);
     assert_eq!(result["changes"], 1);
     assert_eq!(result["added"], 1);
@@ -1079,7 +1088,11 @@ async fn window_monitor_stops_on_unsafe_or_changed_context() {
             3 => changed.controls_capped = true,
             _ => changed.source.push_str(" (partial)"),
         }
-        assert!(inspect(vec![old.clone(), changed], MONITOR).await.is_err());
+        for goal in [MONITOR, FOLLOW] {
+            assert!(inspect(vec![old.clone(), changed.clone()], goal)
+                .await
+                .is_err());
+        }
     }
 }
 
@@ -1341,6 +1354,192 @@ async fn window_monitor_questions_require_local_context() {
         let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
         assert!(rt.run("blocked".into(), goal.into(), origin).await.is_err());
         assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+const FOLLOW: &str = "Follow windows in this app";
+
+#[tokio::test]
+async fn window_monitor_phase43_follow_is_explicit_local_and_bounded() {
+    for (goal, origin, mode, valid) in [
+        (FOLLOW, Origin::Local, Mode::Guide, true),
+        (
+            "Follow windows in this app for five minutes.",
+            Origin::Local,
+            Mode::DryRun,
+            true,
+        ),
+        (
+            "Follow windows in this app for 6 minutes",
+            Origin::Local,
+            Mode::Drive,
+            false,
+        ),
+        (
+            "Follow windows in this app then click Save",
+            Origin::Local,
+            Mode::Drive,
+            false,
+        ),
+        (FOLLOW, Origin::Mcp, Mode::Drive, false),
+    ] {
+        let f = scene("Notes", &[]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = rt.run("preview".into(), goal.into(), origin).await;
+        assert_eq!(result.is_ok(), valid, "{goal}: {result:?}");
+        if valid {
+            assert!(result.unwrap()["proposed"]
+                .as_str()
+                .unwrap()
+                .contains("same app"));
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase43_follow_reverifies_windows_and_stops_before_reading_another_app() {
+    let old = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    let mut new = scene("Notes", &[("AXLink", "PrivateDraft", 960., 40.)]);
+    new.window.id += 1;
+    let d = ControlledDriver::new("macos", old.clone());
+    *d.front.lock().unwrap() = Some((old.window.pid, old.window.id));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run("follow".into(), FOLLOW.into(), Origin::Local),
+        async {
+            for number in [1, 2] {
+                for _ in 0..200 {
+                    if events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, v)| v["windowNumber"] == number && v["overview"].is_string())
+                        .count()
+                        >= 2
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if number == 1 {
+                    *d.steady_frame.lock().unwrap() = new.clone();
+                    *d.front.lock().unwrap() = Some((new.window.pid, new.window.id));
+                } else {
+                    *d.front.lock().unwrap() = Some((new.window.pid + 1, new.window.id));
+                    d.observe_queue.lock().unwrap().push_back(Ok(old.clone()));
+                }
+            }
+        }
+    );
+    assert!(result.unwrap_err().to_string().contains("App changed"));
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    let events = events.lock().unwrap();
+    for (number, role) in [(1, "button"), (2, "link")] {
+        let updates = events
+            .iter()
+            .map(|(_, v)| v)
+            .filter(|v| v["windowNumber"] == number)
+            .collect::<Vec<_>>();
+        assert!(updates[0]["overview"].is_null() && updates[0]["lastChange"].is_null());
+        let verified = updates
+            .iter()
+            .filter(|v| v["overview"].is_string())
+            .collect::<Vec<_>>();
+        assert!(verified.len() >= 2);
+        for v in &verified {
+            assert!(v["overview"].as_str().unwrap().contains(role));
+            assert_eq!(v["following"], true);
+            assert_eq!(v["lastChange"], "No verified changes yet.");
+        }
+        assert!(
+            verified[0]["remainingSeconds"].as_u64().unwrap()
+                > verified[1]["remainingSeconds"].as_u64().unwrap()
+        );
+    }
+    assert!(!format!("{events:?}").contains("PrivateDraft"));
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn window_monitor_phase43_follow_respects_screen_access_and_stop() {
+    for screen in [false, true] {
+        let f = scene("Notes", &[("AXButton", "PrivateDraft", 40., 40.)]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, screen);
+        let (result, ()) = tokio::join!(
+            rt.run("follow".into(), FOLLOW.into(), Origin::Local),
+            async {
+                if screen {
+                    for _ in 0..150 {
+                        if events
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|(_, v)| v["overview"].is_string())
+                        {
+                            rt.stop();
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    panic!("No verified overview");
+                }
+            }
+        );
+        assert!(result.is_err());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), usize::from(!screen));
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase43_discards_a_read_interrupted_by_a_window_switch() {
+    let new = scene("Notes", &[("AXLink", "PrivateDraft", 80., 40.)]);
+    let mut old = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    old.window.id += 1;
+    for read in [
+        Ok(old.clone()),
+        Err(anyhow::anyhow!("Focus changed. Watch stopped.")),
+    ] {
+        let d = ControlledDriver::new("macos", new.clone());
+        *d.front.lock().unwrap() = Some((new.window.pid, new.window.id));
+        d.front_queue
+            .lock()
+            .unwrap()
+            .push_back((old.window.pid, old.window.id));
+        d.observe_queue.lock().unwrap().extend([
+            read,
+            Ok(new.clone()),
+            Ok(new.clone()),
+            Err(anyhow::anyhow!("end fixture")),
+        ]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt.run("switch".into(), FOLLOW.into(), Origin::Local).await;
+        assert_eq!(result.unwrap_err().to_string(), "end fixture");
+        let events = events.lock().unwrap();
+        let verified = events
+            .iter()
+            .filter(|(_, v)| v["overview"].is_string())
+            .collect::<Vec<_>>();
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].1["windowNumber"], 2);
+        assert!(verified[0].1["overview"].as_str().unwrap().contains("link"));
         assert!(d.actions().is_empty());
         assert_eq!(brain.call_count(), 0);
     }

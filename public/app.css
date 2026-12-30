@@ -879,6 +879,10 @@ article {
   padding: 8px 9px 8px 0;
   border-top: 1px solid var(--line);
 }
+.starters button[data-starter="Follow windows in this app"] {
+  white-space: normal;
+  text-align: left;
+}
 .starters button span {
   display: grid;
   place-items: center;

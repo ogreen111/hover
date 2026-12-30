@@ -45,7 +45,7 @@ const main = surface === 'console',
 startTheme()
 document.body.dataset.surface = surface
 $('#app').innerHTML = surfaces[surface]()
-const plan = planProgress($('#plan'))
+const plan = planProgress($('#plan'), renderStatus)
 const send = (op, data = {}) => invoke('control', { op, data })
 if (!main && !floating) send('appearance').then(applyTheme, () => {})
 let noticeTimer,
@@ -703,10 +703,17 @@ function renderMonitor() {
   const id = plan.monitorId()
   if (id && (state?.state === 'idle' || (currentReq && currentReq !== id))) plan.finish(id)
   const monitor = activeMonitor()
-  if (!monitor || monitor.req_id !== monitorSelection?.id) monitorSelection = null
+  const following = monitor?.following === true
+  const windowNumber = following ? monitor.windowNumber : null
+  if (!monitor || monitor.req_id !== monitorSelection?.id || windowNumber !== monitorSelection?.windowNumber)
+    monitorSelection = null
+  const timer = $('#follow-time')
+  timer.hidden = !following
+  timer.textContent = following ? `Following · Window ${windowNumber} · ${monitor.remainingSeconds}s left · Local only` : ''
   $('#monitor').hidden = !monitor
   for (const button of all('.monitor-action')) button.hidden = !monitor
-  const field = monitorSelection?.field
+  const autoOverview = following && (!floating || widgetView === 'expanded')
+  const field = monitorSelection?.field || (autoOverview ? 'overview' : null)
   const value = field && monitor[field]
   const answer = typeof value === 'string' && value.trim() ? value : 'Waiting for a verified window layout.'
   const output = $('#monitor-answer')
@@ -717,7 +724,7 @@ function renderMonitor() {
 function showMonitor(field) {
   const monitor = activeMonitor()
   if (!monitor || !['overview', 'lastChange'].includes(field)) return
-  monitorSelection = { id: monitor.req_id, field }
+  monitorSelection = { id: monitor.req_id, field, windowNumber: monitor.following === true ? monitor.windowNumber : null }
   renderMonitor()
 }
 function stopTask() {
@@ -777,8 +784,10 @@ function renderStatus() {
           'Connecting to Fish': 'Joining',
         }[msg] || plain(msg)
       : plain(msg)
-  $('.status').textContent = line
-  $('.status').title = status === 'paused' ? 'Desktop input paused this task. Resume to continue, or Stop to cancel.' : line
+  const statusLabel = $('.status')
+  statusLabel.setAttribute('aria-live', compact && activeMonitor()?.following === true ? 'off' : 'polite')
+  if (statusLabel.textContent !== line) statusLabel.textContent = line
+  statusLabel.title = status === 'paused' ? 'Desktop input paused this task. Resume to continue, or Stop to cancel.' : line
   $('.resume').title = 'Continue the paused task'
   const chatBusy = status !== 'idle' || !!preferenceChange
   const activeChat = chats?.chats.find((chat) => chat.id === chats.active)

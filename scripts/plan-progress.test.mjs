@@ -121,7 +121,7 @@ const composer = app.slice(app.indexOf('function activeWatch()'), app.indexOf('f
   app.slice(app.indexOf('let draftWatch'), app.indexOf('function renderClocks('))
 
 function watching(goal = 'Watch for the Preview button instead') {
-  const plan = planProgress(null)
+  const plan = planProgress(null, () => ui.renderStatus())
   plan.start('a')
   plan.update('plan_progress', watch)
   const input = { value: goal }
@@ -209,15 +209,15 @@ const monitor = { ...event, status: 'watching', monitor: true, overview: 'Two bu
 
 function monitoring(goal = 'What changed?') {
   const ui = watching(goal)
-  const panel = {}, answer = {}, compact = [{}, {}]
+  const panel = {}, answer = {}, timer = {}, compact = [{}, {}]
   ui.plan.update('plan_progress', monitor)
-  ui.$ = selector => ({ '#goal': ui.input, '#monitor': panel, '#monitor-answer': answer })[selector]
+  ui.$ = selector => ({ '#goal': ui.input, '#monitor': panel, '#monitor-answer': answer, '#follow-time': timer })[selector]
   ui.all = selector => selector === '.monitor-action' ? compact : []
   ui.renderStatus = ui.renderMonitor
   ui.floating = false
   ui.trackWatchDraft()
   ui.renderMonitor()
-  return Object.assign(ui, { panel, answer, compact })
+  return Object.assign(ui, { panel, answer, timer, compact })
 }
 
 test('window questions use only local progress, never steering, requests or chat', async () => {
@@ -331,4 +331,92 @@ test('questions during recovery wait for the same watch to resume', async () => 
   await ui.submitComposer()
   assert.equal(ui.answer.textContent, monitor.lastChange)
   assert.deepEqual(ui.calls, [])
+})
+
+const follow = { ...monitor, following: true, windowNumber: 1, remainingSeconds: 60 }
+
+function heartbeat(ui, changes = {}) {
+  assert.ok(ui.plan.update('plan_progress', { ...follow, ...changes }))
+  ui.renderMonitor()
+}
+
+test('follow starter explains scope, default duration and local operation', () => {
+  const starter = consoleView().match(/<button data-starter="Follow windows in this app".*?<\/button>/)?.[0]
+  assert.match(starter, /active window until you switch apps/)
+  assert.match(starter, /Local only · 1 minute by default/)
+  for (const html of [consoleView(), widget()]) assert.match(html, /id="follow-time" role="timer"/)
+})
+
+test('follow shows the live overview, keeps local questions and resets selection on window switches', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  heartbeat(ui)
+  assert.equal(ui.answer.textContent, follow.overview)
+  assert.match(ui.timer.textContent, /Following · Window 1 · 60s left/)
+  assert.match(ui.plan.watchDetail(), /Following #1 · 60s · Two buttons/)
+  heartbeat(ui, { overview: 'Three buttons.', remainingSeconds: 59 })
+  assert.equal(ui.answer.textContent, 'Three buttons.')
+  await ui.submitComposer()
+  assert.equal(ui.answer.textContent, follow.lastChange)
+  assert.deepEqual(ui.calls, [])
+  heartbeat(ui, { lastChange: 'Two added.' })
+  assert.equal(ui.answer.textContent, 'Two added.')
+  heartbeat(ui, { windowNumber: 2, overview: undefined, lastChange: undefined })
+  assert.match(ui.answer.textContent, /Waiting for a verified/)
+  assert.doesNotMatch(ui.plan.watchDetail(), /buttons/)
+  heartbeat(ui, { windowNumber: 2, overview: 'One link.', remainingSeconds: 56 })
+  assert.equal(ui.answer.textContent, 'One link.')
+  assert.match(ui.timer.textContent, /Window 2 · 56s/)
+  ui.showMonitor('lastChange')
+  heartbeat(ui, { windowNumber: 3, overview: 'One tab.' })
+  assert.equal(ui.answer.textContent, 'One tab.')
+  ui.stopTask()
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.timer.hidden, true)
+  assert.equal(ui.plan.update('plan_progress', follow), false)
+})
+
+test('only accepted heartbeats renew follow context and expiry allows fresh verification', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  heartbeat(ui)
+  t.mock.timers.tick(1000)
+  heartbeat(ui)
+  t.mock.timers.tick(2000)
+  assert.equal(ui.answer.textContent, follow.overview)
+  ui.showMonitor('lastChange')
+  assert.equal(ui.plan.update('plan_progress', { ...follow, req_id: 'other' }), false)
+  t.mock.timers.tick(1000)
+  assert.equal(ui.panel.hidden, true)
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.timer.textContent, '')
+  assert.equal(ui.plan.watchDetail(), '')
+  assert.equal(ui.plan.monitorId(), 'a')
+  heartbeat(ui, { overview: 'One link.' })
+  assert.equal(ui.answer.textContent, 'One link.')
+  ui.plan.start('b')
+  ui.currentReq = 'b'
+  ui.plan.update('plan_progress', { ...monitor, req_id: 'b' })
+  ui.showMonitor('overview')
+  t.mock.timers.tick(4000)
+  assert.equal(ui.answer.textContent, monitor.overview)
+  assert.equal(ui.timer.hidden, true)
+})
+
+test('follow keeps the floating composer clear while typing and shows the answer on submission', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring('What am I looking at?')
+  ui.floating = true
+  ui.widgetView = 'compose'
+  heartbeat(ui)
+  assert.equal(ui.answer.textContent, '')
+  await ui.submitComposer()
+  assert.equal(ui.answer.textContent, follow.overview)
+  assert.deepEqual(ui.calls, [])
+  ui.input.value = 'What changed?'
+  ui.trackWatchDraft()
+  assert.equal(ui.answer.textContent, '')
+  ui.widgetView = 'expanded'
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, follow.overview)
 })

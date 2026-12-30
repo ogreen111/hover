@@ -560,6 +560,16 @@ The Mac watch uses local Accessibility reads without screenshots, input, or mode
 
 During a short control watch, use the widget’s **+** button and type **Watch for the Preview button instead**. This replaces the remaining steps with one target. The window and original deadline stay fixed. Hover needs two fresh matches. During a voice call, the same correction works if the provider delivers it while the watch is still active. A correction cannot start a new task or approve a click.
 
+### Phase 43 — Follow windows in one Mac app
+
+In Safety mode with screen access, type **Follow windows in this app**. Leave the app you want to follow in front. The default is one minute. For a longer session, try **Follow windows in this app for 3 minutes**. The limit is five whole minutes, including time spent switching windows.
+
+The widget shows the window number and time left. Expand it for the current overview or ask **What changed?**. When another window in the same app comes forward between checks, Hover clears the previous answer and requires two matching Accessibility reads. Change counts start over for that window. After three seconds without a fresh update, Hover hides the previous answer.
+
+Use **Stop** to finish early. Switching to another app stops following. A protected window, dialog, changed document or loss of focus during a read can also stop it. Use **Watch this window for changes** to stop on any window switch.
+
+This command reads control types, positions and a limited set of status messages locally. It sends no clicks or keystrokes, takes no screenshots and makes no model requests. It cannot describe images or interfaces missing from Accessibility. A separate live voice call still uses its configured service.
+
 ### Interrupting a voice reply and correcting guidance
 
 Use **Stop speaking** during a reply to cut the audio and keep the call, microphone setting and current task intact. Say **Stop the desktop task** to cancel the current task while staying on the call. A bare **Stop** also cancels the task. Say **Stop talking** for speech only. Use the on-screen **Stop** for an immediate local stop if speech recognition or the network is slow.

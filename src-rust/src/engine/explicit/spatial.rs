@@ -80,7 +80,7 @@ enum Watch {
     Overview,
     Off,
     Control,
-    Changes(u64),
+    Changes { minutes: u64, following: bool },
 }
 
 type Layout = BTreeMap<(&'static str, &'static str), usize>;
@@ -123,14 +123,25 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         ));
     }
     let overview = request == "what am i looking at";
-    if overview || request.starts_with("watch this window") {
-        let minutes = match request.strip_prefix("watch this window for changes") {
+    let following = request.starts_with("follow windows");
+    if overview || following || request.starts_with("watch this window") {
+        let command = if following {
+            "follow windows in this app"
+        } else {
+            "watch this window for changes"
+        };
+        let minutes = match request.strip_prefix(command) {
             Some("" | " for 1 minute" | " for one minute") => 1,
             Some(" for 2 minutes" | " for two minutes") => 2,
             Some(" for 3 minutes" | " for three minutes") => 3,
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
             _ if overview => 0,
+            _ if following => {
+                return Some(Task::Invalid(
+                    "Follow windows in this app for 1 to 5 whole minutes.",
+                ))
+            }
             _ => {
                 return Some(Task::Invalid(
                     "Watch this window for changes for 1 to 5 whole minutes.",
@@ -146,7 +157,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             watch: if overview {
                 Watch::Overview
             } else {
-                Watch::Changes(minutes)
+                Watch::Changes { minutes, following }
             },
             next: Default::default(),
         }));
@@ -346,16 +357,24 @@ impl Run<'_> {
             |app| format!("Open and verify {app}"),
         );
         let watching = matches!(guide.watch, Watch::Control);
-        if matches!(guide.watch, Watch::Overview | Watch::Changes(_)) {
+        if matches!(guide.watch, Watch::Overview | Watch::Changes { .. }) {
             ensure!(
                 self.origin == super::Origin::Local,
                 "Ask about this window locally."
             );
         }
         let description;
-        let second = if let Watch::Changes(minutes) = guide.watch {
+        let second = if let Watch::Changes { minutes, following } = guide.watch {
             let unit = if minutes == 1 { "minute" } else { "minutes" };
-            description = format!("Watch this window locally for layout changes for {minutes} {unit} or until stopped, without sending input");
+            description = if following {
+                ensure!(
+                    self.engine.device.supports().platform == "macos",
+                    "Following windows requires Mac."
+                );
+                format!("Follow windows locally in the same app for {minutes} {unit}. Stop when the app changes. No input sent.")
+            } else {
+                format!("Watch this window locally for layout changes for {minutes} {unit} or until stopped, without sending input")
+            };
             description.as_str()
         } else if matches!(guide.watch, Watch::Overview) {
             "Describe visible controls and status locally without sending input"
@@ -430,8 +449,10 @@ impl Run<'_> {
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         let mut previous: Option<Frame> = None;
         match guide.watch {
-            Watch::Overview => return self.monitor_window(None).await,
-            Watch::Changes(minutes) => return self.monitor_window(Some(minutes)).await,
+            Watch::Overview => return self.monitor_window(None, false).await,
+            Watch::Changes { minutes, following } => {
+                return self.monitor_window(Some(minutes), following).await
+            }
             _ => {}
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(20);

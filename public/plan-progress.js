@@ -9,9 +9,9 @@ const labels = {
   stopped: 'Stopped',
 }
 
-export function planProgress(box) {
+export function planProgress(box, onExpiry) {
   const finished = new Set()
-  let id, steps, progress, monitorId
+  let id, steps, progress, monitorId, heartbeat
 
   function render() {
     if (!box) return
@@ -20,7 +20,7 @@ export function planProgress(box) {
       const number = verified ? '✓' : String(i + 1).padStart(2, '0')
       return `<div><b>${number}</b>${safe(step)}</div>`
     })
-    if (progress) {
+    if (progress && monitor()?.following !== true) {
       const { completed, total, detail } = progress
       rows.unshift(
         `<section role="status">${summary()} verified${detail ? ' · ' + safe(detail) : ''}<progress aria-label="Verified steps" value="${completed}" max="${total}"></progress></section>`,
@@ -31,6 +31,7 @@ export function planProgress(box) {
   }
 
   function summary() {
+    if (monitor()?.following === true) return `Following · Window ${progress.windowNumber}`
     return progress && `${labels[progress.status]} · ${progress.completed}/${progress.total}`
   }
 
@@ -44,10 +45,21 @@ export function planProgress(box) {
   }
 
   function monitor() {
-    return watchingId() && progress.monitor === true && progress.steerable !== true ? progress : null
+    if (!watchingId() || progress.monitor !== true || progress.steerable === true) return null
+    if (progress.following === true) {
+      const { windowNumber, remainingSeconds } = progress
+      if (!Number.isSafeInteger(windowNumber) || windowNumber < 1 ||
+          !Number.isSafeInteger(remainingSeconds) || remainingSeconds < 0) return null
+    }
+    return progress
   }
 
   function watchDetail() {
+    if (monitor()?.following === true) {
+      const { windowNumber, remainingSeconds, overview } = progress
+      const label = `Following #${windowNumber} · ${remainingSeconds}s`
+      return typeof overview === 'string' && overview.trim() ? `${label} · ${overview}` : label
+    }
     return progress?.status === 'watching' && typeof progress.detail === 'string' ? progress.detail : ''
   }
 
@@ -57,6 +69,7 @@ export function planProgress(box) {
       finished.add(id)
       if (finished.size > 300) finished.delete(finished.values().next().value)
     }
+    clearTimeout(heartbeat)
     id = requestId
     steps = []
     progress = null
@@ -83,8 +96,17 @@ export function planProgress(box) {
         completed > total
       )
         return false
+      clearTimeout(heartbeat)
       progress = event
       if (monitor()) monitorId = id
+      if (monitor()?.following === true) {
+        heartbeat = setTimeout(() => {
+          if (progress !== event) return
+          progress = { status: 'recovering', completed, total, detail: 'Waiting for a window update.' }
+          render()
+          onExpiry?.()
+        }, 3000)
+      }
     }
     render()
     return true

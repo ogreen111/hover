@@ -64,10 +64,15 @@ impl Changes {
 }
 
 impl Run<'_> {
-    fn publish_scene(&mut self, verified: Option<&Changes>) {
+    fn publish_scene(&mut self, verified: Option<&Changes>, follow: Option<(usize, u64)>) {
         self.progress = Some((1, 2));
         let mut event = json!({"req_id":self.id,"completed":1,"total":2,
             "status":"watching","monitor":true,"detail":"Checking the active window locally"});
+        if let Some((number, remaining)) = follow {
+            event["following"] = json!(true);
+            event["windowNumber"] = json!(number);
+            event["remainingSeconds"] = json!(remaining);
+        }
         if let Some(changes) = verified {
             if let Some(scene) = &changes.baseline {
                 event["overview"] = json!(scene.overview());
@@ -84,36 +89,71 @@ impl Run<'_> {
         self.engine.event("plan_progress", event);
     }
 
-    pub(super) async fn monitor_window(&mut self, minutes: Option<u64>) -> Result<Value> {
+    pub(super) async fn monitor_window(
+        &mut self,
+        minutes: Option<u64>,
+        following: bool,
+    ) -> Result<Value> {
         let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
         self.engine.lock.hands_off(self.ticket);
         let mut changes = Changes::default();
         let mut previous = None;
-        let mut pin = None;
+        let mut pin: Option<(u32, u64)> = None;
+        let mut window_number = 1;
+        let mut last_tick = None;
+        let mut app = None;
         let mut context = None;
         let mut failures = 0;
         let mut published = false;
+        let mut ever_verified = false;
         while Instant::now() < deadline {
             tokio::time::timeout_at(deadline.into(), self.ready())
                 .await
                 .context("Watch expired.")??;
             self.check_drive_mode()?;
+            ensure!(
+                self.engine.prefs.read().unwrap().screen,
+                "Screen access disabled."
+            );
             let start = Instant::now();
             let device = self.engine.device.clone();
             // Check the pin before every read, including retries. Never use a screenshot
             // to fill in an unavailable Accessibility tree on Mac.
             let (front, read) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let front = device
-                    .observe_front_window()
-                    .filter(|&(pid, id)| pid != 0 && id != 0)
-                    .context("Cannot verify the active window.")?;
-                ensure!(
-                    pin.is_none_or(|last| last == front),
-                    "Focus changed. Watch stopped."
-                );
+                let active = || {
+                    device
+                        .observe_front_window()
+                        .filter(|&(pid, id)| pid != 0 && id != 0)
+                        .context("Cannot verify the active window.")
+                };
+                let switched = |from: (u32, u64), to: (u32, u64)| -> Result<bool> {
+                    ensure!(following || from == to, "Focus changed. Watch stopped.");
+                    ensure!(from.0 == to.0, "App changed. Watch stopped.");
+                    Ok(from != to)
+                };
+                let front = active()?;
+                if switched(pin.unwrap_or(front), front)? {
+                    return Ok((front, None));
+                }
                 let read = device.observe_monitor(front);
                 device.release_capture();
-                Ok((front, read))
+                let read = read.and_then(|frame| {
+                    ensure!(
+                        (frame.window.pid, frame.window.id) == front,
+                        "Focus changed. Watch stopped."
+                    );
+                    device.check_dialog(&frame.window)?;
+                    Ok(frame)
+                });
+                // Even an error can be the result of a switch during the scan.
+                // Discard this sample only when a same-process handoff is confirmed.
+                if following || read.is_ok() {
+                    let after = active()?;
+                    if switched(front, after)? {
+                        return Ok((after, None));
+                    }
+                }
+                Ok((front, Some(read)))
             })
             .await??;
             pin = Some(front);
@@ -122,6 +162,22 @@ impl Run<'_> {
             if Instant::now() >= deadline {
                 break;
             }
+            ensure!(
+                self.engine.prefs.read().unwrap().screen,
+                "Screen access disabled."
+            );
+            let remaining = deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
+            let Some(read) = read else {
+                window_number += 1;
+                previous = None;
+                context = None;
+                changes = Changes::default();
+                published = false;
+                self.publish_scene(None, Some((window_number, remaining)));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            };
+            let follow = following.then_some((window_number, remaining));
             let mut frame = match read {
                 Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
                     failures += 1;
@@ -153,6 +209,13 @@ impl Run<'_> {
                     && !f.targets.iter().any(|t| t.protected),
                 "Cannot verify a complete, safe window."
             );
+            if following {
+                ensure!(
+                    !f.window.app.trim().is_empty()
+                        && app.get_or_insert_with(|| f.window.app.clone()) == &f.window.app,
+                    "App changed. Watch stopped."
+                );
+            }
             let key = (&f.window, &f.document, &f.x_page.url, &f.source);
             let original = context.get_or_insert_with(|| {
                 (
@@ -162,23 +225,19 @@ impl Run<'_> {
                     f.source.clone(),
                 )
             });
+            // Rebuild the layout after a move or resize. Document, URL and
+            // title changes still end the watch at the existing privacy boundary.
+            if following && original.0.bounds != f.window.bounds {
+                original.0.bounds = f.window.bounds;
+                previous = None;
+                changes = Changes::default();
+            }
             ensure!(
                 key == (&original.0, &original.1, &original.2, &original.3),
                 "Window changed during inspection."
             );
             let scene = Scene::read(&f);
-            let window = f.window.clone();
             drop(f);
-            let device = self.engine.device.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                device.check_dialog(&window)?;
-                ensure!(
-                    device.observe_front_window() == Some(front),
-                    "Focus changed. Watch stopped."
-                );
-                Ok(())
-            })
-            .await??;
             ensure!(!scene.dialog(), "Close the dialog or sheet and try again.");
             self.check_drive_mode()?;
             ensure!(self.engine.lock.live(self.ticket), "Stopped");
@@ -193,12 +252,17 @@ impl Run<'_> {
                 if changes.baseline.as_ref() != Some(&scene) {
                     changes.verify(scene.clone());
                 }
-                if !published {
-                    self.publish_scene(Some(&changes));
+                if !published || (following && last_tick != Some(remaining)) {
+                    self.publish_scene(Some(&changes), follow);
+                    last_tick = Some(remaining);
                     published = true;
+                    ever_verified = true;
                 }
-            } else if minutes.is_some() && (published || previous.is_none()) {
-                self.publish_scene(None);
+            } else if minutes.is_some()
+                && (published || previous.is_none() || (following && last_tick != Some(remaining)))
+            {
+                self.publish_scene(None, follow);
+                last_tick = Some(remaining);
                 published = false;
             }
             previous = Some(scene);
@@ -211,7 +275,12 @@ impl Run<'_> {
         }
         self.check_drive_mode()?;
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
-        let result = changes.finish()?;
+        let result = if following {
+            ensure!(ever_verified, "Could not verify a stable layout.");
+            json!({"verified":true,"executed":false,"answer":"Finished following windows in this app. No input sent."})
+        } else {
+            changes.finish()?
+        };
         self.report(2, 2, "running", "Watch ended");
         Ok(result)
     }

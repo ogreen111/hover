@@ -112,6 +112,7 @@ struct ControlledDriver {
     opened_apps: Mutex<Vec<String>>,
     tiles: Mutex<Vec<(u64, String)>>,
     front: Mutex<Option<(u32, u64)>>,
+    front_queue: Mutex<VecDeque<(u32, u64)>>,
     point_scans: AtomicUsize,
     dialog: std::sync::atomic::AtomicBool,
     focus_calls: AtomicUsize,
@@ -131,6 +132,7 @@ impl ControlledDriver {
             opened_apps: Mutex::new(Vec::new()),
             tiles: Mutex::new(Vec::new()),
             front: Mutex::new(None),
+            front_queue: Mutex::default(),
             point_scans: AtomicUsize::new(0),
             dialog: Default::default(),
             focus_calls: AtomicUsize::new(0),
@@ -222,7 +224,11 @@ impl DesktopDriver for ControlledDriver {
         Ok(())
     }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
-        *self.front.lock().unwrap()
+        self.front_queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .or_else(|| *self.front.lock().unwrap())
     }
     fn focus(&self, _: &WindowInfo) -> Result<()> {
         self.focus_calls.fetch_add(1, SeqCst);

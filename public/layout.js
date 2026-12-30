@@ -93,6 +93,7 @@ const monitorPanel = `<section id="monitor" aria-label="Local window watch" hidd
     <button type="button" class="soft" data-monitor="overview">What am I looking at?</button>
     <button type="button" class="soft" data-monitor="lastChange">What changed?</button>
   </div>
+  <div id="follow-time" role="timer" hidden></div>
   <div id="monitor-answer" role="status" aria-atomic="true"></div>
 </section>`
 const mic = button('mic', 'microphone', 'Start voice', 'mic')
@@ -227,6 +228,7 @@ const starters = `<div class="starters">
   <button data-starter="Find Settings in this window"><span>${icon('cursor-click')}</span><b>Find Settings in this window</b><small>Review clicks</small>${icon('arrow-up-left')}</button>
   <button data-starter="Show me how to search"><span>${icon('monitor')}</span><b>Show me how to search</b><small>Highlight first step</small>${icon('arrow-up-left')}</button>
   <button data-starter="Plan how to fill out this form"><span>${icon('monitor')}</span><b>Plan how to fill out this form</b><small>Read only</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Follow windows in this app"><span>${icon('monitor')}</span><b>Follow windows in this app<br><small>Follows the active window until you switch apps</small></b><small>Local only · 1 minute by default</small>${icon('arrow-up-left')}</button>
   <button data-starter="Watch this window for changes"><span>${icon('monitor')}</span><b>Watch this window for changes</b><small>Local · Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Show me the controls"><span>${icon('monitor')}</span><b>Map controls in the active window</b><small>Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Go on YouTube and search for AI agents"><span>${icon('cursor-click')}</span><b>Control your browser or apps</b><small>Desktop</small>${icon('arrow-up-left')}</button>
