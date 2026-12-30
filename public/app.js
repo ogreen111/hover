@@ -3,7 +3,7 @@ import { localVoice } from './local-voice.js'
 import { holdToTalk } from './hold-to-talk.js'
 import { desktopAccess, accessPrompt, desktopHint, safetyStopMessage } from './access.js'
 import { widgetGesture } from './widget.js'
-import { fishService, voiceControls, configuredVoice } from './voice-controls.js'
+import { fishService, voiceControls, configuredVoice, stopSpeakingControl } from './voice-controls.js'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import {
@@ -1957,6 +1957,7 @@ async function init() {
     })
   }
   voiceUI = voiceControls({
+    syncReply: floating && stopSpeakingControl($('.stop-speaking'), voice, activeWatch, fitPill),
     floating,
     send,
     state: () => state,

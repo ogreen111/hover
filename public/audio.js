@@ -432,7 +432,11 @@ export class Conversation {
   }
   receive(e) {
     if (!this.open || (e.id && e.id !== this.id)) return
-    // An interrupted Gemini reply keeps arriving until its turn ends.
+    if (e.type === 'interrupt' && e.playbackOnly) {
+      this.interrupt()
+      return
+    }
+    // In-flight audio can arrive after a local interrupt until the turn ends.
     if (['turn', 'interrupt', 'tool'].includes(e.type) || e.mode === 'reconnecting')
       this.replying = this.dropReply = false
     switch (e.type) {
@@ -525,6 +529,7 @@ export class Conversation {
   }
   interrupt() {
     if (this.workflowReceipt) {
+      this.dropReply = !!this.replying
       this.cancelWorkflowReceipt()
       this.player?.stop()
       if (!this.muted) this.update('Listening')
@@ -539,7 +544,7 @@ export class Conversation {
       return true
     }
     if (this.player?.active()) {
-      this.dropReply = !!this.replying && ['gemini', 'gemini4'].includes(this.service)
+      this.dropReply = !!this.replying
       this.player.stop()
       if (!this.muted) this.update('Listening')
       this.send('voice_input', { id: this.id, kind: 'interrupt', value: '' }).catch(() => {})

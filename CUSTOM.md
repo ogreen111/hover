@@ -560,6 +560,14 @@ The Mac watch uses local Accessibility reads without screenshots, input, or mode
 
 During a short control watch, use the widget’s **+** button and type **Watch for the Preview button instead**. This replaces the remaining steps with one target. The window and original deadline stay fixed. Hover needs two fresh matches. During a voice call, the same correction works if the provider delivers it while the watch is still active. A correction cannot start a new task or approve a click.
 
+### Interrupting a voice reply and correcting guidance
+
+Use **Stop speaking** during a reply to cut the audio and keep the call, microphone setting and current task intact. Say **Stop the desktop task** to cancel the current task while staying on the call. A bare **Stop** also cancels the task. Say **Stop talking** for speech only. Use the on-screen **Stop** for an immediate local stop if speech recognition or the network is slow.
+
+During **Watch for the Options button**, try **Actually, the Preview button instead** or **Change the watch to the Preview button**. Hover checks one replacement in the original window under the original deadline. This discards any remaining guidance steps and requires two fresh matches. It cannot click, type, change windows or approve a pending action.
+
+Fish Realtime can handle these controls on a matching final user transcript. Other voice services depend on the provider forwarding the request while the watch is still active. Partial captions never trigger these local controls. Fish Realtime briefly holds incoming tool requests for transcription, up to two seconds for ordinary actions and half a second for a provider stop request. The longer local **Watch this window for changes** remains separate from spoken control guidance.
+
 ### Numbered form fields and reviewed navigation
 
 On Mac, try **Number the fields in this form**. Hover briefly outlines up to eight eligible fields together after checking that their locations are stable. Search boxes are excluded. Keep the fields inside one display’s work area. The numbers do not type, submit, or grant permission to fill the form.

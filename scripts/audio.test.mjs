@@ -1,7 +1,8 @@
 import test from 'node:test'
 import { Player } from '../public/playout.js'
 import { voiceLine, reviseSpeech, finishSpeech } from '../public/voice-receipts.js'
-import { configuredVoice } from '../public/voice-controls.js'
+import { widget } from '../public/layout.js'
+import { configuredVoice, stopSpeakingControl } from '../public/voice-controls.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -1012,6 +1013,98 @@ test('Muting after speech closes the turn without a hold', async (t) => {
   }
 })
 
+test('Stop speaking only interrupts playback, including on mute and during a steerable watch', () => {
+  assert.match(widget(), /<button type="button" class="stop-speaking" hidden>Stop speaking<\/button>/)
+  for (const service of ['gemini', 'gemini4', 'fish_realtime']) {
+    for (const muted of [true, false]) {
+      const { voice, track, requests } = mutedSession()
+      voice.service = service
+      voice.muted = muted
+      track.enabled = !muted
+      const played = []
+      let playing = false
+      voice.player = {
+        active: () => playing,
+        push(data) { playing = true; played.push(data) },
+        stop() { playing = false },
+      }
+      const button = { hidden: true }
+      let fits = 0
+      const sync = stopSpeakingControl(button, voice, () => 'watch', () => fits++)
+      sync()
+      assert(button.hidden)
+      voice.receive({ type: 'audio', data: 'reply' })
+      sync()
+      assert(!button.hidden)
+      assert.match(button.title, /Watch for the Preview button instead/)
+      button.onclick({ isTrusted: false })
+      assert(playing)
+      button.onclick({ isTrusted: true })
+      assert(button.hidden)
+      assert.equal(fits, 2)
+      voice.receive({ type: 'audio', data: 'late' })
+      sync()
+      assert(button.hidden)
+      voice.receive({ type: 'interrupt' })
+      voice.receive({ type: 'audio', data: 'correction' })
+      sync()
+      assert(!button.hidden)
+      assert.deepEqual(played, ['reply', 'correction'])
+      playing = false // Playback finishes between render and click.
+      button.onclick({ isTrusted: true })
+      assert(button.hidden)
+      assert(voice.open && voice.ready)
+      assert.equal(voice.muted, muted)
+      assert.equal(track.enabled, !muted)
+      assert.deepEqual(requests, [{ op: 'voice_input', data: { id: 'call', kind: 'interrupt', value: '' } }])
+    }
+  }
+})
+
+test('Stop speaking clears queued receipts and leaves a held mic and provider calls alone', () => {
+  const { voice, requests } = mutedSession()
+  const button = { hidden: true }
+  const sync = stopSpeakingControl(button, voice, () => null, () => {})
+  const hold = voice.hold = {}
+  voice.muted = false
+  voice.service = 'fish_realtime'
+  let finish
+  const played = []
+  voice.player = {
+    active: () => false,
+    push: data => played.push(data),
+    afterPlayback: done => { finish = done },
+    stop() {},
+  }
+  voice.receive({ type: 'workflow_receipt', data: 'first' })
+  voice.receive({ type: 'task_receipt', data: 'queued', follow: true })
+  voice.receive({ type: 'audio', data: 'overlapping' })
+  sync()
+  assert(!button.hidden)
+  button.onclick({ isTrusted: true })
+  finish()
+  voice.receive({ type: 'audio', data: 'late' })
+  assert.deepEqual(played, ['first'])
+  assert(button.hidden)
+  voice.fish = { isSpeaking: true, interrupt() { this.isSpeaking = false } }
+  sync()
+  assert(!button.hidden)
+  button.onclick({ isTrusted: true })
+  assert(button.hidden)
+  voice.duplex = { speaking: true, stopSpeaking() { this.speaking = false; return true } }
+  sync()
+  assert(!button.hidden)
+  button.onclick({ isTrusted: true })
+  assert(button.hidden)
+  assert.equal(voice.hold, hold)
+  assert(!voice.muted && voice.open)
+  assert.deepEqual(requests, [])
+  voice.open = false
+  voice.duplex.speaking = true
+  sync()
+  assert(button.hidden)
+})
+
 test('Space drops the rest of a Gemini reply and never the next one', () => {
   for (const next of [{ type: 'turn' }, { type: 'interrupt' }, { type: 'tool', name: 'save_memory' }]) {
     const { voice } = mutedSession()
@@ -1201,4 +1294,19 @@ test('pointer and named question receipts use fixed outcomes without repeating t
   assert.match(voiceLine({ ...event, receipt: 'ask_unavailable' }).text, /Connections/)
   const found = voiceLine({ ...event, receipt: 'located', ok: true })
   assert.equal(found.text, 'Control located. No input sent.')
+})
+
+test('a spoken playback-only interruption respects call identity and never toggles the microphone', () => {
+  for (const provider of ['fish', 'duplex']) {
+    const { voice, requests } = mutedSession()
+    let stopped = 0
+    if (provider === 'fish') voice.fish = { isSpeaking: true, interrupt() { stopped++ } }
+    else voice.duplex = { stopSpeaking() { stopped++; return true } }
+    voice.receive({ type: 'interrupt', playbackOnly: true, id: 'old' })
+    assert.equal(stopped, 0)
+    voice.receive({ type: 'interrupt', playbackOnly: true, id: 'call' })
+    assert.equal(stopped, 1)
+    assert(voice.open && voice.muted)
+    assert.deepEqual(requests, [])
+  }
 })

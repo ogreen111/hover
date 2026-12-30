@@ -2948,7 +2948,10 @@ dialog dt {
   background: linear-gradient(90deg, color-mix(in oklab, var(--theme-accent) 90%, color-mix(in oklab, var(--theme-foreground) 55%, var(--theme-background))), var(--theme-accent));
   transition: width 0.2s linear;
 }
+.widget-strip:has(.stop-speaking:not([hidden])) .wave,
 .compact .widget-strip:has(.hold-talk:not([hidden])) .wave { display: none !important; }
+.stop-speaking:hover { background: color-mix(in oklab, var(--theme-accent) 24%, var(--theme-background)); }
+.stop-speaking,
 .hold-talk {
   touch-action: none;
   user-select: none;

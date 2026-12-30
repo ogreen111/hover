@@ -44,7 +44,31 @@ const presetField = (service) =>
         ? 'gemini_voice'
         : null
 
-export function voiceControls({ floating, send, read, readSpectra, state, save, config, notify, navigate }) {
+export function stopSpeakingControl(button, voice, activeWatch, fitPill) {
+  function sync() {
+    // Muted calls still play replies. The status label can stay “Muted” throughout.
+    const playing = voice.workflowReceipt || voice.fish?.isSpeaking || voice.duplex?.speaking || voice.player?.active()
+    const hidden = !voice.open || !playing
+    if (button.hidden !== hidden) {
+      button.hidden = hidden
+      fitPill()
+    }
+    if (hidden) return
+    const hint = activeWatch()
+      ? 'Stop this reply. Try “Watch for the Preview button instead.”'
+      : 'Stop this reply and keep the call and microphone settings unchanged.'
+    if (button.title !== hint) button.title = hint
+  }
+  button.onclick = (event) => {
+    if (!event.isTrusted || button.hidden || !voice.open) return
+    // Space has a mute fallback if the reply finishes before the click.
+    voice.interrupt()
+    sync()
+  }
+  return sync
+}
+
+export function voiceControls({ floating, send, read, readSpectra, state, save, config, notify, navigate, syncReply }) {
   const redraw = soundField($('.wave'), floating ? 'bars' : 'ribbon', () => {
     const status = read()
     if (status.active) {
@@ -236,6 +260,7 @@ export function voiceControls({ floating, send, read, readSpectra, state, save, 
     if (!floating) return
     const now = performance.now()
     if (!force && now - lastSampleAt < 20) return
+    syncReply()
     const { active, id, input, output, text, muted } = read()
     if (!active || !id) return
     lastSampleAt = now
@@ -254,6 +279,7 @@ export function voiceControls({ floating, send, read, readSpectra, state, save, 
     }).catch(() => {})
   }
   function update() {
+    if (floating) syncReply()
     const { active, muted } = read()
     const service = state().prefs.voice
     const timeBilled = active && ['duplex', 'fish_realtime'].includes(service)

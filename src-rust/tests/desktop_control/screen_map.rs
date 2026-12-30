@@ -1234,12 +1234,21 @@ async fn window_monitor_reports_status_only_changes_then_stops_on_sheet() {
     };
     let loading = signal("AXProgressIndicator", "");
     let failed = signal("AXStaticText", "Error");
+    let mut changed = f.clone();
+    changed.targets.push(button("", "Retry", 500., 500.));
     let d = ControlledDriver::new("macos", signal("AXSheet", ""));
     *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
     d.observe_queue.lock().unwrap().extend(
-        [loading.clone(), loading, failed.clone(), failed]
-            .into_iter()
-            .map(Ok),
+        [
+            loading.clone(),
+            loading,
+            failed.clone(),
+            failed,
+            changed.clone(),
+            changed,
+        ]
+        .into_iter()
+        .map(Ok),
     );
     let brain = ScriptedBrain::new(vec![]);
     let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
@@ -1254,13 +1263,17 @@ async fn window_monitor_reports_status_only_changes_then_stops_on_sheet() {
         .filter(|(_, v)| v["monitor"] == true)
         .map(|(_, v)| v)
         .collect();
-    assert_eq!(updates.len(), 4);
-    assert!(updates[1]["overview"].as_str().unwrap().contains("Loading"));
-    assert!(updates[2]["overview"].is_null() && updates[2]["lastChange"].is_null());
-    assert!(updates[3]["lastChange"]
+    assert_eq!(updates.len(), 6);
+    assert!(updates[5]["lastChange"]
         .as_str()
         .unwrap()
-        .contains("Error appeared"));
+        .starts_with("Change 2. Error cleared. button ("));
+    assert!(updates[1]["overview"].as_str().unwrap().contains("Loading"));
+    assert!(updates[2]["overview"].is_null() && updates[2]["lastChange"].is_null());
+    assert_eq!(
+        updates[3]["lastChange"],
+        "Change 1. Loading or progress ended. Error appeared. Total added 0, removed 0."
+    );
     assert!(!format!("{events:?}").contains("PrivateDraft"));
     assert!(d.launches().is_empty() && d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);

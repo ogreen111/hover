@@ -409,6 +409,11 @@ struct Captions {
     text: String,
     dispatched: std::collections::HashSet<String>,
     stopped_response: bool,
+    interruption: Option<Value>,
+    response_id: Option<String>,
+    previous_response: Option<String>,
+    response_ended: bool,
+    watch_at_start: Option<u64>,
     transcribing: Option<String>,
     held_desktop_calls: Vec<Value>,
     stop_deadline: Option<tokio::time::Instant>,
@@ -438,7 +443,8 @@ fn speech_packet(frame: &Value) -> Result<&str> {
 }
 impl Captions {
     fn captioned(&self) -> bool {
-        !self.receipt_sent
+        self.interruption.is_none()
+            && !self.receipt_sent
             && self.voice_change.is_none()
             && self.local_task.is_none()
             && !self.workflow_save_handled
@@ -468,7 +474,11 @@ impl Captions {
         if calls.is_empty() {
             return Ok(());
         }
-        if self.voice_change.is_some() || self.local_task.is_some() || self.workflow_save_handled {
+        if self.interruption.is_some()
+            || self.voice_change.is_some()
+            || self.local_task.is_some()
+            || self.workflow_save_handled
+        {
             // A provider can already have committed a tool while ASR was still
             // running. Close out its tool IDs without touching desktop state.
             let sender = owner
@@ -484,38 +494,40 @@ impl Captions {
             } else {
                 "Hover is already handling this request."
             };
+            if self.interruption.is_some() {
+                for call in &calls {
+                    // Retire discarded IDs so a later turn cannot replay them.
+                    if let Some(key) = call["id"].as_str() {
+                        let _ = owner.permit(id, key, "discarded");
+                    }
+                }
+            }
             let replies: Vec<_> = calls
                 .iter()
                 .map(|call| {
                     json!({
                         "id":call["id"],"name":call["name"],
-                        "response":{"message":message}
+                        "response":self.interruption.clone().unwrap_or_else(|| json!({"message":message}))
                     })
                 })
                 .collect();
             let _ = sender.try_send(json!({"toolResponse":{"functionResponses":replies}}));
             return Ok(());
         }
-        if self.transcribing.is_some()
-            && (!self.held_desktop_calls.is_empty()
-                || calls.iter().any(|call| {
-                    matches!(
-                        call["name"].as_str(),
-                        Some(
-                            STOP | "run_desktop_task"
-                                | "research_with_firecrawl"
-                                | "generate_image"
-                        )
-                    )
-                }))
-        {
+        // The final utterance may be a local interruption. Hold even a
+        // speculative non-desktop write until we know what the caller said.
+        if self.transcribing.is_some() {
             ensure!(
                 self.held_desktop_calls.len() + calls.len() <= 32,
                 "Too many pending desktop voice tools"
             );
             // Give transcription a short chance to distinguish a voice
             // switch from a real Stop, without waiting indefinitely.
-            if self.stop_deadline.is_none() && calls.iter().any(|call| call["name"] == STOP) {
+            if self.stop_deadline.is_none()
+                && calls
+                    .iter()
+                    .any(|call| Interruption::from_call(call) == Some(Interruption::Stop))
+            {
                 self.stop_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
             }
             self.held_deadline
@@ -525,7 +537,9 @@ impl Captions {
         }
         self.apply_spoken_image_ratio(&mut calls);
         owner.schedule_batch(rt.clone(), id, &calls, self.stopped_response)?;
-        self.stopped_response |= calls.iter().any(|call| call["name"] == STOP);
+        self.stopped_response |= calls
+            .iter()
+            .any(|call| Interruption::from_call(call) == Some(Interruption::Stop));
         self.delivery.started(&calls);
         self.follow_up |= std::mem::take(&mut self.receipt_sent);
         Ok(())
@@ -635,6 +649,18 @@ impl Captions {
                 self.transcribing = Some(item.to_owned());
                 self.abandon_pending(owner, rt, id)?;
                 self.voice_change = None;
+                self.interruption = None;
+                if let Some(id) = self.response_id.take() {
+                    self.previous_response = Some(id);
+                }
+                self.response_ended = false;
+                self.watch_at_start = owner
+                    .call
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|c| c.id == id && c.ready)
+                    .and_then(|c| rt.voice_watch_ticket(&c.chat));
                 self.local_task = None;
                 self.spoken_image_ratio = None;
                 self.dispatched.clear();
@@ -674,7 +700,20 @@ impl Captions {
                         && text.len() <= 4096
                         && crate::fish::voice_request(text).is_some())
                     .then(|| item.to_owned());
-                    if !failed && self.voice_change.is_none() {
+                    if !failed && !item.is_empty() && item.len() <= 180 {
+                        if let Some(control) = Interruption::parse(text) {
+                            let outcome =
+                                owner.transcribed_control(rt, id, control, self.watch_at_start)?;
+                            if let Some(message) = outcome["error"].as_str() {
+                                rt.event("notice", json!({"message":message}));
+                            }
+                            self.interruption = Some(outcome);
+                            self.workflow_input = None;
+                            self.rereading = None;
+                            cancel_filler = !self.response_ended;
+                        }
+                    }
+                    if !failed && self.voice_change.is_none() && self.interruption.is_none() {
                         if let Some(task) = TranscribedTask::recognized(text) {
                             self.local_task = Some(owner.start_transcribed_task(
                                 rt.clone(),
@@ -705,6 +744,9 @@ impl Captions {
                     self.held_deadline = None;
                     let held = std::mem::take(&mut self.held_desktop_calls);
                     self.dispatch(owner, rt, id, held)?;
+                    if self.response_ended {
+                        self.interruption = None;
+                    }
                 }
                 caption(
                     "user",
@@ -736,6 +778,15 @@ impl Captions {
             "response.output_audio.delta" if self.captioned() || self.rereading == Some(true) => {
                 send(json!({"type":"audio","data":speech_packet(frame)?,"follow":self.follow_up}));
             }
+            "response.created" => {
+                self.response_id = Some(
+                    frame["response"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                self.response_ended = false;
+            }
             "response.output_item.added"
                 if self.rereading == Some(false) && frame["item"]["type"] == "message" =>
             {
@@ -754,11 +805,31 @@ impl Captions {
             }
             "response.done" => {
                 let response = &frame["response"];
+                // A cancelled reply from before barge-in may end after the
+                // new utterance starts, even after its reply has been created.
+                let finished = response["id"].as_str().filter(|s| !s.is_empty());
+                if finished.is_some() && finished == self.previous_response.as_deref() {
+                    return Ok(cancel_filler);
+                }
+                if let (Some(active), Some(done)) = (self.response_id.as_deref(), finished) {
+                    if !active.is_empty() && active != done {
+                        return Ok(cancel_filler);
+                    }
+                }
+                if self.response_id.is_none()
+                    && (self.transcribing.is_some()
+                        || (self.previous_response.is_some() && self.interruption.is_some()))
+                    && response["status"] == "cancelled"
+                {
+                    return Ok(cancel_filler);
+                }
+                self.response_ended = true;
                 if self.rereading == Some(true) {
                     self.rereading = None;
                 }
                 if response["status"] == "failed" {
                     self.dispatched.clear();
+                    self.interruption = None;
                     self.stopped_response = false;
                     self.failed()?;
                     send(json!({"type":"turn"}));
@@ -789,6 +860,7 @@ impl Captions {
                 } else {
                     self.dispatch(owner, rt, id, calls)?;
                 }
+                self.interruption = None;
                 self.stopped_response = false;
             }
             "error"
@@ -1562,6 +1634,153 @@ mod tests {
                 .try_iter()
                 .map(|v| v["type"].as_str().unwrap_or_default().to_owned())
                 .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn phase42_ordinary_clarifications_keep_their_response() {
+        let lab = lab();
+        let mut state = Captions::default();
+        let text = "Actually, the second one instead.";
+        assert!(Interruption::tool("run_desktop_task", &json!({"goal":text})).is_none());
+        lab.feed(
+            &mut state,
+            json!({"type":"input_audio_buffer.speech_started","item_id":"a"}),
+        )
+        .unwrap();
+        lab.feed(&mut state,json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":text})).unwrap();
+        assert!(state.captioned());
+        assert!(state.interruption.is_none());
+    }
+
+    #[tokio::test]
+    async fn phase42_old_cancel_cannot_release_the_interrupted_reply() {
+        for old_at in [
+            "before transcript",
+            "before reply",
+            "during reply",
+            "double start",
+            "anonymous",
+        ] {
+            let lab = lab();
+            let mut state = Captions::default();
+            let created = |id: &str| json!({"type":"response.created","response":{"id":id}});
+            let done = |id: &str| json!({"type":"response.done","response":{"id":id,"status":"cancelled"}});
+            let audio =
+                json!({"type":"response.output_audio.delta","item_id":"speech","delta":"AAABAA=="});
+            lab.feed(&mut state, created("old")).unwrap();
+            lab.feed(
+                &mut state,
+                json!({"type":"input_audio_buffer.speech_started","item_id":"new"}),
+            )
+            .unwrap();
+            if old_at == "double start" {
+                lab.feed(
+                    &mut state,
+                    json!({"type":"input_audio_buffer.speech_started","item_id":"new"}),
+                )
+                .unwrap();
+            }
+            if old_at == "before transcript" {
+                lab.feed(&mut state, done("old")).unwrap();
+            }
+            lab.feed(&mut state,json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"new","transcript":"Stop speaking."})).unwrap();
+            if old_at == "anonymous" {
+                lab.feed(
+                    &mut state,
+                    json!({"type":"response.done","response":{"status":"cancelled"}}),
+                )
+                .unwrap();
+            }
+            if matches!(old_at, "before reply" | "double start") {
+                lab.feed(&mut state, done("old")).unwrap();
+            }
+            lab.feed(&mut state, created("new")).unwrap();
+            if old_at == "during reply" {
+                lab.feed(&mut state, done("old")).unwrap();
+            }
+            lab.feed(&mut state, audio.clone()).unwrap();
+            assert!(!lab.kinds().iter().any(|k| k == "audio"));
+            lab.feed(&mut state, done("new")).unwrap();
+            lab.feed(&mut state, created("result")).unwrap();
+            lab.feed(&mut state, audio).unwrap();
+            assert!(lab.kinds().iter().any(|k| k == "audio"));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase42_late_final_retires_held_tools_without_cancelling_next_answer() {
+        let lab = lab();
+        let mut state = Captions::default();
+        lab.feed(
+            &mut state,
+            json!({"type":"input_audio_buffer.speech_started","item_id":"a"}),
+        )
+        .unwrap();
+        state
+            .dispatch(
+                &lab.owner,
+                &lab.rt,
+                &lab.id,
+                vec![json!({"id":"late","name":STOP})],
+            )
+            .unwrap();
+        let ticket = lab.rt.lock.begin().unwrap();
+        lab.feed(
+            &mut state,
+            json!({"type":"response.done","response":{"status":"completed","output":[]}}),
+        )
+        .unwrap();
+        assert!(!lab.feed(&mut state,json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"Stop speaking."})).unwrap());
+        assert!(lab.rt.lock.belongs(ticket));
+        assert!(state.captioned());
+        assert!(state.held_desktop_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn phase42_final_speech_preempts_speculative_calls_and_stale_audio() {
+        for (words, stop) in [
+            ("Stop speaking.", false),
+            ("Stop the desktop task.", true),
+            ("Actually, the Preview button instead.", false),
+        ] {
+            let mut lab = lab();
+            let mut state = Captions::default();
+            let ticket = lab.rt.lock.begin().unwrap();
+            lab.feed(
+                &mut state,
+                json!({"type":"input_audio_buffer.speech_started","item_id":"new"}),
+            )
+            .unwrap();
+            let write =
+                json!({"id":"held","name":"save_memory","args":{"fact":"forbidden kumquat"}});
+            state
+                .dispatch(&lab.owner, &lab.rt, &lab.id, vec![write.clone()])
+                .unwrap();
+            assert_eq!(state.held_desktop_calls.len(), 1);
+            let transcript = |item: &str| json!({"type":"conversation.item.input_audio_transcription.completed","item_id":item,"transcript":words});
+            lab.feed(&mut state, transcript("old")).unwrap();
+            assert!(lab.rt.lock.belongs(ticket));
+            assert!(state.interruption.is_none());
+            assert!(lab.feed(&mut state, transcript("new")).unwrap());
+            assert_eq!(lab.rt.lock.belongs(ticket), !stop);
+            assert!(lab.owner.current(&lab.id));
+            assert!(lab.owner.permit(&lab.id, "held", "save_memory").is_err());
+            let reply = lab.replies.recv().await.unwrap();
+            assert_eq!(reply["toolResponse"]["functionResponses"][0]["id"], "held");
+            assert!(lab.rt.store.recall("kumquat", &[]).unwrap().is_empty());
+            let audio =
+                json!({"type":"response.output_audio.delta","item_id":"reply","delta":"AAABAA=="});
+            lab.feed(&mut state, audio.clone()).unwrap();
+            assert!(!lab.kinds().iter().any(|k| k == "audio"));
+            lab.feed(
+                &mut state,
+                json!({"type":"response.done","response":{"status":"cancelled"}}),
+            )
+            .unwrap();
+            assert!(state.interruption.is_none());
+            lab.feed(&mut state, audio).unwrap();
+            assert!(lab.kinds().iter().any(|k| k == "audio"));
         }
     }
 

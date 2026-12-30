@@ -46,8 +46,21 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn voice_watch_change(&self, chat: &Mutex<Chat>, goal: &str) -> Result<Value> {
-        let ticket = chat.lock().unwrap().watch_ticket;
+    pub(crate) fn voice_watch_ticket(&self, chat: &Mutex<Chat>) -> Option<u64> {
+        let ticket = chat.lock().unwrap().watch_ticket?;
+        self.pending_watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|w| w.ticket == ticket && self.lock.live(ticket))
+            .map(|w| w.ticket)
+    }
+
+    pub(crate) fn voice_watch_change(&self, chat: &Mutex<Chat>, goal: &str) -> Result<Value> {
+        self.change_voice_watch_at(self.voice_watch_ticket(chat), goal)
+    }
+
+    pub(crate) fn change_voice_watch_at(&self, ticket: Option<u64>, goal: &str) -> Result<Value> {
         self.queue_watch_change(goal, |watch| ticket == Some(watch.ticket))?;
         Ok(json!({"answer":"Requested a new watch target. No input sent."}))
     }

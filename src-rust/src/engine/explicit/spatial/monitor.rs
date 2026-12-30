@@ -16,7 +16,7 @@ impl Changes {
             return;
         };
         let next = self.baseline.as_ref().unwrap();
-        let mut details: Vec<_> = next.delta(&previous).into_iter().collect();
+        let mut details = Vec::new();
         for (from, to, action, total) in [
             (&previous.controls, &next.controls, "added", &mut self.added),
             (
@@ -39,12 +39,17 @@ impl Changes {
             }
         }
         self.updates += 1;
+        let mut description = next.delta(&previous).unwrap_or_default();
+        if !details.is_empty() {
+            if !description.is_empty() {
+                description.push(' ');
+            }
+            description.push_str(&details.join(", "));
+            description.push('.');
+        }
         self.latest = Some(format!(
-            "Change {}. {}. Total added {}, removed {}.",
-            self.updates,
-            details.join(", "),
-            self.added,
-            self.removed
+            "Change {}. {} Total added {}, removed {}.",
+            self.updates, description, self.added, self.removed
         ));
     }
 
