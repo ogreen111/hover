@@ -862,6 +862,7 @@ async fn phase46_validates_entire_plan_and_previews_without_launch_or_read() {
     for (goal, mode, origin, screen) in [
         (ACROSS, Mode::DryRun, Origin::Local, true),
         (ACROSS, Mode::Guide, Origin::Local, true),
+        ("Navigate across apps: find Search in Notes then find Help in Zoom", Mode::DryRun, Origin::Local, true),
         ("Navigate across apps: find Search in Notes via Tools then Options then Advanced then find Downloads in Safari via More then Menu then find Today in Calendar then find Help in Finder", Mode::DryRun, Origin::Local, true),
         (ACROSS, Mode::Drive, Origin::Local, false),
         (ACROSS, Mode::Yolo, Origin::Local, true),

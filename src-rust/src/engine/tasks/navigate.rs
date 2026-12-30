@@ -104,7 +104,7 @@ fn across(text: &str) -> Option<Task> {
         }
         // Share the single-app safety and label checks, including region qualifiers.
         let Task::Navigate(mut parsed) =
-            single(&format!("Open {app} and find {label} in this window{via}"))?
+            single(&format!("Open {raw} and find {label} in this window{via}"))?
         else {
             return None;
         };
