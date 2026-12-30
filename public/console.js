@@ -817,7 +817,10 @@ export function consoleUI(ctx) {
       const input = $('#goal')
       if (!input.value.trim()) input.value = starter
       input.focus()
-      if (input.value === starter) input.setSelectionRange(6, input.value.length)
+      if (input.value === starter) {
+        const prefix = 'Navigate across apps: '
+        input.setSelectionRange(starter.startsWith(prefix) ? prefix.length : 6, input.value.length)
+      }
       return
     }
     if (kind) return chooseLog(kind)

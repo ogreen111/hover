@@ -1,6 +1,7 @@
 //! Find a destination without activating it. Only reviewed navigation buttons
 //! can be pressed, with a fresh observation between steps.
 use super::*;
+use crate::engine::launch::Handoff;
 
 pub(in crate::engine) struct Route {
     app: Option<&'static str>,
@@ -36,10 +37,12 @@ impl Redirect {
             text.len() <= 128 && !text.contains(char::is_control) && !redactor.secret(text),
             "Use a short plain control name."
         );
-        let Some(Task::Navigate(route)) = parse(&format!("Navigate in this window to {text}"))
+        let Some(Task::Navigate(mut routes)) =
+            single(&format!("Navigate in this window to {text}"))
         else {
             bail!("Name one visible control.");
         };
+        let route = routes.pop().context("Name one visible control.")?;
         ensure!(
             route.app.is_none() && route.via.is_empty() && !command(&route.destination),
             "Name only the destination."
@@ -60,6 +63,62 @@ impl std::fmt::Display for Redirect {
 impl std::error::Error for Redirect {}
 
 pub(super) fn parse(text: &str) -> Option<Task> {
+    let core = crate::utterance::core(text);
+    if core
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("navigate"))
+    {
+        let normalized = core
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if let Some(rest) = normalized.strip_prefix("navigate across apps") {
+            let invalid = Task::Invalid("Name two to four different apps and up to five navigation buttons. Try “Navigate across apps: find Search in Notes then find Downloads in Safari”.");
+            if text.contains(char::is_control) || !rest.starts_with([' ', ':']) {
+                return Some(invalid);
+            }
+            return Some(across(rest.strip_prefix(':').unwrap_or(rest).trim()).unwrap_or(invalid));
+        }
+    }
+    single(text)
+}
+
+fn across(text: &str) -> Option<Task> {
+    let mut routes: Vec<Route> = Vec::new();
+    let mut remaining = LIMIT;
+    for leg in text
+        .strip_prefix("find ")?
+        .replace(", then ", " then ")
+        .split(" then find ")
+    {
+        if routes.len() == 4 {
+            return None;
+        }
+        let (goal, via) = leg.split_at(leg.find(" via ").unwrap_or(leg.len()));
+        let (label, raw) = goal.rsplit_once(" in ")?;
+        let app = navigation::application(raw)?;
+        if routes.iter().any(|r| r.app == Some(app)) {
+            return None;
+        }
+        // Share the single-app safety and label checks, including region qualifiers.
+        let Task::Navigate(mut parsed) =
+            single(&format!("Open {app} and find {label} in this window{via}"))?
+        else {
+            return None;
+        };
+        let route = parsed.pop()?;
+        if route.app != Some(app) || guard::danger(&route.destination) {
+            return None;
+        }
+        remaining = remaining.checked_sub(route.via.len())?;
+        routes.push(route);
+    }
+    (routes.len() >= 2).then_some(Task::Navigate(routes))
+}
+
+fn single(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)^open\s+(.+?)\s+(?:and|then)\s+((?:find|take\s+me\s+to)\b.*)$").unwrap()
@@ -174,13 +233,13 @@ pub(super) fn parse(text: &str) -> Option<Task> {
     {
         return Some(invalid);
     }
-    Some(Task::Navigate(Route {
+    Some(Task::Navigate(vec![Route {
         app,
         explicit_navigation: verb == "navigate",
         destination: destination.into(),
         via,
         region,
-    }))
+    }]))
 }
 
 struct Pin {
@@ -224,27 +283,47 @@ fn visible(f: &Frame, t: &Target) -> bool {
     screen_map::layout::describe(t, f.window.bounds, f.document).is_some()
 }
 
+enum Outcome {
+    Located {
+        area: &'static str,
+        redirected: bool,
+        clicks: usize,
+    },
+    Preview(Value),
+}
+
 impl Run<'_> {
     pub(super) async fn navigate_window(
         &mut self,
         c: &Session<'_>,
-        mut route: Route,
+        routes: Vec<Route>,
     ) -> Result<Value> {
+        let total = routes.len();
+        let across = total > 1;
         ensure!(
             self.origin == Origin::Local
                 || (self.origin == Origin::Voice
                     && self.chat.is_some()
-                    && route.explicit_navigation
-                    && route.app.is_none()
-                    && !route.via.is_empty()),
+                    && matches!(routes.as_slice(), [route] if route.explicit_navigation && route.app.is_none() && !route.via.is_empty())),
             "Type navigation requests directly in Hover."
         );
-        for label in route.via.iter().chain([&route.destination]) {
+        for label in routes
+            .iter()
+            .flat_map(|r| r.via.iter().chain([&r.destination]))
+        {
             ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
         }
         let preview = "Locate the destination, review each intermediate click and stop before activating the destination.";
         if matches!(self.mode, Mode::DryRun | Mode::Guide) {
-            let preview = match route.app {
+            let preview = match routes[0].app {
+                _ if across => format!(
+                    "Visit {} in order. {preview}",
+                    routes
+                        .iter()
+                        .filter_map(|r| r.app)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 Some(app) => format!("Open {app}. {preview}"),
                 None => preview.to_owned(),
             };
@@ -259,29 +338,104 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         self.via = "Direct · Reviewed navigation".into();
-        let mut f = if let Some(app) = route.app {
-            self.check_drive_mode()?;
-            self.engine.device.require_control()?;
-            self.sequence_started = true;
-            let launch = self
-                .launch(c, navigation::Navigation::app(app), None, 0., true)
-                .await?;
-            let pid = launch
-                .pid
-                .filter(|&pid| pid != 0 && launch.window != 0)
-                .context("Could not verify the launched window.")?;
-            self.check_drive_mode()?;
-            let frame = self
-                .agent_observation(false, Some((pid, launch.window)))
-                .await?;
-            ensure!(
-                navigation::same_app(app, &frame.window.app),
-                "The launched app changed."
-            );
-            frame
+        let mut handoff = if across {
+            Handoff::First
         } else {
-            self.agent_observation(false, None).await?
+            Handoff::Single
         };
+        if across {
+            let steps = routes
+                .iter()
+                .filter_map(|r| r.app)
+                .map(|app| format!("Find a control in {app}"))
+                .collect::<Vec<_>>();
+            self.engine
+                .event("plan", json!({"req_id":self.id,"steps":steps}));
+        }
+        let mut hops = 0;
+        for (i, route) in routes.into_iter().enumerate() {
+            self.ready().await?;
+            if across {
+                self.report(i, total, "running", "Checking the next app");
+            }
+            let f = if let Some(app) = route.app {
+                ensure!(
+                    self.engine.prefs.read().unwrap().screen,
+                    "Screen access disabled."
+                );
+                self.check_drive_mode()?;
+                self.engine.device.require_control()?;
+                self.sequence_started = true;
+                let launch = self
+                    .launch_from(c, navigation::Navigation::app(app), None, 0., true, handoff)
+                    .await?;
+                let pid = launch
+                    .pid
+                    .filter(|&pid| pid != 0 && launch.window != 0)
+                    .context("Could not verify the launched window.")?;
+                self.check_drive_mode()?;
+                let frame = self
+                    .agent_observation(false, Some((pid, launch.window)))
+                    .await?;
+                ensure!(
+                    navigation::same_app(app, &frame.window.app),
+                    "The launched app changed."
+                );
+                handoff = Handoff::Next {
+                    app,
+                    pid,
+                    window: launch.window,
+                };
+                frame
+            } else {
+                self.agent_observation(false, None).await?
+            };
+            let (area, redirected, clicks) =
+                match self.locate_control(c, route, f, hops, across).await? {
+                    Outcome::Preview(value) => return Ok(value),
+                    Outcome::Located {
+                        area,
+                        redirected,
+                        clicks,
+                    } => (area, redirected, clicks),
+                };
+            hops += clicks;
+            let completed = if redirected { i } else { i + 1 };
+            if across {
+                if redirected {
+                    self.report(i, total, "stopped", "Route changed");
+                } else {
+                    self.report(completed, total, "running", "Destination located");
+                    if completed < total {
+                        continue;
+                    }
+                }
+            }
+            let mut answer = format!("Found the destination in the {area}. I left it untouched.");
+            let mut result = json!({"verified":true,"located":true,"hops":hops,"redirected":redirected,"area":area});
+            if across {
+                result["appsCompleted"] = json!(completed);
+                let summary = if redirected {
+                    format!("Stopped the original route after {completed} of {total} apps.")
+                } else {
+                    format!("Located controls in all {total} apps.")
+                };
+                answer = format!("{summary} {answer}");
+            }
+            result["answer"] = json!(answer);
+            return Ok(result);
+        }
+        bail!("Missing navigation destination.")
+    }
+
+    async fn locate_control(
+        &mut self,
+        c: &Session<'_>,
+        mut route: Route,
+        mut f: Frame,
+        prior: usize,
+        across: bool,
+    ) -> Result<Outcome> {
         let mut pin = Pin {
             window: f.window.clone(),
             document: f.document,
@@ -308,12 +462,16 @@ impl Run<'_> {
                 if stable {
                     break;
                 }
-                self.report(
-                    used.len(),
-                    LIMIT + 1,
-                    "recovering",
-                    "Waiting for the window to settle",
-                );
+                if across {
+                    self.update_progress("recovering", "Waiting for the window to settle");
+                } else {
+                    self.report(
+                        used.len(),
+                        LIMIT + 1,
+                        "recovering",
+                        "Waiting for the window to settle",
+                    );
+                }
             }
             ensure!(stable, "The window is still changing. No further clicks.");
             self.ready().await?;
@@ -343,15 +501,19 @@ impl Run<'_> {
                     None,
                     Some(target.rect),
                 )?;
-                self.report(
-                    used.len() + 1,
-                    used.len() + 1,
-                    "running",
-                    "Destination located",
-                );
-                return Ok(
-                    json!({"verified":true,"located":true,"hops":used.len(),"redirected":redirected,"area":area,"answer":format!("Found the destination in the {area}. I left it untouched.")}),
-                );
+                if !across {
+                    self.report(
+                        used.len() + 1,
+                        used.len() + 1,
+                        "running",
+                        "Destination located",
+                    );
+                }
+                return Ok(Outcome::Located {
+                    area,
+                    redirected,
+                    clicks: used.len(),
+                });
             }
             ensure!(
                 !redirected,
@@ -360,6 +522,10 @@ impl Run<'_> {
             ensure!(
                 !f.targets.iter().any(|t| name(t) == route.destination),
                 "The destination is in a different region. Check the requested position."
+            );
+            ensure!(
+                !across || prior + used.len() < LIMIT,
+                "Reached the shared five-click limit across apps."
             );
             ensure!(
                 used.len() < LIMIT && !visited.contains(&f.content_identity()),
@@ -410,13 +576,17 @@ impl Run<'_> {
                 matches!(action.gesture, Gesture::Click) && action.target == *t,
                 "Navigation target changed."
             );
-            self.step = used.len() + 1;
-            self.report(
-                used.len(),
-                LIMIT + 1,
-                "running",
-                "Review the next navigation button",
-            );
+            self.step = prior + used.len() + 1;
+            if across {
+                self.update_progress("running", "Review the next navigation button");
+            } else {
+                self.report(
+                    used.len(),
+                    LIMIT + 1,
+                    "running",
+                    "Review the next navigation button",
+                );
+            }
             self.sequence_started = true;
             let mut checks = agent::ActionChecks::default();
             checks.seek = true;
@@ -425,18 +595,25 @@ impl Run<'_> {
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
                 .await
             {
-                Ok(Some(preview)) => return Ok(preview),
+                Ok(Some(preview)) => return Ok(Outcome::Preview(preview)),
                 Ok(None) => {}
                 Err(error) => {
                     let redirect = error.downcast::<Redirect>()?;
                     route = redirect.0;
                     redirected = true;
-                    self.report(
-                        used.len(),
-                        used.len() + 1,
-                        "running",
-                        "Skipped click. Looking for the new target",
-                    );
+                    if across {
+                        self.update_progress(
+                            "running",
+                            "Skipped click. Looking for the new target",
+                        );
+                    } else {
+                        self.report(
+                            used.len(),
+                            used.len() + 1,
+                            "running",
+                            "Skipped click. Looking for the new target",
+                        );
+                    }
                     self.check_drive_mode()?;
                     f = self
                         .agent_observation(false, Some((pin.window.pid, pin.window.id)))

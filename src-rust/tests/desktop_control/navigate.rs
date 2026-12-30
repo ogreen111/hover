@@ -684,3 +684,281 @@ async fn cross_app_redirect_stays_in_the_launched_window() {
     assert!(d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+const ACROSS: &str = "Navigate across apps: find Search in Notes then find Downloads in Safari";
+
+fn queue_notes(d: &ControlledDriver) {
+    queue_visit(d, app_view("Notes", &["Search"]));
+}
+
+fn queue_visit(d: &ControlledDriver, frame: Frame) {
+    // Verify the launch and recheck focus before opening the next app.
+    for _ in 0..2 {
+        d.launch_queue.lock().unwrap().push_back(LaunchInfo {
+            app: frame.window.app.clone(),
+            pid: frame.window.pid,
+            title: frame.window.title.clone(),
+            document: String::new(),
+            window: frame.window.id as u32,
+        });
+        d.observe_queue.lock().unwrap().push_back(Ok(frame.clone()));
+    }
+}
+
+fn safari(labels: &[&str]) -> Frame {
+    let mut f = app_view("Safari", labels);
+    f.window = sample_window("Safari", "Browser", 60, 600);
+    f
+}
+
+#[tokio::test]
+async fn phase46_locates_in_order_and_reports_last_area() {
+    let mut last = safari(&["Downloads"]);
+    last.targets[0].rect.x = 930.;
+    let d = ControlledDriver::new("macos", last);
+    queue_notes(&d);
+    let r = run_route(d.clone(), ACROSS, false, &["Notes", "Safari"])
+        .await
+        .unwrap();
+    assert_eq!(r["located"], true);
+    assert_eq!(r["appsCompleted"], 2);
+    assert_eq!(r["hops"], 0);
+    assert_eq!(r["redirected"], false);
+    assert_eq!(r["area"], "top right");
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase46_reviews_each_named_hop() {
+    let d = ControlledDriver::new("macos", safari(&["Tools"]));
+    queue_notes(&d);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
+        *f = match a.target.label.as_str() {
+            "Tools" => safari(&["Options"]),
+            "Options" => safari(&["Downloads"]),
+            _ => panic!("off route"),
+        };
+    }));
+    let goal = "Navigate across apps find Search in Notes, then find Downloads in Safari via Tools then Options";
+    let r = run_route(d, goal, true, &["Notes", "Safari"])
+        .await
+        .unwrap();
+    assert_eq!(r["appsCompleted"], 2);
+    assert_eq!(r["hops"], 2);
+}
+
+#[tokio::test]
+async fn phase46_focus_loss_before_handoff_blocks_next_launch() {
+    for case in ["app", "pid", "window"] {
+        let d = ControlledDriver::new("macos", safari(&["Downloads"]));
+        queue_notes(&d);
+        {
+            let mut launches = d.launch_queue.lock().unwrap();
+            let front = launches.back_mut().unwrap();
+            match case {
+                "app" => front.app = "Calendar".into(),
+                "pid" => front.pid += 1,
+                _ => front.window += 1,
+            }
+        }
+        assert!(
+            run_route(d.clone(), ACROSS, false, &["Notes"])
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase46_invalid_second_leg_never_opens_third_app() {
+    let goal = format!("{ACROSS} then find Today in Calendar");
+    for case in ["missing", "ambiguous", "app", "window"] {
+        let d = ControlledDriver::new("macos", safari(&["Downloads"]));
+        queue_notes(&d);
+        let mut f = safari(&["Downloads"]);
+        match case {
+            "missing" => f = safari(&["Help"]),
+            "ambiguous" => f = safari(&["Downloads", "Downloads"]),
+            "app" => f.window.app = "Calendar".into(),
+            _ => f.window.id += 1,
+        }
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(f.clone()), Ok(f)]);
+        assert!(
+            run_route(d.clone(), &goal, false, &["Notes", "Safari"])
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase46_redirect_or_stop_abandons_remaining_apps() {
+    for (stop, later) in [(false, false), (true, false), (false, true)] {
+        let d = ControlledDriver::new(
+            "macos",
+            if later {
+                safari(&["Tools", "Help"])
+            } else {
+                app_view("Notes", &["Tools", "Help"])
+            },
+        );
+        if later {
+            queue_notes(&d);
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let goal = if later {
+            "Navigate across apps: find Search in Notes then find Downloads in Safari via Tools then find Today in Calendar"
+        } else {
+            "Navigate across apps: find Search in Notes via Tools then find Downloads in Safari"
+        };
+        let (result, ()) =
+            tokio::join!(rt.run("route".into(), goal.into(), Origin::Local), async {
+                for _ in 0..300 {
+                    if let Some(card) = rt.card() {
+                        if stop {
+                            rt.stop();
+                        } else {
+                            rt.redirect_navigation(&card.nonce, "Help").unwrap();
+                        }
+                        assert!(rt.respond(&card.nonce, true).is_err());
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("no review");
+            });
+        if stop {
+            assert!(result.is_err());
+        } else {
+            let r = result.unwrap();
+            assert_eq!(r["located"], true);
+            assert_eq!(r["appsCompleted"], usize::from(later));
+            assert_eq!(r["redirected"], true);
+            assert_eq!(r["hops"], 0);
+        }
+        assert_eq!(
+            d.launches(),
+            if later {
+                vec!["Notes", "Safari"]
+            } else {
+                vec!["Notes"]
+            }
+        );
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase46_validates_entire_plan_and_previews_without_launch_or_read() {
+    for (goal, mode, origin, screen) in [
+        (ACROSS, Mode::DryRun, Origin::Local, true),
+        (ACROSS, Mode::Guide, Origin::Local, true),
+        ("Navigate across apps: find Search in Notes via Tools then Options then Advanced then find Downloads in Safari via More then Menu then find Today in Calendar then find Help in Finder", Mode::DryRun, Origin::Local, true),
+        (ACROSS, Mode::Drive, Origin::Local, false),
+        (ACROSS, Mode::Yolo, Origin::Local, true),
+        (ACROSS, Mode::Drive, Origin::Mcp, true),
+        (ACROSS, Mode::Drive, Origin::Voice, true),
+    ].into_iter().chain([
+        "Navigate across apps: find Search in Notes",
+        "Navigate across apps: find Search in Notes then find Help in Apple Notes",
+        "Navigate across apps: find Search in Notes then find Help in Unknown",
+        "Navigate across apps: find Search in Notes then find Help in Safari via Delete",
+        "Navigate across apps: find Search in Notes via Tools then Options then Advanced then find Help in Safari via More then Menu then Settings",
+        "Navigate across apps: find Search in Notes then find Downloads in Safari then find Today in Calendar then find Help in Finder then find Edit in TextEdit",
+    ].map(|goal| (goal, Mode::Drive, Origin::Local, true))) {
+        let f = app_view("Notes", &["Search"]);
+        let d = ControlledDriver::new("macos", f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, screen);
+        let r = rt.run("route".into(), goal.into(), origin).await;
+        assert_eq!(r.is_ok(), matches!(mode, Mode::DryRun | Mode::Guide), "{goal}: {r:?}");
+        assert_eq!(brain.call_count(), 0, "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.launches().is_empty() && d.actions().is_empty(), "{goal}");
+    }
+}
+
+#[tokio::test]
+async fn phase46_requires_typed_input_on_mac() {
+    for platform in ["macos", "windows"] {
+        let f = app_view("Notes", &["Search"]);
+        let d = ControlledDriver::new(platform, f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = if platform == "macos" {
+            rt.run_local_voice("dictated".into(), ACROSS.into()).await
+        } else {
+            rt.run("route".into(), ACROSS.into(), Origin::Local).await
+        };
+        assert!(result.is_err());
+        assert_eq!(brain.call_count(), 0);
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.launches().is_empty() && d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase46_four_distinct_apps_finish_in_order() {
+    let d = ControlledDriver::new("macos", app_view("Finder", &["Help"]));
+    queue_notes(&d);
+    queue_visit(&d, safari(&["Downloads"]));
+    queue_visit(&d, app_view("Calendar", &["Today"]));
+    let goal = format!("{ACROSS} then find Today in Calendar then find Help in Finder");
+    let r = run_route(
+        d.clone(),
+        &goal,
+        false,
+        &["Notes", "Safari", "Calendar", "Finder"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["appsCompleted"], 4);
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase46_discovered_clicks_share_one_budget_across_apps() {
+    let d = ControlledDriver::new("macos", app_view("Notes", &["More"]));
+    queue_visit(&d, app_view("Notes", &["More"]));
+    let driver = Arc::downgrade(&d);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+        let label = match a.target.label.as_str() {
+            "More" => {
+                let d = driver.upgrade().unwrap();
+                let found = app_view("Notes", &["Search"]);
+                d.observe_queue.lock().unwrap().extend([
+                    Ok(found.clone()),
+                    Ok(found.clone()),
+                    Ok(found),
+                ]);
+                "Show sidebar"
+            }
+            "Show sidebar" => "All tools",
+            "All tools" => "Show menu",
+            "Show menu" => "Show more",
+            "Show more" => "Open menu",
+            _ => panic!("exceeded shared navigation limit"),
+        };
+        *f = safari(&[label]);
+    }));
+    let error = run_route(d.clone(), ACROSS, true, &["Notes", "Safari"])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Located 1 of 2"), "{error}");
+    assert!(
+        error.to_string().contains("shared five-click limit"),
+        "{error}"
+    );
+    assert_eq!(d.actions().len(), 5);
+}

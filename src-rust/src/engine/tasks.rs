@@ -34,7 +34,7 @@ pub(super) enum Task {
     },
     CheckFields(Vec<&'static str>),
     Fill(Vec<(&'static str, String)>),
-    Navigate(navigate::Route),
+    Navigate(Vec<navigate::Route>),
     Guide(explicit::spatial::Guide),
     Create(OrganizerItem),
     SaveBrief {
@@ -57,6 +57,7 @@ impl Task {
             Self::Site { .. } => "Follow links on the current site",
             Self::CheckFields(_) => "Check empty browser fields",
             Self::Fill(_) => "Review browser fields",
+            Self::Navigate(routes) if routes.len() > 1 => "Find controls across apps",
             Self::Navigate(_) => "Find a control with reviewed navigation",
             Self::Guide(_) => "Inspect window controls",
             Self::SaveBrief { textedit: true, .. } => "Draft research in TextEdit",
@@ -641,8 +642,17 @@ impl Run<'_> {
         if let Task::CheckFields(labels) = task {
             return self.browser_fields(c, labels, None).await;
         }
-        if let Task::Navigate(route) = task {
-            return self.navigate_window(c, route).await;
+        if let Task::Navigate(routes) = task {
+            let across = routes.len() > 1;
+            let result = self.navigate_window(c, routes).await;
+            if across {
+                if let Some((done, total)) = self.progress {
+                    return result.map_err(|err| anyhow::anyhow!(
+                        "Located {done} of {total} destinations. Apps opened so far stay open. {err}"
+                    ));
+                }
+            }
+            return result;
         }
         if let Task::Guide(guide) = task {
             return self.guide_window(c, guide).await;

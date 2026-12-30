@@ -36,7 +36,7 @@ pub(super) fn search_matches(terms: &str, document: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum Handoff {
+pub(super) enum Handoff {
     Single,
     First,
     Next {
@@ -223,7 +223,7 @@ impl Run<'_> {
             .await
     }
 
-    async fn launch_from(
+    pub(super) async fn launch_from(
         &mut self,
         c: &Session<'_>,
         mut nav: Navigation,

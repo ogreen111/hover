@@ -226,6 +226,7 @@ const starters = `<div class="starters">
   <h2>Try a task</h2>
   <button data-starter="Open Notes"><span>${icon('cursor-click')}</span><b>Open an app to test Hover</b><small>First step</small>${icon('arrow-up-left')}</button>
   <button data-starter="Find Settings in this window"><span>${icon('cursor-click')}</span><b>Find Settings in this window</b><small>Review clicks</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Navigate across apps: find Search in Notes then find Downloads in Safari"><span>${icon('cursor-click')}</span><b>Find controls across apps</b><small>Notes → Safari</small>${icon('arrow-up-left')}</button>
   <button data-starter="Show me how to search"><span>${icon('monitor')}</span><b>Show me how to search</b><small>Highlight first step</small>${icon('arrow-up-left')}</button>
   <button data-starter="Plan how to fill out this form"><span>${icon('monitor')}</span><b>Plan how to fill out this form</b><small>Read only</small>${icon('arrow-up-left')}</button>
   <button data-starter="Follow windows in this app"><span>${icon('monitor')}</span><b>Follow windows in this app<br><small>Follows the active window until you switch apps</small></b><small>Local only · 1 minute by default</small>${icon('arrow-up-left')}</button>

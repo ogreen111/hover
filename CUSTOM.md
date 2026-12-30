@@ -598,6 +598,12 @@ During a short **Watch for** task, say **Change the target to the Preview button
 
 Fish Realtime checks the final transcript against the watch or review active when speech began. Other providers match the active target when Hover receives the tool request. Without a pending watch or navigation review, requests like “Find cheaper flights instead” or “Change the destination to Dallas” remain ordinary conversation. If the card stays open, use **Change target** or cancel. Requests to open an app first, typed routes and long window monitors remain separate.
 
+### Phase 46 — Find controls across apps
+
+On Mac, enable **Read the active window** in Safety mode. Choose **Find controls across apps** or type **Navigate across apps: find Search in Notes then find Downloads in Safari**. Guide and Dry Run preview the app order without opening apps or reading windows. Only typed local requests can start a route.
+
+Name two to four different supported apps. Hover checks the whole request first, then opens each app in order and points to its destination without clicking it. To specify intermediate buttons, try **Navigate across apps: find Search in Notes then find Downloads in Safari via Tools then Options**. Button names must match visible controls. Each intermediate click requires review, with a maximum of five clicks across all apps. Hover stops if it loses the expected window, cannot verify a unique destination or runs out of safe steps. **Change target** skips the pending click, looks in the current window and cancels the remaining app visits. Stopping leaves previously opened apps and approved clicks in place.
+
 ### Numbered form fields and reviewed navigation
 
 On Mac, try **Number the fields in this form**. Hover briefly outlines up to eight eligible fields together after checking that their locations are stable. Search boxes are excluded. Keep the fields inside one display’s work area. The numbers do not type, submit, or grant permission to fill the form.
