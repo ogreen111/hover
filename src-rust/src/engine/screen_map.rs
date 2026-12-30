@@ -46,6 +46,13 @@ pub(super) fn parse(text: &str) -> Option<Query> {
     )).unwrap()
     });
     let m = FIND.captures(&lower)?;
+    // Preserve explicit OCR phrases while retaining bare "text field" and "text area".
+    if !lower.starts_with("show me ")
+        && m.get(1)
+            .is_some_and(|v| v.as_str() == "text" || v.as_str().starts_with("text "))
+    {
+        return None;
+    }
     Some(Query::Find {
         label: m.get(1).map_or("", |v| v.as_str()).to_owned(),
         role: m[2].to_string(),

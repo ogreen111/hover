@@ -382,6 +382,17 @@ mod tests {
     use super::*;
     use crate::model::Rect;
 
+    #[test]
+    fn explicit_text_before_a_named_role_still_uses_vision() {
+        let Some(Task::Guide(g)) = parse("Point to the text Subject field in the top right") else {
+            panic!("expected a guide");
+        };
+        assert!(g.visual);
+        assert_eq!(g.label.as_deref(), Some("Subject field"));
+        assert_eq!(g.region, "top right");
+        assert!(matches!(parse("Where is the text field"), Some(Task::Guide(g)) if !g.visual));
+    }
+
     fn frame() -> Frame {
         let mut f = Frame::default();
         f.window.bounds = Rect {
