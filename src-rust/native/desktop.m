@@ -681,6 +681,13 @@ static NSString *validText(id v) {
     NSUInteger end = [s rangeOfComposedCharacterSequenceAtIndex:1600].location;
     return [s substringToIndex:end ?: 1600];
 }
+// Scanning and hit testing must agree on the same Accessibility identity.
+static NSString *controlRole(NSString *role, NSString *subrole) {
+    if (([role isEqual:@"AXCheckBox"] && [subrole isEqual:@"AXSwitch"]) ||
+        ([role isEqual:@"AXRadioButton"] && [subrole isEqual:@"AXTabButton"]))
+        return subrole;
+    return role;
+}
 static NSArray *browserAttributes(AXUIElementRef element) {
     static NSArray *names;
     static dispatch_once_t once;
@@ -2004,10 +2011,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
                 targets.count < 240) {
                 // Preserve explicit subroles. AXTabButton must not inherit AXTab click policy.
-                NSString *subrole = validText(v[1]);
-                if (([role isEqual:@"AXCheckBox"] && [subrole isEqual:@"AXSwitch"]) ||
-                    ([role isEqual:@"AXRadioButton"] && [subrole isEqual:@"AXTabButton"]))
-                    role = subrole;
+                role = controlRole(role, validText(v[1]));
                 [targets addObject:@{
                     @"role" : role,
                     @"label" : label.length ? label : @"Text field",
@@ -2694,9 +2698,7 @@ bool rd_gesture_target(int pid, const char *role, const char *label, double x, d
             v = readAttributes(element);
             if (v.count < 11 || ([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]))
                 return false;
-            NSString *kind = validText(v[0]);
-            if ([kind isEqual:@"AXRadioButton"] && [validText(v[1]) isEqual:@"AXTabButton"])
-                kind = @"AXTabButton";
+            NSString *kind = controlRole(validText(v[0]), validText(v[1]));
             if ([kind isEqual:wanted] && CGRectEqualToRect(boundsOf(v[5], v[6]), expected)) break;
             if (depth >= 8 || ![@[@"AXStaticText", @"AXImage", @"AXGroup", @"AXCell"] containsObject:kind])
                 return false;

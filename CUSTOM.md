@@ -624,6 +624,14 @@ Check the app and action on the review card before approving. Hover uses macOS A
 
 Hover reports sending the gesture once. Check the app for the outcome before repeating it. A double-click can open an item, and a drag can move data. If interrupted during a drag, Hover attempts to release at the starting point. It cannot undo an app's response.
 
+### Phase 49 — Explore controls by number
+
+On Mac, use Safety mode with **Read the active window** enabled. Bring the window forward, then type **Number the controls in this window** in Hover. The first eight eligible buttons, links, tabs, checkboxes and switches are numbered from top to bottom, left to right on the same row. Use **Number the buttons in this window** for a smaller set.
+
+The outlines fade after a few seconds. For 30 seconds from the original map, type **Highlight number 2** to emphasize a marker and learn its control type and location. **Next marker** starts at 1 or advances one position. **Previous marker** starts at the last marker or moves back one. At either end, the selection stays in place. **Show markers again** brings back the overview and resets the selection. **Clear markers** ends the session.
+
+Keep the controls on one display. If the window or controls change, a dialog appears, or a marker is covered, make a fresh map. Hover checks the window on each request. It does not continuously track movement between requests. The numbers are for guidance only. Hover never clicks, types or grants approval through a marker. Guide and Dry Run preview the request without reading the window.
+
 ### Numbered form fields and reviewed navigation
 
 On Mac, try **Number the fields in this form**. Hover briefly outlines up to eight eligible fields together after checking that their locations are stable. Search boxes are excluded. Keep the fields inside one display’s work area. The numbers do not type, submit, or grant permission to fill the form.

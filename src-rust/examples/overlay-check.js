@@ -22,10 +22,12 @@
     const reticle = $('.reticle')
     if (!reticle) return 'Missing reticle'
     const fields = [...document.querySelectorAll('.field-markers > div')]
-    if (step === 3) {
+    if (step === 3 || step === 4) {
       if (!reticle.hidden || !$('.label').hidden || fields.length !== 2) return 'Missing field markers'
       data.fields = []
       for (const [i, field] of fields.entries()) {
+        if ((field.getAttribute('aria-current') === 'true') !== (step === 4 && i === 1))
+          return 'Wrong marker emphasized'
         const badge = field.querySelector('span')
         if (!visible(field) || !visible(badge) || badge.textContent !== String(i + 1) ||
             getComputedStyle(field).pointerEvents !== 'none') return 'Invalid field badge'

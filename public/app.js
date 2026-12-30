@@ -1593,7 +1593,9 @@ function renderOverlay(kind, payload) {
       marker.style.width = w + 'px'
       marker.style.height = h + 'px'
       const badge = document.createElement('span')
-      badge.textContent = String(nodes.length + 1)
+      const number = nodes.length + 1
+      if (payload.active === number) marker.setAttribute('aria-current', 'true')
+      badge.textContent = String(number)
       marker.append(badge)
       nodes.push(marker)
     }

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
-import { overlay } from '../public/layout.js'
+import { consoleView, overlay } from '../public/layout.js'
 
 const app = readFileSync('public/app.js', 'utf8')
 const handler = app.slice(
@@ -32,6 +32,9 @@ function setup() {
     document: {
       createElement: () => ({
         style: {},
+        setAttribute(name, value) {
+          this[name] = value
+        },
         append(child) {
           this.child = child
         },
@@ -98,4 +101,34 @@ test('label, focus and unknown events remove stale numbers', () => {
   assert.equal(label.textContent, 'Ready')
   assert.equal(step.textContent, '02')
   assert.equal(reticle.dataset.phase, 'point')
+})
+
+test('active is one-based and moves or clears without hiding any numbers', () => {
+  const { layer, event } = setup()
+  const rects = [rect, { ...rect, y: 30 }, { ...rect, y: 60 }]
+  for (const active of [2, 3, 1, null, undefined, 0, -1, 4, 1.5, '2', true]) {
+    event('field_markers', { rects, active })
+    assert.deepEqual(layer.nodes.map((node) => node.child.textContent), ['1', '2', '3'])
+    const current = layer.nodes.filter((node) => node['aria-current'] === 'true')
+    assert.deepEqual(current.map((node) => node.child.textContent), [1, 2, 3].includes(active) ? [String(active)] : [])
+  }
+})
+
+test('numbering starter explains follow-ups and only fills an empty composer', () => {
+  const starter = 'Number the controls in this window'
+  const button = consoleView().match(/<button data-starter="Number the controls in this window".*?<\/button>/)?.[0]
+  for (const command of ['Highlight number 2', 'Next marker', 'Previous marker', 'Show markers again']) {
+    assert.ok(button?.includes(command), command)
+  }
+  const source = readFileSync('public/console.js', 'utf8')
+  const branch = source.slice(source.indexOf('const starter = b.dataset.starter'), source.indexOf('if (kind) return chooseLog(kind)'))
+  const input = { value: '', focus() {}, setSelectionRange() {} }
+  const click = runInNewContext('(b) => {' + branch + '}', {
+    $: (selector) => selector === '#goal' && input,
+  })
+  click({ dataset: { starter } })
+  assert.equal(input.value, starter)
+  input.value = 'My draft'
+  click({ dataset: { starter } })
+  assert.equal(input.value, 'My draft')
 })

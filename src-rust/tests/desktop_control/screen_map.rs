@@ -1772,3 +1772,258 @@ async fn window_monitor_phase44_counts_a_new_control_only_once() {
     assert_eq!(brain.call_count(), 0);
     assert!(d.actions().is_empty());
 }
+
+const NUMBER_CONTROLS: &str = "Number the controls in this window";
+
+fn marker_driver(frame: Frame) -> Arc<ControlledDriver> {
+    let front = (frame.window.pid, frame.window.id);
+    let driver = ControlledDriver::new("macos", frame);
+    *driver.front.lock().unwrap() = Some(front);
+    driver
+}
+
+fn assert_marker_privacy(driver: &ControlledDriver, brain: &ScriptedBrain, events: &EventLog) {
+    assert!(driver.actions().is_empty() && driver.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+    assert!(!format!("{:?}", events.lock().unwrap()).contains("PrivateDraft"));
+}
+
+fn assert_marker_map(
+    reply: &Value,
+    events: &EventLog,
+    count: usize,
+    active: Option<usize>,
+) -> Vec<Value> {
+    assert_eq!(reply["verified"], true);
+    assert_eq!(reply["executed"], false);
+    assert_eq!(reply["markers"], count);
+    let expected = Value::from(active);
+    assert_eq!(reply.get("active"), Some(&expected));
+    assert!(!reply.to_string().contains("PrivateDraft"));
+    let log = events.lock().unwrap();
+    let (_, map) = log
+        .iter()
+        .rev()
+        .find(|(kind, _)| kind == "field_markers")
+        .unwrap();
+    assert_eq!(map["active"], expected);
+    let rects = map["rects"].as_array().unwrap();
+    assert_eq!(rects.len(), count);
+    rects.clone()
+}
+
+#[tokio::test]
+async fn phase49_numbers_eligible_controls_in_reading_order_and_filters_buttons() {
+    let mut frame = scene(
+        "Notes",
+        &[
+            ("AXSwitch", "PrivateDraft", 400., 300.),
+            ("AXButton", "PrivateDraft B", 300., 100.),
+            ("AXLink", "Reference", 100., 100.),
+            ("AXTextField", "Subject", 100., 50.),
+            ("AXTab", "Details", 200., 200.),
+            ("AXCheckBox", "Option", 100., 200.),
+            ("AXButton", "Editable", 500., 100.),
+            ("AXButton", "PrivateDraft A", 100., 300.),
+            ("AXLink", "More", 200., 300.),
+            ("AXButton", "Other", 300., 300.),
+        ],
+    );
+    frame.targets[6].editable = true;
+    for (goal, order) in [
+        (NUMBER_CONTROLS, &[2usize, 1, 5, 4, 7, 8, 9, 0][..]),
+        ("Number the buttons in this window", &[1, 7, 9][..]),
+    ] {
+        let driver = marker_driver(frame.clone());
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let reply = rt
+            .run("map".into(), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_marker_privacy(&driver, &brain, &events);
+        let rects = assert_marker_map(&reply, &events, order.len(), None);
+        for (rect, &index) in rects.iter().zip(order) {
+            assert_eq!(
+                *rect,
+                serde_json::to_value(frame.targets[index].rect).unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase49_navigates_reshows_and_clears_the_current_map() {
+    let driver = marker_driver(scene(
+        "Notes",
+        &[
+            ("AXButton", "PrivateDraft", 100., 100.),
+            ("AXLink", "More", 300., 100.),
+            ("AXButton", "Other", 500., 100.),
+        ],
+    ));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+    for (i, (goal, active)) in [
+        (NUMBER_CONTROLS, None),
+        ("Next marker", Some(1)),
+        ("Next marker", Some(2)),
+        ("Next marker", Some(3)),
+        ("Next marker", Some(3)),
+        ("Previous marker", Some(2)),
+        ("Previous marker", Some(1)),
+        ("Previous marker", Some(1)),
+        ("Show markers again", None),
+        ("Previous marker", Some(3)),
+        ("Show markers again", None),
+        ("Highlight number 2", Some(2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        events.lock().unwrap().clear();
+        let reply = rt
+            .run(format!("navigate-{i}"), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_marker_privacy(&driver, &brain, &events);
+        assert_marker_map(&reply, &events, 3, active);
+        if i == 0 {
+            assert!(rt
+                .run("outside".into(), "Highlight number 8".into(), Origin::Local)
+                .await
+                .is_err());
+        }
+    }
+    rt.run("clear".into(), "Clear markers".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(rt
+        .run("after".into(), "Next marker".into(), Origin::Local)
+        .await
+        .is_err());
+    assert_marker_privacy(&driver, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase49_rejects_stale_missing_and_out_of_range_markers() {
+    for case in [
+        "missing",
+        "range",
+        "stop",
+        "covered",
+        "dialog",
+        "lost focus",
+        "window",
+        "label",
+        "moved",
+        "protected",
+        "remote",
+    ] {
+        let mut frame = scene("Notes", &[("AXButton", "PrivateDraft", 100., 100.)]);
+        let driver = marker_driver(frame.clone());
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        if case != "missing" {
+            rt.run("map".into(), NUMBER_CONTROLS.into(), Origin::Local)
+                .await
+                .unwrap();
+            events.lock().unwrap().clear();
+        }
+        match case {
+            "window" => {
+                frame.window.id += 1;
+                *driver.front.lock().unwrap() = Some((frame.window.pid, frame.window.id));
+            }
+            "stop" => rt.stop(),
+            "covered" => *driver.covered.lock().unwrap() = Some("PrivateDraft".into()),
+            "dialog" => driver.dialog.store(true, SeqCst),
+            "lost focus" => *driver.front.lock().unwrap() = None,
+            "label" => frame.targets[0].label = "PrivateDraft changed".into(),
+            "moved" => frame.targets[0].rect.x += 100.,
+            "protected" => frame.targets[0].protected = true,
+            _ => {}
+        }
+        *driver.steady_frame.lock().unwrap() = frame;
+        let goal = if case == "range" {
+            "Highlight number 2"
+        } else {
+            "Next marker"
+        };
+        let origin = if case == "remote" {
+            Origin::Mcp
+        } else {
+            Origin::Local
+        };
+        let reply = rt.run("invalid".into(), goal.into(), origin).await;
+        assert!(reply.is_err(), "{case}: {reply:?}");
+        assert!(!format!("{reply:?}").contains("PrivateDraft"));
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, payload)| kind == "field_markers"
+                    && payload["rects"].as_array().is_some_and(|r| !r.is_empty())),
+            "{case}"
+        );
+        assert_marker_privacy(&driver, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase49_blocks_unsafe_maps_and_previews_without_reading() {
+    for case in [
+        "overlap",
+        "protected",
+        "voice",
+        "remote",
+        "screen off",
+        "guide",
+        "dry run",
+    ] {
+        let mut frame = scene(
+            "Notes",
+            &[
+                ("AXButton", "PrivateDraft", 100., 100.),
+                ("AXLink", "More", 300., 100.),
+            ],
+        );
+        match case {
+            "overlap" => frame.targets[1].rect.x = 120.,
+            "protected" => frame.targets[1].protected = true,
+            _ => {}
+        }
+        let driver = marker_driver(frame.clone());
+        driver.observe_queue.lock().unwrap().push_back(Ok(frame));
+        let brain = ScriptedBrain::new(vec![]);
+        let mode = match case {
+            "guide" => Mode::Guide,
+            "dry run" => Mode::DryRun,
+            _ => Mode::Drive,
+        };
+        let origin = match case {
+            "voice" => Origin::Voice,
+            "remote" => Origin::Mcp,
+            _ => Origin::Local,
+        };
+        let (rt, events, _dir) =
+            runtime_with(driver.clone(), brain.clone(), mode, case != "screen off");
+        let reply = rt.run("map".into(), NUMBER_CONTROLS.into(), origin).await;
+        if matches!(mode, Mode::Guide | Mode::DryRun) {
+            assert_eq!(reply.unwrap()["executed"], false);
+            assert_eq!(driver.observe_queue.lock().unwrap().len(), 1);
+        } else {
+            assert!(reply.is_err(), "{case}: {reply:?}");
+        }
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, _)| kind == "field_markers"),
+            "{case}"
+        );
+        assert_marker_privacy(&driver, &brain, &events);
+    }
+}

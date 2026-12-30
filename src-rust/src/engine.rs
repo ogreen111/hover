@@ -1701,6 +1701,7 @@ pub struct Runtime {
     pub brain: Arc<dyn Brain>,
     pub sink: Sink,
     pending: Mutex<Option<Pending>>,
+    markers: Mutex<Option<tasks::markers::Map>>,
     pending_watch: Mutex<Option<watch::PendingWatch>>,
     recent: Mutex<VecDeque<String>>,
     pub(crate) answer_health: answers::Health,
@@ -1742,6 +1743,7 @@ impl Runtime {
             brain,
             sink,
             pending: Mutex::new(None),
+            markers: Mutex::new(None),
             pending_watch: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             answer_health: Default::default(),
@@ -1847,6 +1849,7 @@ impl Runtime {
             }
             *active_mode = mode;
         }
+        self.clear_markers();
         self.event("settings", self.snapshot());
         Ok(())
     }
@@ -1898,6 +1901,7 @@ impl Runtime {
     }
     fn halt(&self, end_voice: bool) {
         self.lock.stop();
+        self.clear_markers();
         self.stop_events.send_replace(());
         self.ui.stop();
         self.device.release_capture();
@@ -3327,7 +3331,7 @@ impl Runtime {
                 }
                 if let Some(task)=task {
                     ensure!(typed==goal && selected_workflow.is_none() && resumed.is_none() && first_look.route=="desktop.task","Ask for this task directly.");
-                    if matches!(task, tasks::Task::Navigate(_) | tasks::Task::Gesture(_)) {
+                    if matches!(task, tasks::Task::Navigate(_) | tasks::Task::Gesture(_) | tasks::Task::Markers(_)) {
                         ensure!(!local_voice, "Type navigation requests directly in Hover.");
                     }
                     if matches!(task, tasks::Task::ResumeSite) {

@@ -805,6 +805,11 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             return;
         }
         #[cfg(target_os = "macos")]
+        "clear_markers" => {
+            hide(app, "overlay");
+            return;
+        }
+        #[cfg(target_os = "macos")]
         "field_markers" => {
             hide(app, "overlay");
             if show_fields(app, &payload).is_err() {
@@ -812,7 +817,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                     app,
                     "widget",
                     "notice",
-                    &json!({"message":"Keep the form on one display to see field numbers."}),
+                    &json!({"message":"Keep the controls on one display to see their numbers."}),
                 );
             }
             return;
@@ -957,9 +962,17 @@ pub fn show_fields(app: &AppHandle, payload: &Value) -> Result<()> {
     }
     win.set_size(LogicalSize::new(bounds.w, bounds.h))?;
     win.set_position(tauri::LogicalPosition::new(bounds.x, bounds.y))?;
-    send(app, "overlay", "field_markers", &json!({"rects":rects}));
+    send(
+        app,
+        "overlay",
+        "field_markers",
+        &json!({"rects":rects,"active":payload["active"]}),
+    );
     win.show()?;
-    retire_overlay(app, 4700);
+    retire_overlay(
+        app,
+        payload["remaining_ms"].as_u64().unwrap_or(4700).min(4700),
+    );
     Ok(())
 }
 

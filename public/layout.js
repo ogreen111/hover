@@ -176,7 +176,7 @@ export function widget() {
 </div>`
 }
 export function overlay() {
-  return `<h1 class="screen-reader">Current target</h1><div class="reticle"><i></i><i></i><i></i><i></i><span></span></div><div class="label" hidden></div><div class="field-markers" role="status" aria-label="Form fields"></div>`
+  return `<h1 class="screen-reader">Current target</h1><div class="reticle"><i></i><i></i><i></i><i></i><span></span></div><div class="label" hidden></div><div class="field-markers" role="status" aria-label="Numbered controls"></div>`
 }
 export function confirm() {
   const pauseHint = 'If input pauses the task, choose Resume in the Hover widget. The original approval timer still applies.'
@@ -234,6 +234,7 @@ const starters = `<div class="starters">
   <button data-starter="Follow windows in this app"><span>${icon('monitor')}</span><b>Follow windows in this app<br><small>Follows the active window until you switch apps</small></b><small>Local only · 1 minute by default</small>${icon('arrow-up-left')}</button>
   <button data-starter="Watch this window for visual changes"><span>${icon('monitor')}</span><b>Watch this window for visual changes<br><small>Safety mode and “Include window images” required</small></b><small>Local only · 1 minute by default</small>${icon('arrow-up-left')}</button>
   <button data-starter="Watch this window for changes"><span>${icon('monitor')}</span><b>Watch this window for changes</b><small>Local · Safety mode</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Number the controls in this window" type="button"><span>${icon('monitor')}</span><b>Number the controls in this window<br><small>Then try “Highlight number 2”, “Next marker”, “Previous marker” or “Show markers again”.</small></b>${icon('arrow-up-left')}</button>
   <button data-starter="Show me the controls"><span>${icon('monitor')}</span><b>Map controls in the active window</b><small>Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Go on YouTube and search for AI agents"><span>${icon('cursor-click')}</span><b>Control your browser or apps</b><small>Desktop</small>${icon('arrow-up-left')}</button>
   <button data-starter="Create a Nano Banana image of an obsidian minimalist desk at golden hour"><span>${icon('image-square')}</span><b>Create a Nano Banana image in Studio</b><small>Studio</small>${icon('arrow-up-left')}</button>

@@ -879,6 +879,7 @@ article {
   padding: 8px 9px 8px 0;
   border-top: 1px solid var(--line);
 }
+.starters button[data-starter="Number the controls in this window"],
 .starters button[data-starter="Follow windows in this app"],
 .starters button[data-starter="Watch this window for visual changes"] {
   white-space: normal;
@@ -2343,6 +2344,21 @@ dialog dt {
   background: var(--theme-foreground);
   color: var(--theme-background);
   font: 700 13px/1 var(--mono);
+}
+.field-markers > div[aria-current='true'] {
+  box-shadow:
+    inset 0 0 0 2px var(--theme-foreground),
+    inset 0 0 0 5px var(--theme-background),
+    inset 0 0 0 7px var(--theme-foreground);
+}
+.field-markers [aria-current='true'] span {
+  width: min(24px, 100%);
+  height: min(24px, 100%);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 2px var(--theme-foreground);
+  background: var(--theme-background);
+  color: var(--theme-foreground);
+  font-size: 15px;
 }
 .reticle {
   position: absolute;

@@ -36,7 +36,7 @@ async fn check(app: &AppHandle, window: &WebviewWindow, data: Value) -> Result<(
     ensure!(data["ok"] == true, "{}", data["message"]);
     let step = data["step"].as_u64().context("Missing step")?;
     #[cfg(target_os = "macos")]
-    if step == 3 {
+    if step == 3 || step == 4 {
         let fields: Vec<Rect> = serde_json::from_value(data["fields"].clone())?;
         ensure!(fields.len() == 2 && window.is_visible()? && !window.is_focused()?);
         let pos = window.outer_position()?;
@@ -50,6 +50,14 @@ async fn check(app: &AppHandle, window: &WebviewWindow, data: Value) -> Result<(
                     && field.h == expected.h,
                 "Field marker missed its control"
             );
+        }
+        if step == 3 {
+            shell::show_fields(
+                app,
+                &json!({"rects":[target(app, 1)?["rect"], target(app, 2)?["rect"]],"active":2}),
+            )?;
+            window.eval(format!("{}(4)", include_str!("overlay-check.js")))?;
+            return Ok(());
         }
         println!("Native field markers passed");
         return point(app, window, 2);

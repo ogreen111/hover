@@ -2,6 +2,7 @@
 mod composition;
 mod deep;
 mod gesture;
+pub(super) mod markers;
 pub(super) mod navigate;
 use super::*;
 use crate::{
@@ -37,6 +38,7 @@ pub(super) enum Task {
     Fill(Vec<(&'static str, String)>),
     Navigate(Vec<navigate::Route>),
     Gesture(gesture::Request),
+    Markers(markers::Request),
     Guide(explicit::spatial::Guide),
     Create(OrganizerItem),
     SaveBrief {
@@ -52,6 +54,7 @@ pub(super) enum Task {
 impl Task {
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Self::Markers(_) => "Inspect numbered controls",
             Self::Gesture(_) => "Review a gesture in this window",
             Self::Report(_) => "Review research report",
             Self::AskPlace { .. } => "Choose a public search area",
@@ -241,7 +244,10 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
-    if let Some(task) = gesture::parse(text).or_else(|| navigate::parse(text)) {
+    if let Some(task) = markers::parse(text)
+        .or_else(|| gesture::parse(text))
+        .or_else(|| navigate::parse(text))
+    {
         return Some(task);
     }
     if let Some(task) = explicit::spatial::plan(text) {
@@ -647,6 +653,9 @@ impl Run<'_> {
         }
         if let Task::CheckFields(labels) = task {
             return self.browser_fields(c, labels, None).await;
+        }
+        if let Task::Markers(request) = task {
+            return self.mark_controls(c, request).await;
         }
         if let Task::Gesture(request) = task {
             return self.direct_gesture(c, request).await;
