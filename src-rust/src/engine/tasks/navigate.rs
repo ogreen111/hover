@@ -717,7 +717,9 @@ impl Run<'_> {
                     // and its native controls. Never use that text for input.
                     if pin.source == "Accessibility + Vision"
                         && fresh.source == "Accessibility"
-                        && (waiting || previous_vision_wait || has_destination(&f))
+                        && (waiting
+                            || previous_vision_wait
+                            || f.targets.iter().any(|t| name(t) == route.destination))
                         && has_destination(&fresh)
                         && (f.targets.iter().all(|t| t.role == "ocr")
                             || (waiting && unchanged_toolbar(&f, &fresh)))
@@ -776,8 +778,15 @@ impl Run<'_> {
             );
             if let Some(role) = &route.role {
                 let literal = format!("{} as a {role}", route.destination);
+                let qualified = route
+                    .region
+                    .as_ref()
+                    .map(|area| format!("{literal} in the {area}"));
                 ensure!(
-                    !f.targets.iter().any(|t| name(t) == literal),
+                    !f.targets.iter().any(|t| {
+                        let label = name(t);
+                        label == literal || qualified.as_ref() == Some(&label)
+                    }),
                     "The name could include the control type. Try “Number the controls in this window”."
                 );
             }

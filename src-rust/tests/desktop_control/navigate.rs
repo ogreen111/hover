@@ -2610,3 +2610,35 @@ async fn phase56_literal_label_collision_requires_numbering() {
     assert!(err.to_string().contains("Number the controls"));
     assert!(d.actions().is_empty());
 }
+
+#[tokio::test]
+async fn phase56_ocr_label_can_settle_into_native_link_only() {
+    for role in ["AXLink", "AXButton"] {
+        let mut before = view(&["Preferences"]);
+        before.source = "Accessibility + Vision".into();
+        before.targets[0].role = "ocr".into();
+        let mut after = view(&["Preferences"]);
+        after.targets[0].role = role.into();
+        let d = ControlledDriver::new("macos", after);
+        d.observe_queue.lock().unwrap().push_back(Ok(before));
+        let result = navigate(d.clone(), "Find Preferences as a link in this window", true).await;
+        assert_eq!(result.is_ok(), role == "AXLink", "{result:?}");
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase56_literal_full_qualifier_requires_numbering() {
+    let mut f = view(&["Preferences", "Preferences as a link in the top left"]);
+    f.targets[0].role = "AXLink".into();
+    let d = ControlledDriver::new("macos", f);
+    let err = navigate(
+        d.clone(),
+        "Find Preferences as a link in the top left in this window",
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Number the controls"));
+    assert!(d.actions().is_empty());
+}
