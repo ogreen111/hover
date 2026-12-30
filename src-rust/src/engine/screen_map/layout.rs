@@ -34,7 +34,7 @@ pub(super) fn describe(
         "menubutton" | "popupbutton" => "menu button",
         "menuitem" => "menu item",
         "tab" | "tabbutton" => "tab",
-        "textfield" => "text field",
+        "textfield" | "textbox" => "text field",
         "textarea" => "text area",
         "searchfield" => "search field",
         "combobox" => "combo box",
@@ -167,9 +167,11 @@ mod tests {
 
     #[test]
     fn fields_and_rows_use_static_roles() {
-        let mut t = control("AXTextField");
-        t.editable = true;
-        assert_eq!(describe(&t, WINDOW, None), Some(("text field", "top left")));
+        for role in ["AXTextField", "textbox"] {
+            let mut t = control(role);
+            t.editable = true;
+            assert_eq!(describe(&t, WINDOW, None), Some(("text field", "top left")));
+        }
         assert_eq!(
             describe(&control("AXRow"), WINDOW, None),
             Some(("row", "top left"))
