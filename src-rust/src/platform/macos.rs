@@ -393,6 +393,82 @@ fn needs_pointer(gesture: &Gesture) -> bool {
     !matches!(gesture, Gesture::Enter | Gesture::Shortcut { .. })
 }
 
+// Check the path before mouse-down. During a drag the app may draw a drag
+// image under the pointer, so verify focus and the drop site ahead of it.
+fn drag_once(
+    start: (f64, f64),
+    end: (f64, f64),
+    hit: impl Fn(f64, f64) -> Result<()>,
+    mut mouse: impl FnMut(i32, f64, f64) -> Result<()>,
+) -> Result<()> {
+    let (x, y) = start;
+    let (dx, dy) = (end.0 - x, end.1 - y);
+    let steps = (dx.hypot(dy).round() as usize / 80).clamp(5, 10);
+    let point = |i: usize| {
+        let fraction = i as f64 / steps as f64;
+        (x + dx * fraction, y + dy * fraction)
+    };
+    for i in 1..=steps {
+        let (a, b) = point(i);
+        hit(a, b)?;
+    }
+    hit(x, y)?;
+    mouse(0, x, y)?;
+    let movement = (1..=steps).try_for_each(|i| -> Result<()> {
+        if i == steps {
+            hit(end.0, end.1)?;
+        }
+        let (a, b) = point(i);
+        mouse(2, a, b)?;
+        thread::sleep(Duration::from_millis(4));
+        Ok(())
+    });
+    if let Err(error) = movement {
+        // Never release over an intermediate item. Even if a stopped
+        // interlock rejects further movement, mouse-up must still be sent.
+        let _ = mouse(2, x, y);
+        mouse(1, x, y).context("Could not release the interrupted drag.")?;
+        return Err(error.context("Drag interrupted. Check the app before trying again."));
+    }
+    mouse(1, end.0, end.1)
+}
+
+#[test]
+fn phase48_drag_preflights_and_releases_only_at_an_endpoint() {
+    for failure in ["blocked", "move", "drop", "none"] {
+        let mut events = Vec::new();
+        let visits = std::cell::Cell::new(0);
+        let result = drag_once(
+            (10., 10.),
+            (110., 10.),
+            |x, _| {
+                ensure!(failure != "blocked" || x != 50.);
+                if x == 110. {
+                    visits.set(visits.get() + 1);
+                    ensure!(failure != "drop" || visits.get() == 1);
+                }
+                Ok(())
+            },
+            |kind, x, _| {
+                ensure!(failure != "move" || x != 70.);
+                events.push((kind, x));
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), failure == "none");
+        if failure == "blocked" {
+            assert!(events.is_empty());
+        } else {
+            assert_eq!(events[0], (0, 10.));
+            assert_eq!(events.iter().filter(|(kind, _)| *kind == 1).count(), 1);
+            assert_eq!(
+                events.last(),
+                Some(&(1, if failure == "none" { 110. } else { 10. }))
+            );
+        }
+    }
+}
+
 /// Convert Hover's 3-tier logical scroll units (small=2, normal=6, large=12)
 /// into viewport-scaled pixel travel so macOS Retina displays move meaningfully
 /// instead of a ~60px raw line wheel tick.
@@ -1871,7 +1947,9 @@ impl DesktopDriver for Native {
             Gesture::Double => {
                 click(1)?;
                 thread::sleep(Duration::from_millis(20));
-                click(2)?;
+                check_hit(win, x, y).and_then(|_| click(2)).context(
+                    "The first click was sent. The double-click was interrupted. Check the app.",
+                )?;
             }
             Gesture::Scroll { lines } => {
                 let pixels = calibrated_scroll_pixels(*lines, action.target.rect.h);
@@ -1885,26 +1963,17 @@ impl DesktopDriver for Native {
                 mouse(4, x, y, *pixels)?;
             }
             Gesture::Drag { to } => {
-                let (a, b) = to.center();
-                ensure!(
-                    unsafe { rd_hit(win.pid as i32, win.id as u32, a, b) } == 0,
-                    "Drop zone covered"
-                );
-                mouse(0, x, y, 1)?;
-                let dist = ((a - x).hypot(b - y)).round() as usize;
-                let steps = (dist / 80).clamp(5, 10);
-                let mut last = (x, y);
-                for i in 1..=steps {
-                    let f = i as f64 / steps as f64;
-                    let next = (x + (a - x) * f, y + (b - y) * f);
-                    if mouse(2, next.0, next.1, 1).is_err() {
-                        break;
-                    }
-                    last = next;
-                    thread::sleep(Duration::from_millis(4));
-                }
-                mouse(1, last.0, last.1, 1)?;
-                check()?;
+                drag_once(
+                    (x, y),
+                    to.center(),
+                    |a, b| check_hit(win, a, b),
+                    |kind, a, b| {
+                        if kind == 2 {
+                            check_keys(win)?;
+                        }
+                        mouse(kind, a, b, 1)
+                    },
+                )?;
             }
             Gesture::Enter => key(36, false, &[])?,
             Gesture::Shortcut { key: k } => {

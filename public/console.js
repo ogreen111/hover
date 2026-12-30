@@ -819,7 +819,8 @@ export function consoleUI(ctx) {
       input.focus()
       if (input.value === starter) {
         const prefix = ['Navigate across apps: ', 'Navigate adaptively in this window to '].find(part => starter.startsWith(part))
-        input.setSelectionRange(prefix?.length ?? 6, input.value.length)
+        if (starter === 'Drag Alpha to Beta in this window') input.setSelectionRange('Drag '.length, 'Drag Alpha to Beta'.length)
+        else input.setSelectionRange(prefix?.length ?? 6, input.value.length)
       }
       return
     }

@@ -612,6 +612,18 @@ For multiple apps, try **Navigate adaptively across apps: find Search in Notes t
 
 Use **Navigate** without **adaptively** to keep named paths strict. Adaptive requests require typed local input and at least one named intermediate button. Guide and Dry Run preview the route without reading windows or launching apps.
 
+### Phase 48 — Review a gesture in the active window
+
+Bring the intended window forward. Use Safety mode on Mac with **Read the active window** enabled. Type one command directly into Hover, including **in this window**.
+
+- **Double click Tools in this window** sends a double-click to one named control.
+- **Drag Alpha to Beta in this window** drags between the centers of two separate controls. Replace Alpha and Beta with their exact visible names.
+- **Press Command F in this window** sends the Find shortcut. Other choices are Command A, Tab, Escape, Left Arrow, Right Arrow, Up Arrow and Down Arrow. The app decides how it handles the key.
+
+Check the app and action on the review card before approving. Hover uses macOS Accessibility labels and requires a unique, fully visible, noneditable target for each endpoint. It stops on ambiguous controls, protected windows, dialogs or changes to the reviewed controls. Guide and Dry Run preview the command without inspecting the window. Voice, connected clients and YOLO cannot run these direct gestures.
+
+Hover reports sending the gesture once. Check the app for the outcome before repeating it. A double-click can open an item, and a drag can move data. If interrupted during a drag, Hover attempts to release at the starting point. It cannot undo an app's response.
+
 ### Numbered form fields and reviewed navigation
 
 On Mac, try **Number the fields in this form**. Hover briefly outlines up to eight eligible fields together after checking that their locations are stable. Search boxes are excluded. Keep the fields inside one display’s work area. The numbers do not type, submit, or grant permission to fill the form.

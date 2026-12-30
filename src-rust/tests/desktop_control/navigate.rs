@@ -1188,3 +1188,209 @@ async fn phase47_unnamed_leg_counts_disclosure_and_stops_on_destination() {
     assert_eq!(r["replans"], 1);
     assert_eq!(d.actions().len(), 1);
 }
+
+const DOUBLE_TOOLS: &str = "Double click Tools in this window";
+const DRAG_ALPHA: &str = "Drag Alpha to Beta in this window";
+const COMMAND_F: &str = "Press Command F in this window";
+const PRESS_TAB: &str = "Press Tab in this window";
+
+async fn reviewed_gesture(
+    d: &Arc<ControlledDriver>,
+    goal: &str,
+    approve: bool,
+    on_review: impl Fn(&Review),
+) -> Result<Value> {
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let mut reviewed = false;
+    let result = tokio::select! {
+        r = rt.run("gesture".into(), goal.into(), Origin::Local) => r,
+        _ = async {
+            for _ in 0..400 {
+                if let Some(card) = rt.card() {
+                    assert!(!reviewed && d.actions().is_empty(), "{goal}");
+                    reviewed = true;
+                    on_review(&card);
+                    rt.respond(&card.nonce, approve).unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        } => panic!("gesture stalled: {goal}"),
+    };
+    assert!(reviewed, "{goal}: {result:?}");
+    assert_eq!(brain.call_count(), 0);
+    assert!(d.launches().is_empty());
+    result
+}
+
+#[tokio::test]
+async fn phase48_reviews_once_then_reports_only_dispatch() {
+    let frame = view(&["Tools", "Alpha", "Beta"]);
+    for (goal, expected) in [
+        (DOUBLE_TOOLS, Gesture::Double),
+        (
+            DRAG_ALPHA,
+            Gesture::Drag {
+                to: frame.targets[2].rect,
+            },
+        ),
+        (COMMAND_F, Gesture::Shortcut { key: "find".into() }),
+        (PRESS_TAB, Gesture::Shortcut { key: "tab".into() }),
+    ] {
+        let d = ControlledDriver::new("macos", frame.clone());
+        let result = reviewed_gesture(&d, goal, true, |card| {
+            if goal == DRAG_ALPHA {
+                let text = format!("{} {} {}", card.label, card.reason, card.details);
+                assert!(text.contains("Alpha") && text.contains("Beta"), "{text}");
+            }
+        })
+        .await
+        .unwrap();
+        let actions = d.actions();
+        assert_eq!(actions.len(), 1, "{goal}");
+        assert_eq!(actions[0].gesture, expected, "{goal}");
+        if matches!(goal, DOUBLE_TOOLS | DRAG_ALPHA) {
+            let source = &frame.targets[usize::from(goal == DRAG_ALPHA)];
+            assert_eq!(actions[0].target.rect, source.rect);
+            assert_eq!(actions[0].target.label, source.label);
+        }
+        assert_eq!(result["dispatched"], true, "{goal}");
+        assert_eq!(result["verified"], false, "{goal}");
+    }
+}
+
+#[tokio::test]
+async fn phase48_denial_or_moved_destination_prevents_dispatch() {
+    for goal in [DOUBLE_TOOLS, DRAG_ALPHA, COMMAND_F, PRESS_TAB] {
+        let d = ControlledDriver::new("macos", view(&["Tools", "Alpha", "Beta"]));
+        assert!(reviewed_gesture(&d, goal, false, |_| {}).await.is_err());
+        assert!(d.actions().is_empty(), "{goal}");
+    }
+    let d = ControlledDriver::new("macos", view(&["Alpha", "Beta"]));
+    let result = reviewed_gesture(&d, DRAG_ALPHA, true, |_| {
+        d.steady_frame.lock().unwrap().targets[1].rect.x += 40.;
+    })
+    .await;
+    assert!(result.is_err() && d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase48_rejects_ambiguous_clipped_protected_or_unsafe_targets() {
+    let mut clipped = view(&["Alpha", "Beta"]);
+    clipped.targets[1].rect.x = -2.;
+    let mut protected = view(&["Alpha", "Beta"]);
+    protected.targets[0].protected = true;
+    for (goal, frame) in [
+        (DOUBLE_TOOLS, view(&["Tools", "Tools"])),
+        (DRAG_ALPHA, view(&["Alpha", "Beta", "Beta"])),
+        (DRAG_ALPHA, clipped),
+        (DRAG_ALPHA, protected),
+        (
+            "Drag Alpha to Delete in this window",
+            view(&["Alpha", "Delete"]),
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", frame);
+        assert!(navigate(d.clone(), goal, true).await.is_err(), "{goal}");
+        assert!(d.actions().is_empty(), "{goal}");
+    }
+}
+
+#[tokio::test]
+async fn phase48_previews_without_observing_and_rejects_ineligible_requests() {
+    for (goal, mode, origin, screen, platform) in [
+        (DOUBLE_TOOLS, Mode::DryRun, Origin::Local, true, "macos"),
+        (DRAG_ALPHA, Mode::Guide, Origin::Local, true, "macos"),
+        (COMMAND_F, Mode::Drive, Origin::Voice, true, "macos"),
+        (DRAG_ALPHA, Mode::Drive, Origin::Mcp, true, "macos"),
+        (PRESS_TAB, Mode::Yolo, Origin::Local, true, "macos"),
+        (DOUBLE_TOOLS, Mode::Drive, Origin::Local, false, "macos"),
+        (PRESS_TAB, Mode::Drive, Origin::Local, true, "windows"),
+        (
+            "Press Command Q in this window",
+            Mode::Drive,
+            Origin::Local,
+            true,
+            "macos",
+        ),
+    ] {
+        let frame = view(&["Tools", "Alpha", "Beta"]);
+        let d = ControlledDriver::new(platform, frame.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(frame));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, screen);
+        let result = tokio::select! {
+            r = rt.run("gesture".into(), goal.into(), origin) => r,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("unexpected wait: {goal}"),
+        };
+        assert_eq!(
+            result.is_ok(),
+            matches!(mode, Mode::DryRun | Mode::Guide),
+            "{goal}: {result:?}"
+        );
+        assert_eq!(brain.call_count(), 0, "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert!(d.actions().is_empty() && d.launches().is_empty(), "{goal}");
+    }
+}
+
+#[tokio::test]
+async fn phase48_focus_changes_dialogs_and_partial_reads_cancel_approval() {
+    for change in [
+        "window",
+        "dialog",
+        "partial",
+        "alert",
+        "protected",
+        "overlap",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Alpha", "Beta"]));
+        let result = reviewed_gesture(&d, DRAG_ALPHA, true, |_| {
+            let mut f = d.steady_frame.lock().unwrap();
+            match change {
+                "window" => f.window.id += 1,
+                "dialog" => d.dialog.store(true, SeqCst),
+                "partial" => f.controls_capped = true,
+                "alert" => f.browser_alert = true,
+                "protected" => f.targets[1].protected = true,
+                _ => f.targets[1].rect = f.targets[0].rect,
+            }
+        })
+        .await;
+        assert!(result.is_err() && d.actions().is_empty(), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn phase48_local_dictation_never_dispatches_or_reads() {
+    let f = view(&["Alpha", "Beta"]);
+    let d = ControlledDriver::new("macos", f.clone());
+    d.observe_queue.lock().unwrap().push_back(Ok(f));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let result = rt.run_local_voice("voice".into(), DRAG_ALPHA.into()).await;
+    assert!(result.is_err() && d.actions().is_empty());
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase48_keyboard_allowlist_maps_to_native_shortcuts() {
+    for (name, key) in [
+        ("Command A", "select_all"),
+        ("Escape", "escape"),
+        ("Left Arrow", "left"),
+        ("Right Arrow", "right"),
+        ("Up Arrow", "up"),
+        ("Down Arrow", "down"),
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Tools"]));
+        reviewed_gesture(&d, &format!("Press {name} in this window"), true, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            d.actions()[0].gesture,
+            Gesture::Shortcut { key: key.into() }
+        );
+    }
+}

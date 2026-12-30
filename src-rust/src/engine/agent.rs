@@ -10,6 +10,7 @@ pub(super) struct ActionChecks {
     pub(super) seek: bool,
     pub(super) steerable: bool,
     pub(super) replan: bool,
+    pub(super) direct_gesture: bool,
     joined: bool,
     transfer: Option<&'static str>,
     tabs: Option<crate::platform::ChromeClose>,
@@ -1717,6 +1718,7 @@ impl Run<'_> {
                         seek: false,
                         steerable: false,
                         replan: false,
+                        direct_gesture: false,
                         transfer: None,
                     },
                 )
@@ -1944,6 +1946,7 @@ impl Run<'_> {
             seek,
             steerable,
             replan,
+            direct_gesture,
             transfer,
         }: ActionChecks,
     ) -> Result<Option<Value>> {
@@ -1957,6 +1960,9 @@ impl Run<'_> {
             (Verdict::Confirm(why), Some(source)) => Verdict::Confirm(format!(
                 "{why}. Copy text from {source} to the blank TextEdit document?"
             )),
+            (Verdict::Allow, _) if direct_gesture => {
+                Verdict::Confirm("Review this one gesture before sending it.".into())
+            }
             (Verdict::Allow, _) if seek && matches!(action.gesture, Gesture::Click) => {
                 Verdict::Confirm("Review the control found before clicking.".into())
             }
@@ -1969,7 +1975,11 @@ impl Run<'_> {
             (other, _) => other,
         };
         let rect = action.target.rect;
-        let title = c.k.redactor.display(&action.label());
+        let title = if direct_gesture {
+            c.k.redactor.display(&s.goal)
+        } else {
+            c.k.redactor.display(&action.label())
+        };
         f.clocks.safety = elapsed(start);
         match &verdict {
             Verdict::Block(why) => bail!("{why}"),
@@ -1989,6 +1999,20 @@ impl Run<'_> {
         }
         engine.device.require_control()?;
         let verdict = match verdict {
+            Verdict::Confirm(reason)
+                if direct_gesture && matches!(action.gesture, Gesture::Double) =>
+            {
+                Verdict::Confirm(format!(
+                    "Double-clicking may open or launch this item. {reason}"
+                ))
+            }
+            Verdict::Confirm(reason)
+                if direct_gesture && matches!(action.gesture, Gesture::Drag { .. }) =>
+            {
+                Verdict::Confirm(format!(
+                    "Dragging can move data. Check both controls. {reason}"
+                ))
+            }
             Verdict::Confirm(reason) if replan => Verdict::Confirm(format!(
                 "Extra navigation step. The next control is missing. {reason}"
             )),
@@ -2007,7 +2031,11 @@ impl Run<'_> {
                 reason: reason.clone(),
                 details: format!(
                     "{}\n{}{} · {}",
-                    action.description(),
+                    if direct_gesture {
+                        title.clone()
+                    } else {
+                        action.description()
+                    },
                     if joined { "Line breaks removed.\n" } else { "" },
                     f.window.app,
                     action.target.context
@@ -2038,7 +2066,7 @@ impl Run<'_> {
             && matches!(action.gesture, Gesture::Type { .. })
             && action.target.role != "GrokComposer";
         let latest = self
-            .before_input(&f.window, action, deadline, |latest| {
+            .before_input(&f.window, action, deadline, direct_gesture, |latest| {
                 if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some() {
                     ensure!(
                         textedit_area(latest).is_some()
@@ -2046,7 +2074,16 @@ impl Run<'_> {
                         "I could no longer verify the TextEdit document. No text sent."
                     );
                 }
-                let same = if seek {
+                let same = if direct_gesture {
+                    latest.window == f.window
+                        && latest.source == f.source
+                        && latest.document == f.document
+                        && !latest.browser_alert
+                        && !latest.controls_capped
+                        && latest.targets == f.targets
+                        && latest.identity() == f.identity()
+                        && engine.prefs.read().unwrap().screen
+                } else if seek {
                     let safe = latest.window == f.window
                         && latest.document == f.document
                         && !latest.controls_capped
@@ -2142,7 +2179,7 @@ impl Run<'_> {
             if let Some(expected) = tabs {
                 return dev.press_chrome_close(&latest.window, None, &expected, &lock, t);
             }
-            if seek {
+            if seek || direct_gesture {
                 let sequence = lock.sequence();
                 dev.check_dialog(&latest.window)?;
                 ensure!(

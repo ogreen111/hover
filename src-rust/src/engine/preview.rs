@@ -43,6 +43,7 @@ pub(super) fn task_preview(task: &tasks::Task) -> Preview {
             || matches!(
                 task,
                 tasks::Task::Guide(_)
+                    | tasks::Task::Gesture(_)
                     | tasks::Task::Navigate(_)
                     | tasks::Task::SaveBrief { textedit: true, .. }
             ),

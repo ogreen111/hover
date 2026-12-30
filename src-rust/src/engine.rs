@@ -3327,7 +3327,7 @@ impl Runtime {
                 }
                 if let Some(task)=task {
                     ensure!(typed==goal && selected_workflow.is_none() && resumed.is_none() && first_look.route=="desktop.task","Ask for this task directly.");
-                    if matches!(task, tasks::Task::Navigate(_)) {
+                    if matches!(task, tasks::Task::Navigate(_) | tasks::Task::Gesture(_)) {
                         ensure!(!local_voice, "Type navigation requests directly in Hover.");
                     }
                     if matches!(task, tasks::Task::ResumeSite) {
@@ -4181,6 +4181,7 @@ impl Run<'_> {
         window: &WindowInfo,
         action: &Action,
         approval_deadline: Option<Instant>,
+        accessibility_only: bool,
         verify: impl Fn(&Frame) -> Result<()>,
     ) -> Result<Frame> {
         let check = async {
@@ -4192,9 +4193,14 @@ impl Run<'_> {
                 self.focus_with_retry(window, approval_deadline.is_some())
                     .await?;
                 let visual = matches!(action.target.role.as_str(), "grid" | "ocr");
-                let latest = self
-                    .agent_observation(visual, Some((window.pid, window.id)))
-                    .await?;
+                let latest = if accessibility_only {
+                    let frame = self.gesture_observation().await?;
+                    ensure!(frame.window == *window, "The reviewed window changed.");
+                    frame
+                } else {
+                    self.agent_observation(visual, Some((window.pid, window.id)))
+                        .await?
+                };
                 ensure!(!guard::private_frame(&latest), "Protected window excluded");
                 // An accessibility refresh can briefly remove all controls.
                 // Only wait before an unreviewed, ordinary click. Re-run focus,
@@ -5247,7 +5253,7 @@ impl Run<'_> {
                 self.note_windows(&action, &raw).await;
                 let started = Instant::now();
                 let ready = self
-                    .before_input(&raw, &action, deadline, |latest| {
+                    .before_input(&raw, &action, deadline, false, |latest| {
                         // Nothing was reviewed and nothing was sent, so read
                         // the window again and choose again. An approved or
                         // risky action still stops.

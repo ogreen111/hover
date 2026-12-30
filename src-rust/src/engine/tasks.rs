@@ -1,6 +1,7 @@
 // User-authored goals only. No model-generated steps or saved workflow replay.
 mod composition;
 mod deep;
+mod gesture;
 pub(super) mod navigate;
 use super::*;
 use crate::{
@@ -35,6 +36,7 @@ pub(super) enum Task {
     CheckFields(Vec<&'static str>),
     Fill(Vec<(&'static str, String)>),
     Navigate(Vec<navigate::Route>),
+    Gesture(gesture::Request),
     Guide(explicit::spatial::Guide),
     Create(OrganizerItem),
     SaveBrief {
@@ -50,6 +52,7 @@ pub(super) enum Task {
 impl Task {
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Self::Gesture(_) => "Review a gesture in this window",
             Self::Report(_) => "Review research report",
             Self::AskPlace { .. } => "Choose a public search area",
             Self::WeatherNote(_) => "Save weather comparison in Apple Notes",
@@ -238,7 +241,7 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
-    if let Some(task) = navigate::parse(text) {
+    if let Some(task) = gesture::parse(text).or_else(|| navigate::parse(text)) {
         return Some(task);
     }
     if let Some(task) = explicit::spatial::plan(text) {
@@ -644,6 +647,9 @@ impl Run<'_> {
         }
         if let Task::CheckFields(labels) = task {
             return self.browser_fields(c, labels, None).await;
+        }
+        if let Task::Gesture(request) = task {
+            return self.direct_gesture(c, request).await;
         }
         if let Task::Navigate(routes) = task {
             let across = routes.len() > 1;
