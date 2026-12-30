@@ -321,6 +321,28 @@ fn check(f: &Frame, pin: &Pin) -> Result<()> {
     Ok(())
 }
 
+// A blank Mac window may expose its title as the only Vision word.
+fn blank(f: &Frame) -> bool {
+    f.targets
+        .iter()
+        .all(|t| t.role == "ocr" && t.label.trim() == f.window.title.trim())
+}
+
+fn loading(f: &Frame) -> bool {
+    let marker = |text: &str| {
+        let text = text.trim().trim_end_matches(['.', '…']);
+        text.eq_ignore_ascii_case("loading")
+            || text.eq_ignore_ascii_case("please wait")
+            || text.split_once(' ').is_some_and(|(label, amount)| {
+                label.eq_ignore_ascii_case("loading")
+                    && amount.trim_end_matches('%').parse::<u32>().is_ok()
+            })
+    };
+    blank(f)
+        || f.targets.iter().any(|t| !t.editable && marker(&t.label))
+        || f.spans.iter().any(|span| marker(&span.text))
+}
+
 fn name(t: &Target) -> String {
     match t.label.trim() {
         "⚙" | "⚙️" => "settings".into(),
@@ -541,7 +563,17 @@ impl Run<'_> {
             // intermediate buttons must not trigger an earlier click review.
             let has_destination =
                 |frame: &Frame| frame.targets.iter().any(|t| name(t) == route.destination);
-            'settle: for budget in [100, 250, 500] {
+            let mut waiting = loading(&f);
+            let mut was_blank = false;
+            let mut allow_extra = false;
+            let mut destination_only = false;
+            'settle: for (round, budget) in [100, 250, 500, 400, 400, 400, 400, 400]
+                .into_iter()
+                .enumerate()
+            {
+                if round >= 3 && !allow_extra {
+                    break;
+                }
                 let first = if budget > 100 && has_destination(&f) {
                     100
                 } else {
@@ -560,27 +592,52 @@ impl Run<'_> {
                     let fresh = self
                         .agent_observation(false, Some((pin.window.pid, pin.window.id)))
                         .await?;
+                    // AX is sampled before Vision. A newly painted button may
+                    // appear as one noisy OCR frame between the blank window
+                    // and its native controls. Never use that text for input.
+                    if pin.source == "Accessibility + Vision"
+                        && fresh.source == "Accessibility"
+                        && (blank(&f) || was_blank || has_destination(&f))
+                        && f.targets.iter().all(|t| t.role == "ocr")
+                        && has_destination(&fresh)
+                    {
+                        pin.source.clone_from(&fresh.source);
+                        destination_only = true;
+                    }
                     check(&fresh, &pin)?;
-                    stable = !fresh.targets.is_empty()
+                    let pending = loading(&fresh);
+                    was_blank = blank(&f);
+                    allow_extra = waiting || pending || f.source != fresh.source;
+                    stable = !waiting
+                        && !pending
+                        && f.source == fresh.source
                         && (first == budget || has_destination(&fresh))
                         && f.content_identity() == fresh.content_identity();
+                    waiting = pending;
                     f = fresh;
                     if stable {
                         break 'settle;
                     }
                 }
-                if across {
-                    self.update_progress("recovering", "Waiting for the window to settle");
+                let message = if waiting {
+                    "Waiting for the window to load"
                 } else {
-                    self.report(
-                        used.len(),
-                        LIMIT + 1,
-                        "recovering",
-                        "Waiting for the window to settle",
-                    );
+                    "Waiting for the window to settle"
+                };
+                if across {
+                    self.update_progress("recovering", message);
+                } else {
+                    self.report(used.len(), LIMIT + 1, "recovering", message);
                 }
             }
-            ensure!(stable, "The window is still changing. No further clicks.");
+            ensure!(
+                stable,
+                "The window is still changing or loading. No further clicks."
+            );
+            ensure!(
+                !destination_only || has_destination(&f),
+                "The destination disappeared after loading. No click sent."
+            );
             self.ready().await?;
             self.check_drive_mode()?;
             let dev = self.engine.device.clone();

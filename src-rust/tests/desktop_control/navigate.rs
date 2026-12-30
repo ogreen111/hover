@@ -1640,3 +1640,230 @@ async fn phase51_intermediate_buttons_keep_the_original_backoff() {
     assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
     assert!(d.actions().is_empty());
 }
+
+fn loading_view(labels: &[&str]) -> Frame {
+    let mut f = view(labels);
+    f.targets[0].role = "AXStaticText".into();
+    f
+}
+
+async fn confirm_after_wait(pending: Frame) {
+    let d = ControlledDriver::new("macos", view(&[]));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend((0..4).map(|_| Ok(pending.clone())));
+    d.observe_queue.lock().unwrap().extend([
+        Ok(view(&["Preferences"])),
+        Ok(view(&["Preferences"])),
+        Ok(view(&[])),
+    ]);
+    let result = navigate(d.clone(), GOAL, true).await.unwrap();
+    assert_eq!(result["located"], true);
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase52_waits_through_static_loading_for_confirmed_destination() {
+    confirm_after_wait(loading_view(&["Loading…"])).await;
+}
+
+#[tokio::test]
+async fn phase52_waits_through_empty_views_for_confirmed_destination() {
+    confirm_after_wait(view(&[])).await;
+}
+
+#[tokio::test]
+async fn phase52_loading_with_more_never_offers_a_premature_click() {
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    let pending = loading_view(&["Loading…", "More"]);
+    d.observe_queue.lock().unwrap().extend([
+        Ok(pending.clone()),
+        Ok(pending),
+        Ok(view(&["Preferences"])),
+        Ok(view(&["Preferences"])),
+    ]);
+    let result = navigate(d.clone(), GOAL, true).await.unwrap();
+    assert_eq!(result["located"], true);
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase52_never_ready_exhausts_a_bounded_read_budget() {
+    let pending = loading_view(&["Loading…"]);
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend((0..32).map(|_| Ok(pending.clone())));
+    let error = navigate(d.clone(), GOAL, true).await.unwrap_err();
+    assert!(error.to_string().contains("still changing"), "{error}");
+    let remaining = d.observe_queue.lock().unwrap().len();
+    assert_eq!(remaining, 32 - 9, "one initial read and eight follow-ups");
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase52_unsafe_frame_or_focus_change_aborts_the_extended_wait() {
+    for case in ["alert", "window", "focus"] {
+        let d = ControlledDriver::new("macos", view(&["Preferences"]));
+        let mut changed = view(&[]);
+        match case {
+            "alert" => changed.browser_alert = true,
+            "window" => changed.window.title = "Another document".into(),
+            _ => changed.window.id += 1,
+        }
+        d.observe_queue.lock().unwrap().extend([
+            Ok(view(&[])),
+            Ok(view(&[])),
+            Ok(view(&[])),
+            Ok(view(&[])),
+            Ok(changed),
+            Ok(view(&["Preferences"])),
+        ]);
+        assert!(navigate(d.clone(), GOAL, true).await.is_err(), "{case}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{case}");
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase52_blank_vision_to_accessibility_is_destination_only() {
+    for case in [
+        "blank",
+        "title",
+        "changed url",
+        "changed document",
+        "occupied",
+        "early OCR",
+        "lost",
+    ] {
+        let mut before = view(&[]);
+        before.source = "Accessibility + Vision".into();
+        if matches!(case, "title" | "occupied" | "early OCR") {
+            let label = match case {
+                "title" => "Workspace",
+                "early OCR" => "Preferences",
+                _ => "More",
+            };
+            before.targets = view(&[label]).targets;
+            before.targets[0].role = "ocr".into();
+        }
+        let mut after = view(&["Preferences"]);
+        match case {
+            "changed url" => after.x_page.url = "https://example.org/other".into(),
+            "changed document" => after.document = Some(after.window.bounds),
+            _ => (),
+        }
+        let last = if case == "lost" {
+            view(&["More"])
+        } else {
+            after.clone()
+        };
+        let d = ControlledDriver::new("macos", last);
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(before), Ok(after)]);
+        let result = navigate(d.clone(), GOAL, true).await;
+        assert_eq!(
+            result.is_ok(),
+            matches!(case, "blank" | "title" | "early OCR"),
+            "{case}: {result:?}"
+        );
+        if case == "lost" {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("destination disappeared"));
+        }
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase52_loading_span_blocks_review_until_stop_or_permission_loss() {
+    for stop in [true, false] {
+        let mut frame = view(&["More"]);
+        frame.spans.push(Span {
+            text: "Please wait...".into(),
+            rect: frame.window.bounds,
+        });
+        let d = ControlledDriver::new("macos", view(&["Preferences"]));
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend((0..4).map(|_| Ok(frame.clone())));
+        let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+        let (result, ()) = tokio::join!(rt.run("load".into(), GOAL.into(), Origin::Local), async {
+            for _ in 0..300 {
+                assert!(rt.card().is_none());
+                if d.observe_queue.lock().unwrap().is_empty() {
+                    if stop {
+                        rt.stop();
+                    } else {
+                        rt.prefs.write().unwrap().screen = false;
+                    }
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("did not reach the extended wait");
+        });
+        assert!(result.is_err());
+        assert!(rt.card().is_none() && d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase52_title_alone_is_not_a_control_until_native_reads_confirm_it() {
+    let mut f = view(&["Preferences"]);
+    f.window.title = "Preferences".into();
+    f.targets[0].role = "ocr".into();
+    f.source = "Accessibility + Vision".into();
+    let mut native = view(&["Preferences"]);
+    native.window.title = f.window.title.clone();
+    let d = ControlledDriver::new("macos", view(&[]));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(f.clone()), Ok(f), Ok(native.clone()), Ok(native)]);
+    assert!(navigate(d.clone(), GOAL, false).await.is_ok());
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase52_waits_for_numeric_progress_but_not_unrelated_labels() {
+    confirm_after_wait(view(&["Loading 75%"])).await;
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend((0..2).map(|_| Ok(view(&["Loading history"]))));
+    assert!(navigate(d.clone(), GOAL, false).await.is_err());
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase52_ignores_one_noisy_ocr_frame_between_blank_and_native_reads() {
+    let mut blank = view(&[]);
+    blank.source = "Accessibility + Vision".into();
+    let mut noisy = blank.clone();
+    noisy.targets = view(&["Workspace", "Preference5"]).targets;
+    for t in &mut noisy.targets {
+        t.role = "ocr".into();
+    }
+    let d = ControlledDriver::new("macos", view(&[]));
+    d.observe_queue.lock().unwrap().extend([
+        Ok(blank),
+        Ok(noisy),
+        Ok(view(&["Preferences"])),
+        Ok(view(&["Preferences"])),
+        Ok(view(&[])),
+    ]);
+    assert!(navigate(d.clone(), GOAL, true).await.is_ok());
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert!(d.actions().is_empty());
+}
