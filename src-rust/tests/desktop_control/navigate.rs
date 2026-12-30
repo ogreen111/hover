@@ -1895,11 +1895,15 @@ async fn phase52_loading_names_do_not_mask_a_stable_destination() {
 
 #[tokio::test]
 async fn phase52_loading_item_does_not_block_review_of_other_controls() {
-    for role in ["AXRow", "AXButton", "AXLink", "AXCell", "span"] {
+    for role in ["AXRow", "AXButton", "AXLink", "AXCell", "span", "offscreen"] {
         let mut frame = view(&["More", "Loading"]);
         frame.window.app = "Finder".into();
-        if role == "span" {
-            let item = frame.targets.pop().unwrap();
+        if matches!(role, "span" | "offscreen") {
+            let mut item = frame.targets.pop().unwrap();
+            if role == "offscreen" {
+                item.rect.y = frame.window.bounds.y + frame.window.bounds.h + 10.;
+                item.label = "Loading...".into();
+            }
             frame.spans.push(Span {
                 text: item.label,
                 rect: item.rect,

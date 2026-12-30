@@ -360,7 +360,10 @@ fn loading(f: &Frame) -> bool {
         })
         || f.spans.iter().any(|span| {
             let text = span.text.trim();
-            marker(text) && (text.ends_with("...") || text.ends_with(['…', '%']))
+            span.rect.valid()
+                && f.window.bounds.contains(span.rect.center())
+                && marker(text)
+                && (text.ends_with("...") || text.ends_with(['…', '%']))
         })
 }
 
