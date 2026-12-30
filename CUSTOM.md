@@ -663,3 +663,9 @@ Hover needs two matching observations. If the destination is already visible, Ho
 ### Phase 53 — Find a centered destination after loading
 
 Try **Navigate in this window to Preferences** while a Mac window shows a loading message. When the button appears below the toolbar, Hover may switch from reading text with Vision to reading native controls with Accessibility. Hover now handles that switch when Vision sees the title and loading text, even if the title is split into several words. If Vision misreads the title, Hover can recognize it by its position inside the matching title-bar label. It requires two matching native observations of the destination in the same window. This switch can only locate the destination. If only an intermediate button appears, the window changes, or the destination disappears, Hover stops without clicking.
+
+### Phase 54 — Find controls when a toolbar stays visible
+
+Try **Navigate in this window to Preferences** when the window itself is named **Preferences**. Hover can distinguish the title from the native button when a separate title-bar label confirms the position of the text Vision read. Two matching native controls in the requested area still require clarification.
+
+If a toolbar stays visible during loading, Hover can now locate the destination when Accessibility takes over from Vision. Each existing native button or link must keep its role, label and position. Hover still requires two matching native observations of the destination in the same window. This transition can only point to the destination. It cannot click through a loading screen.

@@ -797,12 +797,16 @@ pub fn validate(f: &Frame, action: &Action, lock: &Interlock, ticket: u64) -> Re
     }
     Ok(())
 }
+pub(crate) fn toolbar_bottom(f: &Frame) -> f64 {
+    f.window.bounds.y + (f.window.bounds.h * 0.23).min(154.)
+}
+
 /// A browser toolbar is not evidence of an accessible document underneath it.
 pub fn needs_ocr(f: &Frame) -> bool {
     if f.restricted {
         return false;
     }
-    let top = f.window.bounds.y + (f.window.bounds.h * 0.23).min(154.);
+    let top = toolbar_bottom(f);
     f.source.contains("(partial)")
         || !f
             .targets

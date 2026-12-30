@@ -321,6 +321,39 @@ fn check(f: &Frame, pin: &Pin) -> Result<()> {
     Ok(())
 }
 
+// Vision copies each word into spans. Require a separate title-bar label,
+// not the word itself or the full-window span carrying the same text.
+fn in_title(f: &Frame, t: &Target) -> bool {
+    t.role == "ocr"
+        && f.spans.iter().any(|s| {
+            s.text == f.window.title
+                && !s.text.is_empty()
+                && s.rect != t.rect
+                && s.rect.valid()
+                && s.rect.y >= f.window.bounds.y
+                && s.rect.y + s.rect.h <= f.window.bounds.y + 32.
+                && s.rect.h < f.window.bounds.h
+                && s.rect.contains(t.rect.center())
+        })
+}
+
+// Vision supplements a toolbar while the content below it is loading.
+// Only allow the switch if each native button or link is still in place.
+fn unchanged_toolbar(before: &Frame, after: &Frame) -> bool {
+    let bottom = crate::platform::toolbar_bottom(before);
+    !before.restricted
+        && before.targets.iter().filter(|t| t.role != "ocr").all(|t| {
+            t.is_button_or_link()
+                && t.rect.center().1 <= bottom
+                && after.targets.iter().any(|next| {
+                    next.role == t.role
+                        && next.label == t.label
+                        && next.rect == t.rect
+                        && !next.editable
+                })
+        })
+}
+
 fn loading(f: &Frame) -> bool {
     let marker = |text: &str| {
         let text = text.trim().trim_end_matches(['.', '…']);
@@ -338,23 +371,10 @@ fn loading(f: &Frame) -> bool {
                 .iter()
                 .any(|item| item.role != "ocr" && item.rect.contains(center))
     };
-    // Vision may misread a title. Only trust the small title-bar span,
-    // never the duplicate full-window span carrying the same text.
-    let in_title = |t: &Target| {
-        f.spans.iter().any(|s| {
-            s.text == f.window.title
-                && !s.text.is_empty()
-                && s.rect.valid()
-                && s.rect.y >= f.window.bounds.y
-                && s.rect.y + s.rect.h <= f.window.bounds.y + 32.
-                && s.rect.h < f.window.bounds.h
-                && s.rect.contains(t.rect.center())
-        })
-    };
     // Vision can split the window title into several words. A title and
     // progress text alone are still a wait screen, never click candidates.
     let vision_wait = f.targets.iter().all(|t| t.role == "ocr")
-        && (f.targets.iter().all(|t| marker(&t.label) || in_title(t))
+        && (f.targets.iter().all(|t| marker(&t.label) || in_title(f, t))
             || f.targets
                 .iter()
                 .flat_map(|t| t.label.split_whitespace())
@@ -645,8 +665,9 @@ impl Run<'_> {
                     if pin.source == "Accessibility + Vision"
                         && fresh.source == "Accessibility"
                         && (waiting || previous_vision_wait || has_destination(&f))
-                        && f.targets.iter().all(|t| t.role == "ocr")
                         && has_destination(&fresh)
+                        && (f.targets.iter().all(|t| t.role == "ocr")
+                            || (waiting && unchanged_toolbar(&f, &fresh)))
                     {
                         pin.source.clone_from(&fresh.source);
                         destination_only = true;
@@ -702,6 +723,7 @@ impl Run<'_> {
             );
             let mut matches = f.targets.iter().filter(|t| {
                 name(t) == route.destination
+                    && !(t.label == f.window.title && in_title(&f, t))
                     && route
                         .region
                         .as_ref()

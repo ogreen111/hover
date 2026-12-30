@@ -2155,3 +2155,110 @@ async fn phase53_misread_title_requires_a_matching_title_bar_span() {
         assert!(d.actions().is_empty());
     }
 }
+
+fn phase54_title_collision() -> Frame {
+    let mut f = view(&["Preferences", "Preferences"]);
+    f.window.title = "Preferences".into();
+    f.source = "Accessibility + Vision".into();
+    f.targets[0].role = "ocr".into();
+    f.targets[0].rect = Rect {
+        x: 555.,
+        y: 10.,
+        w: 90.,
+        h: 14.,
+    };
+    f.spans.push(Span {
+        text: f.window.title.clone(),
+        rect: f.targets[0].rect,
+    });
+    // Vision also adds the word itself as a span. Only the separate
+    // title label from Accessibility is evidence of a title.
+    f.spans[0].rect.x -= 2.;
+    f.spans[0].rect.w += 4.;
+    f.spans.push(Span {
+        text: f.window.title.clone(),
+        rect: f.targets[0].rect,
+    });
+    f.targets[1].rect.x = 930.;
+    f
+}
+
+#[tokio::test]
+async fn phase54_locates_native_toolbar_button_in_two_reads_despite_ocr_title() {
+    let f = phase54_title_collision();
+    let d = ControlledDriver::new("macos", f.clone());
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(f.clone()), Ok(f), Ok(view(&[]))]);
+    let result = navigate(d.clone(), GOAL, true).await;
+    assert!(d.actions().is_empty());
+    let reply = result.unwrap();
+    assert_eq!(reply["located"], true);
+    assert_eq!(reply["area"], "top right");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn phase54_unverified_ocr_or_two_native_matches_stay_ambiguous() {
+    for case in ["body", "window only", "two native"] {
+        let mut f = phase54_title_collision();
+        match case {
+            "body" => f.targets[0].rect.y = 300.,
+            "window only" => f.spans[0].rect = f.window.bounds,
+            "two native" => {
+                f.targets.push(button("", "Preferences", 60., 48.));
+                f.index().unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let d = ControlledDriver::new("macos", f);
+        let result = navigate(d.clone(), GOAL, true).await;
+        assert!(d.actions().is_empty(), "{case}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("ambiguous"), "{case}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn phase54_vision_loading_with_toolbar_requires_unchanged_controls() {
+    for case in ["stable", "moved", "renamed", "no loading", "lost", "body"] {
+        let mut before = view(&["More"]);
+        before.source = "Accessibility + Vision".into();
+        if case != "no loading" {
+            let mut word = button("", "Loading", 250., 350.);
+            word.role = "ocr".into();
+            before.targets.push(word);
+            before.scene_signals.push(Target {
+                role: "AXStaticText".into(),
+                label: "Loading".into(),
+                rect: button("", "", 250., 350.).rect,
+                ..Default::default()
+            });
+        }
+        let mut after = view(&["More", "Preferences"]);
+        after.targets[1].rect.y = 380.;
+        if case == "body" {
+            before.targets[0].rect.y = 300.;
+            after.targets[0].rect.y = 300.;
+        }
+        match case {
+            "moved" => after.targets[0].rect.y += 20.,
+            "renamed" => after.targets[0].label = "Tools".into(),
+            _ => (),
+        }
+        let last = if case == "lost" {
+            view(&["More"])
+        } else {
+            after.clone()
+        };
+        let d = ControlledDriver::new("macos", last);
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(before), Ok(after)]);
+        let result = navigate(d.clone(), GOAL, true).await;
+        assert_eq!(result.is_ok(), case == "stable", "{case}: {result:?}");
+        assert!(d.actions().is_empty());
+    }
+}
