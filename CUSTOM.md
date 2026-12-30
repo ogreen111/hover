@@ -675,3 +675,9 @@ If a toolbar stays visible during loading, Hover can now locate the destination 
 If **Navigate in this window to Preferences** finds more than one match, Hover suggests positions that identify one visible control. Repeat the request with a position after the control name, for example **Navigate in this window to Preferences in the middle right** or **Find Preferences in the middle right in this window**. Hover checks the window again and points without activating the destination.
 
 A position with two matches is omitted even if one is clipped or unverified. If no position singles out a visible control, bring one match fully into view or try **Number the controls in this window**. Suggestions do not grant permission for any clicks.
+
+### Phase 56 — Tell a button from a link
+
+When a button and a link share a name and position, type **Find Preferences as a link in this window** or **Navigate in this window to Preferences as a button**. You can combine the type with a position, as in **Find Preferences as a link in the top left in this window**.
+
+Hover checks the current window again using native control types. It points only when one visible control matches. A type request cannot open an app, follow a path, or click anything. If the type is unavailable or the match is still ambiguous, try **Number the controls in this window**.

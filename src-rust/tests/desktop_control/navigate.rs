@@ -2418,3 +2418,195 @@ async fn phase55_never_suggests_an_isolated_unverified_match() {
         assert!(d.actions().is_empty());
     }
 }
+
+#[tokio::test]
+async fn phase56_same_region_suggests_roles_without_echoing_label() {
+    for (button, link) in [("AXButton", "AXLink"), ("button", "link")] {
+        let mut f = view(&["Preferences", "Preferences"]);
+        f.targets[0].role = button.into();
+        f.targets[1].role = link.into();
+        let d = ControlledDriver::new("macos", f);
+        let err = navigate(d.clone(), GOAL, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("as a button"), "{err}");
+        assert!(err.contains("as a link"), "{err}");
+        assert!(!err.to_lowercase().contains("preferences"), "{err}");
+        for goal in [
+            "Navigate in this window to Preferences as a button",
+            "Find Preferences as a link in this window",
+        ] {
+            let reply = navigate(d.clone(), goal, true).await.unwrap();
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["area"], "top left");
+            assert_eq!(reply["hops"], 0);
+        }
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase56_role_retry_points_to_the_requested_control_without_clicking() {
+    for (button, link) in [("AXButton", "AXLink"), ("button", "link")] {
+        let mut f = view(&["Preferences", "Preferences", "More"]);
+        f.targets[0].role = button.into();
+        f.targets[1].role = link.into();
+        f.targets[1].rect.x = 930.;
+        let d = ControlledDriver::new("macos", f);
+        for (goal, area) in [
+            (
+                "Navigate in this window to Preferences as a button",
+                "top left",
+            ),
+            ("Find Preferences as a link in this window", "top right"),
+        ] {
+            let reply = navigate(d.clone(), goal, true).await.unwrap();
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["area"], area);
+            assert_eq!(reply["hops"], 0);
+            assert!(d.actions().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase56_role_and_region_must_both_match() {
+    let mut f = view(&["Preferences", "Preferences", "Preferences", "More"]);
+    f.targets[1].role = "AXLink".into();
+    f.targets[2].rect.x = 930.;
+    let d = ControlledDriver::new("macos", f);
+    let goal = format!("{GOAL} as a button");
+    let err = navigate(d.clone(), &goal, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(!err.to_lowercase().contains("preferences"), "{err}");
+    let reply = navigate(d.clone(), &format!("{goal} in the top left"), true)
+        .await
+        .unwrap();
+    assert_eq!(reply["area"], "top left");
+    assert_eq!(reply["verified"], true);
+    assert_eq!(reply["hops"], 0);
+    assert!(navigate(
+        d.clone(),
+        &format!("{GOAL} as a link in the top right"),
+        true
+    )
+    .await
+    .is_err());
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase56_unavailable_or_ambiguous_button_never_opens_more() {
+    for case in [
+        "missing",
+        "wrong role",
+        "duplicate",
+        "ocr",
+        "clipped",
+        "stale",
+    ] {
+        let mut f = view(&["Preferences", "More"]);
+        let before = f.clone();
+        match case {
+            "missing" => f.targets[0].label = "Other".into(),
+            "wrong role" | "stale" => f.targets[0].role = "AXLink".into(),
+            "duplicate" => f = view(&["Preferences", "Preferences", "More"]),
+            "ocr" => {
+                f.source = "Accessibility + Vision".into();
+                f.targets[0].role = "ocr".into();
+            }
+            "clipped" => f.targets[0].rect.x = -2.,
+            _ => unreachable!(),
+        }
+        let d = ControlledDriver::new("macos", f);
+        if case == "stale" {
+            d.observe_queue.lock().unwrap().push_back(Ok(before));
+        }
+        let result = navigate(d.clone(), &format!("{GOAL} as a button"), true).await;
+        assert!(d.actions().is_empty(), "{case}");
+        assert!(result.is_err(), "{case}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn phase56_role_qualified_via_never_clicks_tools() {
+    for goal in [
+        "Navigate in this window to Preferences as a button via Tools",
+        "Find Preferences as a link in this window via Tools",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Tools"]));
+        let result = navigate(d.clone(), goal, true).await;
+        assert!(d.actions().is_empty(), "{goal}");
+        assert!(result.is_err(), "{goal}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn phase56_hints_preserve_type_or_region_when_both_are_needed() {
+    let mut f = view(&["Preferences", "Preferences", "Preferences"]);
+    f.targets[1].role = "AXLink".into();
+    f.targets[2].rect.x = 930.;
+    let d = ControlledDriver::new("macos", f);
+    for suffix in [
+        "in the top left",
+        "as a button",
+        "as a button in the bottom right",
+    ] {
+        let err = navigate(d.clone(), &format!("{GOAL} {suffix}"), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("as a button in the top left"), "{err}");
+    }
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase56_role_request_cannot_launch_an_app() {
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    for goal in [
+        "Open Notes and find Preferences as a button in this window",
+        "Navigate across apps: find Preferences as a link in Notes then find Downloads in Safari",
+    ] {
+        assert!(navigate(d.clone(), goal, true).await.is_err());
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase56_waits_for_link_while_same_named_button_is_loading() {
+    let mut loading = view(&["Preferences", "Loading"]);
+    loading.targets[1].role = "AXStatus".into();
+    let mut ready = view(&["Preferences", "Preferences"]);
+    ready.targets[1].role = "AXLink".into();
+    ready.targets[1].rect.x = 930.;
+    let d = ControlledDriver::new("macos", ready);
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(loading.clone()), Ok(loading)]);
+    let result = navigate(d.clone(), "Find Preferences as a link in this window", true)
+        .await
+        .unwrap();
+    assert_eq!(result["area"], "top right");
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase56_literal_label_collision_requires_numbering() {
+    let mut f = view(&["Preferences", "Preferences as a link"]);
+    f.targets[0].role = "AXLink".into();
+    let d = ControlledDriver::new("macos", f);
+    let err = navigate(d.clone(), "Find Preferences as a link in this window", true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Number the controls"));
+    assert!(d.actions().is_empty());
+}

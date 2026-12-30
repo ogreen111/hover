@@ -10,6 +10,7 @@ pub(in crate::engine) struct Route {
     destination: String,
     via: Vec<String>,
     region: Option<String>,
+    role: Option<String>,
 }
 
 const LIMIT: usize = 5;
@@ -248,6 +249,20 @@ fn single(text: &str) -> Option<Task> {
         Some(_) => return Some(invalid),
         None => (destination, None),
     };
+    // A role retry inspects the current window only. It cannot start a path.
+    let (destination, role) = match destination.rsplit_once(" as a ") {
+        Some((label, role @ ("button" | "link"))) => {
+            if app.is_some()
+                || !via.is_empty()
+                || label.contains(" as a ")
+                || label.contains(" in the ")
+            {
+                return Some(invalid);
+            }
+            (label, Some(role.to_owned()))
+        }
+        _ => (destination, None),
+    };
     if via.len() > LIMIT
         || std::iter::once(destination)
             .chain(via.iter().map(String::as_str))
@@ -277,6 +292,7 @@ fn single(text: &str) -> Option<Task> {
         destination: destination.into(),
         via,
         region,
+        role,
     }]))
 }
 
@@ -410,16 +426,40 @@ fn visible(f: &Frame, t: &Target) -> bool {
     screen_map::layout::describe(t, f.window.bounds, f.document).is_some()
 }
 
+fn has_role(t: &Target, role: &str) -> bool {
+    let native = t.role.to_ascii_lowercase();
+    t.is_button_or_link() && native.strip_prefix("ax").unwrap_or(&native) == role
+}
+
 // Count every candidate before checking visibility. A clipped or unverified
 // duplicate would still make a regional retry ambiguous.
-fn region_hint(f: &Frame, candidates: &[&Target]) -> String {
+fn match_hint(
+    f: &Frame,
+    candidates: &[&Target],
+    role: Option<&str>,
+    region: Option<&str>,
+) -> String {
     let mut choices = Vec::new();
     for &area in explicit::REGIONS.iter().flatten() {
         let mut local = candidates
             .iter()
             .filter(|t| explicit::position(f.window.bounds, t.rect) == area);
         if local.next().is_some_and(|t| visible(f, t)) && local.next().is_none() {
-            choices.push(format!("“in the {area}”"));
+            choices.push(match role {
+                Some(kind) => format!("“as a {kind} in the {area}”"),
+                None => format!("“in the {area}”"),
+            });
+        }
+    }
+    if choices.is_empty() && candidates.len() > 1 {
+        for role in ["button", "link"] {
+            let mut typed = candidates.iter().filter(|t| has_role(t, role));
+            if typed.next().is_some_and(|t| visible(f, t)) && typed.next().is_none() {
+                choices.push(match region {
+                    Some(area) => format!("“as a {role} in the {area}”"),
+                    None => format!("“as a {role}”"),
+                });
+            }
         }
     }
     if choices.is_empty() {
@@ -462,7 +502,11 @@ impl Run<'_> {
         {
             ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
         }
-        let preview = "Locate the destination, review each intermediate click and stop before activating the destination.";
+        let preview = if routes[0].role.is_some() {
+            "Look for the requested control type in this window and point without clicking."
+        } else {
+            "Locate the destination, review each intermediate click and stop before activating the destination."
+        };
         if matches!(self.mode, Mode::DryRun | Mode::Guide) {
             let preview = match routes[0].app {
                 _ if across => format!(
@@ -634,8 +678,11 @@ impl Run<'_> {
             let mut stable = false;
             // Only the destination can finish early. A partially loaded list of
             // intermediate buttons must not trigger an earlier click review.
-            let has_destination =
-                |frame: &Frame| frame.targets.iter().any(|t| name(t) == route.destination);
+            let is_destination = |t: &Target| {
+                name(t) == route.destination
+                    && route.role.as_deref().is_none_or(|role| has_role(t, role))
+            };
+            let has_destination = |frame: &Frame| frame.targets.iter().any(is_destination);
             let mut waiting = loading(&f);
             let mut previous_vision_wait = false;
             let mut allow_extra = false;
@@ -687,7 +734,7 @@ impl Run<'_> {
                     let can_point = fresh
                         .targets
                         .iter()
-                        .any(|t| name(t) == route.destination && visible(&fresh, t));
+                        .any(|t| is_destination(t) && visible(&fresh, t));
                     stable = ((!waiting && !pending) || can_point)
                         && f.source == fresh.source
                         && (first == budget || has_destination(&fresh))
@@ -727,12 +774,17 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            if let Some(role) = &route.role {
+                let literal = format!("{} as a {role}", route.destination);
+                ensure!(
+                    !f.targets.iter().any(|t| name(t) == literal),
+                    "The name could include the control type. Try “Number the controls in this window”."
+                );
+            }
             let candidates: Vec<_> = f
                 .targets
                 .iter()
-                .filter(|t| {
-                    name(t) == route.destination && !(t.label == f.window.title && in_title(&f, t))
-                })
+                .filter(|t| is_destination(t) && !(t.label == f.window.title && in_title(&f, t)))
                 .collect();
             let matches: Vec<_> = candidates
                 .iter()
@@ -748,7 +800,7 @@ impl Run<'_> {
                 ensure!(
                     matches.len() == 1 && visible(&f, target),
                     "Destination ambiguous or clipped. {}",
-                    region_hint(&f, &matches)
+                    match_hint(&f, &matches, route.role.as_deref(), route.region.as_deref())
                 );
                 let area = explicit::position(pin.window.bounds, target.rect);
                 self.log(
@@ -781,7 +833,11 @@ impl Run<'_> {
             ensure!(
                 candidates.is_empty(),
                 "The destination is in a different region. {}",
-                region_hint(&f, &candidates)
+                match_hint(&f, &candidates, route.role.as_deref(), None)
+            );
+            ensure!(
+                route.role.is_none(),
+                "No matching button or link of the requested type is visible. Check the control name and type."
             );
             ensure!(
                 !has_destination(&f),
