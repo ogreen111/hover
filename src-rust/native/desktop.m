@@ -2672,6 +2672,46 @@ static bool systemCursor(NSDictionary *info) {
 
 // Quartz uses top-left coordinates. AppKit uses the lower-left corner of
 // the primary screen, including for points on a secondary display.
+// A window-level hit alone cannot distinguish a row from an overlapping toolbar.
+bool rd_gesture_target(int pid, const char *role, const char *label, double x, double y, double w, double h) {
+    @autoreleasepool {
+        AXUIElementRef system = AXUIElementCreateSystemWide();
+        if (!system) return false;
+        AXUIElementRef hit = NULL;
+        CGRect expected = CGRectMake(x, y, w, h);
+        AXError status = AXUIElementCopyElementAtPosition(system, CGRectGetMidX(expected), CGRectGetMidY(expected), &hit);
+        CFRelease(system);
+        id node = CFBridgingRelease(hit);
+        pid_t owner = -1;
+        if (status != kAXErrorSuccess || !node || AXUIElementGetPid((__bridge AXUIElementRef)node, &owner) != kAXErrorSuccess || owner != pid)
+            return false;
+        NSArray *v = readAttributes((__bridge AXUIElementRef)node);
+        if (v.count < 11 || !CGRectEqualToRect(boundsOf(v[5], v[6]), expected) ||
+            ([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]))
+            return false;
+        NSString *kind = validText(v[0]);
+        if ([kind isEqual:@"AXRadioButton"] && [validText(v[1]) isEqual:@"AXTabButton"])
+            kind = @"AXTabButton";
+        if (![kind isEqual:[NSString stringWithUTF8String:role]]) return false;
+        NSString *name = validText(v[2]);
+        if (!name.length) name = validText(v[3]);
+        if (!name.length) name = validText(v[10]);
+        if (!name.length) name = validText(v[4]);
+        if (!name.length) name = validText(v[9]);
+        if (![name isEqual:[NSString stringWithUTF8String:label]]) return false;
+        for (int depth = 0; depth < 48; depth++) {
+            node = attribute((__bridge AXUIElementRef)node, @"AXParent");
+            if (!node || CFGetTypeID((__bridge CFTypeRef)node) != AXUIElementGetTypeID()) return false;
+            AXUIElementRef parent = (__bridge AXUIElementRef)node;
+            NSString *parentRole = validText(attribute(parent, @"AXRole"));
+            if (!parentRole.length) return false;
+            if ([parentRole isEqual:@"AXWindow"]) return true;
+            if (([parentRole isEqual:@"AXScrollArea"] || [parentRole isEqual:@"AXWebArea"]) &&
+                !CGRectContainsRect(axBounds(parent), expected)) return false;
+        }
+        return false;
+    }
+}
 static bool pointReaches(int pid, unsigned int window, CGPoint point) {
     AXUIElementRef system = AXUIElementCreateSystemWide();
     if (!system)

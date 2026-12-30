@@ -1394,3 +1394,19 @@ async fn phase48_keyboard_allowlist_maps_to_native_shortcuts() {
         );
     }
 }
+
+#[tokio::test]
+async fn phase48_same_window_obstruction_blocks_both_endpoints() {
+    for (goal, label) in [
+        (DOUBLE_TOOLS, "Tools"),
+        (DRAG_ALPHA, "Alpha"),
+        (DRAG_ALPHA, "Beta"),
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Tools", "Alpha", "Beta"]));
+        let result = reviewed_gesture(&d, goal, true, |_| {
+            *d.covered.lock().unwrap() = Some(label.into());
+        })
+        .await;
+        assert!(result.is_err() && d.actions().is_empty(), "{label}");
+    }
+}

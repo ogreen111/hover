@@ -2182,6 +2182,15 @@ impl Run<'_> {
             if seek || direct_gesture {
                 let sequence = lock.sequence();
                 dev.check_dialog(&latest.window)?;
+                if direct_gesture && !matches!(a.gesture, Gesture::Shortcut { .. }) {
+                    if let Gesture::Drag { to } = a.gesture {
+                        let mut hits = latest.targets.iter().filter(|target| target.rect == to);
+                        let drop = hits.next().context("Missing drop target.")?;
+                        ensure!(hits.next().is_none(), "Ambiguous drop target.");
+                        dev.check_gesture_target(&latest.window, drop)?;
+                    }
+                    dev.check_gesture_target(&latest.window, &a.target)?;
+                }
                 ensure!(
                     lock.live(t) && lock.sequence() == sequence,
                     "Stopped before input."

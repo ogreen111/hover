@@ -116,6 +116,7 @@ struct ControlledDriver {
     visual_samples: Mutex<VecDeque<Vec<u8>>>,
     point_scans: AtomicUsize,
     dialog: std::sync::atomic::AtomicBool,
+    covered: Mutex<Option<String>>,
     focus_calls: AtomicUsize,
     textedit_stopped: bool,
     on_dispatch: Mutex<Option<DispatchHook>>,
@@ -137,6 +138,7 @@ impl ControlledDriver {
             visual_samples: Mutex::default(),
             point_scans: AtomicUsize::new(0),
             dialog: Default::default(),
+            covered: Default::default(),
             focus_calls: AtomicUsize::new(0),
             textedit_stopped: true,
             on_dispatch: Mutex::new(None),
@@ -194,6 +196,13 @@ impl DesktopDriver for ControlledDriver {
             },
             windows,
         }])
+    }
+    fn check_gesture_target(&self, _: &WindowInfo, target: &Target) -> Result<()> {
+        anyhow::ensure!(
+            self.covered.lock().unwrap().as_ref() != Some(&target.label),
+            "Covered control"
+        );
+        Ok(())
     }
     fn check_dialog(&self, _: &WindowInfo) -> Result<()> {
         anyhow::ensure!(!self.dialog.load(SeqCst), "Unexpected dialog");

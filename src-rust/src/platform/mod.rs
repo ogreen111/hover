@@ -710,6 +710,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         None
     }
+    /// Require a native hit on the reviewed control, not just its window.
+    fn check_gesture_target(&self, _window: &WindowInfo, _target: &Target) -> Result<()> {
+        anyhow::bail!("Cannot confirm the control under the pointer.")
+    }
     /// Check that a dialog or sheet isn't blocking the pinned window.
     fn check_dialog(&self, _window: &WindowInfo) -> Result<()> {
         Ok(())

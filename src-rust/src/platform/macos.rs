@@ -61,6 +61,15 @@ extern "C" {
         rgb: *mut u8,
         len: usize,
     ) -> bool;
+    fn rd_gesture_target(
+        pid: i32,
+        role: *const c_char,
+        label: *const c_char,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> bool;
     fn rd_check_dialog(pid: i32, wid: u32, app: *const c_char) -> bool;
     fn rd_selected_text(pid: i32, wid: u32, app: *const c_char) -> *mut c_char;
     fn rd_top() -> *mut c_char;
@@ -1327,6 +1336,26 @@ impl DesktopDriver for Native {
             BLOCKED
         );
         Ok(rgb)
+    }
+    fn check_gesture_target(&self, window: &WindowInfo, target: &Target) -> Result<()> {
+        let r = target.rect;
+        let role = CString::new(target.role.as_str())?;
+        let label = CString::new(target.label.as_str())?;
+        ensure!(
+            unsafe {
+                rd_gesture_target(
+                    i32::try_from(window.pid)?,
+                    role.as_ptr(),
+                    label.as_ptr(),
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                )
+            },
+            "The control is covered, clipped or changed. No gesture sent."
+        );
+        Ok(())
     }
     fn check_dialog(&self, window: &WindowInfo) -> Result<()> {
         const BLOCKED: &str = "Close any dialog or sheet and focus the original window.";
