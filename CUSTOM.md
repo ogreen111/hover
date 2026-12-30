@@ -681,3 +681,9 @@ A position with two matches is omitted even if one is clipped or unverified. If 
 When a button and a link share a name and position, type **Find Preferences as a link in this window** or **Navigate in this window to Preferences as a button**. You can combine the type with a position, as in **Find Preferences as a link in the top left in this window**.
 
 Hover checks the current window again using native control types. It points only when one visible control matches. A type request cannot open an app, follow a path, or click anything. If the type is unavailable or the match is still ambiguous, try **Number the controls in this window**.
+
+### Phase 57 — Locate buttons and links by voice
+
+During a provider voice call on Mac, use Safety mode with **Read the active window** on. Say **Navigate in this window to Preferences as a link** or **Navigate in this window to Preferences as a button in the top right**. Use the label on your screen. If Hover needs a position, repeat the full request including both the type and position.
+
+Hover checks the native control in the current window and points without clicking. A missing type, ambiguous match or wrong position stops the request. The provider must forward the full wording. These requests cannot include an app launch or intermediate steps. Local dictation and requests beginning with **Find** remain outside this voice shortcut.

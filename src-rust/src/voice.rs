@@ -40,7 +40,7 @@ pub(crate) fn instructions(native: bool) -> String {
     };
     format!(concat!(
         "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
-    "For Navigate in this window to requests, forward the full route once to run_desktop_task. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
+    "For Navigate in this window to requests, forward the full route once to run_desktop_task. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
         "Act on requests using the available tools as needed. Use run_desktop_task for desktop actions and follow-ups, including opening apps, browsing and shopping. ",
         "Pass start a briefing, briefing status and cancel my briefing verbatim to run_desktop_task. ",
         "For deep research reports, requests comparing reviews and prices, or Google Places comparisons, pass the full request verbatim to run_desktop_task. Wait for the user to review all spending and saving. Never repeat a paid lookup automatically. ",
@@ -324,7 +324,21 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
         if reason.is_some() {
             return reason;
         }
-        // These two carry details after a fixed opening. Drop the details.
+        // Only return fixed guidance. Keep labels and screen details local.
+        if message.starts_with("No matching button or link of the requested type") {
+            return Some((
+                "desktop_target",
+                "Check the control type and label, then repeat the full request.",
+            ));
+        }
+        if message.starts_with("The destination is in a different region.")
+            || message.starts_with("Destination ambiguous or clipped.")
+        {
+            return Some((
+                "desktop_ambiguous",
+                "Bring the control fully into view and repeat the request with the correct position.",
+            ));
+        }
         if message.starts_with("Missing or ambiguous control") {
             return Some((
                 "desktop_ambiguous",
@@ -1155,6 +1169,15 @@ impl Voice {
         if calls.is_empty() {
             return Ok(());
         }
+        // Pointing and an action must never share a provider response.
+        let mixed_locator = calls.len() > 1
+            && correction.is_none()
+            && calls.iter().any(|call| {
+                call["name"] == "run_desktop_task"
+                    && call["args"]["goal"]
+                        .as_str()
+                        .is_some_and(crate::engine::is_voice_locator)
+            });
         let work: Vec<_> = calls
             .iter()
             .enumerate()
@@ -1167,6 +1190,7 @@ impl Voice {
                 let permit = if stops
                     || stopped_response
                     || ambiguous
+                    || mixed_locator
                     || correction.is_some_and(|selected| selected != index)
                 {
                     None
@@ -1211,6 +1235,9 @@ impl Voice {
                         json!({"stopped":true})
                     }
                     None if correction.is_some() || stopped_response => cancelled(),
+                    None if mixed_locator => {
+                        json!({"error":"Ask to locate one control by itself. No action was taken."})
+                    }
                     None => json!({"error":"This tool call was duplicate or invalid."}),
                 };
                 responses.push(json!({"id":call_id,"name":name,"response":response}));
@@ -2735,6 +2762,38 @@ mod tests {
         assert!(rt.store.recall("blueberry", &[]).unwrap().is_empty());
         assert_eq!(rt.store.recall("lantern", &[]).unwrap().len(), 1);
         assert!(lab.voice.permit(&id, "will_cancel", "save_memory").is_err());
+    }
+    #[tokio::test]
+    async fn phase57_point_only_batch_cannot_authorize_a_sibling_write() {
+        for reverse in [false, true] {
+            let lab = AudioLab::new();
+            let (id, mut replies) = lab.connected();
+            let mut calls = [
+                json!({"id":"write","name":"save_memory","args":{"fact":"discarded blueberry"}}),
+                json!({"id":"point","name":"run_desktop_task","args":{"goal":"Please navigate in this window to Preview as a link."}}),
+            ];
+            if reverse {
+                calls.reverse();
+            }
+            lab.voice
+                .schedule(lab.runtime.clone(), &id, &calls)
+                .unwrap();
+            let reply = timeout(Duration::from_secs(2), replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let responses = reply["toolResponse"]["functionResponses"]
+                .as_array()
+                .unwrap();
+            assert_eq!(responses.len(), 2);
+            assert!(responses.iter().all(|r| r["response"]["error"].is_string()));
+            assert!(lab
+                .runtime
+                .store
+                .recall("blueberry", &[])
+                .unwrap()
+                .is_empty());
+        }
     }
     #[tokio::test]
     async fn phase42_forwarded_controls_never_run_sibling_actions() {

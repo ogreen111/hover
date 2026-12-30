@@ -66,6 +66,7 @@ mod screen_map;
 mod shopping;
 pub mod tabs;
 mod tasks;
+pub(crate) use tasks::navigate::is_voice_locator;
 mod visual_phrase;
 mod watch;
 

@@ -77,7 +77,7 @@ async fn receipt_audio(
 // with its own function declaration, not in a spoken checklist.
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
-    "For Navigate in this window to requests, forward the full route once to run_desktop_task. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
+    "For Navigate in this window to requests, forward the full route once to run_desktop_task. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
     "Use the available tools to carry out requests. For a desktop task or follow-up, call run_desktop_task with the speaker's goal, constraints and references in their own words. Pass references to earlier actions verbatim. ",
     "If speech sounds like 'read screen' (for example 'greet screen', 'reed screen', or 'read the screen'), call inspect_screen rather than run_desktop_task. ",
     "For Apple Notes, Reminders, Calendar events, browser searches followed by opening results, or research briefs, pass the exact request once to run_desktop_task, including the destination. Never split it into a separate search and typing action. Wait for the user to request delivery of a prepared brief. ",
@@ -1650,6 +1650,10 @@ mod tests {
     }
 
     fn navigation_lab() -> Lab {
+        navigation_targets([("More", "AXButton"), ("Preview", "AXButton")])
+    }
+
+    fn navigation_targets(targets: [(&str, &str); 2]) -> Lab {
         use crate::model::{Frame, Mode, Rect, Target, WindowInfo};
         use crate::voice::tests::desktop_fixture::Tabs;
         let mut frame = Frame {
@@ -1666,11 +1670,11 @@ mod tests {
                 ..Default::default()
             },
             source: "Accessibility".into(),
-            targets: ["More", "Preview"]
-                .iter()
+            targets: targets
+                .into_iter()
                 .enumerate()
-                .map(|(i, label)| Target {
-                    role: "AXButton".into(),
+                .map(|(i, (label, role))| Target {
+                    role: role.into(),
                     label: label.to_string(),
                     rect: Rect {
                         x: 60. + 900. * i as f64,
@@ -1695,6 +1699,139 @@ mod tests {
         );
         *lab.rt.mode.lock().unwrap() = Mode::Drive;
         lab
+    }
+
+    fn phase57_chat(lab: &Lab) -> Arc<Mutex<Chat>> {
+        let active = lab.owner.call.lock().unwrap();
+        active.as_ref().unwrap().chat.clone()
+    }
+
+    fn phase57_lab() -> Lab {
+        navigation_targets([("Preview", "AXButton"), ("Preview", "AXLink")])
+    }
+
+    #[tokio::test]
+    async fn phase57_voice_points_to_the_requested_native_type() {
+        let lab = phase57_lab();
+        let chat = phase57_chat(&lab);
+        for (suffix, area) in [
+            ("link", "top right"),
+            ("button.", "top left"),
+            ("link in the top right.", "top right"),
+        ] {
+            let goal = format!("Navigate in this window to Preview as a {suffix}");
+            let result = timeout(Duration::from_secs(3), lab.rt.voice_desktop(&goal, &chat))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result["verified"], true);
+            assert_eq!(result["located"], true);
+            assert_eq!(result["area"], area);
+            assert_eq!(result["hops"], 0);
+            assert!(lab.rt.card().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase57_provider_reports_the_verified_area() {
+        let mut lab = phase57_lab();
+        for (id, suffix, area) in [
+            ("link", "link in the top right.", "top right"),
+            ("button", "button", "top left"),
+        ] {
+            let goal = format!("Navigate in this window to Preview as a {suffix}");
+            let call = json!({"id":id,"name":"run_desktop_task","args":{"goal":goal}});
+            lab.owner
+                .schedule(lab.rt.clone(), &lab.id, &[call])
+                .unwrap();
+            let batch = timeout(Duration::from_secs(3), lab.replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let reply = &batch["toolResponse"]["functionResponses"][0];
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["response"]["area"], area, "{reply}");
+            assert!(lab.rt.card().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase57_provider_gets_safe_retry_guidance() {
+        let lab = phase57_lab();
+        for (id, goal, hint) in [
+            (
+                "missing",
+                "Navigate in this window to Invoice as a link",
+                "control type",
+            ),
+            (
+                "position",
+                "Navigate in this window to Preview as a button in the bottom left",
+                "position",
+            ),
+            (
+                "via",
+                "Navigate in this window to Preview in the bottom left via More",
+                "position",
+            ),
+        ] {
+            let result = lab
+                .owner
+                .tool_reply(
+                    &lab.rt,
+                    &lab.id,
+                    id,
+                    "run_desktop_task",
+                    json!({"goal":goal}),
+                )
+                .await;
+            let error = result["error"].as_str().unwrap();
+            assert!(error.contains(hint), "{result}");
+            if id == "via" {
+                assert!(!error.contains("control type"), "{error}");
+            }
+            assert!(!error.contains("Invoice") && !error.contains("Preview"));
+            assert!(lab.rt.card().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase57_voice_rejects_mismatches_and_other_routes() {
+        let lab = navigation_lab();
+        let chat = phase57_chat(&lab);
+        for goal in [
+            "Navigate in this window to Preview as a link",
+            "Navigate in this window to Missing as a button",
+            "Navigate in this window to Preview as a button in the top left",
+            "Navigate in this window to Preview as a button via More",
+            "Open Notes and find Preview as a button in this window",
+            "Navigate in this window to Preview",
+            "Find Preview as a button in this window",
+        ] {
+            let result = timeout(Duration::from_secs(3), lab.rt.voice_desktop(goal, &chat))
+                .await
+                .unwrap();
+            assert!(result.is_err(), "{goal}: {result:?}");
+            assert!(lab.rt.card().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase57_voice_role_requires_safety_to_locate() {
+        use crate::model::Mode;
+        let lab = phase57_lab();
+        let chat = phase57_chat(&lab);
+        let goal = "Navigate in this window to Preview as a link";
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Yolo] {
+            *lab.rt.mode.lock().unwrap() = mode;
+            let result = lab.rt.voice_desktop(goal, &chat).await;
+            assert!(result.is_err(), "{mode:?}: {result:?}");
+            assert!(lab.rt.card().is_none());
+        }
+        *lab.rt.mode.lock().unwrap() = Mode::Drive;
+        lab.rt.prefs.write().unwrap().screen = false;
+        assert!(lab.rt.voice_desktop(goal, &chat).await.is_err());
+        assert!(lab.rt.card().is_none());
     }
 
     #[tokio::test]

@@ -83,6 +83,11 @@ impl std::fmt::Display for ManualStep {
 }
 impl std::error::Error for ManualStep {}
 
+pub(crate) fn is_voice_locator(goal: &str) -> bool {
+    matches!(parse(goal), Some(Task::Navigate(routes))
+        if matches!(routes.as_slice(), [route] if route.explicit_navigation && route.role.is_some()))
+}
+
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
     if core
@@ -493,7 +498,12 @@ impl Run<'_> {
                 || (self.origin == Origin::Voice
                     && !adaptive
                     && self.chat.is_some()
-                    && matches!(routes.as_slice(), [route] if route.explicit_navigation && route.app.is_none() && !route.via.is_empty())),
+                    && matches!(routes.as_slice(), [route] if route.explicit_navigation
+                    && route.app.is_none()
+                    && match route.role {
+                        Some(_) => self.mode == Mode::Drive && route.via.is_empty(),
+                        None => !route.via.is_empty(),
+                    })),
             "Type navigation requests directly in Hover."
         );
         for label in routes

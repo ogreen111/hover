@@ -2642,3 +2642,23 @@ async fn phase56_literal_full_qualifier_requires_numbering() {
     assert!(err.to_string().contains("Number the controls"));
     assert!(d.actions().is_empty());
 }
+
+#[tokio::test]
+async fn phase57_requires_a_voice_session_before_observing() {
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .push_back(Ok(view(&["Preferences"])));
+    let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+    let goal = format!("{GOAL} as a button");
+    for origin in [Origin::Voice, Origin::Mcp] {
+        assert!(rt
+            .run("no-call".into(), goal.clone(), origin)
+            .await
+            .is_err());
+    }
+    assert!(rt.run_local_voice("dictated".into(), goal).await.is_err());
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert!(d.actions().is_empty());
+}
