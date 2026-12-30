@@ -2262,3 +2262,159 @@ async fn phase54_vision_loading_with_toolbar_requires_unchanged_controls() {
         assert!(d.actions().is_empty());
     }
 }
+
+#[tokio::test]
+async fn phase55_ambiguous_destination_suggests_both_qualifiers_without_label() {
+    let mut f = view(&["Preferences", "Preferences"]);
+    f.targets[1].rect.x = 930.;
+    let d = ControlledDriver::new("macos", f);
+    let err = navigate(d.clone(), GOAL, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(d.actions().is_empty());
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(!err.to_lowercase().contains("preferences"), "{err}");
+    assert!(err.contains("in the top left"), "{err}");
+    assert!(err.contains("in the top right"), "{err}");
+}
+
+#[tokio::test]
+async fn phase55_qualified_retry_points_to_native_destination_without_clicking() {
+    let mut f = view(&["Preferences", "Preferences"]);
+    f.targets[1].rect.x = 930.;
+    let d = ControlledDriver::new("macos", f);
+    assert!(navigate(d.clone(), GOAL, true).await.is_err());
+    for area in ["top left", "top right"] {
+        let reply = navigate(d.clone(), &format!("{GOAL} in the {area}"), true)
+            .await
+            .unwrap();
+        assert_eq!(reply["located"], true);
+        assert_eq!(reply["verified"], true);
+        assert_eq!(reply["area"], area);
+        assert_eq!(reply["hops"], 0);
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase55_only_suggests_a_region_with_one_match() {
+    let mut f = view(&["Preferences", "Preferences", "Preferences"]);
+    f.targets[2].rect = button("", "", 930., 680.).rect;
+    let d = ControlledDriver::new("macos", f);
+    let err = navigate(d.clone(), GOAL, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(d.actions().is_empty());
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(!err.contains("in the top left"), "{err}");
+    assert!(err.contains("in the bottom right"), "{err}");
+}
+
+#[tokio::test]
+async fn phase55_clipped_or_unverified_ocr_match_blocks_shared_region_hint() {
+    for case in ["clipped", "ocr"] {
+        let mut f = view(&["Preferences", "Preferences"]);
+        if case == "clipped" {
+            f.targets[0].rect.x = -2.;
+        } else {
+            f.source = "Accessibility + Vision".into();
+            f.targets[0].role = "ocr".into();
+        }
+        let d = ControlledDriver::new("macos", f);
+        let err = navigate(d.clone(), GOAL, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(d.actions().is_empty());
+        assert!(err.contains("ambiguous"), "{case}: {err}");
+        assert!(!err.contains("in the top left"), "{case}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn phase55_wrong_region_suggests_the_usable_qualifier() {
+    let d = ControlledDriver::new("macos", view(&["Preferences"]));
+    let err = navigate(d.clone(), &format!("{GOAL} in the bottom right"), true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(d.actions().is_empty());
+    assert!(err.contains("different region"), "{err}");
+    assert!(err.contains("in the top left"), "{err}");
+}
+
+#[tokio::test]
+async fn phase55_same_region_offers_numbering_and_rechecks_after_a_move() {
+    let mut f = view(&["Preferences", "Preferences"]);
+    f.targets[1].rect.x = 930.;
+    let d = ControlledDriver::new("macos", f.clone());
+    let first = navigate(d.clone(), GOAL, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(first.contains("in the top right"));
+    f.targets[0].rect.x = 810.;
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(f.clone()), Ok(f)]);
+    let err = navigate(d.clone(), &format!("{GOAL} in the top right"), true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Number the controls in this window"), "{err}");
+    assert!(!err.contains("in the top right"));
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase55_title_alone_never_suggests_a_region_or_reviews_more() {
+    let mut f = phase54_title_collision();
+    f.targets[1].label = "More".into();
+    let d = ControlledDriver::new("macos", f);
+    let err = navigate(d.clone(), GOAL, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("window title"), "{err}");
+    assert!(!err.contains("in the top center"));
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase55_ambiguous_requested_region_does_not_redirect_elsewhere() {
+    let mut f = view(&["Preferences", "Preferences", "Preferences"]);
+    f.targets[2].rect.x = 930.;
+    let d = ControlledDriver::new("macos", f);
+    let err = navigate(d.clone(), &format!("{GOAL} in the top left"), true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Number the controls in this window"), "{err}");
+    assert!(!err.contains("in the top right"));
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase55_never_suggests_an_isolated_unverified_match() {
+    for case in ["ocr", "clipped"] {
+        let mut f = view(&["Preferences", "Preferences"]);
+        f.targets[1].rect.x = 930.;
+        if case == "ocr" {
+            f.source = "Accessibility + Vision".into();
+            f.targets[0].role = "ocr".into();
+        } else {
+            f.targets[0].rect.x = -2.;
+        }
+        let d = ControlledDriver::new("macos", f);
+        let err = navigate(d.clone(), GOAL, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("in the top left"), "{case}: {err}");
+        assert!(err.contains("in the top right"), "{case}: {err}");
+        assert!(d.actions().is_empty());
+    }
+}

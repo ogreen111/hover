@@ -669,3 +669,9 @@ Try **Navigate in this window to Preferences** while a Mac window shows a loadin
 Try **Navigate in this window to Preferences** when the window itself is named **Preferences**. Hover can distinguish the title from the native button when a separate title-bar label confirms the position of the text Vision read. Two matching native controls in the requested area still require clarification.
 
 If a toolbar stays visible during loading, Hover can now locate the destination when Accessibility takes over from Vision. Each existing native button or link must keep its role, label and position. Hover still requires two matching native observations of the destination in the same window. This transition can only point to the destination. It cannot click through a loading screen.
+
+### Phase 55 — Choose between controls with the same name
+
+If **Navigate in this window to Preferences** finds more than one match, Hover suggests positions that identify one visible control. Repeat the request with a position after the control name, for example **Navigate in this window to Preferences in the middle right** or **Find Preferences in the middle right in this window**. Hover checks the window again and points without activating the destination.
+
+A position with two matches is omitted even if one is clipped or unverified. If no position singles out a visible control, bring one match fully into view or try **Number the controls in this window**. Suggestions do not grant permission for any clicks.

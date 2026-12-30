@@ -242,20 +242,7 @@ fn single(text: &str) -> Option<Task> {
         label
     };
     let (destination, region) = match destination.rsplit_once(" in the ") {
-        Some((label, area))
-            if matches!(
-                area,
-                "top left"
-                    | "top center"
-                    | "top right"
-                    | "middle left"
-                    | "center"
-                    | "middle right"
-                    | "bottom left"
-                    | "bottom center"
-                    | "bottom right"
-            ) =>
-        {
+        Some((label, area)) if explicit::REGIONS.iter().flatten().any(|&r| area == r) => {
             (label, Some(area.to_owned()))
         }
         Some(_) => return Some(invalid),
@@ -421,6 +408,25 @@ fn name(t: &Target) -> String {
 
 fn visible(f: &Frame, t: &Target) -> bool {
     screen_map::layout::describe(t, f.window.bounds, f.document).is_some()
+}
+
+// Count every candidate before checking visibility. A clipped or unverified
+// duplicate would still make a regional retry ambiguous.
+fn region_hint(f: &Frame, candidates: &[&Target]) -> String {
+    let mut choices = Vec::new();
+    for &area in explicit::REGIONS.iter().flatten() {
+        let mut local = candidates
+            .iter()
+            .filter(|t| explicit::position(f.window.bounds, t.rect) == area);
+        if local.next().is_some_and(|t| visible(f, t)) && local.next().is_none() {
+            choices.push(format!("“in the {area}”"));
+        }
+    }
+    if choices.is_empty() {
+        return "Bring one match fully into view or try “Number the controls in this window”."
+            .into();
+    }
+    format!("After the control name, use {}.", choices.join(" or "))
 }
 
 enum Outcome {
@@ -721,18 +727,28 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
-            let mut matches = f.targets.iter().filter(|t| {
-                name(t) == route.destination
-                    && !(t.label == f.window.title && in_title(&f, t))
-                    && route
+            let candidates: Vec<_> = f
+                .targets
+                .iter()
+                .filter(|t| {
+                    name(t) == route.destination && !(t.label == f.window.title && in_title(&f, t))
+                })
+                .collect();
+            let matches: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|t| {
+                    route
                         .region
                         .as_ref()
                         .is_none_or(|area| area == explicit::position(pin.window.bounds, t.rect))
-            });
-            if let Some(target) = matches.next() {
+                })
+                .collect();
+            if let Some(&target) = matches.first() {
                 ensure!(
-                    matches.next().is_none() && visible(&f, target),
-                    "Destination ambiguous or clipped. Narrow the visible choices."
+                    matches.len() == 1 && visible(&f, target),
+                    "Destination ambiguous or clipped. {}",
+                    region_hint(&f, &matches)
                 );
                 let area = explicit::position(pin.window.bounds, target.rect);
                 self.log(
@@ -763,8 +779,13 @@ impl Run<'_> {
                 "The new target is not visible here. The pending click was skipped."
             );
             ensure!(
-                !f.targets.iter().any(|t| name(t) == route.destination),
-                "The destination is in a different region. Check the requested position."
+                candidates.is_empty(),
+                "The destination is in a different region. {}",
+                region_hint(&f, &candidates)
+            );
+            ensure!(
+                !has_destination(&f),
+                "Only the window title matched. Bring the control into view."
             );
             ensure!(
                 !across || prior + used.len() < LIMIT,

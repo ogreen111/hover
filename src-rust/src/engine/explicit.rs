@@ -182,15 +182,17 @@ fn point_synonym<'a>(
     Ok(Some(target))
 }
 
+pub(super) const REGIONS: [[&str; 3]; 3] = [
+    ["top left", "top center", "top right"],
+    ["middle left", "center", "middle right"],
+    ["bottom left", "bottom center", "bottom right"],
+];
+
 pub(super) fn position(window: Rect, target: Rect) -> &'static str {
     let (x, y) = target.center();
     let column = ((x - window.x) * 3. / window.w.max(1.)) as usize;
     let row = ((y - window.y) * 3. / window.h.max(1.)) as usize;
-    [
-        ["top left", "top center", "top right"],
-        ["middle left", "center", "middle right"],
-        ["bottom left", "bottom center", "bottom right"],
-    ][row.min(2)][column.min(2)]
+    REGIONS[row.min(2)][column.min(2)]
 }
 
 // This signal can only be raised before dispatch. Never infer a retry
