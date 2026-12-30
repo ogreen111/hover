@@ -2632,6 +2632,10 @@ fn native_fixture_frames(vision: bool) -> Result<(Vec<Frame>, FixtureWindow)> {
             unsafe { rd_free(ptr) };
             let mut tree = tree?;
             anyhow::ensure!(
+                tree["application_as_window"] != true,
+                "macOS returned AXApplication instead of AXWindow. Lock and unlock this Mac, then retry."
+            );
+            anyhow::ensure!(
                 tree["title"] == "Hover Navigation Fixture",
                 "Fixture unavailable"
             );

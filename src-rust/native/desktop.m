@@ -1823,6 +1823,9 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         AXUIElementRef app = axApplication(pid, 0.12);
         prepareTree(app, pid);
         id win = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
+        // A locked session can return the application itself as every window.
+        BOOL applicationAsWindow = [win isEqual:(__bridge id)app];
+        if (applicationAsWindow) win = nil;
         CGRect bounds = CGRectMake(x, y, w, h);
         // A busy application is not the same as one without any controls.
         BOOL unanswered = NO;
@@ -1849,6 +1852,10 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 NSArray *windows = CFBridgingRelease(listed);
                 win = nil;
                 for (id v in windows) {
+                    if ([v isEqual:(__bridge id)app]) {
+                        applicationAsWindow = YES;
+                        continue;
+                    }
                     CGRect frame = axBounds((__bridge AXUIElementRef)v);
                     if (fabs(frame.origin.x - x) <= 4 && fabs(frame.origin.y - y) <= 4 &&
                         fabs(frame.size.width - w) <= 4 && fabs(frame.size.height - h) <= 4) {
@@ -1866,6 +1873,8 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             }
             CFRelease(app);
         }
+        if (!win && applicationAsWindow)
+            return encoded(@{@"unread": @YES, @"partial": @YES, @"application_as_window": @YES});
         if (!win)
             return unanswered ? encoded(@{@"unread": @YES, @"partial": @YES}) : NULL;
         static NSSet *controls, *fields, *skipChildren, *containerRoles;

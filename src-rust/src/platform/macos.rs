@@ -151,6 +151,7 @@ struct Tree {
     many_controls: bool,
     /// The application did not answer, so nothing is known about its fields.
     unread: bool,
+    application_as_window: bool,
 }
 impl Tree {
     /// A failed read is never a complete, empty window without a password field.
@@ -431,6 +432,14 @@ impl Native {
         self.scan_window(scan, display, None, RESCANS, false)
     }
 
+    fn check_window_response(&self, tree: &Tree) -> Result<()> {
+        if tree.application_as_window {
+            self.release_capture();
+            bail!("macOS returned the app instead of its window. Lock and unlock this Mac, then try again.");
+        }
+        Ok(())
+    }
+
     fn scan_window(
         &self,
         scan: Scan,
@@ -481,6 +490,7 @@ impl Native {
             let task = pixels.then(|| scope.spawn(|| capture(&win, false, true)));
             (tree(&win), task.and_then(|h| h.join().ok()))
         });
+        self.check_window_response(&ax)?;
         if frame.window.title.is_empty() && !ax.title.is_empty() {
             frame.window.title.clone_from(&ax.title);
             ensure!(
@@ -537,6 +547,7 @@ impl Native {
                 return self.scan_window(scan, display, Some(&current), rescans - 1, point);
             }
             let (retry, ms) = tree(&win);
+            self.check_window_response(&retry)?;
             frame.clocks.ax_scan += ms;
             if retry.secure {
                 self.release_capture();
@@ -797,6 +808,12 @@ fn capture_blames_permission_only_when_it_is_missing() {
 fn a_failed_read_is_not_an_empty_window_and_many_controls_are_not_a_cut_off_scan() {
     let read = |json: &str| Tree::read(Some(json.as_bytes()));
     assert!(read("not json").unread);
+    let invalid = read(r#"{"unread":true,"partial":true,"application_as_window":true}"#);
+    assert!(invalid.application_as_window && invalid.unread);
+    assert_eq!(invalid.mark(), " (partial)");
+    let error = Native.check_window_response(&invalid).unwrap_err();
+    assert!(error.to_string().contains("Lock and unlock"));
+    assert!(Native.check_window_response(&Tree::read(None)).is_ok());
     assert_eq!(
         read(r#"{"unread":true,"partial":true}"#).mark(),
         " (partial)"
