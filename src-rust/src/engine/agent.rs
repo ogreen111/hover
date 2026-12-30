@@ -539,6 +539,70 @@ fn may_defer_visible_change(before: &Frame, action: &Action) -> bool {
 
 const MOVED: &str = "The target moved or the screen changed. I discarded the action.";
 
+/// Explain an already rejected approval. Never use this comparison to permit
+/// input or to replan. Only a fixed category leaves the two local observations.
+#[derive(Debug)]
+pub(super) struct TypingChange(pub(super) &'static str);
+
+impl std::fmt::Display for TypingChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Typing stopped after review. {}. No text sent for this step.",
+            self.0
+        )
+    }
+}
+impl std::error::Error for TypingChange {}
+
+impl TypingChange {
+    fn between(before: &Frame, after: &Frame, id: &str) -> Self {
+        if before.window.bounds != after.window.bounds {
+            return Self("Window position or size changed");
+        }
+        if before.window.title != after.window.title {
+            return Self("Window title changed");
+        }
+        if before.x_page.url != after.x_page.url || before.x_page.draft != after.x_page.draft {
+            return Self("Page or draft changed");
+        }
+        // IDs are scan positions. A reordered list can put a different
+        // control in the same slot, even if its rectangle stayed put.
+        match (before.find(id), after.find(id)) {
+            (Some(a), Some(b))
+                if a.role == b.role
+                    && a.label == b.label
+                    && a.context == b.context
+                    && a.editable == b.editable
+                    && a.protected == b.protected =>
+            {
+                if a.rect != b.rect {
+                    return Self("Field position or size changed");
+                }
+            }
+            _ => return Self("Field match changed"),
+        }
+        if before.field_digest != after.field_digest
+            || before.blank_textedit != after.blank_textedit
+        {
+            return Self("Field values changed");
+        }
+        if before.targets != after.targets {
+            return Self("Other controls changed");
+        }
+        if before.spans.len() != after.spans.len()
+            || before
+                .spans
+                .iter()
+                .zip(&after.spans)
+                .any(|(a, b)| a.text != b.text || a.rect != b.rect)
+        {
+            return Self("Screen text or layout changed");
+        }
+        Self("Window details changed")
+    }
+}
+
 fn targets_window(gesture: &Gesture) -> bool {
     match gesture {
         Gesture::Scroll { .. } => true,
@@ -1620,6 +1684,10 @@ impl Run<'_> {
         self.note_windows(action, &f.window).await;
         let start = Instant::now();
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");
+        let reviewed_typing = self.origin == Origin::Local
+            && deadline.is_some()
+            && matches!(action.gesture, Gesture::Type { .. })
+            && action.target.role != "GrokComposer";
         let latest = self
             .before_input(&f.window, action, deadline, |latest| {
                 if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some() {
@@ -1688,6 +1756,9 @@ impl Run<'_> {
                     && !guard::danger(&action.target.label)
                 {
                     return Err(Moved(MOVED).into());
+                }
+                if !same && reviewed_typing {
+                    return Err(TypingChange::between(f, latest, &action.target.id).into());
                 }
                 ensure!(same, "{MOVED}");
                 Ok(())

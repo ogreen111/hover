@@ -172,6 +172,23 @@ impl Pixels {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    Standard { pixels: bool },
+    AccessibilityOnly,
+}
+
+impl Scan {
+    fn images(self) -> bool {
+        matches!(self, Self::Standard { pixels: true })
+    }
+    fn ocr(self, frame: &Frame) -> bool {
+        self != Self::AccessibilityOnly
+            && needs_ocr(frame)
+            && (self.images() || frame.x_page.text.is_empty())
+    }
+}
+
 fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)> {
     let b = win.bounds;
     let now = Instant::now();
@@ -307,19 +324,24 @@ impl Native {
         bail!("The original browser window or selected page changed")
     }
 
-    fn read_window(&self, pixels: bool, display: Option<u32>) -> Result<Frame> {
+    fn read_window(&self, scan: Scan, display: Option<u32>) -> Result<Frame> {
         let _guard = SCAN.lock().unwrap();
-        self.scan_window(pixels, display, None, RESCANS)
+        self.scan_window(scan, display, None, RESCANS)
     }
 
     fn scan_window(
         &self,
-        pixels: bool,
+        scan: Scan,
         display: Option<u32>,
         retry: Option<&WindowInfo>,
         rescans: u8,
     ) -> Result<Frame> {
         let perms = self.permissions();
+        let pixels = scan.images();
+        ensure!(
+            scan != Scan::AccessibilityOnly || perms.accessibility,
+            "Allow Accessibility for Hover to read window text on this Mac."
+        );
         ensure!(
             perms.accessibility || perms.capture,
             "Allow Accessibility for Hover to read controls. You can still open apps and search the web."
@@ -409,7 +431,7 @@ impl Native {
                     rescans > 0 && title_change_only(&win, &current),
                     "Front window changed during capture"
                 );
-                return self.scan_window(pixels, display, Some(&current), rescans - 1);
+                return self.scan_window(scan, display, Some(&current), rescans - 1);
             }
             let (retry, ms) = tree(&win);
             frame.clocks.ax_scan += ms;
@@ -433,7 +455,7 @@ impl Native {
         }
         frame.controls_capped = mark == Tree::CAPPED;
         frame.source.push_str(mark);
-        if !frame.restricted && needs_ocr(&frame) && (pixels || frame.x_page.text.is_empty()) {
+        if scan.ocr(&frame) {
             match capture(&win, true, share) {
                 Ok((pic, ms)) => {
                     frame.clocks.capture += ms;
@@ -450,8 +472,17 @@ impl Native {
                 Err(_) => frame.source.push_str(" (OCR unavailable)"),
             }
         }
-        grid(&mut frame);
-        annotate(&mut frame);
+        if scan == Scan::AccessibilityOnly {
+            // Do not copy nearby (possibly off-window) labels into controls.
+            // The read path checks the full scan before selecting visible text.
+            ensure!(
+                !ax.unread,
+                "Accessibility could not read this window. Nothing shared."
+            );
+        } else {
+            grid(&mut frame);
+            annotate(&mut frame);
+        }
         frame.index()?;
         let end = selected()?;
         if !same_view(&win, &end) {
@@ -466,7 +497,7 @@ impl Native {
                     && crate::guard::injection_region(&frame).is_none(),
                 "Front window changed during capture"
             );
-            return self.scan_window(pixels, display, Some(&end), rescans - 1);
+            return self.scan_window(scan, display, Some(&end), rescans - 1);
         }
         Ok(frame)
     }
@@ -570,6 +601,31 @@ fn only_a_verified_window_passes_the_private_check() {
         assert!(text.contains("nothing was read") && !text.contains("Incognito"));
     }
 }
+#[test]
+fn accessibility_only_never_requests_an_image_or_local_ocr() {
+    let mut frame = Frame::default();
+    frame.window.bounds = Rect {
+        x: 0.,
+        y: 0.,
+        w: 800.,
+        h: 600.,
+    };
+    frame.spans.push(Span {
+        text: "Visible text".into(),
+        rect: frame.window.bounds,
+    });
+    let text = Scan::Standard { pixels: false };
+    assert!(!text.images() && text.ocr(&frame));
+    assert!(Scan::Standard { pixels: true }.images());
+    assert!(!Scan::AccessibilityOnly.images());
+    for source in ["Accessibility", "Accessibility (partial)"] {
+        frame.source = source.into();
+        assert!(!Scan::AccessibilityOnly.ocr(&frame));
+    }
+    frame.restricted = true;
+    assert!(!text.ocr(&frame));
+}
+
 #[test]
 fn capture_blames_permission_only_when_it_is_missing() {
     let failed = |json: &str| {
@@ -798,10 +854,13 @@ impl DesktopDriver for Native {
         bail!("{}", self.permissions().control_issue())
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
-        self.read_window(pixels, None)
+        self.read_window(Scan::Standard { pixels }, None)
+    }
+    fn observe_accessibility(&self) -> Result<Frame> {
+        self.read_window(Scan::AccessibilityOnly, None)
     }
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
-        self.read_window(pixels, Some(display))
+        self.read_window(Scan::Standard { pixels }, Some(display))
     }
     fn textedit_stopped(&self) -> bool {
         unsafe { rd_textedit_stopped() }

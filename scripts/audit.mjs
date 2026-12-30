@@ -962,6 +962,10 @@ const run = async (engine) => {
         await emit('run_error', { req_id: 'blocked-window', message: 'A different app is covering this control' })
         assert.match(await page.locator('#answer .stop-help').innerText(), /overlapping panels/)
         await snap('covered-control-help')
+        await emit('run_error', {
+          req_id: 'capture-unavailable', message: 'Screen capture unavailable. Check Screen Recording permission.',
+        })
+        assert.match(await page.locator('#answer .stop-help').innerText(), /Read screen via Accessibility/)
         await page.evaluate(() => {
           lab.fire('step', {
             ...lab.step, req_id: 'guard-check', sequence: 1, phase: 'blocked', pick: null, clocks: {},
@@ -995,6 +999,17 @@ const run = async (engine) => {
         assert.match(await reason.innerText(), /permission menus and chat panels/)
         assert(await reason.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + 1))
         await snap('activity-control')
+        const typingStop = {
+          req_id: 'typing-change', sequence: 2, at: new Date().toISOString(), phase: 'stopped', pick: null, clocks: {}, app: '',
+          message: 'Typing stopped after review. Field position or size changed. No text sent for this step.',
+          reason: 'Field position or size changed',
+        }
+        await emit('step', typingStop)
+        await emit('run_error', { req_id: typingStop.req_id, message: typingStop.message })
+        assert.match(await page.innerText('#answer'), /Field position or size changed.*No text sent/)
+        const typingReason = page.locator('.phase.stopped + .entry-label small').first()
+        assert.equal(await typingReason.innerText(), typingStop.reason)
+        assert(await typingReason.evaluate((el) => el.scrollWidth <= el.clientWidth))
         // Select the earlier timed step again for the detail and replay checks.
         await page.locator('.entry').filter({ hasText: 'Mark all threads read' }).first().click()
         assert(await page.isVisible('.telemetry'))
@@ -2937,6 +2952,20 @@ const run = async (engine) => {
         await snap('confirm-window')
         await page.keyboard.press('Escape')
         assert.deepEqual((await calls('review')).at(-1).data, { nonce: 'window', allow: false })
+        await emit('review', {
+          ...(await page.evaluate(() => lab.card)), nonce: 'accessibility-window',
+          rect: { x: 0, y: 0, w: 0, h: 0 },
+          label: 'Share this window?', context: 'Window snapshot',
+          details: 'Notes · Project checklist',
+          reason: 'Accessibility text only to Codex CLI. Cancel if this is the wrong window.',
+          probability: 1, expires: Date.now() + 45000,
+        })
+        assert.equal(await page.innerText('#review-context'), 'Notes · Project checklist')
+        assert.equal(await page.innerText('#risk-score'), 'Screen read')
+        assert.match(await page.innerText('#reason'), /Accessibility text only to Codex CLI/)
+        await snap('confirm-accessibility')
+        await page.keyboard.press('Escape')
+        assert.deepEqual((await calls('review')).at(-1).data, { nonce: 'accessibility-window', allow: false })
         checks.push(name + ' confirm trusted pointer and keyboard input, cancel and nonce')
       } else {
         await page.evaluate(() => lab.fire('focus_target', lab.step))

@@ -335,6 +335,12 @@ static void checkScanLimits(void) {
     assert(![scanned(items)[@"partial"] boolValue]); // Dense pages up to 2400 spans stay complete.
     for (int i = 0; i < 1600; i++) [items addObject:@{@"AXRole": @"AXStaticText", @"AXTitle": @"Text"}];
     assert([scanned(items)[@"partial"] boolValue]); // Text was dropped past the 2400-span cap.
+    // Static text can be readable even when there is no clickable control
+    // and the fixture denies screen capture.
+    NSDictionary *text = scanned(@[@{@"AXRole": @"AXStaticText", @"AXTitle": @"Visible checkpoint"}]);
+    assert(!CGPreflightScreenCaptureAccess() && ![text[@"partial"] boolValue]);
+    assert([text[@"targets"] count] == 0 && [text[@"spans"] count] == 1);
+    assert([text[@"spans"][0][@"text"] isEqual:@"Visible checkpoint"]);
     NSDictionary *few = scanned(@[@{@"AXRole": @"AXButton", @"AXTitle": @"Go"}]);
     assert(![few[@"many_controls"] boolValue] && ![few[@"partial"] boolValue]);
     accessibilityGranted = false;
