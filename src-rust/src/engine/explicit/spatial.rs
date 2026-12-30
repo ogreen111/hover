@@ -75,12 +75,20 @@ fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Targ
 
 mod monitor;
 mod scene;
+mod visual;
+
+#[derive(Clone, Copy, PartialEq)]
+enum MonitorMode {
+    Pinned,
+    Follow,
+    Visual,
+}
 
 enum Watch {
     Overview,
     Off,
     Control,
-    Changes { minutes: u64, following: bool },
+    Changes { minutes: u64, mode: MonitorMode },
 }
 
 type Layout = BTreeMap<(&'static str, &'static str), usize>;
@@ -125,10 +133,12 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let overview = request == "what am i looking at";
     let following = request.starts_with("follow windows");
     if overview || following || request.starts_with("watch this window") {
-        let command = if following {
-            "follow windows in this app"
+        let (command, mode) = if following {
+            ("follow windows in this app", MonitorMode::Follow)
+        } else if request.starts_with("watch this window for visual changes") {
+            ("watch this window for visual changes", MonitorMode::Visual)
         } else {
-            "watch this window for changes"
+            ("watch this window for changes", MonitorMode::Pinned)
         };
         let minutes = match request.strip_prefix(command) {
             Some("" | " for 1 minute" | " for one minute") => 1,
@@ -137,6 +147,11 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
             _ if overview => 0,
+            _ if mode == MonitorMode::Visual => {
+                return Some(Task::Invalid(
+                    "Watch this window for visual changes for 1 to 5 whole minutes.",
+                ))
+            }
             _ if following => {
                 return Some(Task::Invalid(
                     "Follow windows in this app for 1 to 5 whole minutes.",
@@ -157,7 +172,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             watch: if overview {
                 Watch::Overview
             } else {
-                Watch::Changes { minutes, following }
+                Watch::Changes { minutes, mode }
             },
             next: Default::default(),
         }));
@@ -364,9 +379,15 @@ impl Run<'_> {
             );
         }
         let description;
-        let second = if let Watch::Changes { minutes, following } = guide.watch {
+        let second = if let Watch::Changes { minutes, mode } = guide.watch {
             let unit = if minutes == 1 { "minute" } else { "minutes" };
-            description = if following {
+            description = if mode == MonitorMode::Visual {
+                ensure!(
+                    self.engine.device.supports().platform == "macos",
+                    "Visual monitoring requires Mac."
+                );
+                format!("Watch this window for visual changes for {minutes} {unit} using local image samples. Stop on focus change. No images saved or shared.")
+            } else if mode == MonitorMode::Follow {
                 ensure!(
                     self.engine.device.supports().platform == "macos",
                     "Following windows requires Mac."
@@ -449,9 +470,9 @@ impl Run<'_> {
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         let mut previous: Option<Frame> = None;
         match guide.watch {
-            Watch::Overview => return self.monitor_window(None, false).await,
-            Watch::Changes { minutes, following } => {
-                return self.monitor_window(Some(minutes), following).await
+            Watch::Overview => return self.monitor_window(None, MonitorMode::Pinned).await,
+            Watch::Changes { minutes, mode } => {
+                return self.monitor_window(Some(minutes), mode).await
             }
             _ => {}
         }

@@ -879,7 +879,8 @@ article {
   padding: 8px 9px 8px 0;
   border-top: 1px solid var(--line);
 }
-.starters button[data-starter="Follow windows in this app"] {
+.starters button[data-starter="Follow windows in this app"],
+.starters button[data-starter="Watch this window for visual changes"] {
   white-space: normal;
   text-align: left;
 }

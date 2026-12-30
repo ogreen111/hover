@@ -420,3 +420,65 @@ test('follow keeps the floating composer clear while typing and shows the answer
   ui.renderMonitor()
   assert.equal(ui.answer.textContent, follow.overview)
 })
+
+const visual = { ...monitor, visual: true, remainingSeconds: 60, detail: 'Checking window images.' }
+
+test('visual starter states the default duration and required settings', () => {
+  const starter = consoleView().match(/<button data-starter="Watch this window for visual changes".*?<\/button>/)?.[0]
+  assert.match(starter, /Safety.*Include window images.*required/)
+  assert.match(starter, /Local only · 1 minute by default/)
+})
+
+test('visual watch shows changes automatically, answers locally and clears on Stop', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  ui.plan.update('plan_progress', { ...visual, overview: undefined, lastChange: undefined })
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, visual.detail)
+  assert.match(ui.timer.textContent, /Local visual watch · 60s left/)
+  ui.plan.update('plan_progress', { ...visual, remainingSeconds: 59 })
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, visual.lastChange)
+  assert.match(ui.plan.watchDetail(), /Local visual watch · 59s · One added/)
+  ui.showMonitor('overview')
+  assert.equal(ui.answer.textContent, visual.overview)
+  ui.plan.update('plan_progress', { ...visual, lastChange: 'Image changed.' })
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, 'Image changed.')
+  ui.showMonitor('overview')
+  ui.showMonitor('lastChange')
+  assert.equal(ui.answer.textContent, 'Image changed.')
+  assert.deepEqual(ui.calls, [])
+  ui.stopTask()
+  assert.equal(ui.panel.hidden, true)
+  assert.equal(ui.timer.textContent, '')
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.plan.update('plan_progress', visual), false)
+})
+
+test('visual watch expires three seconds after its latest valid update', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  ui.plan.update('plan_progress', visual)
+  t.mock.timers.tick(2000)
+  ui.plan.update('plan_progress', { ...visual, remainingSeconds: 58 })
+  ui.renderMonitor()
+  t.mock.timers.tick(2999)
+  assert.equal(ui.answer.textContent, visual.lastChange)
+  t.mock.timers.tick(1)
+  assert.equal(ui.panel.hidden, true)
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.plan.watchDetail(), '')
+  assert.equal(ui.timer.hidden, true)
+})
+
+test('visual watch requires a positive countdown and cannot follow windows', () => {
+  const ui = monitoring()
+  for (const change of [{ remainingSeconds: 0 }, { remainingSeconds: '60' }, { following: true, windowNumber: 1 }]) {
+    ui.plan.update('plan_progress', { ...visual, ...change })
+    ui.renderMonitor()
+    assert.equal(ui.plan.monitor(), null)
+    assert.equal(ui.timer.hidden, true)
+    assert.equal(ui.answer.textContent, '')
+  }
+})

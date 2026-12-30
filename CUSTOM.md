@@ -570,6 +570,16 @@ Use **Stop** to finish early. Switching to another app stops following. A protec
 
 This command reads control types, positions and a limited set of status messages locally. It sends no clicks or keystrokes, takes no screenshots and makes no model requests. It cannot describe images or interfaces missing from Accessibility. A separate live voice call still uses its configured service.
 
+### Phase 44 — Watch this window for visual changes
+
+On macOS 14.2 or later, bring a non-sensitive window to the front and type **Watch this window for visual changes** in Hover. For a longer watch, add **for 2 minutes**. The default is one minute and the limit is five. Use **Stop** to end the watch early.
+
+This optional command requires Safety mode, screen access, **Include window images**, Accessibility and Screen Recording. The image setting also permits snapshots for other tasks. If you prefer to keep it off, use **Watch this window for changes** for Accessibility-only monitoring. Starting either watch leaves settings unchanged.
+
+The visual watch compares small color samples from one window on this Mac. It reports persistent changes by area, such as **Visual change in top right**, even when the control list stays the same. Ask **What changed?** for the latest update or **What am I looking at?** for the Accessibility overview. It does not identify objects, read new text from pixels, click or type. Small, low-contrast, brief or continually moving content can be missed.
+
+Samples stay in memory during the watch. Hover does not save them or send them to a model. A separate voice call still uses its configured provider. Switching windows, changing the window title or bounds, opening a dialog, or losing the ability to verify a safe window can end the watch. A text field that cannot confirm its protection status also stops sampling. Move focus to a non-text control before starting. The watch never follows you to another window.
+
 ### Interrupting a voice reply and correcting guidance
 
 Use **Stop speaking** during a reply to cut the audio and keep the call, microphone setting and current task intact. Say **Stop the desktop task** to cancel the current task while staying on the call. A bare **Stop** also cancels the task. Say **Stop talking** for speech only. Use the on-screen **Stop** for an immediate local stop if speech recognition or the network is slow.

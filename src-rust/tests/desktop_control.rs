@@ -113,6 +113,7 @@ struct ControlledDriver {
     tiles: Mutex<Vec<(u64, String)>>,
     front: Mutex<Option<(u32, u64)>>,
     front_queue: Mutex<VecDeque<(u32, u64)>>,
+    visual_samples: Mutex<VecDeque<Vec<u8>>>,
     point_scans: AtomicUsize,
     dialog: std::sync::atomic::AtomicBool,
     focus_calls: AtomicUsize,
@@ -133,6 +134,7 @@ impl ControlledDriver {
             tiles: Mutex::new(Vec::new()),
             front: Mutex::new(None),
             front_queue: Mutex::default(),
+            visual_samples: Mutex::default(),
             point_scans: AtomicUsize::new(0),
             dialog: Default::default(),
             focus_calls: AtomicUsize::new(0),
@@ -196,6 +198,14 @@ impl DesktopDriver for ControlledDriver {
     fn check_dialog(&self, _: &WindowInfo) -> Result<()> {
         anyhow::ensure!(!self.dialog.load(SeqCst), "Unexpected dialog");
         Ok(())
+    }
+    fn visual_sample(&self, window: &WindowInfo) -> Result<Vec<u8>> {
+        assert_eq!(window, &self.steady_frame.lock().unwrap().window);
+        self.visual_samples
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("End visual fixture"))
     }
     fn observe_accessibility(&self) -> Result<Frame> {
         self.observe(false)

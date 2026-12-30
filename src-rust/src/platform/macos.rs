@@ -49,6 +49,18 @@ extern "C" {
     fn rd_select_browser_tab_for_close(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_verify_selected_browser_tab(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_textedit_stopped() -> bool;
+    fn rd_visual_sample(
+        pid: i32,
+        wid: u32,
+        app: *const c_char,
+        title: *const c_char,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        rgb: *mut u8,
+        len: usize,
+    ) -> bool;
     fn rd_check_dialog(pid: i32, wid: u32, app: *const c_char) -> bool;
     fn rd_selected_text(pid: i32, wid: u32, app: *const c_char) -> *mut c_char;
     fn rd_top() -> *mut c_char;
@@ -973,6 +985,24 @@ impl PreparedField for FieldHandle {
     }
 }
 
+#[test]
+fn visual_sample_rejects_unsafe_pins_before_native_capture() {
+    let mut window = titled("Document");
+    window.bounds.w = 400.;
+    window.bounds.h = 300.;
+    for title in ["Incognito", "Private Browsing", "Keychain", "bad\0title"] {
+        window.title = title.into();
+        assert!(Native.visual_sample(&window).is_err());
+    }
+    window.title = "Document".into();
+    for (pid, id) in [(1, 0), (1, u64::MAX), (u32::MAX, 3), (0, 3)] {
+        window.pid = pid;
+        window.id = id;
+        assert!(Native.visual_sample(&window).is_err());
+    }
+    assert!(Native.visual_sample(&titled("Missing bounds")).is_err());
+}
+
 impl DesktopDriver for Native {
     fn release_capture(&self) {
         unsafe { rd_release_capture() }
@@ -1185,6 +1215,42 @@ impl DesktopDriver for Native {
     }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         top().ok().map(|w| (w.pid, w.id))
+    }
+    fn visual_sample(&self, window: &WindowInfo) -> Result<Vec<u8>> {
+        const BLOCKED: &str = "Visual watch stopped. Keep one standard window in front, close dialogs and move focus away from protected fields.";
+        let pid = i32::try_from(window.pid).context(BLOCKED)?;
+        let wid = u32::try_from(window.id).context(BLOCKED)?;
+        let b = window.bounds;
+        ensure!(
+            pid > 0
+                && wid != 0
+                && b.valid()
+                && !window.app.trim().is_empty()
+                && !crate::guard::vault_window(window)
+                && !crate::guard::browser_private_window(window),
+            BLOCKED
+        );
+        let app = CString::new(window.app.as_str()).context(BLOCKED)?;
+        let title = CString::new(window.title.as_str()).context(BLOCKED)?;
+        let mut rgb = vec![0; 96 * 96 * 3];
+        ensure!(
+            unsafe {
+                rd_visual_sample(
+                    pid,
+                    wid,
+                    app.as_ptr(),
+                    title.as_ptr(),
+                    b.x,
+                    b.y,
+                    b.w,
+                    b.h,
+                    rgb.as_mut_ptr(),
+                    rgb.len(),
+                )
+            },
+            BLOCKED
+        );
+        Ok(rgb)
     }
     fn check_dialog(&self, window: &WindowInfo) -> Result<()> {
         const BLOCKED: &str = "Close any dialog or sheet and focus the original window.";

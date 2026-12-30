@@ -20,7 +20,7 @@ export function planProgress(box, onExpiry) {
       const number = verified ? '✓' : String(i + 1).padStart(2, '0')
       return `<div><b>${number}</b>${safe(step)}</div>`
     })
-    if (progress && monitor()?.following !== true) {
+    if (progress && !timedMonitor()) {
       const { completed, total, detail } = progress
       rows.unshift(
         `<section role="status">${summary()} verified${detail ? ' · ' + safe(detail) : ''}<progress aria-label="Verified steps" value="${completed}" max="${total}"></progress></section>`,
@@ -30,7 +30,13 @@ export function planProgress(box, onExpiry) {
     box.hidden = !rows.length
   }
 
+  function timedMonitor() {
+    const current = monitor()
+    return current?.following === true || current?.visual === true
+  }
+
   function summary() {
+    if (monitor()?.visual === true) return 'Local visual watch'
     if (monitor()?.following === true) return `Following · Window ${progress.windowNumber}`
     return progress && `${labels[progress.status]} · ${progress.completed}/${progress.total}`
   }
@@ -46,6 +52,8 @@ export function planProgress(box, onExpiry) {
 
   function monitor() {
     if (!watchingId() || progress.monitor !== true || progress.steerable === true) return null
+    if (progress.visual === true && (progress.following === true ||
+        !Number.isSafeInteger(progress.remainingSeconds) || progress.remainingSeconds < 1)) return null
     if (progress.following === true) {
       const { windowNumber, remainingSeconds } = progress
       if (!Number.isSafeInteger(windowNumber) || windowNumber < 1 ||
@@ -55,6 +63,10 @@ export function planProgress(box, onExpiry) {
   }
 
   function watchDetail() {
+    if (monitor()?.visual === true) {
+      const { remainingSeconds, lastChange, detail } = progress
+      return `Local visual watch · ${remainingSeconds}s · ${lastChange || detail}`
+    }
     if (monitor()?.following === true) {
       const { windowNumber, remainingSeconds, overview } = progress
       const label = `Following #${windowNumber} · ${remainingSeconds}s`
@@ -99,7 +111,7 @@ export function planProgress(box, onExpiry) {
       clearTimeout(heartbeat)
       progress = event
       if (monitor()) monitorId = id
-      if (monitor()?.following === true) {
+      if (timedMonitor()) {
         heartbeat = setTimeout(() => {
           if (progress !== event) return
           progress = { status: 'recovering', completed, total, detail: 'Waiting for a window update.' }

@@ -11,7 +11,7 @@ struct Changes {
 }
 
 impl Changes {
-    fn verify(&mut self, next: Scene) {
+    fn verify(&mut self, next: Scene, regions: &[&str]) {
         let Some(previous) = self.baseline.replace(next) else {
             return;
         };
@@ -40,6 +40,12 @@ impl Changes {
         }
         self.updates += 1;
         let mut description = next.delta(&previous).unwrap_or_default();
+        if !regions.is_empty() {
+            if !description.is_empty() {
+                description.push(' ');
+            }
+            description.push_str(&format!("Visual change in {}.", regions.join(", ")));
+        }
         if !details.is_empty() {
             if !description.is_empty() {
                 description.push(' ');
@@ -64,13 +70,22 @@ impl Changes {
 }
 
 impl Run<'_> {
-    fn publish_scene(&mut self, verified: Option<&Changes>, follow: Option<(usize, u64)>) {
+    fn publish_scene(
+        &mut self,
+        verified: Option<&Changes>,
+        follow: Option<(usize, u64)>,
+        visual_time: Option<u64>,
+    ) {
         self.progress = Some((1, 2));
         let mut event = json!({"req_id":self.id,"completed":1,"total":2,
             "status":"watching","monitor":true,"detail":"Checking the active window locally"});
         if let Some((number, remaining)) = follow {
             event["following"] = json!(true);
             event["windowNumber"] = json!(number);
+            event["remainingSeconds"] = json!(remaining);
+        }
+        if let Some(remaining) = visual_time {
+            event["visual"] = json!(true);
             event["remainingSeconds"] = json!(remaining);
         }
         if let Some(changes) = verified {
@@ -92,8 +107,12 @@ impl Run<'_> {
     pub(super) async fn monitor_window(
         &mut self,
         minutes: Option<u64>,
-        following: bool,
+        mode: MonitorMode,
     ) -> Result<Value> {
+        let following = mode == MonitorMode::Follow;
+        let visual = mode == MonitorMode::Visual;
+        let mut detector = visual::Visual::default();
+        let mut pending = None;
         let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
         self.engine.lock.hands_off(self.ticket);
         let mut changes = Changes::default();
@@ -106,6 +125,16 @@ impl Run<'_> {
         let mut failures = 0;
         let mut published = false;
         let mut ever_verified = false;
+        if visual {
+            ensure!(
+                self.engine.prefs.read().unwrap().pixels,
+                "Enable Include window images for visual monitoring."
+            );
+            ensure!(
+                self.engine.device.permissions().capture,
+                "Visual monitoring requires Screen Recording access."
+            );
+        }
         while Instant::now() < deadline {
             tokio::time::timeout_at(deadline.into(), self.ready())
                 .await
@@ -173,14 +202,18 @@ impl Run<'_> {
                 context = None;
                 changes = Changes::default();
                 published = false;
-                self.publish_scene(None, Some((window_number, remaining)));
+                self.publish_scene(None, Some((window_number, remaining)), None);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             };
             let follow = following.then_some((window_number, remaining));
+            let visual_time = visual.then_some(remaining);
+            let tick = (following || visual) && last_tick != Some(remaining);
             let mut frame = match read {
                 Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
                     failures += 1;
+                    pending = None;
+                    detector = visual::Visual::default();
                     previous = None;
                     published = false;
                     self.report(
@@ -236,6 +269,16 @@ impl Run<'_> {
                 key == (&original.0, &original.1, &original.2, &original.3),
                 "Window changed during inspection."
             );
+            if visual {
+                ensure!(
+                    !self.engine.secrets().redactor.secret(&f.all_text()),
+                    "Sensitive window excluded."
+                );
+                ensure!(
+                    self.engine.prefs.read().unwrap().pixels,
+                    "Window images disabled."
+                );
+            }
             let scene = Scene::read(&f);
             drop(f);
             ensure!(!scene.dialog(), "Close the dialog or sheet and try again.");
@@ -249,21 +292,61 @@ impl Run<'_> {
                 if minutes.is_none() {
                     return Ok(json!({"answer":scene.overview(),"verified":true,"executed":false}));
                 }
-                if changes.baseline.as_ref() != Some(&scene) {
-                    changes.verify(scene.clone());
+                // Consume pixels only after the next safe read confirms the same
+                // window, document and layout. No pixels enter a frame or event.
+                let regions = pending
+                    .take()
+                    .map(|sample| detector.observe(sample))
+                    .transpose()?
+                    .unwrap_or_default();
+                let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
+                if updated {
+                    changes.verify(scene.clone(), &regions);
                 }
-                if !published || (following && last_tick != Some(remaining)) {
-                    self.publish_scene(Some(&changes), follow);
+                if !published || tick || updated {
+                    self.publish_scene(Some(&changes), follow, visual_time);
                     last_tick = Some(remaining);
                     published = true;
                     ever_verified = true;
                 }
-            } else if minutes.is_some()
-                && (published || previous.is_none() || (following && last_tick != Some(remaining)))
-            {
-                self.publish_scene(None, follow);
-                last_tick = Some(remaining);
-                published = false;
+            } else {
+                // A changed layout gets its own AX report. Start visual comparison
+                // from that layout so the same change is not counted twice.
+                if visual {
+                    detector = visual::Visual::default();
+                }
+                if minutes.is_some() && (published || previous.is_none() || tick) {
+                    self.publish_scene(None, follow, visual_time);
+                    last_tick = Some(remaining);
+                    published = false;
+                }
+            }
+            if visual {
+                {
+                    let prefs = self.engine.prefs.read().unwrap();
+                    ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
+                }
+                let device = self.engine.device.clone();
+                let window = original.0.clone();
+                let lock = self.engine.lock.clone();
+                let ticket = self.ticket;
+                let sample = tokio::task::spawn_blocking(move || {
+                    ensure!(
+                        lock.live(ticket) && Instant::now() < deadline,
+                        "Watch ended."
+                    );
+                    device.visual_sample(&window)
+                })
+                .await?;
+                // A sample queued at expiry cannot be verified by a later read.
+                if Instant::now() >= deadline {
+                    break;
+                }
+                pending = Some(sample?);
+                self.check_drive_mode()?;
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                let prefs = self.engine.prefs.read().unwrap();
+                ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
             }
             previous = Some(scene);
             let delay = if minutes.is_some() { 400 } else { 100 };

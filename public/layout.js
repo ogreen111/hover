@@ -229,6 +229,7 @@ const starters = `<div class="starters">
   <button data-starter="Show me how to search"><span>${icon('monitor')}</span><b>Show me how to search</b><small>Highlight first step</small>${icon('arrow-up-left')}</button>
   <button data-starter="Plan how to fill out this form"><span>${icon('monitor')}</span><b>Plan how to fill out this form</b><small>Read only</small>${icon('arrow-up-left')}</button>
   <button data-starter="Follow windows in this app"><span>${icon('monitor')}</span><b>Follow windows in this app<br><small>Follows the active window until you switch apps</small></b><small>Local only · 1 minute by default</small>${icon('arrow-up-left')}</button>
+  <button data-starter="Watch this window for visual changes"><span>${icon('monitor')}</span><b>Watch this window for visual changes<br><small>Safety mode and “Include window images” required</small></b><small>Local only · 1 minute by default</small>${icon('arrow-up-left')}</button>
   <button data-starter="Watch this window for changes"><span>${icon('monitor')}</span><b>Watch this window for changes</b><small>Local · Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Show me the controls"><span>${icon('monitor')}</span><b>Map controls in the active window</b><small>Safety mode</small>${icon('arrow-up-left')}</button>
   <button data-starter="Go on YouTube and search for AI agents"><span>${icon('cursor-click')}</span><b>Control your browser or apps</b><small>Desktop</small>${icon('arrow-up-left')}</button>

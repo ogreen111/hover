@@ -1063,10 +1063,23 @@ async fn window_monitor_deadline_returns_counts() {
     // successful session even though the final sample cannot be published.
     let mut shifting = vec![old.clone(), old.clone()];
     shifting.extend([new.clone(), old.clone()].into_iter().cycle().take(160));
-    let (result, follow) = tokio::join!(
+    let d = ControlledDriver::new("macos", old.clone());
+    *d.front.lock().unwrap() = Some((old.window.pid, old.window.id));
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend((0..160).map(|i| vec![if i < 5 { 0 } else { 200 }; 96 * 96 * 3]));
+    let (rt, _, _dir) = runtime_with(d, ScriptedBrain::new(vec![]), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let (result, follow, visual) = tokio::join!(
         inspect(vec![old.clone(), old, new], MONITOR),
-        inspect(shifting, FOLLOW)
+        inspect(shifting, FOLLOW),
+        rt.run("visual".into(), VISUAL_WATCH.into(), Origin::Local)
     );
+    let visual = visual.unwrap();
+    assert_eq!(visual["changes"], 1);
+    assert_eq!(visual["executed"], false);
+    assert!(!visual.to_string().contains("top left"));
     assert_eq!(follow.unwrap()["executed"], false);
     let result = result.unwrap();
     assert!(started.elapsed().as_secs() >= 60);
@@ -1543,4 +1556,195 @@ async fn window_monitor_phase43_discards_a_read_interrupted_by_a_window_switch()
         assert!(d.actions().is_empty());
         assert_eq!(brain.call_count(), 0);
     }
+}
+
+const VISUAL_WATCH: &str = "Watch this window for visual changes";
+
+#[tokio::test]
+async fn window_monitor_phase44_requires_explicit_consent_and_local_safety() {
+    for (goal, origin, mode, images, preview) in [
+        (VISUAL_WATCH, Origin::Local, Mode::Drive, false, false),
+        (VISUAL_WATCH, Origin::Mcp, Mode::Drive, true, false),
+        (VISUAL_WATCH, Origin::Local, Mode::Guide, false, true),
+        (
+            "Watch this window for visual changes for five minutes.",
+            Origin::Local,
+            Mode::DryRun,
+            true,
+            true,
+        ),
+        (
+            "Watch this window for visual changes for 6 minutes",
+            Origin::Local,
+            Mode::Drive,
+            true,
+            false,
+        ),
+        (
+            "Watch this window for visual changes and click Save",
+            Origin::Local,
+            Mode::Drive,
+            true,
+            false,
+        ),
+    ] {
+        let f = scene("Notes", &[]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        rt.prefs.write().unwrap().pixels = images;
+        let result = rt.run("visual".into(), goal.into(), origin).await;
+        assert_eq!(result.is_ok(), preview, "{goal}: {result:?}");
+        if preview {
+            assert!(result.unwrap()["proposed"]
+                .as_str()
+                .unwrap()
+                .contains("visual changes"));
+        } else if !images {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Include window images"));
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase44_verifies_pixel_only_changes_without_sharing() {
+    let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    let d = ControlledDriver::new("macos", f.clone());
+    *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+    let blank = vec![17; 96 * 96 * 3];
+    let mut changed = blank.clone();
+    changed[..96].fill(205);
+    d.visual_samples.lock().unwrap().extend([
+        blank.clone(),
+        blank.clone(),
+        changed.clone(),
+        blank,
+        changed.clone(),
+        changed.clone(),
+        changed,
+    ]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run("visual".into(), VISUAL_WATCH.into(), Origin::Local)
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    let events = events.lock().unwrap();
+    let updates = events
+        .iter()
+        .map(|(_, v)| v)
+        .filter(|v| v["visual"] == true)
+        .collect::<Vec<_>>();
+    assert!(updates.len() >= 3);
+    assert!(updates.iter().all(|v| v["monitor"] == true
+        && v["following"].is_null()
+        && v["remainingSeconds"]
+            .as_u64()
+            .is_some_and(|n| (1..=60).contains(&n))));
+    assert_eq!(
+        updates.last().unwrap()["lastChange"],
+        "Change 1. Visual change in top left. Total added 0, removed 0."
+    );
+    let trace = format!("{events:?}");
+    for forbidden in ["PrivateDraft", "205, 205", "17, 17", "Change 2."] {
+        assert!(!trace.contains(forbidden));
+    }
+    assert_eq!(brain.call_count(), 0);
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+}
+
+#[tokio::test]
+async fn window_monitor_phase44_stops_before_unsafe_samples() {
+    for case in ["protected", "sheet", "partial", "focus", "revoked", "stop"] {
+        let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        let mut blocked = f.clone();
+        match case {
+            "protected" => blocked.targets[0].protected = true,
+            "sheet" => blocked.targets[0].role = "AXSheet".into(),
+            "partial" => blocked.controls_capped = true,
+            _ => {}
+        }
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(f.clone()), Ok(blocked)]);
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .extend([vec![0; 96 * 96 * 3], vec![0; 96 * 96 * 3]]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let (result, ()) = tokio::join!(
+            rt.run("visual".into(), VISUAL_WATCH.into(), Origin::Local),
+            async {
+                for _ in 0..100 {
+                    if d.visual_samples.lock().unwrap().len() == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                match case {
+                    "revoked" => rt.prefs.write().unwrap().pixels = false,
+                    "stop" => {
+                        rt.stop();
+                    }
+                    "focus" => *d.front.lock().unwrap() = Some((f.window.pid, f.window.id + 1)),
+                    _ => {}
+                }
+            }
+        );
+        assert!(result.is_err(), "{case}");
+        assert_eq!(
+            d.visual_samples.lock().unwrap().len(),
+            1,
+            "{case} {result:?}"
+        );
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["overview"].is_string()));
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase44_counts_a_new_control_only_once() {
+    let old = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    let new = scene("Notes", &[("AXLink", "PrivateDraft", 960., 40.)]);
+    let d = ControlledDriver::new("macos", new.clone());
+    *d.front.lock().unwrap() = Some((new.window.pid, new.window.id));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend(vec![Ok(old.clone()), Ok(old.clone()), Ok(old)]);
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend([0, 0, 0, 200, 200, 200].map(|n| vec![n; 96 * 96 * 3]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run("both".into(), VISUAL_WATCH.into(), Origin::Local)
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    let trace = format!("{:?}", events.lock().unwrap());
+    assert!(trace.contains("Change 1. link (top right) added"));
+    assert!(!trace.contains("Change 2."));
+    assert_eq!(brain.call_count(), 0);
+    assert!(d.actions().is_empty());
 }

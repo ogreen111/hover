@@ -2249,6 +2249,143 @@ static SCWindow *findWindow(pid_t pid, CGWindowID wid) API_AVAILABLE(macos(14.0)
         return cached;
     }
 }
+// Standard windows and buttons commonly omit AXContainsProtectedContent.
+// A failed read is not evidence of safety. Text inputs need explicit clearance.
+static BOOL sampleProtectionClear(AXUIElementRef element) {
+    CFTypeRef raw = NULL;
+    AXError status = AXUIElementCopyAttributeValue(element,
+        (__bridge CFStringRef)NSAccessibilityContainsProtectedContentAttribute, &raw);
+    id value = CFBridgingRelease(raw);
+    if (status == kAXErrorSuccess) return [value isEqual:@NO];
+    if (status != kAXErrorAttributeUnsupported && status != kAXErrorNoValue) return NO;
+    NSString *role = attribute(element, @"AXRole");
+    return role.length && ![role isEqual:@"AXTextField"] && ![role isEqual:@"AXTextArea"] &&
+        ![role isEqual:@"AXComboBox"] && ![role isEqual:@"AXSearchField"];
+}
+
+// Sampling never follows Hover's last external app or resolves a popover
+// to the window underneath it. Require the same focused AX object throughout.
+static id sampleWindow(NSDictionary *expected, CGRect bounds) {
+    pid_t pid = [expected[@"pid"] intValue];
+    if (!CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() ||
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return nil;
+    __attribute__((objc_precise_lifetime)) id application = CFBridgingRelease(axApplication(pid, .1));
+    if (!application) return nil;
+    AXUIElementRef app = (__bridge AXUIElementRef)application;
+    NSArray *windows = attribute(app, @"AXWindows");
+    if (![windows isKindOfClass:NSArray.class]) return nil;
+    id pin = nil;
+    for (id entry in windows) {
+        if (CFGetTypeID((__bridge CFTypeRef)entry) != AXUIElementGetTypeID()) return nil;
+        AXUIElementRef element = (__bridge AXUIElementRef)entry;
+        id position = attribute(element, @"AXPosition"), size = attribute(element, @"AXSize");
+        CGRect rect;
+        if (!position || !size || CFGetTypeID((__bridge CFTypeRef)position) != AXValueGetTypeID() ||
+            CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID() ||
+            !AXValueGetValue((__bridge AXValueRef)position, kAXValueCGPointType, &rect.origin) ||
+            !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &rect.size) ||
+            CGRectIsEmpty(rect)) return nil;
+        if (!nearlySameFrame(rect, bounds)) continue;
+        if (pin) return nil;
+        pin = entry;
+    }
+    id control = attribute(app, @"AXFocusedUIElement");
+    if (![pin isEqual:attribute(app, @"AXFocusedWindow")] || !control ||
+        CFGetTypeID((__bridge CFTypeRef)control) != AXUIElementGetTypeID()) return nil;
+    AXUIElementRef win = (__bridge AXUIElementRef)pin;
+    AXUIElementRef field = (__bridge AXUIElementRef)control;
+    pid_t actual = 0;
+    if (AXUIElementGetPid(win, &actual) != kAXErrorSuccess || actual != pid ||
+        AXUIElementGetPid(field, &actual) != kAXErrorSuccess || actual != pid ||
+        (![control isEqual:pin] && ![attribute(field, @"AXWindow") isEqual:pin]) ||
+        ![attribute(win, @"AXRole") isEqual:@"AXWindow"] ||
+        ![attribute(win, @"AXSubrole") isEqual:@"AXStandardWindow"] ||
+        ![attribute(win, @"AXModal") isEqual:@NO] || !dialogAttributesClear(win) ||
+        [attribute(field, @"AXSubrole") isEqual:@"AXSecureTextField"] ||
+        !sampleProtectionClear(field) || !sampleProtectionClear(win) ||
+        browserWindowIsPrivate(win) || ![pin isEqual:attribute(app, @"AXFocusedWindow")] ||
+        ![control isEqual:attribute(app, @"AXFocusedUIElement")]) return nil;
+
+    if (!CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() ||
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return nil;
+    for (NSDictionary *entry in visibleWindows()) {
+        if ([entry[(id)kCGWindowOwnerPID] intValue] != pid ||
+            [entry[(id)kCGWindowLayer] intValue] != 0) continue;
+        if (![windowInfo(entry) isEqual:expected] ||
+            ![entry[(id)kCGWindowSharingState] isEqual:@(kCGWindowSharingReadOnly)]) return nil;
+        return pin;
+    }
+    return nil;
+}
+
+static bool sampleRGB(CGImageRef image, uint8_t *rgb) {
+    if (!image || CGImageGetWidth(image) != 96 || CGImageGetHeight(image) != 96) return false;
+    uint8_t rgba[96 * 96 * 4] = {0};
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!space) return false;
+    CGContextRef ctx = CGBitmapContextCreate(rgba, 96, 96, 8, 96 * 4, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) return false;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 96, 96), image);
+    CGContextRelease(ctx);
+    for (size_t i = 0; i < 96 * 96; i++) memcpy(rgb + i * 3, rgba + i * 4, 3);
+    return true;
+}
+
+bool rd_visual_sample(pid_t pid, uint32_t wid, const char *owner, const char *title,
+                      double x, double y, double w, double h, uint8_t *rgb, size_t len) {
+    @autoreleasepool {
+        if (NSThread.isMainThread || pid <= 0 || pid == getpid() || !wid || !owner || !title ||
+            !rgb || len != 96 * 96 * 3) return false;
+        if (@available(macOS 14.2, *)) {
+            CGRect bounds = CGRectMake(x, y, w, h);
+            NSDictionary *expected = @{@"pid": @(pid), @"id": @(wid), @"app": @(owner),
+                                       @"title": @(title), @"bounds": box(bounds)};
+            dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
+            id pin = sampleWindow(expected, bounds);
+            if (!pin) return false;
+            __block SCWindow *target = nil;
+            dispatch_semaphore_t listed = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+                completionHandler:^(SCShareableContent *content, NSError *error) {
+                    if (!error) for (SCWindow *win in content.windows) {
+                        if (win.windowID != wid) continue;
+                        if (target) { target = nil; break; }
+                        target = win;
+                    }
+                    dispatch_semaphore_signal(listed);
+                }];
+            if (dispatch_semaphore_wait(listed, deadline) ||
+                !target || target.owningApplication.processID != pid || !target.isOnScreen ||
+                target.windowLayer != 0 || !CGRectEqualToRect(target.frame, bounds) ||
+                ![(target.title ?: @"") isEqual:expected[@"title"]]) return false;
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+            SCStreamConfiguration *config = [SCStreamConfiguration new];
+            config.width = config.height = 96;
+            config.scalesToFit = YES;
+            config.preservesAspectRatio = NO;
+            config.showsCursor = NO;
+            config.ignoreShadowsSingleWindow = YES;
+            config.includeChildWindows = NO;
+            if (!filter || ![sampleWindow(expected, bounds) isEqual:pin]) return false;
+
+            // Only the waiting thread touches caller memory, even on a late completion.
+            __block id frame = nil;
+            dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+            [SCScreenshotManager captureImageWithFilter:filter configuration:config
+                completionHandler:^(CGImageRef image, NSError *error) {
+                    if (image && !error) frame = (__bridge id)image;
+                    dispatch_semaphore_signal(ready);
+                }];
+            if (dispatch_semaphore_wait(ready, deadline) ||
+                !frame || ![sampleWindow(expected, bounds) isEqual:pin]) return false;
+            return sampleRGB((__bridge CGImageRef)frame, rgb);
+        }
+        return false;
+    }
+}
+
 static NSString *cgImageDigest(CGImageRef image) {
     CFDataRef raw = CGDataProviderCopyData(CGImageGetDataProvider(image));
     if (!raw) return @"";

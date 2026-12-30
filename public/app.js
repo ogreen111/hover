@@ -704,18 +704,23 @@ function renderMonitor() {
   if (id && (state?.state === 'idle' || (currentReq && currentReq !== id))) plan.finish(id)
   const monitor = activeMonitor()
   const following = monitor?.following === true
+  const visual = monitor?.visual === true
+  if (visual && monitorSelection?.lastChange !== monitor.lastChange) monitorSelection = null
   const windowNumber = following ? monitor.windowNumber : null
   if (!monitor || monitor.req_id !== monitorSelection?.id || windowNumber !== monitorSelection?.windowNumber)
     monitorSelection = null
   const timer = $('#follow-time')
-  timer.hidden = !following
-  timer.textContent = following ? `Following · Window ${windowNumber} · ${monitor.remainingSeconds}s left · Local only` : ''
+  timer.hidden = !following && !visual
+  timer.textContent = visual
+    ? `Local visual watch · ${monitor.remainingSeconds}s left`
+    : following ? `Following · Window ${windowNumber} · ${monitor.remainingSeconds}s left · Local only` : ''
   $('#monitor').hidden = !monitor
   for (const button of all('.monitor-action')) button.hidden = !monitor
-  const autoOverview = following && (!floating || widgetView === 'expanded')
-  const field = monitorSelection?.field || (autoOverview ? 'overview' : null)
+  const autoField = visual ? 'lastChange' : following ? 'overview' : null
+  const field = monitorSelection?.field || (!floating || widgetView === 'expanded' ? autoField : null)
   const value = field && monitor[field]
-  const answer = typeof value === 'string' && value.trim() ? value : 'Waiting for a verified window layout.'
+  const fallback = visual ? monitor.detail : 'Waiting for a verified window layout.'
+  const answer = typeof value === 'string' && value.trim() ? value : fallback
   const output = $('#monitor-answer')
   const text = field ? answer : ''
   if (output.textContent !== text) output.textContent = text
@@ -724,7 +729,10 @@ function renderMonitor() {
 function showMonitor(field) {
   const monitor = activeMonitor()
   if (!monitor || !['overview', 'lastChange'].includes(field)) return
-  monitorSelection = { id: monitor.req_id, field, windowNumber: monitor.following === true ? monitor.windowNumber : null }
+  monitorSelection = {
+    id: monitor.req_id, field, lastChange: monitor.lastChange,
+    windowNumber: monitor.following === true ? monitor.windowNumber : null,
+  }
   renderMonitor()
 }
 function stopTask() {
@@ -785,7 +793,8 @@ function renderStatus() {
         }[msg] || plain(msg)
       : plain(msg)
   const statusLabel = $('.status')
-  statusLabel.setAttribute('aria-live', compact && activeMonitor()?.following === true ? 'off' : 'polite')
+  const monitor = compact && activeMonitor()
+  statusLabel.setAttribute('aria-live', monitor?.following === true || monitor?.visual === true ? 'off' : 'polite')
   if (statusLabel.textContent !== line) statusLabel.textContent = line
   statusLabel.title = status === 'paused' ? 'Desktop input paused this task. Resume to continue, or Stop to cancel.' : line
   $('.resume').title = 'Continue the paused task'

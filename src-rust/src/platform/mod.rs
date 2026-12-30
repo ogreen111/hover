@@ -505,6 +505,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    /// One authorized window only. Return 96×96 RGB pixels in top-down row order.
+    fn visual_sample(&self, _window: &WindowInfo) -> Result<Vec<u8>> {
+        anyhow::bail!("Visual sampling is unavailable.")
+    }
     /// Local text recognition for a pointing hint only. Never request a JPEG.
     fn observe_for_point(&self, _window: &WindowInfo) -> Result<Frame> {
         self.observe(false)
