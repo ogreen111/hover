@@ -683,7 +683,7 @@ static NSString *validText(id v) {
 }
 // Scanning and hit testing must agree on the same Accessibility identity.
 static NSString *controlRole(NSString *role, NSString *subrole) {
-    if (([role isEqual:@"AXCheckBox"] && [subrole isEqual:@"AXSwitch"]) ||
+    if ((([role isEqual:@"AXCheckBox"] || [role isEqual:@"AXButton"]) && [subrole isEqual:@"AXSwitch"]) ||
         ([role isEqual:@"AXRadioButton"] && [subrole isEqual:@"AXTabButton"]))
         return subrole;
     return role;
