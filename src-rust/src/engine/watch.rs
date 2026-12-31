@@ -237,14 +237,18 @@ impl Runtime {
     }
 
     pub(crate) fn change_voice_watch_at(&self, ticket: Option<u64>, goal: &str) -> Result<Value> {
-        if self.queue_watch_change(goal, |watch| ticket == Some(watch.ticket))? {
+        let mut text_watch = false;
+        if self.queue_watch_change(goal, |watch| {
+            text_watch = watch.text;
+            ticket == Some(watch.ticket)
+        })? {
             return Ok(json!({"answer":"Correction requested. This replaces the remaining steps and keeps the deadline."}));
         }
         let request = crate::utterance::core(goal).to_lowercase();
         if request.starts_with("watch the ") {
             return Ok(json!({"answer":"Requested a new watch area. The targets and deadline stay the same."}));
         }
-        if request.strip_suffix(" instead").and_then(Self::numbered_target).is_some() {
+        if !text_watch && request.strip_suffix(" instead").and_then(Self::numbered_target).is_some() {
             return Ok(json!({"answer":"Requested a new control. Later steps and the deadline stay the same."}));
         }
         Ok(json!({"answer":"Requested a new watch target. No input sent."}))
