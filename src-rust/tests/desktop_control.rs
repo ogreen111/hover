@@ -3059,9 +3059,36 @@ async fn phase89_text_watch_requires_two_safe_reads_of_the_pinned_window() {
 }
 
 #[tokio::test]
+async fn phase89_stops_when_the_native_page_disables_ocr() {
+    let d = phase89_driver();
+    let mut page = d.steady_frame.lock().unwrap().clone();
+    page.x_page.text.push("Synthetic post".into());
+    d.observe_queue.lock().unwrap().push_back(Ok(page));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        rt.run("no-ocr".into(), PHASE89_WATCH.into(), Origin::Local),
+    )
+    .await
+    .expect("watch continued despite unavailable OCR")
+    .unwrap_err();
+    assert!(error.to_string().contains("Text recognition unavailable"));
+    assert_eq!(d.point_scans.load(SeqCst), 1);
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
 async fn phase89_text_watch_previews_or_rejects_before_opening_or_reading() {
     for (goal, origin, mode) in [
         (PHASE89_WATCH.to_owned(), Origin::Local, Mode::Guide),
+        (
+            "Watch this window until the text Ready button appears".to_owned(),
+            Origin::Local,
+            Mode::Drive,
+        ),
         (PHASE89_WATCH.to_owned(), Origin::Local, Mode::Drive), // Images disabled
         (PHASE89_WATCH.to_owned(), Origin::Voice, Mode::Drive),
         (PHASE89_WATCH.to_owned(), Origin::Mcp, Mode::Drive),

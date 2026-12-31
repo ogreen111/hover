@@ -242,9 +242,10 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 return Some(invalid);
             };
             let name = name.strip_prefix("the ").unwrap_or(name);
-            let name = if !safe_control(name) && name.starts_with("text ") {
+            let name = if name.starts_with("text ") {
                 let target = &name[5..];
                 if app.is_some()
+                    || safe_control(name)
                     || !safe_control(&format!("{target} button"))
                     || text.contains(char::is_control)
                 {
@@ -883,6 +884,12 @@ impl Run<'_> {
                     && !f.targets.iter().any(|t| t.protected),
                 "Cannot verify a complete, safe window."
             );
+            if text_watch {
+                ensure!(
+                    f.x_page.text.is_empty(),
+                    "Text recognition unavailable on this page. Watch for a named control instead."
+                );
+            }
             if native_watch {
                 verify_web_area(&f)?;
                 ensure!(
