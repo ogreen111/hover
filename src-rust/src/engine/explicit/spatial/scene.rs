@@ -6,6 +6,7 @@ pub(super) struct Scene {
     dialog: bool,
     menu: bool,
     loading: bool,
+    progress: Option<&'static str>,
     error: bool,
     // Store only fixed categories. Separate notices can coexist in a single window.
     indicators: std::collections::BTreeSet<&'static str>,
@@ -18,12 +19,16 @@ impl Scene {
             dialog: false,
             menu: false,
             loading: false,
+            progress: None,
             error: false,
             indicators: Default::default(),
         };
         let bounds = frame.window.bounds;
         // Untyped spans can also come from disabled controls or document prose.
-        for t in frame.targets.iter().chain(&frame.scene_signals) {
+        let mut saw_bar = false;
+        let controls = frame.targets.iter().map(|t| (t, false));
+        let signals = frame.scene_signals.iter().map(|t| (t, true));
+        for (t, signal) in controls.chain(signals) {
             let r = t.rect;
             if t.protected || t.editable || !r.valid() || !bounds.contains(r.center()) {
                 continue;
@@ -33,7 +38,24 @@ impl Scene {
                 "dialog" | "systemdialog" | "sheet" => scene.dialog = true,
                 _ if !region.is_empty() && super::super::position(bounds, r) != region => continue,
                 "menu" | "menuitem" => scene.menu = true,
-                "progressindicator" | "busyindicator" | "progressbar" => scene.loading = true,
+                "busyindicator" => scene.loading = true,
+                "progressindicator" | "progressbar" => {
+                    scene.loading = true;
+                    // Never attribute a range to one of several visible bars.
+                    scene.progress = if saw_bar || !signal || t.role != "AXProgressIndicator" {
+                        None
+                    } else {
+                        match t.context.as_str() {
+                            "progress:0" => Some("under 25%"),
+                            "progress:25" => Some("25% to under 50%"),
+                            "progress:50" => Some("50% to under 75%"),
+                            "progress:75" => Some("75% to under 100%"),
+                            "progress:100" => Some("100%"),
+                            _ => None,
+                        }
+                    };
+                    saw_bar = true;
+                }
                 "statictext" | "status" | "alert" if t.label.len() <= 48 => {
                     let indicator = match t.label.trim().to_ascii_lowercase().as_str() {
                         "loading" | "loading..." | "loading…" | "in progress" => {
@@ -94,6 +116,9 @@ impl Scene {
                 answer.push_str(description);
             }
         }
+        if let Some(range) = self.progress {
+            answer.push_str(&format!(" Progress bar shows {range}."));
+        }
         for name in &self.indicators {
             answer.push_str(&format!(" {name} indicator visible."));
         }
@@ -136,6 +161,13 @@ impl Scene {
                 changes.push(if now { on } else { off }.to_owned());
             }
         }
+        if self.progress != previous.progress {
+            if let Some(range) = self.progress {
+                changes.push(format!("Progress bar now shows {range}."));
+            } else if self.loading {
+                changes.push("Progress range no longer available.".into());
+            }
+        }
         for name in previous.indicators.difference(&self.indicators) {
             changes.push(format!("{name} indicator disappeared."));
         }
@@ -176,6 +208,56 @@ mod tests {
             },
             ..Target::default()
         }
+    }
+
+    #[test]
+    fn phase141_only_fixed_progress_ranges_reach_reports() {
+        let mut f = frame();
+        f.scene_signals
+            .push(target("AXProgressIndicator", "Private upload"));
+        let generic = Scene::read(&f, "");
+        for (category, range) in [
+            ("progress:0", "under 25%"),
+            ("progress:25", "25% to under 50%"),
+            ("progress:50", "50% to under 75%"),
+            ("progress:75", "75% to under 100%"),
+            ("progress:100", "100%"),
+        ] {
+            f.scene_signals[0].context = category.into();
+            let next = Scene::read(&f, "");
+            assert!(next
+                .overview()
+                .ends_with(&format!("Progress bar shows {range}.")));
+            assert_eq!(
+                next.delta(&generic),
+                Some(format!("Progress bar now shows {range}."))
+            );
+            assert_eq!(
+                generic.delta(&next).as_deref(),
+                Some("Progress range no longer available.")
+            );
+            assert!(!next.overview().contains("Private"));
+        }
+        f.scene_signals[0].context = "progress:93 Private".into();
+        assert_eq!(Scene::read(&f, ""), generic);
+        f.scene_signals[0].context = "progress:100".into();
+        f.targets = std::mem::take(&mut f.scene_signals);
+        assert!(!Scene::read(&f, "").overview().contains('%'));
+    }
+
+    #[test]
+    fn phase141_ranges_require_one_visible_bar_in_scope() {
+        let mut f = frame();
+        let mut bar = target("AXProgressIndicator", "");
+        bar.context = "progress:50".into();
+        f.scene_signals = vec![bar.clone(), bar];
+        assert!(!Scene::read(&f, "").overview().contains('%'));
+        f.scene_signals[1].context.clear();
+        assert!(!Scene::read(&f, "").overview().contains('%'));
+        f.scene_signals[1].rect.x = 250.;
+        assert!(Scene::read(&f, "top left").overview().contains("50%"));
+        f.scene_signals[0].protected = true;
+        assert!(!Scene::read(&f, "top left").overview().contains('%'));
     }
 
     #[test]

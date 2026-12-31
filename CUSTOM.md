@@ -1045,3 +1045,9 @@ For an unsent draft, Hover may ask you to **Review draft again** once if a butto
 On Mac, type **Watch this window for visual changes**. Ask **What changed?** or **What changed recently?** during the watch. Hover can now report when a saving, saved, syncing, synced, save failure or sync failure indicator appears or disappears, even if the controls stay in place. **What am I looking at?** lists the indicators currently visible.
 
 Hover checks for matching English text exposed through Accessibility on two consecutive reads. A regional watch only reports indicators in its area. The summary uses fixed categories and omits filenames and surrounding text. An indicator describes what the app shows. It cannot verify that a file reached disk or the cloud. Hover skips static text centered inside a detected control to avoid counting captions. Standalone text can still resemble a notice. Custom graphics, other wording and brief notices can be missed.
+
+### Phase 141 — Progress bar ranges
+
+On Mac, try **Watch this window for visual changes**, then **What changed recently?** Hover reports a single progress bar in the watched area in 25% bands after two matching readings. **What am I looking at?** gives the current snapshot. A reading of 100% means the bar shows its maximum. It does not confirm the operation succeeded.
+
+Hover checks numeric Accessibility values for up to four visible bars per window scan. If multiple bars are detected in the watched area or the range is unavailable, Hover reports generic progress. A bar at its minimum also stays generic unless the app explicitly marks it as determinate. Only the band reaches the summary, without the bar label or raw values.

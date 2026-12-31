@@ -4902,3 +4902,54 @@ async fn window_monitor_phase140_verifies_save_status_without_control_changes() 
     assert!(change.ends_with("Total added 0, removed 0."));
     assert!(updates.all(|v| v["lastChange"] == "No verified changes yet."));
 }
+
+#[tokio::test]
+async fn window_monitor_phase141_ignores_transient_maximum_and_reports_stable_range() {
+    let progress = |category: &str| {
+        let mut frame = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+        let mut signal = button("", "PrivateDraft", 180., 80.);
+        signal.role = "AXProgressIndicator".into();
+        signal.context = category.into();
+        frame.scene_signals.push(signal);
+        frame
+    };
+    let d = marker_driver(progress("progress:50"));
+    d.observe_queue.lock().unwrap().extend(
+        [
+            "progress:0",
+            "progress:0",
+            "progress:100",
+            "progress:0",
+            "progress:0",
+            "progress:50",
+        ]
+        .map(|category| Ok(progress(category))),
+    );
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend(vec![vec![17; 96 * 96 * 3]; 6]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run("progress".into(), VISUAL_WATCH.into(), Origin::Local)
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    assert_marker_privacy(&d, &brain, &events);
+    let events = events.lock().unwrap();
+    let log = format!("{events:?}");
+    assert!(!log.contains("progress:") && !log.contains("100%"));
+    let mut updates = events
+        .iter()
+        .map(|(_, v)| v)
+        .filter(|v| v["visual"] == true && v["overview"].is_string());
+    let first = updates.next().unwrap();
+    assert!(first["overview"].as_str().unwrap().contains("under 25%"));
+    let last = updates.next_back().unwrap();
+    assert_eq!(
+        last["lastChange"],
+        "Change 1. Progress bar now shows 50% to under 75%. Total added 0, removed 0."
+    );
+    assert!(updates.all(|v| v["lastChange"] == "No verified changes yet."));
+}

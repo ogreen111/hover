@@ -341,6 +341,28 @@ static NSDictionary *scanned(NSArray *children) {
     rd_free(raw);
     return tree;
 }
+static void checkProgress(void) {
+    NSArray *expected = @[@"progress:0", @"progress:25", @"progress:50", @"progress:75", @"progress:100"];
+    for (int i = 0; i <= 4; i++) {
+        double boundary = 10 + 5 * i;
+        assert([progressContext(@[@10, @30, @(boundary), @NO]) isEqual:expected[i]]);
+        if (i) assert([progressContext(@[@10, @30, @(nextafter(boundary, 0)), @NO]) isEqual:expected[i - 1]]);
+    }
+    assert(!progressContext(@[@0, @100, @0, NSNull.null]));
+    assert([progressContext(@[@0, @100, @1, NSNull.null]) isEqual:@"progress:0"]);
+    assert(!progressContext(nil));
+    assert(!progressContext(@[@0, @1]));
+    assert(!progressContext(@[@0, @1, @0, @YES]));
+    assert(!progressContext(@[@1, @1, @1, @NO]));
+    assert(!progressContext(@[@2, @1, @1, @NO]));
+    assert(!progressContext(@[@0, @1, @2, @NO]));
+    assert(!progressContext(@[@0, @1, @(-1), @NO]));
+    for (id bad in @[NSNull.null, @"50%", @YES, @NO, @(NAN), @(INFINITY), @(-INFINITY)]) {
+        assert(!progressContext(@[bad, @1, @1, @NO]));
+        assert(!progressContext(@[@0, bad, @0, @NO]));
+        assert(!progressContext(@[@0, @1, bad, @NO]));
+    }
+}
 static void checkPickedWindow(void) {
     CGPoint pos = CGPointMake(0, 0), left = CGPointMake(-500, 0);
     CGSize size = CGSizeMake(400, 300);
@@ -364,6 +386,31 @@ static void checkPickedWindow(void) {
     raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, true, false);
     assert(raw && strstr(raw, "\"scene_signals\":[{") && strstr(raw, "AXStaticText"));
     rd_free(raw);
+    NSDictionary *bar = @{@"AXRole":@"AXProgressIndicator", @"AXPosition":other, @"AXSize":extent,
+        @"AXTitle":@"Private title", @"AXMinValue":@0, @"AXMaxValue":@100, @"AXValue":@67};
+    NSMutableDictionary *window = [picked mutableCopy];
+    NSMutableDictionary *unknown = [bar mutableCopy];
+    [unknown removeObjectForKey:@"AXValue"];
+    window[@"AXChildren"] = @[unknown, bar, bar, bar, bar];
+    currentApp = @{@"AXFocusedWindow":window};
+    int before = batches;
+    raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, false, false);
+    assert(raw && batches - before == 6 && strstr(raw, "\"scene_signals\":[]"));
+    rd_free(raw);
+    before = batches;
+    raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, true, false);
+    assert(raw && batches - before == 6 + 4);
+    NSDictionary *scan = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw length:strlen(raw)]
+                                                         options:0 error:nil];
+    rd_free(raw);
+    NSArray *signals = scan[@"scene_signals"];
+    assert(signals.count == 5 && ![scan[@"targets"] count]);
+    assert(!signals[0][@"context"]);
+    for (int i = 1; i < 4; i++) {
+        assert([signals[i][@"context"] isEqual:@"progress:50"]);
+        assert([signals[i][@"label"] isEqual:@""]);
+    }
+    assert(!signals[4][@"context"]);
     currentApp = @{@"AXFocusedWindow":front, @"AXWindows":windows};
     // The app was enabled earlier. A newly selected window still needs
     // its own readiness check, without looking at the focused window.
@@ -392,6 +439,7 @@ static void checkPickedWindow(void) {
 }
 static void checkScanLimits(void) {
     accessibilityGranted = true;
+    checkProgress();
     checkPickedWindow();
     NSMutableArray *items = [NSMutableArray array];
     for (int i = 0; i < 300; i++) [items addObject:@{@"AXRole": @"AXButton", @"AXTitle": @"Row"}];

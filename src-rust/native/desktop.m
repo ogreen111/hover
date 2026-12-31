@@ -1856,6 +1856,27 @@ static id pickedWindow(AXUIElementRef app, CGRect bounds) {
     return selected;
 }
 
+static NSString *progressContext(NSArray *values) {
+    if (values.count != 4 || ([values[3] isKindOfClass:NSNumber.class] && [values[3] boolValue]))
+        return nil;
+    for (NSUInteger i = 0; i < 3; i++) {
+        id value = values[i];
+        if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+            !isfinite([value doubleValue]))
+            return nil;
+    }
+    double low = [values[0] doubleValue], high = [values[1] doubleValue], current = [values[2] doubleValue];
+    if (high <= low || current < low || current > high || !isfinite(high - low)) return nil;
+    // Some providers use the minimum as a placeholder while estimating.
+    if (current == low && ![values[3] isKindOfClass:NSNumber.class]) return nil;
+    if (current == high) return [values[2] isEqualToNumber:values[1]] ? @"progress:100" : nil;
+    double fraction = (current - low) / (high - low);
+    if (fraction < .25) return @"progress:0";
+    if (fraction < .50) return @"progress:25";
+    if (fraction < .75) return @"progress:50";
+    return @"progress:75";
+}
+
 char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
@@ -1958,6 +1979,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             ]];
         });
         NSMutableArray *signals = [NSMutableArray new];
+        int progressReads = 0;
         CGRect cullBounds = CGRectInset(bounds, -40, -40);
         NSMutableArray *stack = [NSMutableArray arrayWithObject:win], *targets = [NSMutableArray new],
                        *spans = [NSMutableArray new];
@@ -2076,7 +2098,18 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             if ((monitor || loadingText) && visible && !editable) {
                 NSString *signal = [sceneRoles containsObject:validText(v[1])] ? validText(v[1]) : role;
                 BOOL text = [signal isEqual:@"AXStaticText"] || [signal isEqual:@"AXStatus"] || [signal isEqual:@"AXAlert"];
-                if ([sceneRoles containsObject:signal] && (!text || (label.length && label.length <= 48)))
+                if (monitor && [signal isEqual:@"AXProgressIndicator"] && progressReads < 4) {
+                    // Read the whole range together. Even failed reads consume the scan budget.
+                    progressReads++;
+                    NSArray *keys = @[@"AXMinValue", @"AXMaxValue", @"AXValue", @"AXIndeterminate"];
+                    CFArrayRef raw = NULL;
+                    AXError error = AXUIElementCopyMultipleAttributeValues((__bridge AXUIElementRef)obj,
+                        (__bridge CFArrayRef)keys, 0, &raw);
+                    NSArray *range = CFBridgingRelease(raw);
+                    NSMutableDictionary *bar = [@{@"role":signal, @"rect":box(r), @"label":@""} mutableCopy];
+                    if (error == kAXErrorSuccess) bar[@"context"] = progressContext(range);
+                    [signals addObject:bar];
+                } else if ([sceneRoles containsObject:signal] && (!text || (label.length && label.length <= 48)))
                     [signals addObject:@{@"role":signal, @"rect":box(r), @"label":text ? label : @""}];
             }
             if ([controls containsObject:role] && visible &&
