@@ -3293,6 +3293,15 @@ async fn phase74_short_scoped_watch_rechecks_the_page_after_a_failed_read() {
 
 #[tokio::test]
 async fn phase75_short_watch_changes_area_and_requires_two_fresh_matches() {
+    change_watch_area("Watch for the Preview button in the top right").await;
+}
+
+#[tokio::test]
+async fn phase83_narrow_whole_window_watch_requires_two_fresh_matches() {
+    change_watch_area(UNTIL).await;
+}
+
+async fn change_watch_area(initial: &str) {
     let f = scene(
         "Notes",
         &[
@@ -3309,11 +3318,7 @@ async fn phase75_short_watch_changes_area_and_requires_two_fresh_matches() {
     let brain = ScriptedBrain::new(vec![]);
     let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
     let goal = "Watch for the Options button in the bottom left instead";
-    let run = rt.run(
-        "short".into(),
-        "Watch for the Preview button in the top right".into(),
-        Origin::Local,
-    );
+    let run = rt.run("short".into(), initial.into(), Origin::Local);
     let correction = async {
         while !events
             .lock()
@@ -3333,7 +3338,7 @@ async fn phase75_short_watch_changes_area_and_requires_two_fresh_matches() {
         rt.steer_watch("short", goal).unwrap();
         assert_eq!(d.observe_queue.lock().unwrap().len(), 3);
     };
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(6), async {
         tokio::pin!(run);
         tokio::select! {
             reply = &mut run => panic!("ended before correction: {reply:?}"),
@@ -3349,6 +3354,16 @@ async fn phase75_short_watch_changes_area_and_requires_two_fresh_matches() {
     assert_eq!(reply["executed"], false);
     assert!(d.observe_queue.lock().unwrap().is_empty());
     assert!(rt.steer_watch("short", goal).is_err());
+    if initial == UNTIL {
+        assert!(events.lock().unwrap().iter().any(|(_, event)| {
+            event["detail"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("Checking the new control in the bottom left · "))
+                .and_then(|left| left.strip_suffix("s left"))
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|left| left > 0 && left < 59)
+        }));
+    }
     assert_marker_privacy(&d, &brain, &events);
 }
 

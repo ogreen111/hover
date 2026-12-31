@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct PendingWatch {
     ticket: u64,
     id: String,
-    scoped: bool,
+    accepts_area: bool,
     replacement: Option<(String, String)>,
 }
 
@@ -43,7 +43,7 @@ impl Runtime {
             "This watch ended."
         );
         ensure!(
-            pending.scoped || guide.region.is_empty(),
+            pending.accepts_area || guide.region.is_empty(),
             "Start a new watch with an area before changing areas."
         );
         ensure!(
@@ -83,7 +83,7 @@ impl Runtime {
 }
 
 impl Run<'_> {
-    pub(super) fn offer_watch(&self, scoped: bool) {
+    pub(super) fn offer_watch(&self, accepts_area: bool) {
         if self.origin == Origin::Voice {
             if let Some(chat) = self.chat {
                 chat.lock().unwrap().watch_ticket = Some(self.ticket);
@@ -92,7 +92,7 @@ impl Run<'_> {
         *self.engine.pending_watch.lock().unwrap() = Some(PendingWatch {
             ticket: self.ticket,
             id: self.id.clone(),
-            scoped,
+            accepts_area,
             replacement: None,
         });
     }

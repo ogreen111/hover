@@ -20,7 +20,7 @@ def main():
     for binary, filters in [
         (["--lib"], (*LEARNING, "phase45_", "phase48_", "phase49_", "phase57_", "phase60_", "phase61_", "phase62_", "phase63_", "phase64_", "phase65_", "phase66_", "phase81_")),
         (["--test", "loop"], ["phase31_"]),
-        (["--test", "desktop_control"], ["navigate::", "approval_refresh::", "phase29_", "phase28_", "phase49_", "phase68_", "phase70_", "phase73_", "phase74_", "phase75_", "phase80_", *GUIDANCE]),
+        (["--test", "desktop_control"], ["navigate::", "approval_refresh::", "phase29_", "phase28_", "phase49_", "phase68_", "phase70_", "phase73_", "phase74_", "phase75_", "phase80_", "phase83_", *GUIDANCE]),
     ]:
         result = subprocess.run(
             ["cargo", "test", "--locked", "--offline", *binary, "--", *filters, "--skip", "window_monitor_deadline_returns_counts", "--test-threads=4"],
@@ -44,7 +44,7 @@ def main():
                 print(f"{name} {status}", file=sys.stderr)
                 return 1
             counts[phase] += 1
-    for phase in (*range(28, 41), 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, *GUIDANCE):
+    for phase in (*range(28, 41), 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, *GUIDANCE):
         label = f"Phase {phase}" if isinstance(phase, int) else phase.rstrip("_").replace("_", " ")
         print(f"{label}  {counts[phase]} passed")
         if not counts[phase]:

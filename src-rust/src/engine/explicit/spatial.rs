@@ -940,7 +940,7 @@ impl Run<'_> {
                             highlights += 1;
                             if let Some(next) = guide.next.pop_front() {
                                 guide.label = Some(next);
-                                self.offer_watch(!guide.region.is_empty());
+                                self.offer_watch(timed_watch || !guide.region.is_empty());
                                 self.report(
                                     highlights + 1,
                                     total,
@@ -1018,7 +1018,7 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(!guide.region.is_empty());
+                self.offer_watch(timed_watch || !guide.region.is_empty());
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0

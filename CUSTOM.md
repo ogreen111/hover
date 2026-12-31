@@ -837,3 +837,9 @@ For a literal label ending in a role word, omit the article. **Find Copy link in
 ### Phase 82 — Check the window before retrying a scan
 
 When the agent knows both Mac process and window IDs, it checks them before each scan and retry. If the window changes while a read is queued, Hover stops. A transient scan failure can still retry in the same window without repeating an app launch.
+
+### Phase 83 — Narrow a timed control watch
+
+Type **Watch this window until the Preview button appears**. While it runs, type **Watch for the Options button in the bottom left instead**. Hover keeps the same window, document and deadline. It needs two new matching reads in the chosen area before pointing. Later corrections keep that area unless you specify another.
+
+A short **Watch for** request that starts without an area can only change controls. Name an area at the start to change areas later.
