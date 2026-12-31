@@ -1,7 +1,7 @@
 use super::{layout, Frame, Layout};
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Condition {
+pub(in crate::engine) enum Condition {
     Maximum,
     LoadingStopped,
     Error,
@@ -9,7 +9,7 @@ pub(super) enum Condition {
 }
 
 impl Condition {
-    pub(super) fn parse(request: &str) -> Option<(usize, Self)> {
+    pub(in crate::engine) fn parse(request: &str) -> Option<(usize, Self)> {
         let goal = request
             .strip_prefix("tell me when ")
             .or_else(|| request.strip_prefix("let me know when "))

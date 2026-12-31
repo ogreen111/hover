@@ -1423,6 +1423,11 @@ impl Desktop {
                 arg(&data, "revision")?,
                 arg(&data, "area")?,
             )?,
+            "steer_watch" if data.get("revision").is_some() => rt.steer_state(
+                arg(&data, "id")?,
+                arg(&data, "revision")?,
+                arg(&data, "goal")?,
+            )?,
             "steer_watch" => {
                 let drops_steps = rt.steer_watch(arg(&data, "id")?, arg(&data, "goal")?)?;
                 return Ok(json!({"ok":true,"dropsSteps":drops_steps}));

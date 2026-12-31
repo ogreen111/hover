@@ -1066,3 +1066,11 @@ Use any of the three openings above. The default is one minute. Add an area befo
 Hover requires two matching readings. Hover reports whether the state was visible on the first verified reading or a later one. After a brief Accessibility interruption, it checks the same window and area twice again. It can compare those observations with an earlier verified reading, but cannot tell when or why the screen changed.
 
 Loading must first be visible twice and then absent twice. A visible progress bar counts as loading even at 100%. If a finished bar stays on screen, use the 100% watch instead. A maximum requires one readable bar in the area. Conflicting save or sync notices prevent a match for that category. A timeout means Hover could not verify the requested state. These observations describe the screen only. A full bar or a Saved notice cannot prove an operation succeeded.
+
+### Phase 143 — Change a screen state watch
+
+During a verified Mac screen state watch, type **Watch for sync failure instead** or **Actually, tell me when it says saved**. Ask **What are you waiting for?** to see the current goal, area and remaining time in Hover. The question stays local.
+
+The short form accepts **100%**, **loading to stop**, **an error**, **saving**, **saved**, **save failure**, **syncing**, **synced** or **sync failure**. You can also prefix a Phase 142 request with **Actually,** without adding an area or duration. To change the area separately, type **Watch the top right instead**. Wait for verification before another correction.
+
+The window and deadline stay fixed. A correction resets the comparison and history. Hover needs two fresh matching readings and identifies a state already visible on the first verified reading. For loading to stop, Hover must see loading again first. Stop still cancels the watch. Corrections are typed only and cannot request clicks, custom text or another app.

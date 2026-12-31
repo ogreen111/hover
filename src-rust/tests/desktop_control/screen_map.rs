@@ -5374,3 +5374,198 @@ async fn phase142_recovery_rejects_a_different_page() {
     assert_eq!(error.to_string(), "Window changed during inspection.");
     assert_marker_privacy(&d, &brain, &events);
 }
+
+async fn monitor_offer(events: &EventLog, previous: &str) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some((_, event)) = events
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(_, v)| v["areaRevision"].is_string())
+                .filter(|(_, v)| v["areaRevision"] != previous)
+            {
+                return event.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("missing verified watch revision")
+}
+
+const WAIT_SAVED: &str = "tell me when it says saved";
+const WAIT_SYNC_FAILURE: &str = "tell me when a sync failure appears";
+
+#[tokio::test]
+async fn phase143_redirect_during_scan_requires_two_fresh_reads_in_same_area() {
+    let ready = notices(&["Sync failed"]);
+    let d = marker_driver(ready.clone());
+    d.observe_queue.lock().unwrap().extend([
+        Ok(ready.clone()),
+        Ok(ready.clone()),
+        Ok(notices(&["Saved"])),
+        Ok(ready.clone()),
+        Ok(ready),
+        Err(anyhow::anyhow!("unexpected extra read")),
+    ]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let runtime = Arc::downgrade(&rt);
+    let log = events.clone();
+    let mut reads = 0;
+    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+        reads += 1;
+        if reads == 3 {
+            let events = log.lock().unwrap();
+            let rev = events
+                .iter()
+                .find_map(|(_, v)| v["areaRevision"].as_str())
+                .unwrap();
+            runtime
+                .upgrade()
+                .unwrap()
+                .steer_state("redirect", rev, WAIT_SYNC_FAILURE)
+                .unwrap();
+        }
+    }));
+    let reply = rt
+        .run(
+            "redirect".into(),
+            format!("{WAIT_SAVED} in the top left"),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert_eq!(
+        reply["answer"],
+        "Already visible on the first verified reading (top left): Sync failure. No input sent."
+    );
+    assert_eq!(reply["executed"], false);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase143_state_and_area_share_one_revision_deadline_and_stop() {
+    let d = marker_driver(notices(&["Loading"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run("edit".into(), WAIT_SAVED.into(), Origin::Local),
+        async {
+            let first = monitor_offer(&events, "").await;
+            let rev = first["areaRevision"].as_str().unwrap();
+            for invalid in [
+                WAIT_SAVED,
+                "tell me when it says private",
+                "tell me when it says synced then click",
+                "tell me when it says synced for five minutes",
+                "watch this window until the text secret appears",
+            ] {
+                assert!(rt.steer_state("edit", rev, invalid).is_err());
+            }
+            assert!(rt.steer_state("other", rev, WAIT_SYNC_FAILURE).is_err());
+            rt.steer_state("edit", rev, "watch this window until loading stops")
+                .unwrap();
+            assert!(rt.steer_visual_area("edit", rev, "center").is_err());
+            *d.steady_frame.lock().unwrap() = notices(&[]);
+            let second = monitor_offer(&events, rev).await;
+            assert_eq!(
+                second["watchState"],
+                "Loading indicator gone after being visible"
+            );
+            assert_eq!(second["recentChanges"], "No verified changes yet.");
+            assert!(rt.steer_state("edit", rev, WAIT_SYNC_FAILURE).is_err());
+            let next = second["areaRevision"].as_str().unwrap();
+            rt.steer_visual_area("edit", next, "center").unwrap();
+            assert!(rt.steer_state("edit", next, WAIT_SYNC_FAILURE).is_err());
+            let third = monitor_offer(&events, next).await;
+            assert_eq!(third["layoutRegion"], "center");
+            assert_eq!(third["watchState"], second["watchState"]);
+            assert!(third["remainingSeconds"].as_u64() < first["remainingSeconds"].as_u64());
+            let last = third["areaRevision"].as_str().unwrap();
+            rt.steer_state("edit", last, WAIT_SYNC_FAILURE).unwrap();
+            rt.stop();
+            assert!(rt.steer_state("edit", last, WAIT_SAVED).is_err());
+        }
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .to_lowercase()
+        .contains("stop"));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase143_plain_monitor_cannot_become_a_state_watch() {
+    let d = marker_driver(notices(&[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run("layout".into(), MONITOR.into(), Origin::Local),
+        async {
+            let event = monitor_offer(&events, "").await;
+            assert!(rt
+                .steer_state(
+                    "layout",
+                    event["areaRevision"].as_str().unwrap(),
+                    WAIT_SAVED
+                )
+                .is_err());
+            rt.stop();
+        }
+    );
+    assert!(result.is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+#[ignore = "exercises a redirected watch through its full one-minute deadline"]
+async fn redirected_state_watch_deadline_reports_only_the_new_goal() {
+    let d = marker_driver(notices(&[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run("expiry".into(), WAIT_SAVED.into(), Origin::Local),
+        async {
+            let event = monitor_offer(&events, "").await;
+            rt.steer_state(
+                "expiry",
+                event["areaRevision"].as_str().unwrap(),
+                WAIT_SYNC_FAILURE,
+            )
+            .unwrap();
+        }
+    );
+    let reply = result.unwrap();
+    assert_eq!(reply["verified"], false);
+    assert_eq!(reply["executed"], false);
+    assert_eq!(
+        reply["answer"],
+        "Time expired. I could not verify this state: Sync failure. No input sent."
+    );
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase143_redirect_preserves_page_identity() {
+    let d = marker_driver(notices(&[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run("pin".into(), WAIT_SAVED.into(), Origin::Local),
+        async {
+            let event = monitor_offer(&events, "").await;
+            let rev = event["areaRevision"].as_str().unwrap();
+            rt.steer_state("pin", rev, WAIT_SYNC_FAILURE).unwrap();
+            let mut replacement = notices(&["Sync failed"]);
+            replacement.page_digest = "different page".into();
+            *d.steady_frame.lock().unwrap() = replacement;
+        }
+    );
+    assert_eq!(result.unwrap_err().to_string(), "Window changed during inspection.");
+    assert_marker_privacy(&d, &brain, &events);
+}

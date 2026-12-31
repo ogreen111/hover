@@ -1,6 +1,7 @@
 // Steering is available only between reads of an active control watch.
 // A replacement carries the same kind of target and an optional area, never an executable task.
 use super::*;
+use explicit::spatial::Condition;
 
 pub(super) struct Replacement {
     pub label: Option<String>,
@@ -365,15 +366,21 @@ impl Run<'_> {
     }
 }
 
-// Only verified layout and visual reports offer area changes. The revision binds a click
-// to one watch and one area, even if the client reuses a request ID.
+// Area and state changes compete for the same verified revision.
+#[derive(Clone, Copy)]
+pub(super) enum MonitorChange {
+    Area(&'static str),
+    State(Condition),
+}
+
 pub(super) struct AreaOffer {
     ticket: u64,
     id: String,
     revision: String,
     current: String,
     deadline: Instant,
-    replacement: Option<&'static str>,
+    state: Option<Condition>,
+    replacement: Option<MonitorChange>,
 }
 
 impl Runtime {
@@ -388,6 +395,17 @@ impl Runtime {
                 .find(|&r| r == area)
                 .context("Choose one window area.")?
         };
+        self.queue_monitor_change(id, revision, MonitorChange::Area(region))
+    }
+
+    pub fn steer_state(&self, id: &str, revision: &str, goal: &str) -> Result<()> {
+        let (_, target) = Condition::parse(goal)
+            .filter(|(length, _)| *length == goal.len())
+            .context("Choose one supported screen state.")?;
+        self.queue_monitor_change(id, revision, MonitorChange::State(target))
+    }
+
+    fn queue_monitor_change(&self, id: &str, revision: &str, change: MonitorChange) -> Result<()> {
         let mut slot = self.pending_area.lock().unwrap();
         let offer = slot
             .as_mut()
@@ -399,11 +417,15 @@ impl Runtime {
                 && Instant::now() < offer.deadline,
             "This watch changed or ended."
         );
-        ensure!(
-            offer.current != region && offer.replacement.is_none(),
-            "Choose a different area after the watch updates."
-        );
-        offer.replacement = Some(region);
+        ensure!(offer.replacement.is_none(), "Wait for the watch to update.");
+        match change {
+            MonitorChange::Area(region) => ensure!(offer.current != region, "Choose a different area."),
+            MonitorChange::State(target) => ensure!(
+                offer.state.is_some_and(|current| current != target),
+                "Choose a different state during a screen state watch."
+            ),
+        }
+        offer.replacement = Some(change);
         Ok(())
     }
 }
@@ -453,7 +475,7 @@ impl AreaSession<'_> {
         true
     }
 
-    pub(super) fn take(&mut self) -> Option<&'static str> {
+    pub(super) fn take(&mut self) -> Option<MonitorChange> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         let offer = slot.as_ref().filter(|o| o.ticket == self.ticket)?;
         let next = offer.replacement?;
@@ -462,7 +484,7 @@ impl AreaSession<'_> {
         Some(next)
     }
 
-    pub(super) fn offer(&self, id: &str, region: &str) -> Option<String> {
+    pub(super) fn offer(&self, id: &str, region: &str, state: Option<Condition>) -> Option<String> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         if !self.engine.lock.live(self.ticket) || Instant::now() >= self.deadline {
             return None;
@@ -479,6 +501,7 @@ impl AreaSession<'_> {
             id: id.to_owned(),
             revision: revision.clone(),
             current: region.to_owned(),
+            state,
             deadline: self.deadline,
             replacement: None,
         });

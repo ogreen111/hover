@@ -86,6 +86,7 @@ fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Targ
 
 mod monitor;
 mod scene;
+pub(in crate::engine) use scene::Condition;
 mod visual;
 
 #[derive(Clone, Copy, PartialEq)]

@@ -716,12 +716,12 @@ function renderArea(monitor) {
   if (verified && areaWatch?.revision !== revision) {
     const retired = areaWatch?.retired || new Set()
     if (areaWatch) retired.add(areaWatch.revision)
-    const sameArea = areaWatch && areaWatch.region === region && !areaWatch.pending
+    const sameArea = areaWatch && areaWatch.region === region && areaWatch.target === monitor.watchState && !areaWatch.pending
     if (!sameArea) {
       monitorSelection = null
       picker.open = false
     }
-    areaWatch = { id: monitor.req_id, revision, retired, region, pending: false,
+    areaWatch = { id: monitor.req_id, revision, retired, region, target: monitor.watchState, pending: false,
       scope: sameArea ? areaWatch.scope : revision }
   }
   picker.hidden = !verified || (floating && widgetView !== 'expanded')
@@ -732,22 +732,26 @@ function renderArea(monitor) {
     button.disabled = picker.hidden || areaWatch.pending
   }
 }
-async function steerVisualArea(area) {
+function steerVisualArea(area) {
+  return steerMonitor({ area })
+}
+async function steerMonitor({ area, goal }) {
   const monitor = activeMonitor()
   const watch = areaWatch
   if (!watch || watch.pending || (monitor?.visual !== true && monitor?.layout !== true) || monitor.req_id !== watch.id ||
-      monitor.areaRevision !== watch.revision || $('#monitor-area').hidden ||
-      area === (watch.region ?? 'whole window')) return
+      monitor.areaRevision !== watch.revision || (goal ? !monitor.watchState :
+        $('#monitor-area').hidden || area === (watch.region ?? 'whole window'))) return
   const picker = $('#monitor-area')
   if (picker.open) {
     picker.querySelector('summary').focus({ preventScroll: true })
     picker.open = false
   }
-  watch.pending = true
+  watch.pending = goal ? 'state' : 'area'
   monitorSelection = null
   renderStatus()
   try {
-    await send('steer_visual_area', { id: watch.id, revision: watch.revision, area })
+    if (goal) await send('steer_watch', { id: watch.id, revision: watch.revision, goal })
+    else await send('steer_visual_area', { id: watch.id, revision: watch.revision, area })
     return true
   } catch (error) {
     if (areaWatch !== watch) return
@@ -782,7 +786,8 @@ function renderMonitor() {
   const fallback = tracked ? monitor.detail : 'Waiting for a verified window layout.'
   const answer = typeof value === 'string' && value.trim() ? value : fallback
   const output = $('#monitor-answer')
-  const text = tracked && areaWatch?.pending ? 'Updating watch area…' : field ? answer : ''
+  const pending = areaWatch?.pending === 'state' ? 'Updating watch target…' : 'Updating watch area…'
+  const text = tracked && areaWatch?.pending ? pending : field ? answer : ''
   if (output.textContent !== text) output.textContent = text
   for (const button of all('#monitor [data-monitor]')) {
     if (button.dataset.monitor === 'recentChanges') button.hidden = !tracked
@@ -809,7 +814,7 @@ function stopTask() {
   return send('stop')
 }
 function updateWatchButton(button, live) {
-  const steerable = !!activeWatch()
+  const steerable = !!activeWatch() || !!activeMonitor()?.watchState
   button.hidden = !steerable && (state.state !== 'idle' || !!live)
   button.title = steerable ? 'Change watch target' : 'New request'
   button.setAttribute('aria-label', button.title)
@@ -819,6 +824,7 @@ function updatePrompt() {
   if (activeWatch() && plan.pairWatch()) field.placeholder = plan.textWatch()
     ? 'Watch for the text Ready or the text Failed instead' : 'Watch for the Ready button or the Retry link instead'
   else if (activeWatch()) field.placeholder = plan.textWatch() ? 'Watch for the text Ready instead' : 'Watch for the Preview button instead'
+  else if (activeMonitor()?.watchState) field.placeholder = 'Watch for sync failure instead'
   else if (activeMonitor()) field.placeholder = 'Ask about this window locally'
   else if (main) field.placeholder = 'What would you like to do?'
   else field.placeholder = widgetView === 'expanded' && feedItems.length ? 'Follow up' : 'Ask anything'
@@ -1350,13 +1356,27 @@ function textCorrection(goal, pair) {
     !/(?:^|[^\p{L}\p{N}_])(?:via|then|or|and|appears|instead)(?:$|[^\p{L}\p{N}_])/iu.test(target) &&
     !/ in the |(?:^|[^\p{L}\p{N}_])(?:button|link|checkbox|switch|tab|menu item)$/iu.test(target))
 }
+// Only canonical state requests cross the local command boundary.
+function stateCorrection(goal) {
+  const text = goal.toLowerCase().replace(/[?.!]+$/, '')
+  const short = /^watch for (.+) instead$/.exec(text)?.[1]
+  const full = /^actually,? (?:tell me when|let me know when|watch this window until) (.+)$/.exec(text)?.[1]
+  for (const [name, phrase] of [
+    ['100%', 'the progress bar reaches 100%'], ['loading to stop', 'loading stops'],
+    ['an error', 'an error appears'], ['save failure', 'a save failure appears'],
+    ['sync failure', 'a sync failure appears'], ['saved', 'it says saved'],
+    ['saving', 'it says saving'], ['synced', 'it says synced'], ['syncing', 'it says syncing'],
+  ]) {
+    if (short === name || full === phrase) return 'tell me when ' + phrase
+  }
+}
 function trackWatchDraft() {
   const goal = $('#goal').value.trim()
   if (monitorSelection && floating && widgetView !== 'expanded') {
     monitorSelection = null
     renderMonitor()
   }
-  if (!/^watch\s+the\b/i.test(goal)) draftArea = null
+  if (!/^(?:watch\s+(?:the|for)|actually)\b/i.test(goal)) draftArea = null
   // A fresh edit can follow a recheck within the same watch and area.
   else if (!draftArea || (areaWatch && draftArea.scope === areaWatch.scope && draftArea.retired === areaWatch.retired)) draftArea = areaWatch
   if (!/^(?:how|what|where)\b/i.test(goal)) draftTimeWatch = null
@@ -1391,7 +1411,30 @@ async function submitComposer() {
     }
     return sendWatchChange(input, draft, id, goal, goal)
   }
-  const askScope = /^(?:what|where)\s+are\s+you\s+watching[?.!]*$/i.test(goal)
+  const correction = stateCorrection(goal)
+  if ((draftArea?.target || activeMonitor()?.watchState) && /^(?:actually|watch\s+for)\b/i.test(goal)) {
+    const watch = areaWatch
+    if (!correction || /[\x00-\x1f\x7f]/.test(draft)) {
+      notify('Choose one state, like “Watch for sync failure instead”.')
+      return
+    }
+    if (!watch?.target || watch.pending || draftArea !== watch || draftMonitor !== watch.id ||
+        activeMonitor()?.areaRevision !== watch.revision || !plan.watchSeconds()) {
+      notify('Wait for a verified screen state watch, then clear and retype the correction.')
+      return
+    }
+    if (await steerMonitor({ goal: correction }) && input.value === draft && draftArea === watch) {
+      input.value = ''
+      draftArea = draftMonitor = draftWatch = null
+      fitDraft()
+    }
+    return
+  }
+  if (correction && activeMonitor() && !activeMonitor().watchState) {
+    notify('State changes only work during a screen state watch.')
+    return
+  }
+  const askScope = /^(?:(?:what|where)\s+are\s+you\s+watching|what\s+are\s+you\s+waiting\s+for)[?.!]*$/i.test(goal)
   if (askScope || ((draftTimeWatch || draftMonitor || activeWatch() || plan.monitorId()) && /^how\s+(?:long|much\s+time)\s+is\s+left[?.!]*$/i.test(goal))) {
     const id = activeWatch() || activeMonitor()?.req_id
     const original = draftTimeWatch || draftMonitor
@@ -1414,7 +1457,7 @@ async function submitComposer() {
       return
     }
     const scope = askScope && plan.watchScope()
-    if (askScope && (!scope || areaWatch?.pending)) {
+    if (askScope && (!scope || areaWatch?.pending || (activeMonitor()?.watchState && !activeMonitor().areaRevision))) {
       notify('Rechecking this window. Try again when the watch resumes.')
       return
     }
@@ -1509,7 +1552,7 @@ async function submitComposer() {
     return
   }
   draftMonitor = null
-  if (!/^watch\s+for\s+.*\s+instead\b/is.test(goal)) {
+  if (!correction && !/^watch\s+for\s+.*\s+instead\b/is.test(goal)) {
     draftWatch = null
     return run()
   }

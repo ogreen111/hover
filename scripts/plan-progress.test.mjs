@@ -1389,3 +1389,127 @@ test('state starter and timer use the local layout watch without images', t => {
   ui.plan.finish('a')
   assert.equal(ui.plan.monitor(), null)
 })
+
+const stateWatch = { ...layout, watchState: 'Saved', layoutRegion: 'top left', areaRevision: 'state1' }
+
+test('state corrections share the area revision and keep waiting questions local', async t => {
+  const ui = areaComposer(t)
+  const notices = []
+  ui.notify = message => notices.push(message)
+  ui.updatePlan('plan_progress', stateWatch)
+  ui.type('What are you waiting for?')
+  await ui.submitComposer()
+  assert.match(notices.at(-1), /Saved · top left · 60 seconds left/)
+  assert.deepEqual(ui.calls, [])
+  ui.type('Watch for sync failure instead')
+  await ui.submitComposer()
+  assert.equal(ui.input.value, '')
+  assert.deepEqual(ui.calls, [['steer_watch', { id: 'a', revision: 'state1', goal: 'tell me when a sync failure appears' }]])
+  ui.type('What are you waiting for?')
+  await ui.submitComposer()
+  assert.match(notices.at(-1), /Rechecking/)
+  ui.type('Watch the center instead')
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, 1)
+  ui.updatePlan('plan_progress', { ...stateWatch, watchState: 'Sync failure', areaRevision: 'state2', remainingSeconds: 44 })
+  ui.updatePlan('plan_progress', stateWatch)
+  assert.match(ui.timer.textContent, /Sync failure · top left · 44s/)
+  ui.type('')
+  ui.type('Actually, tell me when it says saved.')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls[1], ['steer_watch', { id: 'a', revision: 'state2', goal: 'tell me when it says saved' }])
+})
+
+test('state corrections reject unknown targets, extra actions and stale drafts', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', stateWatch)
+  for (const goal of ['Watch for private text instead', 'Actually, tell me when it says saved then click OK',
+    'Watch for sync failure instead and click', 'Actually, tell me when it says saved for two minutes']) {
+    ui.type(goal)
+    await ui.submitComposer()
+    assert.equal(ui.input.value, goal)
+  }
+  ui.type('Watch for sync failure instead')
+  ui.updatePlan('plan_progress', { ...stateWatch, areaRevision: 'state2', layoutRegion: 'center' })
+  await ui.submitComposer()
+  ui.stopTask()
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['stop', {}]])
+})
+
+test('state watch correction in compact compose preserves edits and rejects expired revisions', async t => {
+  const ui = areaComposer(t)
+  ui.floating = true
+  ui.widgetView = 'compose'
+  ui.updatePlan('plan_progress', stateWatch)
+  const button = { setAttribute() {} }
+  ui.updateWatchButton(button, false)
+  assert.equal(button.hidden, false)
+  let done
+  ui.send = () => new Promise(resolve => { done = resolve })
+  ui.type('Watch for loading to stop instead')
+  const submitted = ui.submitComposer()
+  ui.type('new draft')
+  done()
+  await submitted
+  assert.equal(ui.input.value, 'new draft')
+  ui.updatePlan('plan_progress', { ...stateWatch, areaRevision: 'state3', remainingSeconds: 1 })
+  ui.plan.watchSeconds = () => 0
+  ui.send = () => assert.fail('expired correction sent')
+  ui.type('Watch for sync failure instead')
+  await ui.submitComposer()
+  assert.equal(ui.input.value, 'Watch for sync failure instead')
+})
+
+test('plain layout and visual watches explain why state corrections are unavailable', async () => {
+  for (const monitor of [layout, visual]) {
+    for (const goal of ['Watch for sync failure instead', 'Actually, tell me when it says saved']) {
+      const ui = watching(goal, monitor)
+      const notices = []
+      ui.notify = message => notices.push(message)
+      ui.run = () => assert.fail('correction reached the planner')
+      await ui.submitComposer()
+      assert.equal(notices.at(-1), 'State changes only work during a screen state watch.')
+      assert.equal(ui.input.value, goal)
+      assert.deepEqual(ui.calls, [])
+      ui.plan.finish('a')
+    }
+  }
+})
+
+test('state corrections give local guidance during control watches and after they end', async () => {
+  for (const goal of ['Watch for an error instead', 'Actually, tell me when it says saved']) {
+    const ui = watching(goal)
+    const notices = []
+    ui.notify = message => notices.push(message)
+    ui.run = () => assert.fail('correction reached the planner')
+    await ui.submitComposer()
+    assert.match(notices.at(-1), /^Name one control/)
+    ui.plan.finish('a')
+    ui.state.state = 'idle'
+    ui.currentReq = ''
+    await ui.submitComposer()
+    assert.equal(notices.at(-1), 'That watch is no longer available.')
+    assert.equal(ui.input.value, goal)
+    assert.deepEqual(ui.calls, [])
+  }
+})
+
+test('state redirects replace the old plan goal and keep the earliest deadline', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const box = {}
+  const plan = planProgress(box)
+  const original = 'Watch the top left locally for up to 1 minute. Check twice for this state: Saved. No images or input.'
+  plan.update('plan', { req_id: 'a', steps: ['Inspect', original] })
+  plan.update('plan_progress', stateWatch)
+  assert.ok(box.innerHTML.includes(original))
+  plan.update('plan_progress', { ...stateWatch, remainingSeconds: 8 })
+  assert.ok(box.innerHTML.includes(original))
+  plan.update('plan_progress', { ...stateWatch, watchState: 'Sync failure', areaRevision: 'state2' })
+  assert.match(box.innerHTML, /Sync failure · top left/)
+  assert.doesNotMatch(box.innerHTML, /Saved/)
+  assert.match(box.innerHTML, /Check twice.*No images or input/)
+  plan.update('plan_progress', { ...stateWatch, areaRevision: 'state3' })
+  assert.ok(box.innerHTML.includes(original))
+  assert.ok(plan.watchSeconds() <= 8)
+})

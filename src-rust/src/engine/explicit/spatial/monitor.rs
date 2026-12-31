@@ -1,4 +1,5 @@
 use super::{scene::Scene, *};
+use crate::engine::watch::MonitorChange;
 use std::time::Instant;
 
 // Keep the usual 400 ms average sleep, but vary the gaps so that
@@ -148,7 +149,7 @@ impl Run<'_> {
     ) -> Result<Value> {
         let following = mode == MonitorMode::Follow;
         let visual = mode.visual();
-        let state = match mode {
+        let mut state = match mode {
             MonitorMode::State(goal) => Some(goal),
             _ => None,
         };
@@ -199,8 +200,11 @@ impl Run<'_> {
             );
             if let Some(next) = session.as_mut().and_then(|s| s.take()) {
                 // Keep the original deadline, window pin and failure budget.
-                // Never compare an in-flight sample across two areas.
-                region = next;
+                // No sample or history from the old area or goal can verify the new one.
+                match next {
+                    MonitorChange::Area(area) => region = area,
+                    MonitorChange::State(goal) => state = Some(goal),
+                }
                 prior_loading = None;
                 pending = None;
                 detector = visual::Visual::default();
@@ -288,7 +292,8 @@ impl Run<'_> {
                 continue;
             };
             let follow = following.then_some((window_number, remaining));
-            let watch_time = (!following).then_some((remaining, region, mode));
+            let current_mode = state.map_or(mode, MonitorMode::State);
+            let watch_time = (!following).then_some((remaining, region, current_mode));
             let tick = last_tick != Some(remaining);
             let mut frame = match read {
                 Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
@@ -450,7 +455,7 @@ impl Run<'_> {
                     }
                 }
                 if !published || tick || updated {
-                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region));
+                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region, state));
                     if !steerable || revision.is_some() {
                         self.publish_scene(Some(&changes), follow, watch_time, revision);
                     }
@@ -462,7 +467,9 @@ impl Run<'_> {
                 // A changed layout gets its own AX report. Start visual comparison
                 // from that layout so the same change is not counted twice.
                 if let Some(area) = session.as_mut() {
-                    area.suspend();
+                    if !area.suspend() && state.is_some() {
+                        continue;
+                    }
                     detector = visual::Visual::default();
                 }
                 if minutes.is_some() && (published || previous.is_none() || tick) {
@@ -523,7 +530,12 @@ impl Run<'_> {
         self.check_drive_mode()?;
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
         let result = if let Some(goal) = state {
-            state_timeout(goal)
+            if session.as_mut().and_then(|s| s.take()).is_some() {
+                json!({"verified":false,"executed":false,
+                    "answer":"Time expired before I could verify the updated watch. No input sent."})
+            } else {
+                state_timeout(goal)
+            }
         } else if following {
             ensure!(ever_verified, "Could not verify a stable layout.");
             json!({"verified":true,"executed":false,"answer":"Finished following windows in this app. No input sent."})

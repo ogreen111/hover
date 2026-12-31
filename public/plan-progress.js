@@ -13,7 +13,7 @@ export function planProgress(box, onExpiry) {
   const finished = new Set()
   let id, steps, progress, monitorId, heartbeat
 
-  let watchDeadline, pendingRegion
+  let watchDeadline, pendingRegion, initialWatch
 
   const skipped = new Set()
 
@@ -165,6 +165,7 @@ export function planProgress(box, onExpiry) {
     clearTimeout(heartbeat)
     id = requestId
     skipped.clear()
+    initialWatch = null
     steps = []
     progress = null
     pendingRegion = null
@@ -179,7 +180,7 @@ export function planProgress(box, onExpiry) {
     if (!id || event.req_id !== id || ['complete', 'stopped'].includes(progress?.status)) return false
     if (kind === 'plan') {
       if (!Array.isArray(event.steps)) return false
-      steps = event.steps
+      steps = [...event.steps]
       skipped.clear()
       if (Array.isArray(event.skippedSteps)) {
         for (const i of event.skippedSteps) if (Number.isInteger(i) && i >= 0 && i < steps.length) skipped.add(i)
@@ -204,6 +205,11 @@ export function planProgress(box, onExpiry) {
         watchDeadline = Math.min(watchDeadline, performance.now() + progress.remainingSeconds * 1000)
       }
       if (monitor()) monitorId = id
+      if (monitor()?.layout && progress.watchState && steps.length === 2) {
+        const scope = summary()
+        initialWatch ??= { scope, text: steps[1] }
+        steps[1] = scope === initialWatch.scope ? initialWatch.text : `${scope}. Check twice. No images or input.`
+      }
       if (timedMonitor()) {
         heartbeat = setTimeout(() => {
           if (progress !== event) return
