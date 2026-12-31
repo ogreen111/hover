@@ -81,22 +81,94 @@ pub(super) fn set_enabled(dir: &Path, enabled: bool) -> Result<Value> {
         .create(true)
         .append(true)
         .open(lock)?;
+    with_control_lock(control, || {
+        let marker = folder.join("enabled");
+        if enabled {
+            // A new generation prevents an old in-flight fetch from publishing after re-enable.
+            let mut token = tempfile::NamedTempFile::new_in(&folder)?;
+            write!(token, "{}", uuid::Uuid::new_v4())?;
+            token.persist(marker)?;
+        } else if marker.try_exists()? {
+            fs::remove_file(marker)?;
+        }
+        status(dir)
+    })
+}
+
+fn with_control_lock(control: fs::File, update: impl FnOnce() -> Result<Value>) -> Result<Value> {
     control.try_lock()?;
-    let marker = folder.join("enabled");
-    if enabled {
-        // A new generation prevents an old in-flight fetch from publishing after re-enable.
-        let mut token = tempfile::NamedTempFile::new_in(&folder)?;
-        write!(token, "{}", uuid::Uuid::new_v4())?;
-        token.persist(marker)?;
-    } else if marker.try_exists()? {
-        fs::remove_file(marker)?;
-    }
-    status(dir)
+    // A duplicate descriptor can keep the lock alive after this handle closes.
+    // Release it after the status read, including when the update failed.
+    let result = update();
+    control.unlock()?;
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn retained_descriptor_does_not_delay_release() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("control.lock");
+        let open = || fs::OpenOptions::new().create(true).append(true).open(&path);
+        for fail in [false, true] {
+            let control = open()?;
+            let retained = control.try_clone()?;
+            let result = with_control_lock(control, || {
+                assert!(matches!(
+                    open()?.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                if fail {
+                    fs::remove_file(tmp.path().join("missing"))?;
+                }
+                Ok(Value::Null)
+            });
+            if fail {
+                let error = result.unwrap_err().downcast::<std::io::Error>()?;
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            } else {
+                assert_eq!(result?, Value::Null);
+            }
+            let next = open()?;
+            next.try_lock()
+                .context("immediate acquisition while duplicate remains open")?;
+            next.unlock()?;
+            drop(retained);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_control_lock_prevents_marker_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let folder = dir.join("morning");
+        fs::create_dir(&folder)?;
+        fs::write(
+            folder.join("schedule.json"),
+            br#"{"id":"one","at":"07:00","timezone":"UTC"}"#,
+        )?;
+        let marker = folder.join("enabled");
+        fs::write(&marker, "original")?;
+        let owner = fs::File::create(folder.join("control.lock"))?;
+        owner.try_lock()?;
+        for enabled in [true, false] {
+            let error = set_enabled(dir, enabled).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<fs::TryLockError>(),
+                Some(fs::TryLockError::WouldBlock)
+            ));
+            assert_eq!(fs::read(&marker)?, b"original");
+        }
+        owner.unlock()?;
+        set_enabled(dir, false)?;
+        assert!(!marker.exists());
+        Ok(())
+    }
 
     #[test]
     fn opt_in_and_disable_survive_bad_state() -> Result<()> {
@@ -112,7 +184,10 @@ mod tests {
             br#"{"id":"one","at":"07:00","timezone":"UTC"}"#,
         )?;
         assert_eq!(status(dir)?["enabled"], false);
-        assert_eq!(set_enabled(dir, true)?["enabled"], true);
+        assert_eq!(
+            set_enabled(dir, true).context("initial enable")?["enabled"],
+            true
+        );
         let token = fs::read(folder.join("enabled"))?;
         fs::write(folder.join("draft.json"), br#"{"day":"2026-12-29","calendar":["Sample"],"news":[],"missing":["news"],"extra":"ignore"}"#)?;
         let draft = status(dir)?["draft"].clone();
@@ -125,13 +200,16 @@ mod tests {
         assert_eq!(draft["news"][1]["summary"], "Detail");
         assert_eq!(draft["news"][1]["url"], "source");
         assert_eq!(draft["missing"][0], "World");
-        assert!(set_enabled(dir, false)?["draft"].is_null());
-        set_enabled(dir, true)?;
+        assert!(set_enabled(dir, false).context("first disable")?["draft"].is_null());
+        set_enabled(dir, true).context("immediate re-enable")?;
         assert_ne!(token, fs::read(folder.join("enabled"))?);
         fs::write(folder.join("draft.json"), vec![0; 65537])?;
         fs::write(folder.join("schedule.json"), "broken")?;
         assert!(status(dir)?["draft"].is_null());
-        assert_eq!(set_enabled(dir, false)?["enabled"], false);
+        assert_eq!(
+            set_enabled(dir, false).context("disable with broken schedule")?["enabled"],
+            false
+        );
         assert!(!folder.join("enabled").exists());
         Ok(())
     }
