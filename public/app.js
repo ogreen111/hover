@@ -816,7 +816,8 @@ function updateWatchButton(button, live) {
 }
 function updatePrompt() {
   const field = $('#goal')
-  if (activeWatch()) field.placeholder = plan.textWatch() ? 'Watch for the text Ready instead' : 'Watch for the Preview button instead'
+  if (activeWatch() && plan.pairWatch()) field.placeholder = 'Watch for the Ready button or the Retry link instead'
+  else if (activeWatch()) field.placeholder = plan.textWatch() ? 'Watch for the text Ready instead' : 'Watch for the Preview button instead'
   else if (activeMonitor()) field.placeholder = 'Ask about this window locally'
   else if (main) field.placeholder = 'What would you like to do?'
   else field.placeholder = widgetView === 'expanded' && feedItems.length ? 'Follow up' : 'Ask anything'
@@ -1454,9 +1455,18 @@ async function submitComposer() {
       notify('Name one text target, like “Watch for the text Ready instead”.')
       return
     }
+  } else if (plan.pairWatch()) {
+    const parts = goal.toLowerCase().replace(/^watch for the /, '').replace(/ instead$/, '')
+      .replace(/ in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right))$/, '').split(' or the ')
+    if (!/^watch for the .+ instead$/i.test(goal) || parts.length !== 2 || parts[0] === parts[1] ||
+      parts.some(s => !/^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)$/u.test(s) ||
+        /^(?:text )| (?:and|via|or|then|instead|appears|in the) /.test(s))) {
+      notify('Name two controls, like “Watch for the Ready button or the Retry link instead”.')
+      return
+    }
   } else if (
     !/^watch for the [\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)(?: in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)))? instead$/iu.test(goal) ||
-    / then /i.test(goal)
+    / then | or the /i.test(goal)
   ) {
     notify('Name one control, like “Watch for the Preview button instead”. For timed or area watches, you can name a new area too.')
     return

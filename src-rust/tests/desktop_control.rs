@@ -3286,7 +3286,7 @@ async fn phase91_requires_one_stable_outcome_and_stops_on_conflict() {
         );
         let events = events.lock().unwrap();
         assert!(
-            !events.iter().any(|(_, v)| v["steerable"] == true),
+            events.iter().all(|(_, v)| v["steerable"] != true || v["pairWatch"] == true),
             "{case}"
         );
         let pointed = events.iter().any(|(_, v)| v["phase"] == "point");
@@ -3360,4 +3360,88 @@ async fn phase91_rejects_invalid_or_untrusted_choices_before_reading() {
         assert!(d.launches().is_empty() && d.actions().is_empty());
         assert_eq!(brain.call_count(), 0);
     }
+}
+
+#[tokio::test]
+async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
+    let d = phase89_driver();
+    let base = d.steady_frame.lock().unwrap().clone();
+    let mut split = base.clone();
+    split.targets.push(button("el_002", "Ready", 100., 380.));
+    let mut retry = button("el_003", "Retry", 960., 460.);
+    retry.role = "AXLink".into();
+    split.targets.push(retry);
+    split.index().unwrap();
+    // Initial read, read receiving the change, two fresh matches, unused sentinel.
+    *d.observe_queue.lock().unwrap() = VecDeque::from([
+        Ok(base.clone()),
+        Ok(split.clone()),
+        Ok(split.clone()),
+        Ok(split),
+        Ok(base),
+    ]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let correction = "Watch for the Ready button or the Retry link in the middle right instead";
+    let change = async {
+        loop {
+            if events.lock().unwrap().iter().any(|(name, v)| {
+                name == "plan_progress"
+                    && v["req_id"] == "pair"
+                    && v["status"] == "watching"
+                    && v["pairWatch"] == true
+                    && v["steerable"] == true
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(rt.steer_watch("expired", correction).is_err());
+        for invalid in [
+            "Watch for the Ready button instead",
+            "Watch for the text Ready instead",
+            "Watch for the Ready button or the text Retry instead",
+            "Watch for the text Ready or the Retry link instead",
+            "Watch for the Ready button or the Ready button instead",
+            "Watch for the Ready then Save button or the Retry link instead",
+            "Watch for the Ready button or the Retry link for five minutes instead",
+        ] {
+            assert!(rt.steer_watch("pair", invalid).is_err(), "{invalid}");
+        }
+        rt.steer_watch("pair", correction).unwrap();
+        assert!(rt.steer_watch("pair", correction).is_err());
+    };
+    let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(
+            rt.run(
+                "pair".into(),
+                "Watch this window until the Preview button or the More link appears in the middle left for one minute".into(),
+                Origin::Local
+            ),
+            change
+        )
+    })
+    .await
+    .expect("paired watch did not offer or finish the change");
+    let reply = reply.unwrap();
+    assert_eq!(reply["verified"], true);
+    assert_eq!(reply["executed"], false);
+    assert_eq!(reply["outcome"], 2);
+    assert_eq!(reply["area"], "middle right");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert!(rt.steer_watch("pair", correction).is_err());
+    let events = events.lock().unwrap();
+    let mut seconds = events
+        .iter()
+        .filter(|(name, v)| {
+            name == "plan_progress" && v["req_id"] == "pair" && v["pairWatch"] == true
+        })
+        .map(|(_, v)| v["remainingSeconds"].as_u64().unwrap());
+    let initial = seconds.next().unwrap();
+    let changed = seconds.next().unwrap();
+    assert!((1..=60).contains(&initial));
+    assert!((1..initial).contains(&changed), "watch deadline restarted");
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(d.point_scans.load(SeqCst), 0);
+    assert_eq!(brain.call_count(), 0);
 }

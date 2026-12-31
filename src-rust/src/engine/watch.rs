@@ -1,14 +1,21 @@
 // Steering is available only between reads of an active control watch.
-// A replacement carries one control label and an optional area, never an executable task.
+// A replacement carries the same kind of target and an optional area, never an executable task.
 use super::*;
+
+pub(super) struct Replacement {
+    pub label: String,
+    pub alternative: Option<String>,
+    pub area: Option<String>,
+}
 
 pub(super) struct PendingWatch {
     ticket: u64,
     id: String,
     accepts_area: bool,
     text: bool,
+    pair: bool,
     deadline: Instant,
-    replacement: Option<(String, Option<String>)>,
+    replacement: Option<Replacement>,
 }
 
 impl PendingWatch {
@@ -51,38 +58,47 @@ impl Runtime {
             .context("Name one replacement control.")?;
         let whole = watch.strip_suffix(" in the whole window");
         let core = whole.unwrap_or(watch);
-        let (guide, text) = match explicit::spatial::plan(core) {
-            Some(tasks::Task::Guide(guide)) => (guide, false),
+        let pair = core.contains(" or the ");
+        let guide = match explicit::spatial::plan(core) {
+            Some(tasks::Task::Guide(guide)) if !pair => guide,
             _ => {
                 let raw = core
-                    .strip_prefix("watch for the text ")
-                    .context("Use one safe control or text target.")?;
-                let (label, scope) = raw
+                    .strip_prefix("watch for the ")
+                    .context("Name a watch target.")?;
+                let (names, scope) = raw
                     .split_once(" in the ")
                     .map_or((raw, ""), |(name, _)| (name, &raw[name.len()..]));
                 ensure!(
-                    !label
+                    !names
                         .split_whitespace()
                         .any(|w| matches!(w, "instead" | "appears"))
                         && !scope.contains(" for ")
                         && !goal.contains(char::is_control),
-                    "Use one text target and optional area."
+                    "Use the same kind of watch and one optional area."
                 );
-                let request = format!("watch this window until the text {label} appears{scope}");
+                let request = format!("watch this window until the {names} appears{scope}");
                 let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(&request) else {
-                    anyhow::bail!("Use one text target and optional area.");
+                    anyhow::bail!("Name one text target or two different controls.");
                 };
-                ensure!(guide.visual, "Name text without a control type.");
-                (guide, true)
+                ensure!(
+                    guide.alternative.is_some() == pair && guide.visual != pair,
+                    "Name one text target or two different controls."
+                );
+                guide
             }
         };
+        let text = guide.visual;
         ensure!(
             whole.is_none() || guide.region.is_empty(),
             "Choose one area or the whole window."
         );
         let label = guide.label.context("Name one replacement control.")?;
         ensure!(
-            !self.secrets().redactor.secret(&label),
+            !self.secrets().redactor.secret(&label)
+                && !guide
+                    .alternative
+                    .as_ref()
+                    .is_some_and(|other| self.secrets().redactor.secret(other)),
             "Use one safe control name."
         );
         let mut slot = self.pending_watch.lock().unwrap();
@@ -93,7 +109,10 @@ impl Runtime {
             matches(pending) && self.lock.live(pending.ticket) && Instant::now() < pending.deadline,
             "This watch ended."
         );
-        ensure!(pending.text == text, "Keep the same kind of watch.");
+        ensure!(
+            pending.text == text && pending.pair == pair,
+            "Keep the same kind of watch."
+        );
         ensure!(
             pending.accepts_area || whole.is_none(),
             "Already watching the whole window. Leave out the area to change controls."
@@ -108,7 +127,11 @@ impl Runtime {
         );
         // No area keeps the current scope. Only an explicit whole-window request clears it.
         let area = (whole.is_some() || !guide.region.is_empty()).then_some(guide.region);
-        pending.replacement = Some((label, area));
+        pending.replacement = Some(Replacement {
+            label,
+            alternative: guide.alternative,
+            area,
+        });
         Ok(())
     }
 
@@ -131,7 +154,7 @@ impl Runtime {
         Ok(json!({"answer":"Requested a new watch target. No input sent."}))
     }
 
-    pub(super) fn take_watch(&self, ticket: u64) -> Option<(String, Option<String>)> {
+    pub(super) fn take_watch(&self, ticket: u64) -> Option<Replacement> {
         let mut slot = self.pending_watch.lock().unwrap();
         if slot.as_ref().is_some_and(|w| w.ticket == ticket) {
             return slot.take()?.replacement;
@@ -141,7 +164,13 @@ impl Runtime {
 }
 
 impl Run<'_> {
-    pub(super) fn offer_watch(&self, accepts_area: bool, text: bool, deadline: Instant) {
+    pub(super) fn offer_watch(
+        &self,
+        accepts_area: bool,
+        text: bool,
+        pair: bool,
+        deadline: Instant,
+    ) {
         if self.origin == Origin::Voice {
             if let Some(chat) = self.chat {
                 chat.lock().unwrap().watch_ticket = Some(self.ticket);
@@ -152,20 +181,21 @@ impl Run<'_> {
             id: self.id.clone(),
             accepts_area,
             text,
+            pair,
             deadline,
             replacement: None,
         });
     }
 
-    pub(super) fn active_watch_status(&self) -> Option<(bool, u64)> {
+    pub(super) fn active_watch_status(&self) -> Option<(bool, bool, u64)> {
         self.engine
             .pending_watch
             .lock()
             .unwrap()
             .as_ref()
             .filter(|w| w.ticket == self.ticket)
-            .map(|w| (w.text, w.seconds_left()))
-            .filter(|(_, seconds)| *seconds > 0)
+            .map(|w| (w.text, w.pair, w.seconds_left()))
+            .filter(|(_, _, seconds)| *seconds > 0)
     }
 }
 

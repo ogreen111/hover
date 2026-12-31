@@ -890,7 +890,7 @@ Hover keeps the window, deadline and image permissions. It discards any earlier 
 
 In Safety mode on Mac, type **Watch this window until the Ready button or the Retry link appears**. Use two different named controls with their roles. Add **in the middle right for two minutes** to limit both to the same area. The usual one to five minute limit applies.
 
-Hover reports which control appeared first or second in your request and points after two consistent reads of that control alone. If both appear together, Hover stops. This watch uses local accessibility data and stays in the active window. It cannot open another app, click, or change targets. Stop and start a new watch to change the pair.
+Hover reports which control appeared first or second in your request and points after two consistent reads of that control alone. If both appear together, Hover stops. This watch uses local accessibility data and stays in the active window. It cannot open another app or click. See Phase 98 to replace both targets.
 
 ### Phase 92 — Ask about a watch timer
 
@@ -921,3 +921,9 @@ Review the text before approving. Notes and Reminders may sync with other device
 During a Hover call on Mac, say **Watch this window until the Preview button appears in the bottom left for one minute**. Use Safety mode with **Read the active window** enabled. Keep the window in front. Hover uses local accessibility data and points after two matching reads. It never clicks. Say **Watch for the Details button instead** to change targets between reads. The original timer keeps running.
 
 The default is one minute. Fish Live 3 allows one minute and the other call modes allow up to four. Type a request for up to five minutes. Only one named control in the current window is supported during a call. Type requests for text, image changes, pairs of controls or opening another app.
+
+### Phase 98 — Change both targets during a watch
+
+While watching for either of two controls, type **Watch for the Ready button or the Retry link in the middle right instead**. Leave out the area to keep the current one or type **in the whole window** to clear it. Type **How long is left?** to check the timer.
+
+Hover keeps the original window and deadline. It starts checking both new controls from scratch and needs two matching reads. If both appear, Hover stops. To switch to one control or text, stop and start a new watch.

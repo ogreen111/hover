@@ -141,7 +141,7 @@ pub(in crate::engine) struct Guide {
     query: Query,
     watch: Watch,
     next: std::collections::VecDeque<String>,
-    alternative: Option<String>,
+    pub(in crate::engine) alternative: Option<String>,
     then_find: Option<Route>,
 }
 
@@ -968,11 +968,12 @@ impl Run<'_> {
                 None
             };
             let redirected = replacement.is_some();
-            if let Some((label, area)) = replacement {
+            if let Some(change) = replacement {
                 // This read may already have been underway when the correction arrived.
                 match_after = attempt + 2;
-                guide.label = Some(label);
-                if let Some(area) = area {
+                guide.label = Some(change.label);
+                guide.alternative = change.alternative;
+                if let Some(area) = change.area {
                     guide.region = area;
                 }
                 guide.next.clear();
@@ -1007,7 +1008,7 @@ impl Run<'_> {
                 .transpose()?
                 .flatten();
             let mut outcome = 1;
-            if let Some(other) = guide.alternative.as_deref() {
+            if let Some(other) = guide.alternative.as_deref().filter(|_| !redirected) {
                 if let Some(target) = locate(&f, other, &guide.region)? {
                     ensure!(current.is_none(), "Both controls appeared. Watch stopped.");
                     label = Some(other);
@@ -1096,7 +1097,7 @@ impl Run<'_> {
                             highlights += 1;
                             if let Some(next) = guide.next.pop_front() {
                                 guide.label = Some(next);
-                                self.offer_watch(accepts_area, false, deadline);
+                                self.offer_watch(accepts_area, false, false, deadline);
                                 self.report(
                                     highlights + 1,
                                     total,
@@ -1225,9 +1226,7 @@ impl Run<'_> {
                 }
             }
             if watching {
-                if guide.alternative.is_none() {
-                    self.offer_watch(accepts_area, text_watch, deadline);
-                }
+                self.offer_watch(accepts_area, text_watch, guide.alternative.is_some(), deadline);
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0

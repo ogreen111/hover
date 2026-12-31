@@ -545,9 +545,12 @@ impl Run<'_> {
         if let Some((completed, total)) = self.progress {
             let mut progress = json!({"req_id":self.id,"completed":completed,"total":total,"status":status,"detail":detail});
             if status == "watching" {
-                if let Some((text, seconds)) = self.active_watch_status() {
+                if let Some((text, pair, seconds)) = self.active_watch_status() {
                     progress["remainingSeconds"] = json!(seconds);
                     progress["steerable"] = json!(true);
+                    if pair {
+                        progress["pairWatch"] = json!(true);
+                    }
                     if text {
                         progress["textWatch"] = json!(true);
                     }

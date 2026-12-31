@@ -1036,3 +1036,24 @@ test('unrelated time questions follow normal submission', async () => {
   await ui.submitComposer()
   assert.deepEqual(ui.calls, ['run'])
 })
+
+test('pair watches only accept a complete replacement pair and one optional area', async () => {
+  const pair = { ...watch, pairWatch: true, remainingSeconds: 45 }
+  const goal = 'Watch for the Ready button or the Retry link in the middle right instead'
+  const ui = watching(goal, pair)
+  ui.updatePrompt()
+  assert.match(ui.input.placeholder, /or the Retry link/)
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+  for (const bad of [
+    watching(goal),
+    watching('Watch for the Ready button instead', pair),
+    watching('Watch for the text Ready or the Retry link instead', pair),
+    watching('Watch for the Ready button or the Ready button instead', pair),
+    watching('Watch for the Ready button or the Retry link then Save button instead', pair),
+  ]) {
+    await bad.submitComposer()
+    assert.deepEqual(bad.calls, [])
+    assert.ok(bad.input.value)
+  }
+})

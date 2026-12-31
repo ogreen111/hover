@@ -67,6 +67,9 @@ export function planProgress(box, onExpiry) {
     return Number.isInteger(seconds) && seconds >= 1 && seconds <= 300
   }
 
+  function pairWatch() {
+    return !!watchId() && progress.pairWatch === true
+  }
   function textWatch() {
     return !!watchId() && progress.textWatch === true
   }
@@ -156,5 +159,5 @@ export function planProgress(box, onExpiry) {
     return true
   }
 
-  return { start, update, finish, summary, watchId, watchSeconds, textWatch, watchDetail, monitor, monitorId: () => monitorId }
+  return { start, update, finish, summary, watchId, watchSeconds, pairWatch, textWatch, watchDetail, monitor, monitorId: () => monitorId }
 }
