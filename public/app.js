@@ -1359,7 +1359,7 @@ function trackWatchDraft() {
   if (!/^watch\s+the\b/i.test(goal)) draftArea = null
   // A fresh edit can follow a recheck within the same watch and area.
   else if (!draftArea || (areaWatch && draftArea.scope === areaWatch.scope && draftArea.retired === areaWatch.retired)) draftArea = areaWatch
-  if (!/^how\b/i.test(goal)) draftTimeWatch = null
+  if (!/^(?:how|what|where)\b/i.test(goal)) draftTimeWatch = null
   else draftTimeWatch ??= activeWatch()
   if (!goal) draftMonitor = null
   else draftMonitor ??= plan.monitorId()
@@ -1370,9 +1370,14 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
-  if ((draftTimeWatch || draftMonitor || activeWatch() || plan.monitorId()) && /^how\s+(?:long|much\s+time)\s+is\s+left[?.!]*$/i.test(goal)) {
+  const askScope = /^(?:what|where)\s+are\s+you\s+watching[?.!]*$/i.test(goal)
+  if (askScope || ((draftTimeWatch || draftMonitor || activeWatch() || plan.monitorId()) && /^how\s+(?:long|much\s+time)\s+is\s+left[?.!]*$/i.test(goal))) {
     const id = activeWatch() || activeMonitor()?.req_id
     const original = draftTimeWatch || draftMonitor
+    if (askScope && !original && !id && !plan.monitorId()) {
+      notify('No active watch.')
+      return
+    }
     if (!id && plan.monitorId() && (!original || original === plan.monitorId())) {
       notify('Rechecking this window. Try again when the watch resumes.')
       return
@@ -1387,7 +1392,12 @@ async function submitComposer() {
       notify(seconds === 0 ? 'Watch expired.' : 'Watch time is unavailable.')
       return
     }
-    notify(`${seconds} second${seconds === 1 ? '' : 's'} left.`)
+    const scope = askScope && plan.watchScope()
+    if (askScope && (!scope || areaWatch?.pending)) {
+      notify('Rechecking this window. Try again when the watch resumes.')
+      return
+    }
+    notify(`${scope ? scope + ' · ' : ''}${seconds} second${seconds === 1 ? '' : 's'} left.`)
     input.value = ''
     draftTimeWatch = draftMonitor = draftWatch = null
     fitDraft()
@@ -1503,7 +1513,14 @@ async function submitComposer() {
 }
 async function sendWatchChange(input, draft, id, goal) {
   draftWatch = id
-  await send('steer_watch', { id, goal })
+  const area = goal.match(/(?:^watch the| in the) (whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)) instead[?.!]*$/i)?.[1]
+  const undo = area && plan.expectRegion(area.toLowerCase().replace('-', ' '))
+  try {
+    await send('steer_watch', { id, goal })
+  } catch (error) {
+    undo?.()
+    throw error
+  }
   if (input.value === draft && draftWatch === id) {
     input.value = ''
     draftWatch = null

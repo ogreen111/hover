@@ -12,6 +12,7 @@ pub(super) struct PendingWatch {
     ticket: u64,
     id: String,
     accepts_area: bool,
+    region: String,
     text: bool,
     pair: bool,
     deadline: Instant,
@@ -197,6 +198,7 @@ impl Run<'_> {
     pub(super) fn offer_watch(
         &self,
         accepts_area: bool,
+        region: &str,
         text: bool,
         pair: bool,
         deadline: Instant,
@@ -210,6 +212,7 @@ impl Run<'_> {
             ticket: self.ticket,
             id: self.id.clone(),
             accepts_area,
+            region: region.to_owned(),
             text,
             pair,
             deadline,
@@ -217,15 +220,15 @@ impl Run<'_> {
         });
     }
 
-    pub(super) fn active_watch_status(&self) -> Option<(bool, bool, u64)> {
+    pub(super) fn active_watch_status(&self) -> Option<(bool, bool, u64, String)> {
         self.engine
             .pending_watch
             .lock()
             .unwrap()
             .as_ref()
             .filter(|w| w.ticket == self.ticket)
-            .map(|w| (w.text, w.pair, w.seconds_left()))
-            .filter(|(_, _, seconds)| *seconds > 0)
+            .map(|w| (w.text, w.pair, w.seconds_left(), w.region.clone()))
+            .filter(|(_, _, seconds, _)| *seconds > 0)
     }
 }
 

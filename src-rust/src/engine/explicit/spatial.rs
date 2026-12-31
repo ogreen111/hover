@@ -1153,7 +1153,7 @@ impl Run<'_> {
                             highlights += 1;
                             if let Some(next) = guide.next.pop_front() {
                                 guide.label = Some(next);
-                                self.offer_watch(accepts_area, false, false, deadline);
+                                self.offer_watch(accepts_area, &guide.region, false, false, deadline);
                                 self.report(
                                     highlights + 1,
                                     total,
@@ -1294,7 +1294,7 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(accepts_area, text_watch, guide.alternative.is_some(), deadline);
+                self.offer_watch(accepts_area, &guide.region, text_watch, guide.alternative.is_some(), deadline);
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0

@@ -989,3 +989,7 @@ In Safety mode on Mac, type **Open Notes and watch this window until the Search 
 ### Phase 111 — Reveal a control during a call
 
 In Safety mode on Mac, say **Help me find Advanced Settings in this window**. Hover points if the control is visible. Otherwise it can offer up to two steps to reveal it, each requiring your approval on screen. It never clicks the destination. For pointing alone, say **Find Advanced Settings in this window**.
+
+### Phase 112 — Check the current watch
+
+Type **What are you watching?** or **Where are you watching?** during a timed watch. Hover reports the kind of watch, its area or window number and the time left locally. When following a window, Hover reports its number. It leaves out target names and window titles and keeps the original deadline. With no watch running, Hover says so locally.

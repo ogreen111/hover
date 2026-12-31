@@ -1147,3 +1147,92 @@ test('area-only corrections preserve the active watch and reject stale drafts', 
     assert.deepEqual(ui.calls[1], ['steer_watch', 'b', goal])
   }
 })
+
+test('watch questions report only the active mode, area and live time locally', async t => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  for (const [progress, mode, area] of [
+    [{ ...watch, watchRegion: '' }, /Watching for a control/i, /whole window/i],
+    [{ ...watch, pairWatch: true, watchRegion: 'middle right' }, /Watching for either of two controls/i, /middle right/i],
+    [{ ...textWatch, watchRegion: 'top left' }, /Watching for text/i, /top left/i],
+    [{ ...textWatch, pairWatch: true, watchRegion: '' }, /Watching for either of two phrases/i, /whole window/i],
+    [{ ...layout, layoutRegion: 'bottom left', areaRevision: 'rev1' }, /Local layout watch/i, /bottom left/i],
+    [{ ...visual, visualRegion: 'top right', areaRevision: 'rev2' }, /Local visual watch/i, /top right/i],
+    [{ ...follow, windowNumber: 2 }, /Following window 2/i],
+  ]) {
+    const goal = progress.pairWatch ? 'Where are you watching?' : 'What are you watching?'
+    const data = {
+      ...progress, remainingSeconds: 32, detail: 'Private target', overview: 'Private title',
+      lastChange: 'Private change', recentChanges: 'Private history',
+    }
+    const ui = progress.monitor ? monitoring(goal) : watching(goal, data)
+    if (progress.monitor) {
+      ui.plan.update('plan_progress', data)
+      ui.trackWatchDraft()
+    }
+    ui.run = () => assert.fail('watch question reached the planner')
+    const answers = []
+    ui.notify = message => answers.push(message)
+    now += 2000
+    await ui.submitComposer()
+    assert.equal(answers.length, 1)
+    assert.match(answers[0], mode)
+    if (area) assert.match(answers[0], area)
+    assert.match(answers[0], /30 seconds left/i)
+    assert.doesNotMatch(answers[0], /private/i)
+    assert.equal(ui.input.value, '')
+    assert.equal(progress.monitor ? ui.plan.monitorId() : ui.plan.watchId(), 'a')
+    assert.deepEqual(ui.calls, [])
+    ui.plan.finish('a')
+  }
+})
+
+test('expired and replaced watches keep the question without answering for another request', async t => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  for (const progress of [{ ...watch, watchRegion: 'center' }, layout]) {
+    for (const replace of [false, true]) {
+      const goal = 'What are you watching?'
+      const timed = { ...progress, remainingSeconds: 1 }
+      const ui = watching(goal, timed)
+      ui.run = () => assert.fail('stale question reached the planner')
+      let answer
+      ui.notify = message => { answer = message }
+      if (replace) {
+        ui.plan.start('b')
+        ui.currentReq = 'b'
+        ui.plan.update('plan_progress', { ...timed, req_id: 'b' })
+      } else {
+        now += 1000
+      }
+      await ui.submitComposer()
+      assert.equal(ui.input.value, goal)
+      assert.doesNotMatch(answer, /seconds? left|watching for|local layout watch/i)
+      assert.deepEqual(ui.calls, [])
+      ui.plan.finish(ui.currentReq)
+    }
+  }
+})
+
+test('watch scope waits for the requested region and stays local without a watch', async () => {
+  const data = { ...watch, remainingSeconds: 60, watchRegion: 'top left' }
+  const ui = watching('Watch the middle-right instead.', data)
+  ui.run = () => assert.fail('scope reached planner')
+  let answer
+  ui.notify = text => { answer = text }
+  await ui.submitComposer()
+  ui.input.value = 'What are you watching?'
+  ui.trackWatchDraft()
+  ui.plan.update('plan_progress', data)
+  await ui.submitComposer()
+  assert.match(answer, /Rechecking/)
+  ui.plan.update('plan_progress', { ...data, watchRegion: 'middle right' })
+  await ui.submitComposer()
+  assert.match(answer, /middle right/)
+  ui.plan.finish('a')
+  ui.input.value = 'Where are you watching?'
+  ui.trackWatchDraft()
+  await ui.submitComposer()
+  assert.equal(answer, 'No active watch.')
+  assert.equal(ui.calls.length, 1)
+})

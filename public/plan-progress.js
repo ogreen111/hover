@@ -13,7 +13,7 @@ export function planProgress(box, onExpiry) {
   const finished = new Set()
   let id, steps, progress, monitorId, heartbeat
 
-  let watchDeadline
+  let watchDeadline, pendingRegion
 
   function render() {
     if (!box) return
@@ -87,6 +87,34 @@ export function planProgress(box, onExpiry) {
     return progress
   }
 
+  function expectRegion(region) {
+    const prior = pendingRegion
+    const change = { region: region === 'whole window' ? '' : region }
+    pendingRegion = change
+    return () => {
+      if (pendingRegion === change) pendingRegion = prior
+    }
+  }
+
+  function watchScope() {
+    if (pendingRegion) return null
+    const current = monitor()
+    if (current?.following === true) return `Following window ${current.windowNumber}`
+    let kind, area
+    if (current?.visual || current?.layout) {
+      kind = current.visual ? 'Local visual watch' : 'Local layout watch'
+      area = (current.visual ? current.visualRegion : current.layoutRegion) ?? ''
+    } else if (watchId()) {
+      kind = textWatch()
+        ? pairWatch() ? 'Watching for either of two phrases' : 'Watching for text'
+        : pairWatch() ? 'Watching for either of two controls' : 'Watching for a control'
+      area = progress.watchRegion
+    }
+    if (area === '') return `${kind} · whole window`
+    if (typeof area !== 'string' || !/^(?:center|(?:top|bottom) (?:left|center|right)|middle (?:left|right))$/.test(area)) return null
+    return `${kind} · ${area}`
+  }
+
   function watchDetail() {
     if (monitor()?.visual === true || monitor()?.layout === true) {
       const { remainingSeconds, lastChange, detail } = progress
@@ -110,6 +138,7 @@ export function planProgress(box, onExpiry) {
     id = requestId
     steps = []
     progress = null
+    pendingRegion = null
     watchDeadline = Infinity
     monitorId = null
     render()
@@ -136,6 +165,7 @@ export function planProgress(box, onExpiry) {
         return false
       clearTimeout(heartbeat)
       progress = event
+      if (pendingRegion && watchId() && event.watchRegion === pendingRegion.region) pendingRegion = null
       if ((watchId() || timedMonitor()) && validSeconds()) {
         watchDeadline = Math.min(watchDeadline, performance.now() + progress.remainingSeconds * 1000)
       }
@@ -159,5 +189,5 @@ export function planProgress(box, onExpiry) {
     return true
   }
 
-  return { start, update, finish, summary, watchId, watchSeconds, pairWatch, textWatch, watchDetail, monitor, monitorId: () => monitorId }
+  return { start, update, finish, summary, watchId, watchSeconds, watchScope, expectRegion, pairWatch, textWatch, watchDetail, monitor, monitorId: () => monitorId }
 }

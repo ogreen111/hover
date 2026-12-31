@@ -3468,9 +3468,11 @@ async fn steer_pair(names: &str, correction: &str) {
         .filter(|(name, v)| {
             name == "plan_progress" && v["req_id"] == "pair" && v["pairWatch"] == true
         })
-        .map(|(_, v)| v["remainingSeconds"].as_u64().unwrap());
-    let initial = seconds.next().unwrap();
-    let changed = seconds.next().unwrap();
+        .map(|(_, v)| (v["remainingSeconds"].as_u64().unwrap(), &v["watchRegion"]));
+    let (initial, from) = seconds.next().unwrap();
+    let (changed, to) = seconds.next().unwrap();
+    assert_eq!(from, "middle left");
+    assert_eq!(to, "middle right");
     assert!((1..=60).contains(&initial));
     assert!((1..initial).contains(&changed), "watch deadline restarted");
     assert!(d.actions().is_empty() && d.launches().is_empty());
