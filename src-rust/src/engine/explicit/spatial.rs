@@ -914,6 +914,7 @@ impl Run<'_> {
         }
         let mut timed_steps = timed_watch && !guide.next.is_empty();
         let mut highlights = 0;
+        let mut skipped = 0;
         let mut match_after = 0;
         let mut retries = 0;
         let text_guide = timed_steps && guide.visual;
@@ -1001,7 +1002,7 @@ impl Run<'_> {
                         retries += 1;
                         match_after = attempt + 2;
                         self.report(
-                            highlights + 1,
+                            highlights + skipped + 1,
                             total,
                             "recovering",
                             "Accessibility did not respond. Rechecking the same window.",
@@ -1085,6 +1086,14 @@ impl Run<'_> {
             if let Some(change) = replacement {
                 // This read may already have been underway when the correction arrived.
                 match_after = attempt + 2;
+                if change.skip {
+                    let (next, area) = guide.next.pop_front().context("No later step.")?;
+                    guide.label = Some(next);
+                    guide.region = area;
+                    skipped += 1;
+                    steps[highlights + skipped] = "Skipped at your request, not verified";
+                    self.engine.event("plan", json!({"req_id":self.id,"steps":steps}));
+                }
                 let area_only = change.label.is_none();
                 if let Some(label) = change.label {
                     guide.label = Some(label);
@@ -1098,7 +1107,7 @@ impl Run<'_> {
                     guide.next.clear();
                     guide.point_when = None;
                     guide.then_find = None;
-                    total = highlights + 2;
+                    total = highlights + skipped + 2;
                     steps.truncate(total);
                     steps[total - 1] = if area_only {
                         "Check for the same target in the updated area twice"
@@ -1251,7 +1260,7 @@ impl Run<'_> {
                             && locate(before, label, &guide.region)? == Some(b)
                         {
                             let area = super::position(f.window.bounds, b.rect);
-                            self.step = highlights + 1;
+                            self.step = highlights + skipped + 1;
                             self.log(
                                 "point",
                                 "Verified a visible control",
@@ -1265,9 +1274,9 @@ impl Run<'_> {
                                 guide.region = region;
                                 guide.label = Some(next);
                                 self.offer_watch(accepts_area, &guide, deadline,
-                                    timed_steps.then_some((highlights + 1, total - 1)));
+                                    timed_steps.then_some((highlights + skipped + 1, total - 1)));
                                 self.report(
-                                    highlights + 1,
+                                    highlights + skipped + 1,
                                     total,
                                     "watching",
                                     "Check the highlighted control. Waiting for the next control",
@@ -1351,6 +1360,10 @@ impl Run<'_> {
                                     json!({"verified":true,"located":true,"area":area,"executed":false,"answer":format!("Replacement found in the {area}. I skipped the second app. Nothing clicked.")}),
                                 );
                             }
+                            if skipped > 0 {
+                                return Ok(json!({"located":true,"verified":true,"highlights":highlights,"skipped":skipped,
+                                    "executed":false,"area":area,"answer":format!("Skipped {skipped}. Look at the {area} of the window. Nothing clicked.")}));
+                            }
                             return Ok(
                                 json!({"located":true,"verified":true,"highlights":highlights,"executed":false,"area":area,"answer":format!("Look at the {area} of the window. Nothing clicked.")}),
                             );
@@ -1418,14 +1431,14 @@ impl Run<'_> {
             }
             if watching {
                 self.offer_watch(accepts_area, &guide, deadline,
-                    timed_steps.then_some((highlights + 1, total - 1)));
+                    timed_steps.then_some((highlights + skipped + 1, total - 1)));
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0
                 {
                     let timed;
                     self.report(
-                        highlights + 1,
+                        highlights + skipped + 1,
                         total,
                         "watching",
                         if accepts_area {

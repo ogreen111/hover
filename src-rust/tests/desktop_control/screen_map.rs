@@ -4458,3 +4458,76 @@ async fn correct_tour_step(initial: &str, goal: &str) {
         .collect::<Vec<_>>();
     assert_eq!(points, [(1, "top left"), (2, "top right")]);
 }
+
+
+#[tokio::test]
+async fn phase130_skip_preserves_the_next_region_and_requires_two_fresh_reads() {
+    let blank = scene("Notes", &[]);
+    let d = marker_driver(blank.clone());
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let skip = "Skip step one";
+    assert!(rt.steer_watch("tour", skip).is_err());
+    let steer = async {
+        let watching = |step: u64| events.lock().unwrap().iter().any(|(_, v)| {
+            v["status"] == "watching" && v["completed"] == step && v["steerable"] == true
+        });
+        while !watching(1) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(rt.steer_watch("stale", skip).is_err());
+        for bad in ["Skip step two", "Skip step", "Skip step zero", "Skip step one then click Save"] {
+            assert!(rt.steer_watch("tour", bad).is_err(), "{bad}");
+        }
+        assert!(matches!(rt.steer_watch("tour", skip), Ok(false)));
+        let preview = scene("Notes", &[
+            ("AXButton", "Preview", 80., 40.),
+            ("AXButton", "Preview", 960., 40.),
+        ]);
+        // The read receiving the skip already matches. Require two more and leave the sentinel.
+        d.observe_queue.lock().unwrap().extend([
+            Ok(preview.clone()), Ok(preview.clone()), Ok(preview), Ok(blank),
+        ]);
+        while !watching(2) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(rt.steer_watch("tour", "Skip step two").is_err());
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(rt.run("tour".into(), PHASE121_TOUR.into(), Origin::Local), steer)
+    }).await.unwrap();
+    let reply = result.unwrap();
+    assert_eq!(reply["highlights"], 1);
+    assert_eq!(reply["skipped"], 1);
+    assert_eq!(reply["executed"], false);
+    assert_eq!(reply["area"], "top right");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert!(rt.steer_watch("tour", skip).is_err());
+    assert_marker_privacy(&d, &brain, &events);
+    let log = events.lock().unwrap();
+    assert!(log.iter().any(|(kind, payload)| kind == "plan"
+        && payload["steps"][1] == "Skipped at your request, not verified"));
+    let points = log.iter()
+        .filter(|(_, v)| v["phase"] == "point")
+        .map(|(_, v)| (v["step"].as_u64().unwrap(), v["reason"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(points, [(2, "top right")]);
+}
+
+#[tokio::test]
+async fn phase130_single_control_watch_rejects_skip() {
+    let d = marker_driver(scene("Notes", &[("AXButton", "Preview", 960., 40.)]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let steer = async {
+        while !events.lock().unwrap().iter().any(|(_, v)| v["steerable"] == true) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(rt.steer_watch("tour", "Skip step one").is_err());
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        tokio::join!(rt.run("tour".into(), UNTIL.into(), Origin::Local), steer)
+    }).await.unwrap();
+    assert_eq!(result.unwrap()["executed"], false);
+    assert_marker_privacy(&d, &brain, &events);
+}

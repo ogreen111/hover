@@ -1363,13 +1363,25 @@ function trackWatchDraft() {
   else draftTimeWatch ??= activeWatch()
   if (!goal) draftMonitor = null
   else draftMonitor ??= plan.monitorId()
-  if (!/^watch (?:for|the) /i.test(goal)) draftWatch = null
+  if (!/^(?:watch (?:for|the) |skip step\b)/i.test(goal)) draftWatch = null
   else if (!draftWatch) draftWatch = activeWatch()
 }
 async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  if (/^skip\s+step\b/i.test(goal)) {
+    const id = activeWatch()
+    const current = plan.guideStep()
+    const number = /^skip step ([1-5]|one|two|three|four|five)[?.!]*$/i.exec(goal)?.[1]
+    const step = Number(number) || ['one', 'two', 'three', 'four', 'five'].indexOf(number?.toLowerCase()) + 1
+    if (!id || (draftWatch && draftWatch !== id) || plan.textWatch() || !current ||
+        step !== current.step || current.step >= current.count) {
+      notify(number ? 'Only the current control step can be skipped, and another step must follow.' : 'Use “Skip step” with the current number, like “Skip step two”.')
+      return
+    }
+    return sendWatchChange(input, draft, id, goal, goal)
+  }
   const askScope = /^(?:what|where)\s+are\s+you\s+watching[?.!]*$/i.test(goal)
   if (askScope || ((draftTimeWatch || draftMonitor || activeWatch() || plan.monitorId()) && /^how\s+(?:long|much\s+time)\s+is\s+left[?.!]*$/i.test(goal))) {
     const id = activeWatch() || activeMonitor()?.req_id

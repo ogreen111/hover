@@ -7,6 +7,7 @@ pub(super) struct Replacement {
     pub alternative: Option<String>,
     pub area: Option<String>,
     pub keep_steps: bool,
+    pub skip: bool,
 }
 
 pub(super) struct PendingWatch {
@@ -103,6 +104,15 @@ impl Runtime {
         matches: impl FnOnce(&PendingWatch) -> bool,
     ) -> Result<bool> {
         let request = crate::utterance::core(goal).to_lowercase();
+        if let Some(number) = request.strip_prefix("skip step ") {
+            let step = Self::step_number(number).context("Name one guide step.")?;
+            return self.update_watch(matches, |pending| {
+                ensure!(!pending.text && !pending.pair
+                    && pending.guide.is_some_and(|(current, count)| current == step && current < count),
+                    "Only the current control step with a later step can be skipped.");
+                Ok(Replacement { label: None, alternative: None, area: None, keep_steps: true, skip: true })
+            });
+        }
         let watch = request
             .strip_suffix(" instead")
             .context("End the correction with instead.")?;
@@ -113,7 +123,7 @@ impl Runtime {
                 if let Some(step) = step {
                     ensure!(pending.guide.is_some_and(|(current, _)| current == step), "That guide step is not active.");
                 }
-                Ok(Replacement { label: None, alternative: None, area: Some(region.to_owned()), keep_steps: step.is_some() })
+                Ok(Replacement { label: None, alternative: None, area: Some(region.to_owned()), skip: false, keep_steps: step.is_some() })
             });
         }
         watch
@@ -195,7 +205,7 @@ impl Runtime {
                     "Name one control for the active guide step.");
                 ensure!(!pending.later.contains(&label), "That control is already a later step.");
             }
-            Ok(Replacement { label: Some(label), alternative: guide.alternative, area, keep_steps: step.is_some() })
+            Ok(Replacement { label: Some(label), alternative: guide.alternative, area, skip: false, keep_steps: step.is_some() })
         })
     }
 
@@ -245,6 +255,9 @@ impl Runtime {
             return Ok(json!({"answer":"Correction requested. This replaces the remaining steps and keeps the deadline."}));
         }
         let request = crate::utterance::core(goal).to_lowercase();
+        if request.starts_with("skip step ") {
+            return Ok(json!({"answer":"Requested a skip. The deadline stays the same. Nothing clicked."}));
+        }
         if request.starts_with("watch the ") {
             return Ok(json!({"answer":"Requested a new watch area. The targets and deadline stay the same."}));
         }

@@ -1324,3 +1324,22 @@ test('a rejected duplicate keeps the correction draft and restores the active sc
   assert.equal(ui.input.value, goal)
   assert.match(ui.plan.watchScope(), /Step 1 of 2.*center/)
 })
+
+test('skip only the current nonfinal native guide step', async () => {
+  const progress = { ...watch, completed: 1, total: 3, remainingSeconds: 30, watchRegion: 'center', guided: true }
+  for (const goal of ['Skip step one', 'Skip step 1.']) {
+    const ui = watching(goal, progress)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+    ui.plan.update('plan_progress', { ...progress, completed: 2 })
+    assert.match(ui.plan.watchScope(), /Step 2 of 2/)
+  }
+  for (const [goal, change] of [['Skip step two', {}], ['Skip step two', { completed: 2 }],
+    ['Skip step one', { guided: false }], ['Skip step one', { textWatch: true }],
+    ['Skip step one then click Save', {}]]) {
+    const ui = watching(goal, { ...progress, ...change })
+    await ui.submitComposer()
+    assert.equal(ui.calls.length, 0)
+    assert.equal(ui.input.value, goal)
+  }
+})

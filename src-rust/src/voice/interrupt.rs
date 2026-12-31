@@ -81,6 +81,9 @@ impl Interruption {
         if matches!(command, "what are you watching" | "where are you watching") {
             return Some(Self::WatchStatus);
         }
+        if command.starts_with("skip step ") {
+            return Some(Self::Watch(command.to_owned()));
+        }
         // A delayed region change must never start a new desktop task.
         if let Some(area) = command
             .strip_prefix("watch the ")

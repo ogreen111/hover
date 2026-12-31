@@ -2753,6 +2753,11 @@ mod tests {
             correct_first_step("More", "Watch for the Tools button in the top left for step one instead").await;
         }
 
+        #[tokio::test]
+        async fn phase130_skip_current_step_in_same_call() {
+            correct_first_step("More", "Skip step one").await;
+        }
+
         async fn correct_first_step(initial: &str, change: &str) {
             let menu = Arc::new(Menu {
                 regional_tour: true,
@@ -2781,12 +2786,17 @@ mod tests {
                 assert!(lab.rt.voice_watch_change(&chat, invalid).is_err(), "{invalid}");
             }
             assert!(matches!(Interruption::parse(change), Some(Interruption::Watch(_))));
+            assert!(lab.rt.voice_watch_change(&chat, "Skip step two").is_err());
+            let skip = change == "Skip step one";
             let receipt = lab.rt.voice_watch_change(&chat, change).unwrap();
             assert_eq!(receipt["answer"].as_str().unwrap().contains("Later steps"), change.starts_with("Watch for "));
-            assert!(receipt["answer"].as_str().unwrap().contains("deadline stay the same"));
+            assert!(receipt["answer"].as_str().unwrap().contains(if skip { "skip" } else { "deadline stay the same" }));
             let batch = timeout(Duration::from_secs(10), lab.replies.recv()).await.unwrap().unwrap();
             let reply = &batch["toolResponse"]["functionResponses"][0]["response"];
-            assert_eq!(reply["highlights"], 2, "{reply}");
+            assert_eq!(reply["highlights"], if skip { 1 } else { 2 }, "{reply}");
+            if skip {
+                assert_eq!(reply["skipped"], 1);
+            }
             assert_eq!(reply["area"], "top right");
             assert_eq!(menu.clicks.load(SeqCst), 0);
         }
