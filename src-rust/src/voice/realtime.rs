@@ -2330,6 +2330,11 @@ mod tests {
                         assert_eq!(result["verified"], true, "{result}");
                         assert_eq!(result["located"], true);
                         assert_eq!(result["area"], "top right");
+                        assert_eq!(result["areas"], json!(["top left", "top right"]));
+                        let summary = result["answer"].as_str().unwrap();
+                        assert!(summary.contains("1. top left. 2. top right."));
+                        assert!(!summary.to_lowercase().contains("preview"));
+                        assert!(!summary.to_lowercase().contains("general"));
                         assert_eq!(result["hops"], 0);
                     } else {
                         refused(result);

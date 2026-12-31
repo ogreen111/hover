@@ -842,6 +842,7 @@ async fn phase46_redirect_or_stop_abandons_remaining_apps() {
             let r = result.unwrap();
             assert_eq!(r["located"], true);
             assert_eq!(r["appsCompleted"], usize::from(later));
+            assert!(r.get("areas").is_none());
             assert_eq!(r["redirected"], true);
             assert_eq!(r["hops"], 0);
         }
@@ -914,8 +915,12 @@ async fn phase46_requires_typed_input_on_mac() {
 async fn phase46_four_distinct_apps_finish_in_order() {
     let d = ControlledDriver::new("macos", app_view("Finder", &["Help"]));
     queue_notes(&d);
-    queue_visit(&d, safari(&["Downloads"]));
-    queue_visit(&d, app_view("Calendar", &["Today"]));
+    let mut second = safari(&["Downloads"]);
+    second.targets[0].rect.x = 930.;
+    queue_visit(&d, second);
+    let mut third = app_view("Calendar", &["Today"]);
+    third.targets[0].rect.y = 620.;
+    queue_visit(&d, third);
     let goal = format!("{ACROSS} then find Today in Calendar then find Help in Finder");
     let r = run_route(
         d.clone(),
@@ -926,6 +931,8 @@ async fn phase46_four_distinct_apps_finish_in_order() {
     .await
     .unwrap();
     assert_eq!(r["appsCompleted"], 4);
+    assert_eq!(r["areas"], serde_json::json!(["top left", "top right", "bottom left", "top left"]));
+    assert_eq!(r["areas"][3], r["area"]);
     assert!(d.actions().is_empty());
 }
 
@@ -3199,6 +3206,7 @@ async fn phase87_each_find_leg_requires_fresh_launch_review_after_redirect() {
             assert_eq!(d.launches(), ["Notes", "Safari"]);
             assert_eq!(reply["located"], true);
             assert_eq!(reply["appsCompleted"], 2);
+            assert_eq!(reply["areas"], serde_json::json!(["top left", "top right"]));
             assert_eq!(reply["area"], "top right");
         }
     }

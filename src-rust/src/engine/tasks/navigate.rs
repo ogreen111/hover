@@ -1136,6 +1136,7 @@ impl Run<'_> {
         let mut hops = 0;
         let mut manual_steps = 0;
         let mut replans = 0;
+        let mut areas = Vec::new();
         for (i, mut route) in routes.into_iter().enumerate() {
             self.ready().await?;
             if across {
@@ -1220,6 +1221,7 @@ impl Run<'_> {
                 if redirected {
                     self.report(i, total, "stopped", "Route changed");
                 } else {
+                    areas.push(area);
                     self.report(completed, total, "running", "Destination located");
                     if completed < total {
                         continue;
@@ -1256,12 +1258,18 @@ impl Run<'_> {
             }
             if across {
                 result["appsCompleted"] = json!(completed);
-                let summary = if redirected {
-                    format!("Stopped the original route after {completed} of {total} apps.")
+                answer = if redirected {
+                    format!("Stopped the original route after {completed} of {total} apps. {answer}")
                 } else {
-                    format!("Located controls in all {total} apps.")
+                    result["areas"] = json!(areas);
+                    let locations = areas
+                        .iter()
+                        .enumerate()
+                        .map(|(index, region)| format!("{}. {region}.", index + 1))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("Located controls in all {total} apps. {locations} I left the destinations untouched.")
                 };
-                answer = format!("{summary} {answer}");
             }
             if adaptive {
                 result["replans"] = json!(replans);
