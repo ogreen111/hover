@@ -689,3 +689,128 @@ test('same-area rechecks keep recent history selected without showing stale answ
   assert.equal(ui.picker.open, true)
   assert.equal(ui.areas.at(-1).disabled, false)
 })
+
+function areaComposer(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring('')
+  ui.run = () => assert.fail('area command started a request')
+  ui.send = (op, data) => ui.calls.push([op, { ...data }])
+  ui.type = goal => {
+    ui.input.value = goal
+    ui.trackWatchDraft()
+  }
+  return ui
+}
+
+test('typed area changes share picker pending state and use only the current watch and revision', async t => {
+  const ui = areaComposer(t)
+  ui.currentReq = 'b'
+  ui.plan.start('b')
+  const current = { ...verified, req_id: 'b' }
+  ui.updatePlan('plan_progress', current)
+  ui.type('Watch the top right instead')
+  await ui.submitComposer()
+  assert.equal(ui.input.value, '')
+  assert.ok(ui.areas.every(b => b.disabled))
+  ui.updatePlan('plan_progress', current)
+  ui.type('Watch the center instead')
+  await ui.submitComposer()
+  await ui.steerVisualArea('bottom left')
+  const first = ['steer_visual_area', { id: 'b', revision: 'rev/9', area: 'top right' }]
+  assert.deepEqual(ui.calls, [first])
+  ui.updatePlan('plan_progress', { ...current, areaRevision: 'rev/1', visualRegion: 'top right' })
+  assert.ok(ui.areas.every(b => !b.disabled))
+  ui.type('Watch the top right instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [first])
+  ui.type('Watch the whole window instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [first, ['steer_visual_area', { id: 'b', revision: 'rev/1', area: 'whole window' }]])
+  assert.equal(ui.input.value, '')
+})
+
+test('typed area draft cannot steer a replacement monitor', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', verified)
+  ui.type('Watch the top right instead')
+  ui.currentReq = 'b'
+  ui.plan.start('b')
+  ui.updatePlan('plan_progress', { ...verified, req_id: 'b' })
+  assert.equal(ui.picker.hidden, false)
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
+})
+
+test('typed area commands stay local without a verified visual monitor', async t => {
+  const ui = areaComposer(t)
+  ui.plan.finish('a')
+  ui.state.state = 'idle'
+  ui.currentReq = ''
+  ui.renderMonitor()
+  ui.type('Watch the top right instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
+})
+
+test('typed area changes reject malformed areas and missing revisions locally', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', verified)
+  ui.type('Watch the top right corner instead')
+  await ui.submitComposer()
+  ui.updatePlan('plan_progress', visual)
+  ui.type('Watch the top right instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
+})
+
+test('a late area reply preserves edits made while steering', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', verified)
+  let resolve
+  const reply = new Promise(done => { resolve = done })
+  const send = ui.send
+  ui.send = (op, data) => {
+    send(op, data)
+    return reply
+  }
+  ui.type('Watch the top right instead')
+  const pending = ui.submitComposer()
+  ui.type('What changed?')
+  resolve()
+  await pending
+  assert.deepEqual(ui.calls, [['steer_visual_area', { id: 'a', revision: 'rev/9', area: 'top right' }]])
+  assert.equal(ui.input.value, 'What changed?')
+})
+
+test('typed watch area cannot replace a newer area selected on the same watch', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', verified)
+  ui.type('Watch the bottom left instead')
+  ui.updatePlan('plan_progress', { ...verified, areaRevision: 'new', visualRegion: 'center' })
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
+  assert.equal(ui.input.value, 'Watch the bottom left instead')
+})
+
+test('area rejection keeps the typed request for retry', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', verified)
+  ui.type('Watch the bottom left instead')
+  ui.send = async () => { throw new Error('Area unavailable') }
+  await ui.submitComposer()
+  assert.equal(ui.input.value, 'Watch the bottom left instead')
+  assert.ok(ui.areas.every(b => !b.disabled))
+})
+
+test('ordinary watch requests outside a monitor retain their route', async t => {
+  const ui = areaComposer(t)
+  ui.plan.finish('a')
+  ui.state.state = 'idle'
+  ui.currentReq = ''
+  ui.renderMonitor()
+  ui.run = () => ui.calls.push(ui.input.value)
+  const goal = 'Watch the build log instead of the terminal'
+  ui.type(goal)
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [goal])
+})

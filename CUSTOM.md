@@ -739,3 +739,9 @@ The assistant cannot approve or resume the step by voice. Hover checks the windo
 ### Phase 66 — Locate a control by region
 
 In Safety mode, try **Show me the Preferences link in the middle right** or **Where’s the Preferences button in the middle left?** You can also say these during a provider voice call. When you name only a region, Hover looks in the current window. It checks both the control type and its position and never clicks. If you’re unsure of the position, ask **Number the controls in this window** first.
+
+### Phase 67 — Change the watch area by typing
+
+During a visual watch, open the conversation and type **Watch the top right instead**. To return to the full view, type **Watch the whole window instead**. Use the same nine areas as the Watch area picker. Each switch clears the old history and keeps the original window and deadline.
+
+These commands stay local. They cannot start a watch or change a different one. If the window is being checked, wait until the picker returns. If the area changed while you were typing, clear the draft and retype the request for the current area.

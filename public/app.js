@@ -745,6 +745,7 @@ async function steerVisualArea(area) {
   renderStatus()
   try {
     await send('steer_visual_area', { id: watch.id, revision: watch.revision, area })
+    return true
   } catch (error) {
     if (areaWatch !== watch) return
     watch.pending = false
@@ -1326,6 +1327,7 @@ function answer(payload) {
 }
 let draftWatch = null
 let draftMonitor = null
+let draftArea = null
 function monitorQuestion(goal) {
   if (/^what\s+am\s+i\s+looking\s+at[?.!]*$/i.test(goal)) return 'overview'
   if (/^what\s+changed[?.!]*$/i.test(goal)) return 'lastChange'
@@ -1338,6 +1340,8 @@ function trackWatchDraft() {
     monitorSelection = null
     renderMonitor()
   }
+  if (!/^watch\s+the\b/i.test(goal)) draftArea = null
+  else draftArea ??= areaWatch
   if (!goal) draftMonitor = null
   else draftMonitor ??= plan.monitorId()
   if (!/^watch for /i.test(goal)) draftWatch = null
@@ -1347,6 +1351,38 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  const areaDraft = draftMonitor || plan.monitorId() ||
+    /^watch\s+the\s+(?:top|middle|bottom|center|whole|left|right)\b/i.test(goal)
+  if (areaDraft && /^watch\s+the\b.*\binstead\b/is.test(goal)) {
+    const match = /^watch the ([a-z -]+) instead[?.!]*$/i.exec(goal.replace(/\s+/g, ' '))
+    const area = match?.[1].toLowerCase().replaceAll('-', ' ')
+    if (!area || ![...all('#monitor-area button')].some(b => b.dataset.area === area)) {
+      notify('Choose one area, like “Watch the top right instead”.')
+      return
+    }
+    const watch = areaWatch
+    if (!watch || draftArea !== watch || draftMonitor !== watch.id ||
+        activeMonitor()?.areaRevision !== watch.revision || $('#monitor-area').hidden) {
+      draftArea = null
+      draftMonitor = null
+      notify('Open the conversation during a verified visual watch, then edit the area request to retry.')
+      return
+    }
+    if (watch.pending) {
+      notify('Wait for the current area change to finish.')
+      return
+    }
+    if (area === (watch.region ?? 'whole window')) {
+      notify('Already watching that area.')
+      return
+    }
+    if (await steerVisualArea(area) && input.value === draft && draftArea === watch) {
+      input.value = ''
+      draftArea = draftMonitor = draftWatch = null
+      fitDraft()
+    }
+    return
+  }
   const field = monitorQuestion(goal)
   if (field === 'recentChanges' && !draftMonitor && !plan.monitorId()) {
     notify('Start “Watch this window for visual changes” first.')
