@@ -325,6 +325,7 @@ enum ReviewKind {
 
 struct Pending {
     card: Review,
+    navigation_window: Option<(u32, u64)>,
     ticket: u64,
     created: Instant,
     kind: ReviewKind,
@@ -1985,8 +1986,10 @@ impl Runtime {
             let mut pending = self.pending.lock().unwrap();
             let item = pending.as_mut().context("No pending navigation")?;
             ensure!(
-                matches!(item.kind, ReviewKind::Navigation | ReviewKind::VoiceNavigation)
-                    && item.card.nonce == nonce
+                matches!(
+                    item.kind,
+                    ReviewKind::Navigation | ReviewKind::VoiceNavigation
+                ) && item.card.nonce == nonce
                     && item.created.elapsed().as_secs() < REVIEW_TTL
                     && self.lock.belongs(item.ticket)
                     && self.lock.state() == "review"
@@ -2009,6 +2012,27 @@ impl Runtime {
     }
 
     pub fn resume_navigation(&self, nonce: &str) -> Result<()> {
+        // Leave the original card and deadline intact on a focus mismatch.
+        // The resumed task checks again before reading the window.
+        let window = {
+            let pending = self.pending.lock().unwrap();
+            pending
+                .as_ref()
+                .filter(|item| {
+                    item.kind == ReviewKind::Manual
+                        && item.card.nonce == nonce
+                        && item.created.elapsed().as_secs() < REVIEW_TTL
+                        && !item.answer.is_closed()
+                        && self.lock.belongs(item.ticket)
+                        && self.lock.state() == "review"
+                })
+                .and_then(|item| item.navigation_window)
+                .context("No active manual navigation step.")?
+        };
+        ensure!(
+            self.device.observe_front_window() == Some(window),
+            "Return to the original window, then select Resume navigation."
+        );
         self.reply_to_review(nonce, ReviewReply::ResumeNavigation)
     }
 
@@ -4358,9 +4382,13 @@ impl Run<'_> {
         }
     }
     async fn review(&self, card: Review) -> Result<Instant> {
-        self.review_with_redirect(card, false).await
+        self.review_with_redirect(card, None).await
     }
-    async fn review_with_redirect(&self, mut card: Review, steerable: bool) -> Result<Instant> {
+    async fn review_with_redirect(
+        &self,
+        mut card: Review,
+        navigation_window: Option<(u32, u64)>,
+    ) -> Result<Instant> {
         // Input can pause the run while a target is being chosen. Wait for
         // Resume, as every other step does, and start the approval clock then.
         loop {
@@ -4373,6 +4401,7 @@ impl Run<'_> {
         let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
         let (tx, rx) = oneshot::channel();
         card.expires = review_expiry();
+        let steerable = navigation_window.is_some();
         if steerable && self.origin == Origin::Voice {
             if let Some(chat) = self.chat {
                 chat.lock().unwrap().route_nonce = Some(card.nonce.clone());
@@ -4380,6 +4409,7 @@ impl Run<'_> {
         }
         let pending = Pending {
             card: card.clone(),
+            navigation_window,
             ticket: self.ticket,
             created: Instant::now(),
             answer: tx,

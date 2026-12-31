@@ -286,3 +286,62 @@ test('Editing, cancellation and expiry block handoff actions and late failures l
     ['review', { nonce: 'two', allow: false }],
   ])
 })
+
+const engine = readFileSync(new URL('../src-rust/src/engine.rs', import.meta.url), 'utf8')
+const returnToWindow = 'Return to the original window, then select Resume navigation.'
+
+test('A window mismatch keeps manual review open for retry until its original deadline', async () => {
+  assert.ok(engine.includes('"' + returnToWindow + '"'))
+  const ui = reviewUI()
+  const { $ } = ui
+  const sent = []
+  ui.send = async (op, data) => {
+    sent.push([op, { ...data }])
+    if (sent.length === 1) throw returnToWindow
+  }
+  const expires = Date.now() + 17000
+  ui.displayReview({ ...manual, expires })
+  const resume = $('[data-action="resume-navigation"]')
+  await resume.onclick(trusted)
+  ui.tick()
+  assert.equal(ui.reviewId, manual.nonce)
+  assert.equal(ui.reviewExpires, expires)
+  assert.equal(resume.hidden, false)
+  assert.equal(resume.disabled, false)
+  assert.equal($('[data-action="cancel"]').disabled, false)
+  assert.equal($('[data-action="approve"]').hidden, true)
+  assert.equal($('#reason').textContent, returnToWindow)
+  await resume.onclick(trusted)
+  await resume.onclick(trusted)
+  assert.deepEqual(sent, [
+    ['resume_navigation', { nonce: manual.nonce }],
+    ['resume_navigation', { nonce: manual.nonce }],
+  ])
+})
+
+test('Only the exact window warning on resume replaces generic handoff errors', async () => {
+  for (const [card, action, error, expected] of [
+    [manual, 'resume-navigation', returnToWindow + ' private', 'Could not resume navigation. Try again or cancel.'],
+    [manual, 'resume-navigation', new Error('private'), 'Could not resume navigation. Try again or cancel.'],
+    [offer, 'take-over', returnToWindow, 'Could not hand over navigation. Try again or cancel.'],
+  ]) {
+    const ui = reviewUI()
+    ui.send = async () => { throw error }
+    ui.displayReview(card)
+    await ui.$(`[data-action="${action}"]`).onclick(trusted)
+    assert.equal(ui.$('#reason').textContent, expected)
+  }
+})
+
+test('A late window warning cannot change a newer review', async () => {
+  const ui = reviewUI()
+  let reject
+  ui.send = () => new Promise((_, fail) => { reject = fail })
+  ui.displayReview(manual)
+  const pending = ui.$('[data-action="resume-navigation"]').onclick(trusted)
+  ui.displayReview(navigation)
+  reject(returnToWindow)
+  await pending
+  assert.equal(ui.$('#reason').textContent, navigation.reason)
+  assert.equal(ui.$('[data-action="resume-navigation"]').hidden, true)
+})

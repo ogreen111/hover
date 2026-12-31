@@ -1638,11 +1638,12 @@ function displayReview(card) {
     tick()
     try {
       await send(operation, { nonce: card.nonce })
-    } catch {
+    } catch (error) {
       if (reviewId !== card.nonce) return
       confirmed = false
+      const focus = 'Return to the original window, then select Resume navigation.'
       $('#reason').textContent = manual
-        ? 'Could not resume navigation. Try again or cancel.'
+        ? error === focus ? focus : 'Could not resume navigation. Try again or cancel.'
         : 'Could not hand over navigation. Try again or cancel.'
       tick()
     }

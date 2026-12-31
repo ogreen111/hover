@@ -753,3 +753,9 @@ On Mac in Safety mode, enable **Read the active window** and type **Watch this w
 Hover reads native controls locally once a second. It points only after two consecutive matching reads and never clicks. Moving or resizing the window requires fresh matching reads. Hover stops if two controls match in the chosen area, a dialog appears, focus leaves the window, or the title or page changes. In browsers and apps with embedded web content, it requires one visible web area with a readable address. Multiple visible frames or an address change, including a fragment change, stop the watch. Hover compares a local fingerprint of the address between reads. Same-address content updates are allowed. Use **Stop** to end the watch early.
 
 To change the target, type **Watch for the Export button instead**. The original window, area and deadline stay fixed. Longer watches are local typed requests. The existing short **Watch for** command is still available during voice calls.
+
+### Phase 69 — Return to a manual step after switching windows
+
+If you choose **Resume navigation** while a different window is in front, the manual review stays open. Return to the original window yourself and choose **Resume navigation** again. Hover keeps the original 45-second deadline. You can still cancel or stop the task.
+
+Hover does not switch windows for you. After resume, it rechecks the window and the result of your step. If focus changes again or the result is unsafe or unclear, it stops without replaying the skipped click.

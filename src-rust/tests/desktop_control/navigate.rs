@@ -1463,7 +1463,21 @@ async fn manual_navigation(case: &str) -> Result<Value> {
                 "unsafe" => frame.browser_alert = true,
                 "protected" => frame.targets[0].protected = true,
                 "window" => frame.window.id += 1,
-                "focus" => *d.front.lock().unwrap() = Some((55, 501)),
+                "recover" | "focus" => {
+                    for front in [Some((50, 501)), Some((55, 500)), None] {
+                        *d.front.lock().unwrap() = front;
+                        assert_eq!(
+                            rt.resume_navigation(&manual.nonce).unwrap_err().to_string(),
+                            "Return to the original window, then select Resume navigation."
+                        );
+                        let waiting = rt.card().unwrap();
+                        assert_eq!(waiting.nonce, manual.nonce);
+                        assert_eq!(waiting.expires, old.expires);
+                        assert!(rt.respond(&manual.nonce, true).is_err());
+                        assert!(d.actions().is_empty());
+                    }
+                    *d.front.lock().unwrap() = Some((50, 500));
+                }
                 "dialog" => d.dialog.store(true, SeqCst),
                 "screen" => rt.prefs.write().unwrap().screen = false,
                 "changed site" => frame.x_page.url = "https://example.org".into(),
@@ -1483,6 +1497,10 @@ async fn manual_navigation(case: &str) -> Result<Value> {
             }
             *d.steady_frame.lock().unwrap() = frame;
             rt.resume_navigation(&manual.nonce).unwrap();
+            if case == "focus" {
+                // Lose focus after the preflight, before the resumed task runs.
+                *d.front.lock().unwrap() = Some((55, 501));
+            }
         }
         assert!(rt.resume_navigation(&manual.nonce).is_err());
         if case == "next" {
@@ -1497,6 +1515,14 @@ async fn manual_navigation(case: &str) -> Result<Value> {
     assert!(d.launches().is_empty());
     assert_eq!(d.actions().len(), usize::from(case == "next"));
     result
+}
+
+#[tokio::test]
+async fn phase69_manual_resume_rechecks_the_original_window_without_input() {
+    let reply = manual_navigation("recover").await.unwrap();
+    assert_eq!(reply["manualSteps"], 1);
+    assert_eq!(reply["hops"], 0);
+    assert_eq!(reply["located"], true);
 }
 
 #[tokio::test]

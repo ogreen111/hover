@@ -2047,7 +2047,9 @@ impl Run<'_> {
             };
             self.log("review", &title, reason, Some(f), Some(pick), Some(rect))?;
             let waiting = Instant::now();
-            let deadline = self.review_with_redirect(card, steerable).await?;
+            let deadline = self
+                .review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)))
+                .await?;
             if let Some(t) = self.tick.as_mut() {
                 *t += waiting.elapsed()
             }

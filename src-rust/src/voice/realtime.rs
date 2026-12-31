@@ -1892,8 +1892,12 @@ mod tests {
                     }
                     _ => {
                         menu.opened.store(true, SeqCst);
-                        menu.blurred.store(case == "focus", SeqCst);
+                        menu.blurred.store(true, SeqCst);
+                        assert!(rt.resume_navigation(&manual).is_err());
+                        assert_eq!(rt.card().unwrap().nonce, manual);
+                        menu.blurred.store(false, SeqCst);
                         rt.resume_navigation(&manual).unwrap();
+                        menu.blurred.store(case == "focus", SeqCst);
                     }
                 }
                 assert!(rt.resume_navigation(&manual).is_err());
