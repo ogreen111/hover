@@ -9,6 +9,7 @@ enum Verb {
     Find,
     Take,
     Expect,
+    Discover,
 }
 
 pub(in crate::engine) struct Route {
@@ -294,6 +295,41 @@ fn scope_first(text: &str, core: &str) -> Option<Task> {
 
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
+    if core.split_whitespace().next()?.eq_ignore_ascii_case("help") {
+        let normalized = core
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if let Some(rest) = normalized
+            .strip_prefix("help me find ")
+            .filter(|s| s.contains("in this window"))
+        {
+            let invalid = Task::Invalid("Try “Help me find Advanced Settings in this window”.");
+            let Some(label) = rest.strip_suffix(" in this window") else {
+                return Some(invalid);
+            };
+            if text.contains(char::is_control)
+                || invalid_route_label(label)
+                || guard::danger(label)
+                || label.contains(" or ")
+                || label.contains(" as a ")
+            {
+                return Some(invalid);
+            }
+            let Some(Task::Navigate(mut routes)) =
+                single(&format!("Navigate in this window to {label}"))
+            else {
+                return Some(invalid);
+            };
+            if routes[0].destination != label {
+                return Some(invalid);
+            }
+            routes[0].verb = Verb::Discover;
+            routes[0].adaptive = true;
+            return Some(Task::Navigate(routes));
+        }
+    }
     if let Some(task) = scope_first(text, core) {
         return Some(task);
     }
@@ -944,7 +980,10 @@ impl Run<'_> {
         let reviewed_apps = (across || previous.is_some()) && routes[0].role.is_some();
         let expect = routes[0].verb == Verb::Expect;
         let chained = routes[0].after_expect.is_some();
-        let preview = if chained {
+        let discover = routes[0].verb == Verb::Discover;
+        let preview = if discover {
+            "Look for the destination in this window. Review up to two disclosure clicks separately. Point without clicking the destination."
+        } else if chained {
             "Review at most one click. Verify the expected control twice, then find the final control twice in the same window without clicking it."
         } else if expect {
             "If the expected control is missing, review one button click and check for the new control twice. Never repeat the click."
@@ -968,7 +1007,7 @@ impl Run<'_> {
                 Some(app) => format!("Open {app}. {preview}"),
                 None => preview.to_owned(),
             };
-            let preview = if adaptive {
+            let preview = if adaptive && !discover {
                 format!("{preview} Review up to two extra navigation buttons across the entire request, within the five-click limit.")
             } else {
                 preview
@@ -1233,16 +1272,17 @@ impl Run<'_> {
                         continue;
                     }
                     let area = explicit::position(f.window.bounds, t.rect);
+                    let status = if anchor.is_some() { "Final control located" } else { "Expected control verified" };
                     self.step = 2;
                     self.log(
                         "point",
-                        "Expected control verified",
+                        status,
                         area,
                         None,
                         None,
                         Some(t.rect),
                     )?;
-                    self.report(2, 2, "running", "Expected control verified");
+                    self.report(2, 2, "running", status);
                     return Ok(Outcome::Located {
                         area,
                         redirected: false,
@@ -1553,7 +1593,16 @@ impl Run<'_> {
                 route.via.is_empty() || wanted.is_some() || replan,
                 "The requested path ended without revealing the destination."
             );
+            let topic = route.destination.split_once(' ').map(|(first, _)| first);
+            let targeted = |t: &Target| {
+                matches!(t.role.as_str(), "AXButton" | "button") && topic.is_some_and(|word| word.chars().count() >= 4
+                    && matches!(name(t).split_once(' '), Some(("show" | "expand", rest)) if rest == word))
+            };
+            let prefer_topic = route.verb == Verb::Discover && f.targets.iter().any(targeted);
             let mut candidates = f.targets.iter().filter(|t| {
+                if prefer_topic {
+                    return targeted(t);
+                }
                 let n = name(t);
                 match wanted.filter(|_| !replan) {
                     Some(w) => *w == n,
@@ -1611,7 +1660,7 @@ impl Run<'_> {
             let mut checks = agent::ActionChecks::default();
             checks.seek = true;
             checks.replan = replan;
-            checks.steerable = route.verb != Verb::Expect;
+            checks.steerable = !matches!(route.verb, Verb::Expect | Verb::Discover);
             let taken_over = match self
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
                 .await

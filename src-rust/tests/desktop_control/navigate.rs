@@ -3729,3 +3729,180 @@ async fn phase94_rejects_compounds() {
         assert!(d.actions().is_empty() && d.launches().is_empty(), "{goal}");
     }
 }
+
+const PHASE95_GOAL: &str = "Help me find Advanced Settings in this window";
+
+#[tokio::test]
+async fn phase95_stops_without_review_or_activation() {
+    let mut unsafe_view = view(&["Show Advanced", "More"]);
+    unsafe_view.targets[0].protected = true;
+    for (frame, found) in [
+        (view(&["More", "Show Advanced", "Advanced Settings"]), true),
+        (view(&["More", "Show Advanced", "Expand Advanced"]), false),
+        (unsafe_view, false),
+    ] {
+        let d = ControlledDriver::new("macos", frame);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("phase95".into(), PHASE95_GOAL.into(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        assert_eq!(brain.call_count(), 0);
+        assert!(rt.card().is_none() && d.launches().is_empty());
+        if found {
+            assert_eq!(result.unwrap()["located"], true);
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase95_reviews_each_disclosure_and_stops_after_two() {
+    for case in ["deny first", "deny second", "found", "limit"] {
+        let (first, frame) = if case == "deny first" {
+            ("show advanced", view(&["More", "Show Advanced"]))
+        } else {
+            ("more", view(&["More"]))
+        };
+        let d = ControlledDriver::new("macos", frame);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+            *f = match a.target.label.as_str() {
+                "More" => view(&["More", "Expand Advanced"]),
+                "Expand Advanced" if case == "limit" => view(&["Show Advanced"]),
+                "Expand Advanced" => view(&["Advanced Settings", "More"]),
+                _ => panic!("unexpected activation"),
+            };
+        }));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let review = async {
+            let one = pending_review(&rt).await;
+            assert!(one.label.to_lowercase().contains(first));
+            assert!(d.actions().is_empty());
+            rt.respond(&one.nonce, case != "deny first").unwrap();
+            if case == "deny first" {
+                return;
+            }
+            while rt.card().is_none_or(|c| c.nonce == one.nonce) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let two = rt.card().unwrap();
+            assert!(two.label.to_lowercase().contains("expand advanced"));
+            assert_eq!(d.actions().len(), 1);
+            assert!(rt.respond(&one.nonce, true).is_err());
+            rt.respond(&two.nonce, case != "deny second").unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(
+                rt.run("phase95".into(), PHASE95_GOAL.into(), Origin::Local),
+                review
+            )
+        })
+        .await
+        .unwrap();
+        if case == "found" {
+            assert_eq!(result.unwrap()["located"], true);
+        } else {
+            assert!(result.is_err(), "{case}");
+        }
+        let expected = match case {
+            "deny first" => 0,
+            "deny second" => 1,
+            _ => 2,
+        };
+        assert_eq!(d.actions().len(), expected);
+        assert!(d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase95_rejects_malformed_voice_mcp_and_yolo_without_planning() {
+    for (goal, origin, mode) in [
+        (
+            "Help me find Advanced Settings in this window then click Save",
+            Origin::Local,
+            Mode::Drive,
+        ),
+        ("Help me find in this window", Origin::Local, Mode::Drive),
+        (
+            "Help me find Advanced in this window in this window",
+            Origin::Local,
+            Mode::Drive,
+        ),
+        (
+            "Help me find Advanced\u{202e} Settings in this window",
+            Origin::Local,
+            Mode::Drive,
+        ),
+        (PHASE95_GOAL, Origin::Voice, Mode::Drive),
+        (PHASE95_GOAL, Origin::Mcp, Mode::Drive),
+        (PHASE95_GOAL, Origin::Local, Mode::Yolo),
+    ] {
+        let d = ControlledDriver::new("macos", view(&["More"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("phase95".into(), goal.into(), origin),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(rt.card().is_none() && d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase95_previews_and_ignores_static_disclosure_labels() {
+    for mode in [Mode::Guide, Mode::DryRun] {
+        let d = ControlledDriver::new("macos", view(&["More"]));
+        let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), mode, true);
+        let answer = rt
+            .run("preview".into(), PHASE95_GOAL.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert!(answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("up to two disclosure"));
+        assert!(d.actions().is_empty() && rt.card().is_none());
+    }
+    for (label, candidate, role) in [
+        ("Advanced Settings", "Show Advanced", "AXStaticText"),
+        ("Advanced", "Show Advanced", "AXButton"),
+        ("App Settings", "Show App", "AXButton"),
+    ] {
+        let mut frame = view(&["More", candidate]);
+        frame.targets[1].role = role.into();
+        let d = ControlledDriver::new("macos", frame);
+        let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+        let goal = format!("Help me find {label} in this window");
+        let deny = async {
+            let card = pending_review(&rt).await;
+            assert!(card.label.to_lowercase().contains("more"));
+            rt.respond(&card.nonce, false).unwrap();
+        };
+        let (result, ()) = tokio::join!(rt.run("deny".into(), goal, Origin::Local), deny);
+        assert!(result.is_err() && d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase95_final_location_identifies_the_final_control() {
+    let d = ControlledDriver::new("macos", view(&["Preferences", "General"]));
+    let (rt, events, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+    let reply = rt.run("final-location".into(), PHASE93_GOAL.into(), Origin::Local).await.unwrap();
+    assert!(events.lock().unwrap().iter().any(|(_, event)| {
+        event["phase"] == "point"
+            && event["message"] == "Final control located"
+            && event["reason"] == reply["area"]
+    }));
+    assert!(d.actions().is_empty());
+}

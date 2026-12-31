@@ -903,3 +903,9 @@ In Safety mode on Mac, type **Click Tools in this window and expect Preferences,
 ### Phase 94 — Name the app first when finding controls
 
 Try **In Notes, show me the Search button**, **Where’s Safari’s Downloads link?** or **In this window find the Preferences button in the top left**. These questions use the same button and link checks as Find. In Safety mode, Hover asks before opening a named app, then points without clicking. Use “this window” to stay in the current app.
+
+### Phase 95 — Find a hidden control
+
+In Safety mode on Mac, type **Help me find Advanced Settings in this window**. Hover points if the destination is visible. Otherwise it looks for **Show Advanced** or **Expand Advanced** before trying a generic button such as **More**. For multiword names, Hover checks for Show or Expand followed by the first word if that word has at least four characters.
+
+Review each proposed button separately. Hover stops after two steps or sooner if the choice is unclear, the view repeats or the window changes. It never clicks the destination. Guide and Dry Run preview this behavior.
