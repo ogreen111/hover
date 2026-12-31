@@ -142,6 +142,9 @@ impl Route {
     }
 
     fn allows_voice(&self, mode: Mode) -> bool {
+        if self.verb == Verb::Discover {
+            return mode == Mode::Drive && self.app.is_none() && self.via.is_empty() && self.adaptive;
+        }
         if self.verb == Verb::Expect {
             return mode == Mode::Drive
                 && self.app.is_none()
@@ -1172,6 +1175,9 @@ impl Run<'_> {
             }
             let mut answer = format!("Found the destination in the {area}. I left it untouched.");
             let mut result = json!({"verified":true,"located":true,"hops":hops,"redirected":redirected,"area":area});
+            if discover {
+                result["clicked"] = json!(hops > 0);
+            }
             if expect {
                 result["clicked"] = json!(hops > 0);
                 answer = if chained {
@@ -1206,7 +1212,13 @@ impl Run<'_> {
             }
             if adaptive {
                 result["replans"] = json!(replans);
-                if replans > 0 {
+                if discover && hops > 0 {
+                    answer.push_str(if hops == 1 {
+                        " I clicked one disclosure button."
+                    } else {
+                        " I clicked two disclosure buttons."
+                    });
+                } else if !discover && replans > 0 {
                     answer.push_str(if replans == 1 {
                         " I used one extra step."
                     } else {
@@ -1748,7 +1760,11 @@ impl Run<'_> {
             });
             let t = candidates
                 .next()
-                .context("No clear next step. Specify a visible navigation button using “via”.")?;
+                .context(if route.verb == Verb::Discover {
+                    "No clear way to reveal it. Bring the control into view."
+                } else {
+                    "No clear next step. Specify a visible navigation button using “via”."
+                })?;
             let label = name(t);
             ensure!(
                 !replan || !route.via.contains(&label),

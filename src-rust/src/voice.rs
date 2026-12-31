@@ -43,6 +43,7 @@ pub(crate) fn instructions(native: bool) -> String {
     "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
     "For 'Find the Downloads button in Safari in the top right', 'Show me the Downloads button in Safari', 'Where is the Preview link in this window?' or 'Show me the Preview link in the middle right', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
     "For 'Watch this window until the Ready button or the Retry link appears', send both options in one run_desktop_task call, alone. Preserve the order, area and duration. Report which appeared without clicking. To redirect, pass 'Watch for the Done button or the Help link instead' unchanged. ",
+    "Only for 'Help me find [control] in this window', forward the whole request once as the sole run_desktop_task call. Hover may offer up to two disclosure clicks for separate on-screen approval. Never approve, repeat or activate the destination. Never convert a plain Find into Help me find. ",
     "For 'Click [button] in this window and expect [control]', keep an optional “, then find [final control]” suffix intact. Forward the exact request once as the only run_desktop_task call. The final control is for pointing only. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
@@ -371,6 +372,9 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
                 "Repeat Find in this window with a control type or position.",
             ));
         }
+        if message == "No clear way to reveal it. Bring the control into view." {
+            return Some(("desktop_target", "No clear way to reveal it. Bring the control into view."));
+        }
         if message == "Only the window title matched. Bring the control into view." {
             return Some((
                 "desktop_target",
@@ -400,7 +404,9 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
                 "Hover could not match one exact control. Ask the caller to name the button and its row or section.",
             ));
         }
-        if message.starts_with("Step limit reached after") {
+        if message.starts_with("Step limit reached after")
+            || message == "Reached the two-step replanning limit. No further clicks."
+        {
             return Some((
                 "step_limit",
                 "Hover reached its step limit. Some steps may have completed. Check the screen.",
@@ -1243,6 +1249,7 @@ impl Voice {
                     && call["args"]["goal"].as_str().is_some_and(|goal| {
                         let mut words = crate::utterance::core(goal).split_whitespace();
                         crate::engine::is_voice_locator(goal)
+                            || words.clone().take(3).map(str::to_ascii_lowercase).eq(["help", "me", "find"])
                             || (words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("watch"))
                                 && words.clone().any(|w| w.eq_ignore_ascii_case("or")))
                             || (words.next().is_some_and(|w| w.eq_ignore_ascii_case("click"))

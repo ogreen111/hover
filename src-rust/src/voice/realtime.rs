@@ -2690,6 +2690,137 @@ mod tests {
                 request(&[call], Mode::Drive, false, None).await;
             }
         }
+
+        mod phase111 {
+            use super::*;
+
+            const FIND: &str = "Help me find Advanced Settings in this window";
+
+            struct Disclosure(Menu, usize);
+
+            impl DesktopDriver for Disclosure {
+                fn supports(&self) -> Capabilities {
+                    self.0.supports()
+                }
+                fn permissions(&self) -> Permissions {
+                    self.0.permissions()
+                }
+                fn permissions_page(&self, _: &str) -> Result<()> {
+                    unreachable!()
+                }
+                fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+                    Ok(())
+                }
+                fn observe_front_window(&self) -> Option<(u32, u64)> {
+                    self.0.observe_front_window()
+                }
+                fn observe(&self, pixels: bool) -> Result<Frame> {
+                    let mut frame = self.0.observe(pixels)?;
+                    frame.window.title = "Private title".into();
+                    let clicks = self.0.clicks.load(SeqCst);
+                    if clicks < self.1 {
+                        frame.targets.truncate(1);
+                    }
+                    frame.targets[0].label = match (self.1, clicks) {
+                        (usize::MAX, _) => "Other",
+                        (2 | 3, 0) => "More",
+                        (3, 2) => "Show Menu",
+                        _ => "Show Advanced",
+                    }.into();
+                    if let Some(destination) = frame.targets.get_mut(1) {
+                        destination.label = "Advanced Settings".into();
+                    }
+                    frame.index()?;
+                    Ok(frame)
+                }
+                fn dispatch(&self, _: &WindowInfo, action: &Action, _: &Interlock, _: u64) -> Result<()> {
+                    let index = self.0.clicks.fetch_add(1, SeqCst);
+                    assert!(index < 2);
+                    assert_eq!(action.gesture, Gesture::Click);
+                    assert_eq!(action.target.label, if self.1 > 1 && index == 0 { "More" } else { "Show Advanced" });
+                    Ok(())
+                }
+            }
+
+            async fn check(mode: Mode, steps: usize, decisions: &[bool], calls: &[Value]) {
+                let device = Arc::new(Disclosure(Menu { visible: steps == 0, ..Default::default() }, steps));
+                let mut lab = lab_with(device.clone(), true);
+                *lab.rt.mode.lock().unwrap() = mode;
+                let approved = decisions.iter().filter(|v| **v).count();
+                let mut review = decisions.iter().copied();
+                lab.owner.schedule(lab.rt.clone(), &lab.id, calls).unwrap();
+                let batch = timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            reply = lab.replies.recv() => break reply.unwrap(),
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                                if let Some(card) = lab.rt.card() {
+                                    assert!(card.label.to_lowercase().contains(if steps > 1 && review.len() == decisions.len() { "more" } else { "show advanced" }));
+                                    assert_eq!(device.0.clicks.load(SeqCst), decisions.len() - review.len());
+                                    let allow = review.next().expect("Unexpected disclosure review");
+                                    lab.rt.respond(&card.nonce, allow).unwrap();
+                                }
+                            }
+                        }
+                    }
+                }).await.unwrap();
+                assert!(review.len() == 0, "Missing disclosure review: {batch}");
+                assert!(lab.rt.card().is_none());
+                assert_eq!(device.0.clicks.load(SeqCst), approved);
+                let output = batch.to_string().to_lowercase();
+                for private in ["private title", "fixture", "advanced", "axbutton", "el_00"] {
+                    assert!(!output.contains(private), "{batch}");
+                }
+                let results = batch["toolResponse"]["functionResponses"].as_array().unwrap();
+                assert_eq!(results.len(), calls.len());
+                for (result, call) in results.iter().zip(calls) {
+                    assert_eq!(result["id"], call["id"]);
+                    let reply = &result["response"];
+                    if steps == approved {
+                        assert_eq!(reply["verified"], true, "{batch}");
+                        assert_eq!(reply["located"], true);
+                        assert_eq!(reply["area"], "top right");
+                        assert_eq!(reply["hops"], approved);
+                        assert_eq!(reply["clicked"], approved > 0);
+                        if approved > 0 {
+                            assert!(reply["answer"].as_str().unwrap().contains("disclosure button"));
+                        }
+                    } else {
+                        assert!(reply["error"].is_string(), "{batch}");
+                        if steps == 3 {
+                            assert!(reply["error"].as_str().unwrap().contains("step limit"), "{batch}");
+                        }
+                        if steps == usize::MAX {
+                            assert!(reply["error"].as_str().unwrap().contains("Bring the control into view"), "{batch}");
+                        }
+                        assert_ne!(reply["verified"], true);
+                        assert_ne!(reply["located"], true);
+                    }
+                }
+            }
+
+            #[tokio::test]
+            async fn phase111_reviews_only_the_needed_disclosure() {
+                let calls = [task("find", FIND)];
+                check(Mode::Drive, 1, &[true], &calls).await;
+                check(Mode::Drive, 2, &[true, true], &calls).await;
+                check(Mode::Drive, 2, &[true, false], &calls).await;
+                check(Mode::Drive, 3, &[true, true], &calls).await;
+                check(Mode::Drive, usize::MAX, &[], &calls).await;
+                check(Mode::Drive, 0, &[], &calls).await;
+                check(Mode::Drive, 1, &[false], &calls).await;
+            }
+
+            #[tokio::test]
+            async fn phase111_requires_safety_and_a_standalone_request() {
+                for mode in [Mode::Guide, Mode::DryRun, Mode::Background, Mode::Yolo] {
+                    check(mode, 1, &[], &[task("find", FIND)]).await;
+                }
+                check(Mode::Drive, 1, &[], &[task("scope", "Help me find Advanced Settings in Safari")]).await;
+                let mixed = [task("extra", "Open Notes"), task("find", FIND)];
+                check(Mode::Drive, 1, &[], &mixed).await;
+            }
+        }
     }
 
     #[tokio::test]

@@ -985,3 +985,7 @@ In Safety mode on Mac during a call, say **Click Tools in this window and expect
 ### Phase 110 — Continue on the second outcome
 
 In Safety mode on Mac, type **Open Notes and watch this window until the Search button or the Retry button appears, if the second appears then find the Downloads link in Safari**. Hover offers a separate Safari review only when Retry appears alone twice. Search skips the second app. Both appearing together stops the watch. Changing the targets or area cancels the follow-up. Neither control is clicked.
+
+### Phase 111 — Reveal a control during a call
+
+In Safety mode on Mac, say **Help me find Advanced Settings in this window**. Hover points if the control is visible. Otherwise it can offer up to two steps to reveal it, each requiring your approval on screen. It never clicks the destination. For pointing alone, say **Find Advanced Settings in this window**.
