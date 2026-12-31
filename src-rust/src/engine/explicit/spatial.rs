@@ -83,6 +83,13 @@ enum MonitorMode {
     Pinned,
     Follow,
     Visual,
+    FirstChange,
+}
+
+impl MonitorMode {
+    fn visual(self) -> bool {
+        matches!(self, Self::Visual | Self::FirstChange)
+    }
 }
 
 enum Watch {
@@ -202,6 +209,11 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     if overview || following || request.starts_with("watch this window") {
         let (command, mode) = if following {
             ("follow windows in this app", MonitorMode::Follow)
+        } else if request.starts_with("watch this window for the first visual change") {
+            (
+                "watch this window for the first visual change",
+                MonitorMode::FirstChange,
+            )
         } else if request.starts_with("watch this window for visual changes") {
             ("watch this window for visual changes", MonitorMode::Visual)
         } else {
@@ -226,7 +238,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             tail = Some(rest);
         }
         let mut region = String::new();
-        if mode == MonitorMode::Visual || label.is_some() {
+        if mode.visual() || label.is_some() {
             if let Some(area) = tail.and_then(|s| s.strip_prefix(" in the ")) {
                 let (name, duration) = area
                     .split_once(" for ")
@@ -247,7 +259,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
             _ if overview => 0,
-            _ if mode == MonitorMode::Visual || label.is_some() => return Some(Task::Invalid(
+            _ if mode.visual() || label.is_some() => return Some(Task::Invalid(
                 "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
             )),
             _ if following => {
@@ -475,12 +487,19 @@ impl Run<'_> {
         let description;
         let second = if let Watch::Changes { minutes, mode } = guide.watch {
             let unit = if minutes == 1 { "minute" } else { "minutes" };
-            description = if mode == MonitorMode::Visual {
+            description = if mode.visual() {
                 ensure!(
                     self.engine.device.supports().platform == "macos",
                     "Visual monitoring requires Mac."
                 );
-                if guide.region.is_empty() {
+                if mode == MonitorMode::FirstChange {
+                    let scope = if guide.region.is_empty() {
+                        "the window".to_owned()
+                    } else {
+                        format!("the {}", guide.region)
+                    };
+                    format!("Sample the whole window locally for up to {minutes} {unit}. Stop at the first verified change in {scope} or on focus change. No images saved or shared.")
+                } else if guide.region.is_empty() {
                     format!("Watch this window for visual changes for {minutes} {unit} using local image samples. Stop on focus change. No images saved or shared.")
                 } else {
                     format!("Sample the whole window locally for {minutes} {unit}. Report changes only in the {}. Stop on focus change. No images saved or shared.", guide.region)

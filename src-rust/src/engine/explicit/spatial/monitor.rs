@@ -129,7 +129,7 @@ impl Run<'_> {
         mut region: &str,
     ) -> Result<Value> {
         let following = mode == MonitorMode::Follow;
-        let visual = mode == MonitorMode::Visual;
+        let visual = mode.visual();
         let mut detector = visual::Visual::default();
         let mut pending = None;
         let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
@@ -346,6 +346,16 @@ impl Run<'_> {
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
                     changes.verify(scene.clone(), &regions, visual);
+                    if mode == MonitorMode::FirstChange && changes.updates > 0 {
+                        if !session.as_mut().unwrap().suspend() {
+                            continue;
+                        }
+                        ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                        self.report(2, 2, "running", "First change verified");
+                        return Ok(json!({"verified":true,"executed":false,"changes":1,
+                            "added":changes.added,"removed":changes.removed,
+                            "answer":format!("{} Watch ended. No input sent.", changes.recent[0])}));
+                    }
                 }
                 if !published || tick || updated {
                     let revision = session.as_ref().and_then(|s| s.offer(&self.id, region));

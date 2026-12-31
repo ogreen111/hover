@@ -170,16 +170,18 @@ impl<'a> Run<'a> {
 }
 
 impl AreaSession<'_> {
-    pub(super) fn suspend(&mut self) {
+    // A queued area change takes precedence over completing the watch.
+    pub(super) fn suspend(&mut self) -> bool {
         let mut slot = self.engine.pending_area.lock().unwrap();
         // An accepted change is still consumed at the next loop boundary.
-        if slot
-            .as_ref()
-            .is_some_and(|o| o.ticket == self.ticket && o.replacement.is_none())
-        {
+        if let Some(offer) = slot.as_ref().filter(|o| o.ticket == self.ticket) {
+            if offer.replacement.is_some() {
+                return false;
+            }
             *slot = None;
             self.generation += 1;
         }
+        true
     }
 
     pub(super) fn take(&mut self) -> Option<&'static str> {

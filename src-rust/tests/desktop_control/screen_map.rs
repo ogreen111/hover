@@ -2901,3 +2901,170 @@ async fn window_monitor_phase71_verifies_page_before_reusing_visual_samples() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+const FIRST_VISUAL_CHANGE: &str = "Watch this window for the first visual change";
+
+#[tokio::test]
+async fn window_monitor_phase72_stops_at_first_verified_layout_or_pixel_change() {
+    let base = ("AXButton", "PrivateDraft", 80., 40.);
+    let old = scene("Notes", &[base]);
+    let new = scene("Notes", &[base, ("AXLink", "New", 960., 40.)]);
+    for (suffix, pixels) in [
+        ("", false),
+        (" for two minutes", false),
+        (" in the top right", true),
+        (" in the top right for two minutes", true),
+    ] {
+        let d = marker_driver(if pixels { old.clone() } else { new.clone() });
+        let blank = vec![17; 96 * 96 * 3];
+        if pixels {
+            let mut outside = blank.clone();
+            outside[..96].fill(205);
+            let mut inside = outside.clone();
+            inside[64 * 3..96 * 3].fill(205);
+            // Stable outside change, one-frame flash, then a persistent change.
+            d.visual_samples.lock().unwrap().extend([
+                blank.clone(),
+                blank.clone(),
+                outside.clone(),
+                outside.clone(),
+                inside.clone(),
+                outside,
+                inside.clone(),
+                inside,
+            ]);
+        } else {
+            // A single new layout followed by the old one must not finish the watch.
+            d.observe_queue.lock().unwrap().extend(
+                [
+                    old.clone(),
+                    old.clone(),
+                    new.clone(),
+                    old.clone(),
+                    old.clone(),
+                ]
+                .map(Ok),
+            );
+            d.visual_samples
+                .lock()
+                .unwrap()
+                .extend(vec![blank.clone(); 6]);
+        }
+        d.visual_samples.lock().unwrap().push_back(blank);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let goal = format!("{FIRST_VISUAL_CHANGE}{suffix}");
+        let reply = rt.run("first".into(), goal, Origin::Local).await.unwrap();
+        assert_eq!(reply["verified"], true);
+        assert_eq!(reply["executed"], false);
+        assert_eq!(reply["changes"], 1);
+        assert!(reply["answer"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("top right"));
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 1, "{suffix}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase72_rejects_voice_and_stops_on_unsafe_layout() {
+    for voice in [true, false] {
+        let d = marker_driver(scene("Notes", &[("AXDialog", "Dialog", 80., 620.)]));
+        d.observe_queue.lock().unwrap().push_back(Ok(scene(
+            "Notes",
+            &[("AXButton", "PrivateDraft", 960., 40.)],
+        )));
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .extend(vec![vec![0; 96 * 96 * 3]; 2]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let origin = if voice { Origin::Voice } else { Origin::Local };
+        let goal = format!("{FIRST_VISUAL_CHANGE} in the top right");
+        let err = rt.run("first".into(), goal, origin).await.unwrap_err();
+        if voice {
+            assert_eq!(d.focus_calls.load(SeqCst), 0);
+            assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+            assert_eq!(d.visual_samples.lock().unwrap().len(), 2);
+        } else {
+            assert!(err.to_string().contains("dialog"), "{err}");
+            assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+        }
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase72_switch_during_verification_retires_the_old_change() {
+    let f = scene("Notes", &[]);
+    let d = marker_driver(f.clone());
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let weak = Arc::downgrade(&rt);
+    let progress = events.clone();
+    let mut reads = 0;
+    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+        reads += 1;
+        if reads == 5 {
+            let revision = progress
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|(_, v)| v["areaRevision"].as_str().map(str::to_owned))
+                .unwrap();
+            weak.upgrade()
+                .unwrap()
+                .steer_visual_area("race", &revision, "top right")
+                .unwrap();
+        }
+    }));
+    let blank = vec![0; 96 * 96 * 3];
+    let mut left = blank.clone();
+    left[..96].fill(200);
+    let mut right = left.clone();
+    right[192..288].fill(200);
+    d.visual_samples.lock().unwrap().extend([
+        blank.clone(),
+        blank.clone(),
+        left.clone(),
+        left.clone(),
+        left.clone(),
+        left,
+        right.clone(),
+        right,
+        blank,
+    ]);
+    // An unrelated layout change outside the new area cannot complete the watch.
+    let other = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    d.observe_queue.lock().unwrap().extend(
+        [
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            other.clone(),
+            other.clone(),
+            other,
+        ]
+        .map(Ok),
+    );
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        rt.run("race".into(), FIRST_VISUAL_CHANGE.into(), Origin::Local),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(reply["answer"].as_str().unwrap().contains("top right"));
+    assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+    assert_marker_privacy(&d, &brain, &events);
+}

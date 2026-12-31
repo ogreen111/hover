@@ -120,6 +120,7 @@ struct ControlledDriver {
     focus_calls: AtomicUsize,
     textedit_stopped: bool,
     on_dispatch: Mutex<Option<DispatchHook>>,
+    on_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl ControlledDriver {
@@ -142,6 +143,7 @@ impl ControlledDriver {
             focus_calls: AtomicUsize::new(0),
             textedit_stopped: true,
             on_dispatch: Mutex::new(None),
+            on_read: Mutex::new(None),
         })
     }
     fn actions(&self) -> Vec<Action> {
@@ -225,6 +227,9 @@ impl DesktopDriver for ControlledDriver {
         self.observe(false)
     }
     fn observe(&self, _: bool) -> Result<Frame> {
+        if let Some(hook) = self.on_read.lock().unwrap().as_mut() {
+            hook();
+        }
         if let Some(next) = self.observe_queue.lock().unwrap().pop_front() {
             return next;
         }

@@ -771,3 +771,9 @@ The timer starts after Hover verifies the opened window. Hover points without pr
 During a timed Mac watch for visual or layout changes, Hover checks the web address locally before comparing samples. If you switch to another page with the same window title, Hover stops. Start a new watch for the new page. A temporary read failure or a change of watch area does not reset this check.
 
 A browser or embedded web view must expose one visible web area with a readable address. Multiple visible web areas, including embedded frames, stop the watch. A change at the same address can still appear in the history. Following windows in one app starts a fresh comparison when the window changes.
+
+### Phase 72 — Stop after the first verified change
+
+Type **Watch this window for the first visual change in the top right for two minutes** in Safety mode on Mac. Omit the area for the whole window or the duration for a one-minute limit. The same local sampling and permission requirements as Phase 44 apply.
+
+Hover establishes a baseline, then ends the watch when it verifies a control layout change or a persistent visual change in the chosen area. It reports the change without clicking. A brief flash can be missed. An accepted area change takes priority over a result still being checked. It starts a fresh comparison without extending the timer, so the new area may time out before verification.
