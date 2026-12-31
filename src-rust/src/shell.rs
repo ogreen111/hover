@@ -2119,6 +2119,16 @@ fn floating_window(
     Ok(builder.build()?)
 }
 
+fn report_startup_error(error: &anyhow::Error, mut log: impl std::io::Write) -> &'static str {
+    let hint = if error.is::<rusqlite::Error>() {
+        "The workspace database is unavailable. Check profile access and free disk space, then retry."
+    } else {
+        "Check profile settings and folder access, then restart Hover."
+    };
+    let _ = writeln!(log, "Hover could not start. {hint}");
+    hint
+}
+
 fn startup(app: &AppHandle) -> Result<()> {
     let dir = settings::data_dir();
     let vault = settings::use_vault();
@@ -2501,7 +2511,20 @@ pub fn run() {
     let app = builder
         .invoke_handler(tauri::generate_handler![control])
         .setup(|app| {
-            startup(app.handle())?;
+            // Tauri panics on a returned setup error. Never run a partially initialized desktop
+            // or print the error chain, which can include private profile paths.
+            if let Err(error) = startup(app.handle()) {
+                let _hint = report_startup_error(&error, std::io::stderr());
+                #[cfg(target_os = "macos")]
+                if settings::isolated_dir().is_none() {
+                    extern "C" {
+                        fn rd_startup_alert(message: *const u8, length: usize);
+                    }
+                    // The alert consumes this static UTF-8 hint synchronously on the main thread.
+                    unsafe { rd_startup_alert(_hint.as_ptr(), _hint.len()) };
+                }
+                std::process::exit(1);
+            }
             Ok(())
         })
         .on_window_event(|win, e| {
@@ -2577,6 +2600,24 @@ pub fn run() {
 }
 #[cfg(test)]
 mod profile_tests {
+    #[test]
+    fn startup_errors_keep_profile_details_private() {
+        let path = "/tmp/hover-private-7f92/workspace.sqlite";
+        let database = anyhow::Error::new(rusqlite::Error::InvalidPath(path.into()))
+            .context(format!("opening profile at {path}"));
+        let other = anyhow::anyhow!("invalid settings at {path}");
+        for error in [database, other] {
+            let mut log = Vec::new();
+            let hint = super::report_startup_error(&error, &mut log);
+            assert_eq!(
+                hint.contains("workspace database"),
+                error.is::<rusqlite::Error>()
+            );
+            assert!(!hint.contains("hover-private-7f92"));
+            assert_eq!(log, format!("Hover could not start. {hint}\n").as_bytes());
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn field_markers_stay_inside_one_display() {

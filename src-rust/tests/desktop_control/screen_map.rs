@@ -4903,16 +4903,83 @@ async fn window_monitor_phase140_verifies_save_status_without_control_changes() 
     assert!(updates.all(|v| v["lastChange"] == "No verified changes yet."));
 }
 
+fn progress(category: &str) -> Frame {
+    let mut frame = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    let mut signal = button("", "PrivateDraft", 180., 80.);
+    signal.role = "AXProgressIndicator".into();
+    signal.context = category.into();
+    frame.scene_signals.push(signal);
+    frame
+}
+
+#[tokio::test]
+async fn phase141_overview_history_and_stop() {
+    let low = progress("progress:0");
+    let mid = progress("progress:50");
+    let high = progress("progress:100");
+    let mut multiple = low.clone();
+    let mut other = mid.scene_signals[0].clone();
+    other.rect.y += 40.;
+    multiple.scene_signals.push(other);
+    for (frame, expected) in [
+        (&low, Some("under 25%")),
+        (&mid, Some("50% to under 75%")),
+        (&high, Some("100%")),
+        (&multiple, None),
+    ] {
+        let result = inspect(vec![frame.clone(); 2], "What am I looking at?")
+            .await
+            .unwrap();
+        let answer = result["answer"].as_str().unwrap();
+        match expected {
+            Some(range) => assert!(answer.contains(range), "{answer}"),
+            None => assert!(!answer.contains('%'), "{answer}"),
+        }
+    }
+
+    let d = marker_driver(high.clone());
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([low.clone(), low, mid.clone(), mid, high.clone(), high].map(Ok));
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend(vec![vec![17; 96 * 96 * 3]; 12]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    {
+        let mut prefs = rt.prefs.write().unwrap();
+        prefs.pixels = true;
+        prefs.local_only = true;
+        prefs.vessel = Vessel::Local;
+        prefs.voice = reflexdesk::settings::Speech::Text;
+        prefs.validate().unwrap();
+    }
+    let (result, ()) = tokio::join!(
+        rt.run("history".into(), VISUAL_WATCH.into(), Origin::Local),
+        async {
+            for _ in 0..600 {
+                if events.lock().unwrap().iter().any(|(_, v)| {
+                    v["recentChanges"].as_str().is_some_and(|h| {
+                        h.starts_with("Change 2. Progress bar now shows 100%.")
+                            && h.contains("Change 1. Progress bar now shows 50% to under 75%.")
+                    })
+                }) {
+                    rt.stop();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("missing stable progress history");
+        }
+    );
+    assert_eq!(result.unwrap_err().to_string(), "Stopped");
+    assert_marker_privacy(&d, &brain, &events);
+}
+
 #[tokio::test]
 async fn window_monitor_phase141_ignores_transient_maximum_and_reports_stable_range() {
-    let progress = |category: &str| {
-        let mut frame = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
-        let mut signal = button("", "PrivateDraft", 180., 80.);
-        signal.role = "AXProgressIndicator".into();
-        signal.context = category.into();
-        frame.scene_signals.push(signal);
-        frame
-    };
     let d = marker_driver(progress("progress:50"));
     d.observe_queue.lock().unwrap().extend(
         [

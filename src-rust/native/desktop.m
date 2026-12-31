@@ -18,6 +18,17 @@
 static void onMain(void (^action)(void)){
     if(NSThread.isMainThread) action(); else dispatch_sync(dispatch_get_main_queue(), action);
 }
+void rd_startup_alert(const char *message, size_t length) {
+    onMain(^{
+        NSAlert *alert = [NSAlert new];
+        alert.alertStyle = NSAlertStyleCritical;
+        alert.messageText = @"Hover could not start";
+        alert.informativeText = [[NSString alloc] initWithBytes:message length:length encoding:NSUTF8StringEncoding];
+        [alert addButtonWithTitle:@"Quit"];
+        [NSApp activate];
+        [alert runModal];
+    });
+}
 static __weak NSWindow *hoverWidget;
 static _Atomic NSInteger overlayWindowNumber = 0;
 static _Atomic pid_t lastExternalApp = 0;
