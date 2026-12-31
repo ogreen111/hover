@@ -176,6 +176,8 @@ export function widget() {
     ${mute + button('toggle-feed', 'chat-circle-text', 'Toggle conversation and actions', 'panel-only feed-toggle') + button('desktop-access', 'monitor', 'Desktop setup', 'panel-only widget-access') + button('connections', 'plugs-connected', 'Connections', 'panel-only widget-connections') + button('minimize', 'caret-down', 'Minimize controls', 'panel-only') + button('hide', 'x', 'Hide controls', 'panel-only')}
     <button type="button" class="mini-only monitor-action" data-monitor="overview" title="What am I looking at?" aria-label="Overview · What am I looking at?" hidden>Overview</button>
     <button type="button" class="mini-only monitor-action" data-monitor="lastChange" title="What changed?" aria-label="Changes · What changed?" hidden>Changes</button>
+    <input id="agent-edit" maxlength="128" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Change next step" aria-label="Change next step" hidden>
+    <button id="agent-correct" class="monitor-action" type="button" hidden disabled>Change</button>
     ${resume}${stop}
     ${button('mic', 'phone-disconnect', 'End voice session', 'mini-only mini-end')}
     ${button('compose', 'plus', 'New request', 'mini-only new-request')}

@@ -870,6 +870,20 @@ fn targets_window(gesture: &Gesture) -> bool {
 }
 
 impl Run<'_> {
+    fn apply_correction(
+        &mut self,
+        window: &WindowInfo,
+        correction: Correction,
+        history: &mut Vec<String>,
+    ) -> (u32, u64) {
+        self.correction_pin = Some((window.pid, window.id, window.app.clone()));
+        history.push(format!(
+            "User constraint (no input sent, no approval): {}",
+            correction.0
+        ));
+        (window.pid, window.id)
+    }
+
     pub(super) async fn agent_observation(
         &mut self,
         pixels: bool,
@@ -1459,6 +1473,18 @@ impl Run<'_> {
                         .await?,
                 )
             };
+            if let Some((pid, id, app)) = &self.correction_pin {
+                ensure!(
+                    observed.as_ref().is_some_and(|f| f.window.pid == *pid
+                        && f.window.id == *id
+                        && &f.window.app == app),
+                    "Correction window changed."
+                );
+                ensure!(
+                    observed.as_ref().is_some_and(|f| feedback_safe(c, f)),
+                    "Cannot apply a correction to a sensitive or protected window."
+                );
+            }
             self.tick = Some(Instant::now());
             let clean = observed.as_ref().map(|f| {
                 let mut copy = Frame {
@@ -1560,6 +1586,23 @@ impl Run<'_> {
                     })
                     .and_then(|f| textedit_literal(goal, f))
             };
+            self.offer_correction = self.typed_local
+                && self.mode == Mode::Drive
+                && self.finish.is_none()
+                && self.correction_pin.is_none()
+                && turn < 12
+                && new_document.is_none()
+                && insertion.is_none()
+                && !close_tab
+                && unresolved.is_none()
+                && !area_pending
+                && (count == 0 || last_verified)
+                && observed.as_ref().is_some_and(|f| {
+                    f.window.id != 0
+                        && f.window.pid != 0
+                        && !f.window.app.is_empty()
+                        && feedback_safe(c, f)
+                });
             let (mv, suggestion) = if turn == 1 && new_document.is_some() {
                 (
                     AgentMove::OpenApp {
@@ -1592,6 +1635,9 @@ impl Run<'_> {
                 )
             } else {
                 let next = async {
+                    if self.correction_pin.is_some() {
+                        return Ok(None);
+                    }
                     let Some(view) = clean.as_ref() else {
                         return Ok(None);
                     };
@@ -1632,7 +1678,30 @@ impl Run<'_> {
                     .is_some_and(|view| literal_click(goal, count, view))
                     && c.decision_off().is_none();
                 let mut suggestion = None;
-                let mv = if literal {
+                let mv = if self.offer_correction {
+                    // Only the local execution model is enabled for this checkpoint.
+                    drop(next);
+                    let nonce = Uuid::new_v4().to_string();
+                    *engine.checkpoint.lock().unwrap() = Some(PlannerCheckpoint {
+                        ticket: self.ticket,
+                        id: self.id.clone(),
+                        nonce: nonce.clone(),
+                        queued: None,
+                    });
+                    engine.event("agent_checkpoint", json!({"req_id":self.id,"nonce":nonce}));
+                    let planned = planner.await;
+                    // Typing pauses the ticket. Keep the draft open until explicit
+                    // Resume, even on planner failure. Run::drop closes it on Stop.
+                    self.ready().await?;
+                    // Taking the slot and checking its contents is one operation.
+                    // A late planner result, including a launch, loses to an accepted edit.
+                    if let Some(correction) = engine.close_checkpoint(self.ticket) {
+                        let w = &observed.as_ref().unwrap().window;
+                        expected = Some(self.apply_correction(w, correction, &mut history));
+                        continue;
+                    }
+                    planned?
+                } else if literal {
                     suggestion = next.await?;
                     match suggestion
                         .as_ref()
@@ -1794,6 +1863,10 @@ impl Run<'_> {
                     continue;
                 }
                 AgentMove::OpenApp { .. } | AgentMove::OpenUrl { .. } => {
+                    ensure!(
+                        self.correction_pin.is_none(),
+                        "Corrections stay in the original window."
+                    );
                     ensure!(self.confirmed_window.is_none(), "This task is limited to the window confirmed with Read screen. Open the destination separately.");
                     if close_tab {
                         bail!(
@@ -2167,6 +2240,12 @@ impl Run<'_> {
                 )
                 .await
             {
+                Err(error) if error.is::<Correction>() => {
+                    let correction = error.downcast::<Correction>()?;
+                    *sent -= 1;
+                    expected = Some(self.apply_correction(&f.window, correction, &mut history));
+                    continue;
+                }
                 Err(error) if self.finish.is_none() && moved < 3 && error.is::<Moved>() => {
                     // Nothing was sent. Read the window again and choose again.
                     moved += 1;
@@ -2453,6 +2532,9 @@ impl Run<'_> {
         }
         engine.device.require_control()?;
         let verdict = match verdict {
+            Verdict::Allow if self.correction_pin.is_some() => {
+                Verdict::Confirm("Review the corrected step.".into())
+            }
             Verdict::Confirm(reason)
                 if direct_gesture && matches!(action.gesture, Gesture::Double) =>
             {
@@ -2501,9 +2583,13 @@ impl Run<'_> {
             let card = make_card(&self.id, reason);
             self.log("review", &title, reason, Some(f), Some(pick), Some(rect))?;
             let waiting = Instant::now();
-            let deadline = self
-                .review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)))
-                .await?;
+            let deadline = if self.offer_correction {
+                self.wait_for_review(card, None, ReviewKind::Agent, None)
+                    .await?
+            } else {
+                self.review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)))
+                    .await?
+            };
             if let Some(t) = self.tick.as_mut() {
                 *t += waiting.elapsed()
             }

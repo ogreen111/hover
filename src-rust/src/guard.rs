@@ -819,6 +819,11 @@ impl Interlock {
     pub fn live(&self, ticket: u64) -> bool {
         self.word.load(Ordering::SeqCst) == ticket && ticket & 3 == ACTIVE
     }
+    // A paused planner may receive a draft. Dispatch still requires live().
+    pub(crate) fn running_or_paused(&self, ticket: u64) -> bool {
+        let word = self.word.load(Ordering::SeqCst);
+        ticket & 3 == ACTIVE && (word == ticket || word == ((ticket & !3) | PAUSED))
+    }
     pub fn belongs(&self, t: u64) -> bool {
         let w = self.word.load(Ordering::SeqCst);
         (w & !3) == (t & !3) && (w & 3) != 0

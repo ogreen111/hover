@@ -48,7 +48,7 @@ function reviewUI() {
     append(option) { this.options.push(option) },
   })
   const buttons = ['change-target', 'cancel', 'take-over', 'resume-navigation', 'approve', 'redirect', 'details'].map(action => $(`[data-action="${action}"]`))
-  const ui = { $, all: () => buttons, plain: String, reviewId: null, reviewExpires: null, reviewTimer: null, confirmed: false, editingTarget: false,
+  const ui = { $, TextEncoder, all: () => buttons, plain: String, reviewId: null, reviewExpires: null, reviewTimer: null, confirmed: false, editingTarget: false,
     now: 0, performance: { now: () => ui.now },
     Option: function (text, value) { this.text = text; this.value = value },
     clearInterval() {}, setInterval(fn) { ui.tick = fn } }
@@ -450,4 +450,34 @@ test('Cancellation and fresh reviews discard the selection and guard against dou
   ui.tick()
   await ui.review(true)
   assert.deepEqual(sent[2], { nonce: 'again', allow: true })
+})
+
+test('phase147 change step submits a correction without approval or navigation', async () => {
+  const ui = reviewUI()
+  const sent = []
+  ui.send = (op, data) => sent.push([op, { ...data }])
+  ui.displayReview({ ...navigation, steerable: false, correctable: true, req_id: 'task' })
+  const change = ui.$('[data-action="change-target"]')
+  assert.equal(change.hidden, false)
+  change.onclick(trusted)
+  const target = ui.$('#navigation-target')
+  const apply = ui.$('[data-action="redirect"]')
+  target.value = 'é'.repeat(65)
+  target.oninput(trusted)
+  assert.equal(apply.disabled, true)
+  target.value = 'é'.repeat(64)
+  target.oninput(trusted)
+  assert.equal(apply.disabled, false)
+  target.value = 'By train via Paris'
+  target.oninput(trusted)
+  assert.equal(apply.disabled, false)
+  ui.send = async () => { throw new Error('rejected') }
+  await apply.onclick(trusted)
+  assert.match(ui.$('#reason').textContent, /constraint/)
+  ui.send = (op, data) => sent.push([op, { ...data }])
+  target.value = 'Sort by price'
+  target.oninput(trusted)
+  assert.equal(ui.$('[data-action="approve"]').disabled, true)
+  await ui.$('[data-action="redirect"]').onclick(trusted)
+  assert.deepEqual(sent, [['correct_agent', { req_id: 'task', nonce: 'one', text: 'Sort by price' }]])
 })

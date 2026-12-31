@@ -1579,3 +1579,129 @@ test('accepted Local Voice changes disable steering until verified and ignore la
   assert.ok(ui.areas.every(button => !button.disabled))
   assert.deepEqual(notices, ['Queued'])
 })
+
+test('phase147_ui_button requires fresh trusted text and the matching checkpoint', async () => {
+  assert.match(widget(), /id="agent-edit"[^>]*maxlength="128"/)
+  const sent = []
+  const nodes = {}
+  const ui = {
+    $: key => nodes[key] ??= {},
+    lastRequest: { id: 'task' }, fitPill() {}, TextEncoder, state: { state: 'paused' },
+    send: (op, data) => sent.push([op, { ...data }]),
+  }
+  runInNewContext(app.match(/^function agentCheckpoint\(payload\) \{\n[\s\S]*?\n\}$/m)[0], ui)
+  const trusted = { isTrusted: true }
+  const point = { req_id: 'task', nonce: 'first' }
+  ui.agentCheckpoint(point)
+  const edit = nodes['#agent-edit'], button = nodes['#agent-correct']
+  const late = button.onclick
+  edit.value = 'Screen text'
+  edit.oninput({ isTrusted: false })
+  await button.onclick(trusted)
+  edit.value = 'Lowest price'
+  edit.oninput(trusted)
+  await button.onclick({ isTrusted: false })
+  ui.agentCheckpoint({ ...point, nonce: 'next' })
+  await late(trusted)
+  assert.equal(edit.value, '')
+  ui.agentCheckpoint({ ...point, closed: true })
+  assert.equal(button.hidden, false)
+  assert.deepEqual(sent, [])
+  edit.value = 'é'.repeat(65)
+  edit.oninput(trusted)
+  assert.equal(button.disabled, true)
+  edit.value = 'é'.repeat(64)
+  edit.oninput(trusted)
+  assert.equal(button.disabled, false)
+  edit.value = 'Sort by price'
+  edit.oninput(trusted)
+  const enter = { ...trusted, key: 'Enter', preventDefault() {} }
+  await edit.onkeydown({ ...enter, isComposing: true })
+  await edit.onkeydown({ ...enter, repeat: true })
+  assert.deepEqual(sent, [])
+  await edit.onkeydown(enter)
+  assert.match(edit.placeholder, /Resume/)
+  assert.equal(edit.value, '')
+  await button.onclick(trusted)
+  assert.deepEqual(sent, [['correct_agent', { req_id: 'task', nonce: 'next', text: 'Sort by price' }]])
+  ui.agentCheckpoint({ ...point, nonce: 'next', closed: true })
+  assert.equal(edit.hidden, true)
+  assert.equal(edit.value, '')
+})
+
+test('phase147 paused widget does not open the command composer after submitting or closing', () => {
+  const button = { taskId: 'paused' }
+  let composed = 0
+  const ui = {
+    floating: true, widgetView: 'compact', $: () => button, compose() { composed++ },
+    document: { addEventListener(_, handler) { ui.keydown = handler } },
+  }
+  runInNewContext(app.slice(app.indexOf('  let lastEsc ='), app.indexOf('\n}', app.indexOf('  let lastEsc ='))), ui)
+  const event = { key: 'Enter', isTrusted: true, target: { closest: () => null }, preventDefault() {} }
+  ui.keydown(event)
+  ui.keydown({ ...event, key: 's' })
+  assert.equal(composed, 0)
+  button.taskId = null
+  ui.keydown(event)
+  assert.equal(composed, 1)
+})
+
+test('phase147 Resume waits for Change acknowledgement and never runs automatically', async () => {
+  const nodes = {}
+  const calls = []
+  let reply
+  const ui = {
+    $: key => nodes[key] ??= { focus() {} },
+    lastRequest: { id: 'task' }, fitPill() {}, TextEncoder, floating: true,
+    state: { state: 'paused' },
+    send(op) {
+      calls.push(op)
+      if (op === 'correct_agent') return new Promise((resolve, reject) => { reply = { resolve, reject } })
+    },
+  }
+  runInNewContext(composer, ui)
+  const point = { req_id: 'task', nonce: 'one' }
+  const trusted = { isTrusted: true }
+  const resume = ui.$('.resume')
+  const stop = ui.$('.stop')
+  const input = ui.$('#agent-edit')
+  const change = ui.$('#agent-correct')
+  function submit() {
+    input.value = 'Lowest price'
+    input.oninput(trusted)
+    return change.onclick(trusted)
+  }
+  ui.agentCheckpoint(point)
+  const rejected = submit()
+  ui.agentCheckpoint(point)
+  assert.equal(resume.disabled, true)
+  assert.ok(!stop.disabled)
+  await ui.resumeTask()
+  reply.reject(new Error('denied'))
+  await rejected
+  assert.equal(resume.disabled, false)
+  assert.equal(input.disabled, false)
+  assert.equal(input.value, 'Lowest price')
+  assert.deepEqual(calls, ['correct_agent'])
+
+  const late = submit()
+  const stale = reply
+  ui.agentCheckpoint({ ...point, closed: true })
+  assert.equal(resume.disabled, false)
+  ui.lastRequest.id = 'new'
+  ui.agentCheckpoint({ req_id: 'new', nonce: 'two' })
+  const accepted = submit()
+  stale.resolve()
+  await late
+  assert.equal(resume.disabled, true)
+  await ui.resumeTask()
+  reply.resolve()
+  await accepted
+  assert.equal(resume.disabled, false)
+  assert.match(input.placeholder, /Resume/)
+  assert.deepEqual(calls, ['correct_agent', 'correct_agent', 'correct_agent'])
+  await ui.resumeTask()
+  assert.equal(calls.at(-1), 'resume')
+  assert.doesNotMatch(input.placeholder, /Resume/)
+  assert.equal(input.disabled, true)
+})

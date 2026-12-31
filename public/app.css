@@ -3197,6 +3197,8 @@ button:hover > .iris { transform: scale(1.06); }
   border-radius: 16px;
 }
 .compact .mini-only { display: inline-flex; flex-shrink: 0; }
+#agent-edit { min-width: 0; flex: 1; font-size: 12px; }
+.widget-strip:has(#agent-edit:not([hidden])) :is(.mini-status, .compact-timing, .latency) { display: none; }
 .compact .monitor-action {
   align-items: center;
   height: 24px;

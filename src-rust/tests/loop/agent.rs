@@ -19,6 +19,7 @@ struct Device {
     incomplete: AtomicUsize,
     settling: tokio::sync::Notify,
     items: Mutex<Vec<String>>,
+    checkpoints: Mutex<Vec<Value>>,
     progress: Mutex<Vec<Value>>,
     uncertain_item: bool,
     pending_item: Option<Arc<tokio::sync::Notify>>,
@@ -33,6 +34,7 @@ struct Device {
     change_selection: bool,
     scroll_sources: Vec<&'static str>,
     sensitive_title: bool,
+    sensitive_from: Option<usize>,
     inject_on_read: Option<usize>,
     scroll_input: Mutex<Vec<i32>>,
     #[cfg(target_os = "macos")]
@@ -316,6 +318,9 @@ impl DesktopDriver for Device {
             if self.sensitive_title {
                 f.window.title = "Password Manager".into();
             }
+        }
+        if self.sensitive_from.is_some_and(|start| read >= start) {
+            f.window.title = "Password Manager".into();
         }
         if self.terminal_in_front {
             f.window.app = "Terminal".into();
@@ -938,6 +943,9 @@ impl DesktopDriver for Device {
     }
 }
 struct Script {
+    pause_turn: AtomicUsize,
+    resume: tokio::sync::Notify,
+    histories: Mutex<Vec<Vec<String>>>,
     window_prompts: Mutex<Vec<String>>,
     product_reads: AtomicUsize,
     public_page: Mutex<Option<String>>,
@@ -1039,6 +1047,10 @@ impl Brain for Script {
             .lock()
             .unwrap()
             .push((goal.to_owned(), planning.clone()));
+        self.histories.lock().unwrap().push(history.to_owned());
+        if self.pause_turn.load(SeqCst) == history.len() + 1 {
+            self.resume.notified().await;
+        }
         let mut screens = self.screens.lock().unwrap();
         assert_eq!(history.len(), screens.len());
         if let Some(f) = frame {
@@ -1074,6 +1086,9 @@ impl Scenario {
         let dir = tempfile::tempdir().unwrap();
         let d = Arc::new(d);
         let plan = Arc::new(Script {
+            pause_turn: Default::default(),
+            resume: Default::default(),
+            histories: Default::default(),
             window_prompts: Mutex::default(),
             product_reads: AtomicUsize::new(0),
             public_page: Mutex::new(None),
@@ -1097,6 +1112,9 @@ impl Scenario {
                     if kind == "step" && payload["message"] == "Incomplete: finish condition not seen" {
                         observer.incomplete.fetch_add(1, SeqCst);
                         observer.settling.notify_one();
+                    }
+                    if kind == "agent_checkpoint" && payload["closed"] != true {
+                        observer.checkpoints.lock().unwrap().push(payload.clone());
                     }
                     if kind == "plan_progress" {
                         observer.progress.lock().unwrap().push(payload)
@@ -9313,4 +9331,320 @@ async fn phase146_unsafe_feedback_stops_before_another_sample_or_turn() {
         assert_eq!(lab.screens().len(), 1);
         assert_eq!(lab.d.area_reads.load(SeqCst), 1);
     }
+}
+
+fn steer_lab(moves: Vec<AgentMove>) -> Scenario {
+    Scenario::new(
+        Device {
+            window: TestWindow {
+                role: Some("ocr"),
+                stale: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        moves,
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            ..screen()
+        },
+    )
+}
+
+const STEER: &str = "Actually, sort by lowest price";
+
+#[tokio::test]
+async fn phase147_pending_card_invalidated() {
+    let lab = steer_lab(vec![
+        click("Refresh Metrics"),
+        click("Refresh Metrics"),
+        done(),
+    ]);
+    let task = lab.start("Update the metrics", Origin::Local);
+    let card = lab.review().await;
+    assert!(lab.rt.correct_agent("old", &card.nonce, STEER).is_err());
+    lab.rt.correct_agent("test", &card.nonce, STEER).unwrap();
+    assert!(lab.rt.respond(&card.nonce, true).is_err());
+    let fresh = lab.review().await;
+    assert_ne!(card.nonce, fresh.nonce);
+    assert_eq!(lab.clicks(), 0);
+    assert!(lab.rt.correct_agent("test", &fresh.nonce, STEER).is_err());
+    lab.rt.respond(&fresh.nonce, false).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.clicks(), 0);
+    assert!(!serde_json::to_string(&lab.rt.store.history().unwrap())
+        .unwrap()
+        .contains(STEER));
+}
+
+#[tokio::test]
+async fn phase147_secret_or_danger_rejected() {
+    let lab = steer_lab(vec![click("Refresh Metrics")]);
+    let task = lab.start("Update the metrics", Origin::Local);
+    let card = lab.review().await;
+    for text in [
+        "",
+        "Delete everything",
+        "password=private-example",
+        "Undo that step",
+        "Actually, UNDO!",
+        &"é".repeat(65),
+        "Launch Notes",
+        "Sort\nnext",
+        &"a".repeat(129),
+    ] {
+        assert!(
+            lab.rt.correct_agent("test", &card.nonce, text).is_err(),
+            "{text}"
+        );
+    }
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
+async fn phase147_correction_applies_at_next_turn_only() {
+    let lab = steer_lab(vec![launch(), click("Refresh Metrics")]);
+    lab.plan.pause_turn.store(1, SeqCst);
+    let task = lab.start("Update the metrics", Origin::Local);
+    for _ in 0..100 {
+        if !lab.plan.histories.lock().unwrap().is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let slot = lab.d.checkpoints.lock().unwrap()[0].clone();
+    let nonce = slot["nonce"].as_str().unwrap();
+    lab.rt.lock.event(false);
+    assert_eq!(lab.rt.lock.state(), "paused");
+    lab.plan.resume.notify_one();
+    for _ in 0..100 {
+        if !lab.screens().is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(lab.screens(), [true]);
+    assert!(lab.rt.correct_agent("other", nonce, STEER).is_err());
+    assert!(lab.rt.correct_agent("test", "wrong", STEER).is_err());
+    lab.rt.correct_agent("test", nonce, STEER).unwrap();
+    assert!(lab.rt.correct_agent("test", nonce, STEER).is_err());
+    assert_eq!(*lab.plan.histories.lock().unwrap(), [Vec::<String>::new()]);
+    assert_eq!(lab.rt.lock.state(), "paused");
+    assert!(lab.rt.card().is_none());
+    assert!(lab.rt.resume());
+    let review = lab.review().await;
+    assert!(lab.plan.histories.lock().unwrap()[1][0]
+        .contains("User constraint (no input sent, no approval): sort by lowest price"));
+    assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+    assert!(lab.rt.correct_agent("test", nonce, STEER).is_err());
+    lab.rt.respond(&review.nonce, false).unwrap();
+    assert!(task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn phase147_cannot_grant_or_launch_new_app() {
+    let lab = steer_lab(vec![click("Refresh Metrics"), launch()]);
+    let task = lab.start("Update the metrics", Origin::Local);
+    let card = lab.review().await;
+    lab.rt.correct_agent("test", &card.nonce, STEER).unwrap();
+    assert!(task
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("original window"));
+    assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+}
+
+#[tokio::test]
+async fn phase147_refused_while_unresolved() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow {
+                external: true,
+                result: true,
+                stale: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec![click("Send Email"), done()],
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            ..screen()
+        },
+    );
+    let task = lab.start("Please click Send Email", Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(lab.clicks(), 1);
+    assert_eq!(lab.screens().len(), 2);
+    assert_eq!(lab.d.checkpoints.lock().unwrap().len(), 1);
+    assert!(lab.rt.correct_agent("test", &card.nonce, STEER).is_err());
+}
+
+#[tokio::test]
+async fn phase147_strict_and_voice_reviews_cannot_change() {
+    let lab = finish_lab(&["", "", "", "Saved"], vec![click("Refresh Metrics")]);
+    lab.run(FINISH).await.unwrap();
+    assert_eq!(lab.clicks(), 1);
+    assert!(lab.d.checkpoints.lock().unwrap().is_empty());
+
+    let lab = steer_lab(vec![click("Refresh Metrics")]);
+    let task = lab.start("Update the metrics", Origin::Voice);
+    let card = lab.review().await;
+    assert!(lab.rt.correct_agent("test", &card.nonce, STEER).is_err());
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert!(lab.d.checkpoints.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phase147_rechecks_window_before_replanning() {
+    let lab = Scenario::new(
+        Device {
+            replaced_from: Some(2),
+            window: TestWindow {
+                role: Some("ocr"),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), click("Refresh Metrics")],
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            ..screen()
+        },
+    );
+    let task = lab.start("Update the metrics", Origin::Local);
+    lab.rt
+        .correct_agent("test", &lab.review().await.nonce, STEER)
+        .unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.screens().len(), 1);
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
+async fn phase147_verified_step_keeps_history_and_requires_fresh_approval() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow {
+                followup: Some("More details"),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec![
+            click("Refresh Metrics"),
+            click("More details"),
+            click("More details"),
+            done(),
+        ],
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            ..screen()
+        },
+    );
+    lab.plan.pause_turn.store(2, SeqCst);
+    let task = lab.start("Update the metrics", Origin::Local);
+    for _ in 0..250 {
+        if lab.plan.histories.lock().unwrap().len() == 2 {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let slot = lab.d.checkpoints.lock().unwrap()[1].clone();
+    lab.rt.lock.event(false);
+    assert_eq!(lab.clicks(), 1);
+    lab.rt
+        .correct_agent("test", slot["nonce"].as_str().unwrap(), "More details")
+        .unwrap();
+    lab.plan.resume.notify_one();
+    assert_eq!(lab.rt.lock.state(), "paused");
+    assert!(lab.rt.resume());
+    let fresh = lab.review().await;
+    assert_eq!(lab.clicks(), 1);
+    let history = lab.plan.histories.lock().unwrap()[2].clone();
+    assert!(history[0].contains("Control changed"));
+    assert!(history[1].contains("User constraint"));
+    lab.rt.respond(&fresh.nonce, true).unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(lab.clicks(), 2);
+}
+
+#[tokio::test]
+async fn phase147_stop_retires_paused_checkpoint_even_on_planner_error() {
+    for moves in [vec![click("Refresh Metrics")], vec![]] {
+        let queue_before_stop = !moves.is_empty();
+        let lab = steer_lab(moves);
+        lab.plan.pause_turn.store(1, SeqCst);
+        let task = lab.start("Update the metrics", Origin::Local);
+        for _ in 0..100 {
+            if !lab.plan.histories.lock().unwrap().is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let slot = lab.d.checkpoints.lock().unwrap()[0].clone();
+        let nonce = slot["nonce"].as_str().unwrap();
+        lab.rt.lock.event(false);
+        if queue_before_stop {
+            lab.rt.correct_agent("test", nonce, "Sundown").unwrap();
+        }
+        lab.plan.resume.notify_one();
+        for _ in 0..100 {
+            if !lab.screens().is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(lab.screens(), [true]);
+        assert_eq!(lab.rt.lock.state(), "paused");
+        lab.rt.stop();
+        assert!(lab.rt.correct_agent("test", nonce, STEER).is_err());
+        assert!(task.await.unwrap().is_err());
+        assert!(!lab.rt.resume());
+        assert_eq!(lab.clicks(), 0);
+        assert!(lab.rt.card().is_none());
+    }
+}
+
+#[tokio::test]
+async fn phase147_sensitive_reread_stops_before_replanning() {
+    let lab = Scenario::new(
+        Device {
+            sensitive_from: Some(2),
+            window: TestWindow {
+                role: Some("ocr"),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), click("Refresh Metrics")],
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            ..screen()
+        },
+    );
+    let task = lab.start("Update the metrics", Origin::Local);
+    let card = lab.review().await;
+    lab.rt.correct_agent("test", &card.nonce, STEER).unwrap();
+    let error = task.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("sensitive or protected"), "{error}");
+    assert_eq!(lab.screens().len(), 1);
+    assert_eq!(lab.clicks(), 0);
 }

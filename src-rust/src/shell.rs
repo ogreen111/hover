@@ -767,7 +767,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             source_display_picker(app, None, 0);
             hide_review(app, None);
         }
-        "voice_asset" => {
+        "agent_checkpoint" | "voice_asset" => {
             send(app, "widget", kind, &payload);
             return;
         }
@@ -1171,6 +1171,14 @@ impl Desktop {
                     rt.resume_navigation(arg(&data, "nonce")?)?;
                     Ok(json!({"acked":true}))
                 }
+                "correct_agent" => {
+                    rt.correct_agent(
+                        arg(&data, "req_id")?,
+                        arg(&data, "nonce")?,
+                        arg(&data, "text")?,
+                    )?;
+                    Ok(json!({"acked":true}))
+                }
                 "redirect_navigation" => {
                     rt.redirect_navigation(arg(&data, "nonce")?, arg(&data, "destination")?)?;
                     Ok(json!({"acked":true}))
@@ -1196,6 +1204,14 @@ impl Desktop {
             "This surface has no controls"
         );
         match op {
+            "correct_agent" if label == "widget" => {
+                rt.correct_agent(
+                    arg(&data, "req_id")?,
+                    arg(&data, "nonce")?,
+                    arg(&data, "text")?,
+                )?;
+                return Ok(json!({"acked":true}));
+            }
             "smoke_ready" => {
                 let path = smoke_file().context("No readiness check was requested")?;
                 // Written only after a webview ran its start-up code and

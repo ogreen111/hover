@@ -316,7 +316,29 @@ fn review_expiry() -> i64 {
 
 pub type Sink = Arc<dyn Fn(&str, Value) + Sync + Send>;
 pub const REVIEW_TTL: u64 = 45;
+struct Correction(String);
+
+impl std::fmt::Debug for Correction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Correction")
+    }
+}
+impl std::fmt::Display for Correction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("User changed the next step.")
+    }
+}
+impl std::error::Error for Correction {}
+
+struct PlannerCheckpoint {
+    ticket: u64,
+    id: String,
+    nonce: String,
+    queued: Option<Correction>,
+}
+
 enum ReviewReply {
+    Correct(String, Correction),
     Window(usize),
     Cancel,
     Approve,
@@ -326,6 +348,7 @@ enum ReviewReply {
 
 #[derive(PartialEq)]
 enum ReviewKind {
+    Agent,
     Standard,
     VoiceNavigation,
     FindLaunch,
@@ -355,6 +378,8 @@ impl Pending {
         ) {
             payload["steerable"] = Value::Bool(true);
             payload["takeover"] = Value::Bool(true);
+        } else if self.kind == ReviewKind::Agent {
+            payload["correctable"] = Value::Bool(true);
         } else if self.kind == ReviewKind::FindLaunch {
             payload["steerable"] = Value::Bool(true);
             payload["findLaunch"] = Value::Bool(true);
@@ -424,12 +449,16 @@ struct Run<'a> {
     /// Windows that existed just before the last input.
     known_windows: Vec<u64>,
     finish: Option<explicit::spatial::Condition>,
+    typed_local: bool,
+    offer_correction: bool,
+    correction_pin: Option<(u32, u64, String)>,
     // Local samples never enter a Frame, planner request or receipt.
     reviewed_area: Option<agent::ReviewedArea>,
 }
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         self.engine.lock.finish(self.ticket);
+        self.engine.close_checkpoint(self.ticket);
         self.engine.take_watch(self.ticket);
         self.engine.device.release_capture();
         self.engine.dismiss(self.ticket);
@@ -1772,6 +1801,7 @@ pub struct Runtime {
     pub mode: Mutex<Mode>,
     pub brain: Arc<dyn Brain>,
     pub sink: Sink,
+    checkpoint: Mutex<Option<PlannerCheckpoint>>,
     pending: Mutex<Option<Pending>>,
     markers: Mutex<Option<tasks::markers::Map>>,
     pending_watch: Mutex<Option<watch::PendingWatch>>,
@@ -1816,6 +1846,7 @@ impl Runtime {
             mode: Mutex::new(Mode::DryRun),
             brain,
             sink,
+            checkpoint: Mutex::new(None),
             pending: Mutex::new(None),
             markers: Mutex::new(None),
             pending_watch: Mutex::new(None),
@@ -2076,6 +2107,59 @@ impl Runtime {
         self.reply_to_review(nonce, ReviewReply::ResumeNavigation)
     }
 
+    fn close_checkpoint(&self, ticket: u64) -> Option<Correction> {
+        let mut slot = self.checkpoint.lock().unwrap();
+        if slot.as_ref()?.ticket != ticket {
+            return None;
+        }
+        let checkpoint = slot.take()?;
+        drop(slot);
+        self.event(
+            "agent_checkpoint",
+            json!({"req_id":checkpoint.id,"nonce":checkpoint.nonce,"closed":true}),
+        );
+        checkpoint.queued
+    }
+
+    pub fn correct_agent(&self, id: &str, nonce: &str, text: &str) -> Result<()> {
+        let redactor = &self.secrets().redactor;
+        ensure!(
+            text.len() <= 128
+                && !text.contains(char::is_control)
+                && !redactor.secret(text)
+                && !guard::danger(text)
+                && !guard::injected(text),
+            "Use one short, non-sensitive correction."
+        );
+        let text = text.trim();
+        let constraint = match text.split_once(',') {
+            Some((prefix, rest)) if prefix.eq_ignore_ascii_case("actually") => rest.trim(),
+            _ => text,
+        };
+        ensure!(
+            !constraint.is_empty()
+                && !constraint
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word.eq_ignore_ascii_case("undo"))
+                && !constraint.contains("[private]"),
+            "Enter one constraint. Undo is unavailable."
+        );
+        tasks::navigate::Redirect::parse(constraint, redactor)?;
+        let correction = Correction(constraint.to_owned());
+        if let Some(slot) = self.checkpoint.lock().unwrap().as_mut() {
+            ensure!(
+                slot.id == id
+                    && slot.nonce == nonce
+                    && slot.queued.is_none()
+                    && self.lock.running_or_paused(slot.ticket),
+                "Checkpoint expired."
+            );
+            slot.queued = Some(correction);
+            return Ok(());
+        }
+        self.reply_to_review(nonce, ReviewReply::Correct(id.into(), correction))
+    }
+
     pub fn redirect_navigation(&self, nonce: &str, destination: &str) -> Result<()> {
         let redirect = tasks::navigate::Redirect::parse(destination, &self.secrets().redactor)?;
         self.reply_to_review(nonce, ReviewReply::Redirect(redirect))
@@ -2120,6 +2204,10 @@ impl Runtime {
         let mut pending = self.pending.lock().unwrap();
         let item = pending.as_ref().context("No pending action")?;
         match &reply {
+            ReviewReply::Correct(id, _) => ensure!(
+                item.kind == ReviewKind::Agent && item.card.req_id == *id,
+                "This review cannot be changed."
+            ),
             ReviewReply::Cancel => {}
             ReviewReply::Window(index) => ensure!(
                 item.kind == ReviewKind::Standard && *index < item.windows.len(),
@@ -2853,6 +2941,9 @@ impl Runtime {
             confirmed_window: None,
             known_windows: Vec::new(),
             finish: None,
+            typed_local: false,
+            offer_correction: false,
+            correction_pin: None,
             reviewed_area: None,
         };
         Ok((job, p))
@@ -3443,6 +3534,12 @@ impl Runtime {
             emergency,
         )?;
         let ticket = job.ticket;
+        job.typed_local = origin == Origin::Local
+            && !local_voice
+            && call_chat.is_none()
+            && direct.is_none()
+            && p.local_only
+            && p.vessel == crate::settings::Vessel::Local;
         if origin != Origin::Mcp
             && !workflow_control
             && post_tabs.is_none()
@@ -4645,6 +4742,7 @@ impl Run<'_> {
             .await
             .context("Approval timed out")??;
         match reply {
+            ReviewReply::Correct(_, correction) => return Err(correction.into()),
             ReviewReply::Cancel => bail!("Action cancelled"),
             ReviewReply::Redirect(redirect) => return Err(redirect.into()),
             ReviewReply::ResumeNavigation => return Err(tasks::navigate::ManualStep.into()),

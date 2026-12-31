@@ -126,7 +126,7 @@ function fitPill() {
       return sum + (w ? w + 3 : 0)
     }, 0)
     const waveWidth = $('.wave').offsetWidth
-    const width = Math.max(100, Math.min(332, Math.ceil((label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26) / 2) * 2))
+    const width = !$('#agent-edit').hidden ? 332 : Math.max(100, Math.min(332, Math.ceil((label + buttons + (waveWidth ? waveWidth + 7 : 0) + 26) / 2) * 2))
     if (width === lastPillWidth) return
     lastPillWidth = width
     send('resize_widget', { view: 'compact', width }).catch(() => {
@@ -746,6 +746,69 @@ function markMonitorPending(watch, kind) {
 }
 function steerVisualArea(area) {
   return steerMonitor({ area })
+}
+function agentCheckpoint(payload) {
+  const input = $('#agent-edit'), button = $('#agent-correct')
+  if (payload.closed ? button.nonceId !== payload.nonce : lastRequest?.id !== payload.req_id) return
+  if (!payload.closed && button.nonceId === payload.nonce) return
+  const resume = $('.resume')
+  resume.disabled = false
+  button.queued = false
+  button.nonceId = payload.closed ? null : payload.nonce
+  if (!payload.closed) button.taskId = payload.req_id
+  button.textContent = 'Change'
+  input.placeholder = 'Change next step'
+  input.title = 'Type one constraint, press Enter, then select Resume.'
+  input.hidden = button.hidden = !!payload.closed
+  fitPill()
+  input.value = ''
+  input.disabled = false
+  button.disabled = true
+  let draft = ''
+  const active = () => button.nonceId === payload.nonce && lastRequest?.id === payload.req_id
+  input.oninput = e => {
+    if (!active() || !e.isTrusted || input.disabled) return
+    draft = input.value
+    const tooLong = new TextEncoder().encode(draft).length > 128
+    button.disabled = !draft.trim() || tooLong
+    button.textContent = tooLong ? 'Too long' : 'Change'
+  }
+  input.onkeydown = e => {
+    if (!active() || !e.isTrusted || e.key !== 'Enter' || e.isComposing) return
+    e.preventDefault()
+    if (!e.repeat) return button.onclick(e)
+  }
+  button.onclick = async e => {
+    if (!e.isTrusted || !active() || button.disabled || !draft || draft !== input.value) return
+    // Resume is a separate IPC request and could otherwise overtake Change.
+    resume.disabled = input.disabled = button.disabled = true
+    try {
+      await send('correct_agent', { req_id: payload.req_id, nonce: payload.nonce, text: draft })
+      if (!active()) return
+      draft = input.value = ''
+      button.queued = true
+      input.title = 'Change queued for the next planner turn.'
+      input.placeholder = state.state === 'paused' ? 'Select Resume' : 'Waiting for planner'
+      button.textContent = 'Queued'
+    } catch {
+      if (!active()) return
+      input.disabled = button.disabled = false
+      button.textContent = 'Retry'
+      input.title = 'Change declined. Use one non-sensitive constraint within 128 UTF-8 bytes.'
+      input.focus()
+    } finally {
+      if (button.nonceId === payload.nonce) resume.disabled = false
+    }
+  }
+}
+async function resumeTask() {
+  if ($('.resume').disabled) return
+  const button = floating && $('#agent-correct')
+  const nonce = button?.nonceId
+  await send('resume')
+  if (nonce && button.nonceId === nonce && button.queued) {
+    $('#agent-edit').placeholder = 'Waiting for planner'
+  }
 }
 async function steerMonitor({ area, goal }) {
   const monitor = activeMonitor()
@@ -1757,9 +1820,11 @@ function displayReview(card) {
     find = $('[data-action="redirect"]'),
     approve = $('[data-action="approve"]')
   const findLaunch = card.findLaunch === true
-  find.textContent = findLaunch ? 'Review change' : 'Find instead'
-  target.placeholder = findLaunch ? 'Control name only' : 'Settings or Export in the top right'
-  change.hidden = manual || picking || card.steerable !== true
+  const correcting = card.correctable === true
+  change.textContent = correcting ? 'Change step' : 'Change target'
+  find.textContent = correcting ? 'Apply change' : findLaunch ? 'Review change' : 'Find instead'
+  target.placeholder = correcting ? 'Sort by lowest price' : findLaunch ? 'Control name only' : 'Settings or Export in the top right'
+  change.hidden = manual || picking || (!correcting && card.steerable !== true)
   takeover.hidden = manual || picking || card.takeover !== true
   resume.hidden = !manual
   target.value = ''
@@ -1828,17 +1893,20 @@ function displayReview(card) {
   score.hidden = manual
   const active = () => card.nonce === reviewId && !confirmed && Date.now() < reviewExpires
   let destination = ''
-  const valid = () => destination !== '' && destination === target.value.trim() && !/(^|\s)via(\s|$)/i.test(destination)
+  const valid = () => destination !== '' && destination === target.value.trim() &&
+    (correcting ? new TextEncoder().encode(target.value).length <= 128 : !/(^|\s)via(\s|$)/i.test(destination))
   change.onclick = (e) => {
     if (!e.isTrusted || change.hidden || editingTarget || !active()) return
     editingTarget = true
     expand(false)
     takeover.hidden = change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
     target.hidden = find.hidden = false
-    $('#action-title').textContent = $('#action-title').title = 'Change target'
-    $('#reason').textContent = findLaunch
-      ? 'Enter a new name for the same app, control type and area. Review the change before opening the app.'
-      : 'Find instead skips the pending click. Enter one destination without a “via” path.'
+    $('#action-title').textContent = $('#action-title').title = change.textContent
+    $('#reason').textContent = correcting
+      ? 'Skip this action and give the local model one constraint. Review the next action separately.'
+      : findLaunch
+        ? 'Enter a new name for the same app, control type and area. Review the change before opening the app.'
+        : 'Find instead skips the pending click. Enter one destination without a “via” path.'
     tick()
     target.focus()
   }
@@ -1865,13 +1933,16 @@ function displayReview(card) {
     confirmed = true
     tick()
     try {
-      await send('redirect_navigation', { nonce: card.nonce, destination })
+      if (correcting) await send('correct_agent', { req_id: card.req_id, nonce: card.nonce, text: destination })
+      else await send('redirect_navigation', { nonce: card.nonce, destination })
     } catch {
       if (reviewId !== card.nonce) return
       confirmed = false
-      $('#reason').textContent = findLaunch
-        ? 'Enter just the control name. Leave out the app, type and area.'
-        : 'Could not change the target. Check the destination or cancel.'
+      $('#reason').textContent = correcting
+        ? 'Change declined. Use one non-sensitive constraint within 128 UTF-8 bytes or cancel.'
+        : findLaunch
+          ? 'Enter just the control name. Leave out the app, type and area.'
+          : 'Could not change the target. Check the destination or cancel.'
       tick()
       target.focus()
     }
@@ -1880,6 +1951,11 @@ function displayReview(card) {
   target.oninput = (e) => {
     if (!e.isTrusted || !editingTarget || !active()) return
     destination = target.value.trim()
+    if (correcting) {
+      $('#reason').textContent = new TextEncoder().encode(target.value).length > 128
+        ? 'Shorten the constraint to 128 UTF-8 bytes.'
+        : 'Skip this action and review the next action separately.'
+    }
     find.disabled = !valid()
   }
   target.onkeydown = (e) => {
@@ -1981,6 +2057,9 @@ function event(kind, payload) {
       if (state) {
         snapshotId++
         state.state = payload.state
+        if (floating && $('#agent-correct').queued) {
+          $('#agent-edit').placeholder = payload.state === 'paused' ? 'Select Resume' : 'Waiting for planner'
+        }
         renderStatus()
       }
       break
@@ -2045,11 +2124,19 @@ function event(kind, payload) {
         renderStatus()
       }
       break
+    case 'agent_checkpoint':
+      if (floating) agentCheckpoint(payload)
+      break
     case 'plan':
     case 'plan_progress':
       updatePlan(kind, payload)
       break
     case 'settled':
+      if (floating && $('#agent-correct').taskId === payload.req_id) {
+        const button = $('#agent-correct')
+        if (button.nonceId) agentCheckpoint({ ...payload, nonce: button.nonceId, closed: true })
+        button.taskId = null
+      }
       dictation?.endWatch(payload.req_id)
       ui?.settle(payload.req_id)
       if (fireTask === payload.req_id) fireTask = ''
@@ -2573,7 +2660,7 @@ async function init() {
       currentReq = ''
       protect(null, stopTask)
     }
-    if (action === 'resume') protect(null, () => send('resume'))
+    if (action === 'resume' && e.isTrusted) protect(null, resumeTask)
     if (action === 'console') protect(null, () => showConsole())
     if (action === 'widget') protect(null, () => send('show', { surface: 'widget' }))
     if (action === 'hide')
@@ -2612,7 +2699,8 @@ async function init() {
       !e.ctrlKey &&
       !e.altKey &&
       !e.isComposing &&
-      !e.target.closest('button') &&
+      !e.target.closest('button, #agent-edit') &&
+      !$('#agent-correct').taskId &&
       (e.key === 'Enter' || (e.key.length === 1 && e.key !== ' '))
     ) {
       compose()
