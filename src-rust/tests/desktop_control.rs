@@ -3712,3 +3712,104 @@ async fn phase124_ordinary_text_correction_cancels_the_control_step() {
     assert!(d.actions().is_empty() && d.launches().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+const PHASE128_WATCH: &str = "Watch this window until the text Ready or the text Failed appears in the top right for one minute, if the first appears then point to the Help button in the bottom left";
+
+#[tokio::test]
+async fn phase128_only_the_requested_text_outcome_checks_the_control() {
+    for (trigger, label, outcome, matched) in [
+        ("first", "Ready", 1, true),
+        ("second", "Failed", 2, true),
+        ("first", "Failed", 2, false),
+        ("second", "Ready", 1, false),
+        ("first", "both", 0, false),
+    ] {
+        let d = phase89_driver();
+        let native = d.steady_frame.lock().unwrap().clone();
+        let mut found = native.clone();
+        found.source = "Accessibility + OCR".into();
+        let mut word = button("el_002", if label == "both" { "Ready" } else { label }, 960., 40.);
+        word.role = "ocr".into();
+        found.targets.push(word);
+        found.index().unwrap();
+        d.observe_queue.lock().unwrap().push_back(Ok(found.clone()));
+        if label == "both" {
+            let mut other = button("el_003", "Failed", 960., 120.);
+            other.role = "ocr".into();
+            found.targets.push(other);
+            found.index().unwrap();
+        }
+        d.observe_queue.lock().unwrap().extend([
+            Ok(found),
+            Ok(native.clone()),
+            Ok(native),
+            Err(anyhow::anyhow!("unexpected extra read")),
+        ]);
+        let driver = Arc::downgrade(&d);
+        let mut scans = [0, 1, 2, 2, 2].into_iter();
+        *d.on_read.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(driver.upgrade().unwrap().point_scans.load(SeqCst), scans.next().unwrap());
+        }));
+
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let goal = PHASE128_WATCH.replace("first", trigger);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            rt.run("conditional".into(), goal, Origin::Local),
+        )
+        .await
+        .expect("conditional watch did not stop");
+        assert_eq!(d.point_scans.load(SeqCst), 2);
+        assert_eq!(d.observe_queue.lock().unwrap().len(), if matched { 1 } else { 3 }, "{trigger}/{label}: {result:?}");
+        assert_eq!(d.focus_calls.load(SeqCst), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        let events = events.lock().unwrap();
+        let points: Vec<_> = events.iter().filter(|(_, v)| v["phase"] == "point").collect();
+        if label == "both" {
+            assert!(result.is_err() && points.is_empty(), "{result:?}");
+            continue;
+        }
+        let reply = result.unwrap();
+        assert_eq!(points.len(), 1);
+        let y = points[0].1["rect"]["y"].as_f64().unwrap();
+        assert_eq!(y > 500., matched, "{trigger}/{label}");
+        assert_eq!(reply["outcome"], outcome);
+        assert_eq!(reply["located"], true);
+        assert_eq!(reply["verified"], matched);
+        assert_eq!(reply["area"], if matched { "bottom left" } else { "top right" });
+        assert_eq!(reply["executed"], false);
+        if !matched {
+            assert_eq!(reply["visual"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase128_rejects_malformed_conditions_and_voice_before_reading() {
+    for (origin, goal) in [
+        (Origin::Local, PHASE128_WATCH.replace("first", "third")),
+        (Origin::Local, PHASE128_WATCH.replace("appears then", "then")),
+        (Origin::Local, PHASE128_WATCH.replace("point to", "click")),
+        (Origin::Voice, PHASE128_WATCH.to_owned()),
+    ] {
+        let d = phase89_driver();
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rt.run("reject".into(), goal.clone(), origin),
+        )
+        .await
+        .expect("unexpected watch");
+        assert!(result.is_err(), "{goal}: {result:?}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.point_scans.load(SeqCst), 0);
+        assert_eq!(d.focus_calls.load(SeqCst), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

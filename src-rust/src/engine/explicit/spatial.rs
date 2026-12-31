@@ -143,6 +143,7 @@ pub(in crate::engine) struct Guide {
     next: std::collections::VecDeque<(String, String)>,
     pub(in crate::engine) alternative: Option<String>,
     then_find: Option<(Route, u8)>,
+    point_when: Option<u8>,
 }
 
 fn verify_web_area(f: &Frame) -> Result<()> {
@@ -260,6 +261,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         let mut label = None;
         let mut alternative = None;
         let mut then_find = None;
+        let mut point_when = None;
         let mut next = std::collections::VecDeque::new();
         let mut visual = false;
         if let Some(goal) = request.strip_prefix("watch this window until ") {
@@ -315,15 +317,22 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             } else {
                 rest.split_once(", then find the ").map(|leg| (leg, 1))
             };
-            if let Some((duration, control)) = rest.split_once(", then point to the ") {
+            let point = if alternative.is_some() {
+                rest.split_once(", if the first appears then point to the ").map(|leg| (leg, Some(1)))
+                    .or_else(|| rest.split_once(", if the second appears then point to the ").map(|leg| (leg, Some(2))))
+            } else {
+                rest.split_once(", then point to the ").map(|leg| (leg, None))
+            };
+            if let Some(((duration, control), when)) = point {
                 let Some((control, area)) = scoped_control(control) else {
                     return Some(invalid);
                 };
-                if !visual || alternative.is_some() || !safe_control(control)
+                if !visual || !safe_control(control)
                     || control.split_whitespace().any(|w| matches!(w, "and" | "or" | "then" | "via"))
                 {
                     return Some(invalid);
                 }
+                point_when = when;
                 next.push_back((control.to_owned(), area));
                 tail = Some(duration);
             } else if let Some(((duration, leg), trigger)) = handoff {
@@ -390,6 +399,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             next,
             alternative,
             then_find,
+            point_when,
         }));
     }
     if request.starts_with("watch for ") || request.starts_with("guide me to ") {
@@ -458,6 +468,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             next: labels,
             alternative: None,
             then_find: None,
+            point_when: None,
         }));
     }
     let mut words = request.split_whitespace();
@@ -489,6 +500,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         next: Default::default(),
         alternative: None,
         then_find: None,
+        point_when: None,
         visual: false,
         query: Query::Plan { goal, coach },
     }))
@@ -504,6 +516,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
             next: Default::default(),
             alternative: None,
             then_find: None,
+            point_when: None,
             visual: false,
             query,
         }));
@@ -541,6 +554,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
         next: Default::default(),
         alternative: None,
         then_find: None,
+        point_when: None,
         visual: m.get(2).is_some(),
         label: m.get(2).or_else(|| m.get(3)).map(|s| s.as_str().to_owned()),
         region: m.get(4).map_or_else(String::new, |s| {
@@ -758,7 +772,12 @@ impl Run<'_> {
                     .filter(|(_, region)| !region.is_empty())
                     .map(|(_, region)| format!("the {region}"))
                     .unwrap_or_else(|| "this window".to_owned());
-                format!("Read the whole window locally for up to {minutes} {unit}. Check the text twice in {area}, then verify and point to the control in {destination}. No clicks or image sharing.")
+                let check = match guide.point_when {
+                    Some(1) => "Only if the first phrase appears alone twice",
+                    Some(2) => "Only if the second phrase appears alone twice",
+                    _ => "After confirming the text twice",
+                };
+                format!("Read the whole window locally for up to {minutes} {unit}. {check} in {area}, verify and point to the control in {destination}. No clicks or image sharing.")
             } else if !guide.next.is_empty() {
                 format!("Point to each control in order in this window. Wait up to {minutes} {unit} total. No clicks.")
             } else if guide.visual && guide.alternative.is_some() {
@@ -1077,6 +1096,7 @@ impl Run<'_> {
                 if !change.keep_steps {
                     timed_steps = false;
                     guide.next.clear();
+                    guide.point_when = None;
                     guide.then_find = None;
                     total = highlights + 2;
                     steps.truncate(total);
@@ -1176,10 +1196,12 @@ impl Run<'_> {
                             }
                         };
                         if let Some(rect) = confirmed {
-                            if let Some((control, region)) = guide.next.pop_front() {
+                            let skipped = guide.point_when.is_some_and(|trigger| trigger != outcome);
+                            if let Some((control, region)) = guide.next.pop_front().filter(|_| !skipped) {
                                 // Retain the window and document pin across the OCR → AX transition.
                                 // Only the next two native reads can prove the control.
                                 guide.visual = false;
+                                guide.alternative = None;
                                 guide.label = Some(control);
                                 guide.region = region;
                                 switching_source = true;
@@ -1210,6 +1232,10 @@ impl Run<'_> {
                             self.report(2, 2, "running", "Text located");
                             if guide.alternative.is_some() {
                                 let which = if outcome == 1 { "first" } else { "second" };
+                                if skipped {
+                                    return Ok(json!({"located":true,"visual":true,"verified":false,"executed":false,"area":area,"outcome":outcome,
+                                        "answer":format!("I saw the {which} phrase in the {area}. I skipped the control check. Nothing clicked.")}));
+                                }
                                 return Ok(json!({"located":true,"visual":true,"verified":false,"executed":false,"area":area,"outcome":outcome,
                                     "answer":format!("I found the {which} phrase in the {area}. I can’t confirm it’s a control. Nothing clicked.")}));
                             }
@@ -1310,6 +1336,11 @@ impl Run<'_> {
                                 return Ok(json!({"verified":true,"located":true,"area":area,
                                     "executed":false,"outcome":outcome,
                                     "answer":format!("I found the {which} control in the {area}. Nothing clicked.")}));
+                            }
+                            if let Some(trigger) = guide.point_when {
+                                let which = if trigger == 1 { "first" } else { "second" };
+                                return Ok(json!({"located":true,"verified":true,"highlights":1,"executed":false,"area":area,"outcome":trigger,
+                                    "answer":format!("I saw the {which} phrase and verified the control in the {area}. Nothing clicked.")}));
                             }
                             if text_guide {
                                 return Ok(json!({"located":true,"verified":true,"highlights":1,"executed":false,"area":area,

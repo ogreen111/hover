@@ -97,8 +97,9 @@ export function planProgress(box, onExpiry) {
   }
 
   function guideStep() {
-    if (!watchId() || progress.guided !== true || pairWatch()) return null
+    if (!watchId() || progress.guided !== true) return null
     const { completed: step, total } = progress
+    if (pairWatch() && !(textWatch() && step === 1 && total === 3)) return null
     return Number.isInteger(step) && Number.isInteger(total) && total >= 3 && total <= 6 && step >= 1 && step < total
       ? { step, count: total - 1 } : null
   }

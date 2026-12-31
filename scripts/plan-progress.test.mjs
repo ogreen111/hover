@@ -1290,3 +1290,11 @@ test('visual guidance shows the text step and the later control separately', () 
   ui.plan.update('plan_progress', { ...watch, completed: 2, total: 3, remainingSeconds: 45, watchRegion: '', guided: true })
   assert.match(ui.plan.watchScope(), /Step 2 of 2.*Watching for a control.*whole window/)
 })
+
+test('conditional text guidance numbers the pair only for a two-step handoff', () => {
+  const progress = { ...textWatch, completed: 1, total: 3, remainingSeconds: 50, watchRegion: 'top right', guided: true, pairWatch: true }
+  assert.match(watching('', progress).plan.watchScope(), /Step 1 of 2.*either of two phrases.*top right/)
+  for (const change of [{ completed: 2 }, { total: 4 }, { guided: false }]) {
+    assert.doesNotMatch(watching('', { ...progress, ...change }).plan.watchScope(), /Step/)
+  }
+})
