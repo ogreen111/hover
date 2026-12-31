@@ -37,7 +37,7 @@ pub(super) fn search_matches(terms: &str, document: &str) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handoff {
-    VoiceFind,
+    AppFind,
     Single,
     First,
     Next {
@@ -309,7 +309,7 @@ impl Run<'_> {
         {
             verdict = Verdict::Confirm("Review the proposed destination".into());
         }
-        if matches!(handoff, Handoff::VoiceFind) && verdict == Verdict::Allow {
+        if matches!(handoff, Handoff::AppFind) && verdict == Verdict::Allow {
             verdict = Verdict::Confirm(
                 "Open the app and inspect its window to point at a control without clicking".into(),
             );
@@ -355,7 +355,7 @@ impl Run<'_> {
                     label: proposal.clone(),
                     context: short(nav.target(), 360),
                     reason: reason.clone(),
-                    details: if matches!(handoff, Handoff::VoiceFind) {
+                    details: if matches!(handoff, Handoff::AppFind) {
                         format!("Open {}{on_display} and inspect its window. Point only, without clicking.", nav.target())
                     } else {
                         format!("Open {}{in_app}{on_display}", nav.target())
@@ -482,12 +482,12 @@ impl Run<'_> {
         let search = nav.google_terms.as_deref().filter(|_| {
             explicit && self.origin != Origin::Mcp && display.is_none() && browser.is_some()
         });
-        if matches!(handoff, Handoff::VoiceFind) {
+        if matches!(handoff, Handoff::AppFind) {
             self.check_drive_mode()?;
             let prefs = engine.prefs.read().unwrap();
             ensure!(
                 reviewed && prefs.screen && !prefs.local_only,
-                "Voice navigation stopped."
+                "App navigation stopped."
             );
         }
         if matches!(handoff, Handoff::First) {

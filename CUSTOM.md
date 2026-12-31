@@ -723,3 +723,9 @@ Reply on the same provider call within a minute. Stop, a different task or a cha
 In a provider call with Safety mode and **Read the active window** enabled on Mac, say **Open Notes and find Search in this window**. Review the app on screen. If you approve, Hover opens the app, checks its window and points to the visible control. It does not click it or search hidden panels.
 
 Use one supported app and one label. Keep **in this window** at the end. If two controls match, a short reply such as **the left one** checks the same window again without opening the app a second time. Denying the request stops it before launch.
+
+### Phase 64 — Ask where a button or link is
+
+Type or say **Show me the Downloads button in Safari** or **Where is the Preview link in this window?** Name a button or link and its app or window. You can narrow the location with **Where’s the Preview link in the top right in this window?**
+
+In Safety mode, an app name triggers a local review before the app opens. For **this window**, Hover checks the current window directly. Both requests only point. Hover needs a visible control whose native type matches your wording. If the type is unavailable, use the numbered control map. Voice requires a provider call.

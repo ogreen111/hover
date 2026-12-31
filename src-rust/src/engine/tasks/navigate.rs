@@ -118,8 +118,73 @@ pub(crate) fn is_voice_locator(goal: &str) -> bool {
         if matches!(routes.as_slice(), [route] if route.voice_locator()))
 }
 
+// Reserve scoped control questions before a browser can interpret them as searches.
+fn control_question(text: &str, core: &str) -> Option<Task> {
+    static QUESTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:show me|where is|where['’]s) (?:the )?(.+?) (button|link|checkbox) in (.+)$",
+        )
+        .unwrap()
+    });
+    let normalized = core
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if normalized.starts_with("show me how to ") {
+        return None;
+    }
+    let parts = QUESTION.captures(&normalized)?;
+    // Existing regional questions use the spatial path and its stability checks.
+    if normalized.starts_with("where is ") && explicit::spatial::parse(core).is_some() {
+        return None;
+    }
+    let invalid = Task::Invalid("Name one button or link in this window or a supported app.");
+    let label = &parts[1];
+    let role = &parts[2];
+    let scope = &parts[3];
+    if text.contains(char::is_control)
+        || role == "checkbox"
+        || invalid_route_label(label)
+        || label.split_whitespace().any(|word| word == "or")
+        || label.contains(" as a ")
+        || label.contains(" in the ")
+    {
+        return Some(invalid);
+    }
+    let (position, scope) = match scope.split_once(" in ") {
+        Some((area, rest)) if area.starts_with("the ") => (format!(" in {area}"), rest),
+        Some(_) => return Some(invalid),
+        None => (String::new(), scope),
+    };
+    let prefix = if scope == "this window" {
+        String::new()
+    } else if let Some(app) = navigation::application(scope) {
+        format!("Open {app} and ")
+    } else {
+        return Some(invalid);
+    };
+    let Some(Task::Navigate(mut routes)) =
+        single(&format!("{prefix}Find {label}{position} in this window"))
+    else {
+        return Some(invalid);
+    };
+    routes[0].role = Some(role.to_owned());
+    Some(Task::Navigate(routes))
+}
+
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
+    if core.split_whitespace().next().is_some_and(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "show" | "where" | "where's" | "where’s"
+        )
+    }) {
+        if let Some(question) = control_question(text, core) {
+            return Some(question);
+        }
+    }
     if core
         .split_whitespace()
         .next()
@@ -652,9 +717,11 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         self.via = "Direct · Reviewed navigation".into();
-        let mut handoff = if self.origin == Origin::Voice && routes[0].app.is_some() {
+        let mut handoff = if routes[0].app.is_some()
+            && (self.origin == Origin::Voice || routes[0].role.is_some())
+        {
             ensure!(!c.p.local_only, "Device only is enabled.");
-            Handoff::VoiceFind
+            Handoff::AppFind
         } else if across {
             Handoff::First
         } else {
@@ -686,7 +753,7 @@ impl Run<'_> {
                 self.engine.device.require_control()?;
                 self.sequence_started = true;
                 let mut nav = navigation::Navigation::app(app);
-                if matches!(handoff, Handoff::VoiceFind) {
+                if matches!(handoff, Handoff::AppFind) {
                     nav.label = format!("{app} and find “{}”", route.destination);
                 }
                 let launch = self.launch_from(c, nav, None, 0., true, handoff).await?;
@@ -1223,4 +1290,40 @@ fn phase62_expired_choice_is_rejected_before_observation() {
     };
     assert!(resolve_find("the button", Some(pending)).is_err());
     assert!(!is_voice_locator("the link instead"));
+}
+
+#[test]
+fn phase64_scoped_questions_are_not_searches_or_steps() {
+    let Some(Task::Navigate(routes)) =
+        parse("Where’s the Preview link in the top right in this window?")
+    else {
+        panic!("missing locator");
+    };
+    assert_eq!(routes[0].region.as_deref(), Some("top right"));
+    assert_eq!(routes[0].role.as_deref(), Some("link"));
+    assert!(routes[0].app.is_none() && routes[0].via.is_empty());
+    assert!(is_voice_locator(
+        "Where's the Downloads button in Safari, please?"
+    ));
+    for question in [
+        "Show me drones in Safari",
+        "Show me how to use the Downloads button in Safari",
+        "Where is the Preview link?",
+        "Where is the Export button in the top right?",
+    ] {
+        assert!(parse(question).is_none(), "{question}");
+    }
+    for question in [
+        "Show me the Downloads button in Safari and click it",
+        "Show me the Save or Cancel button in Safari",
+        "Where is the Preview link in the kitchen in this window?",
+        "Where is the Search button in Notes via More?",
+        "Show me the Search link in UnknownApp",
+        "Where is the Open File button in Safari?",
+    ] {
+        assert!(
+            matches!(parse(question), Some(Task::Invalid(_))),
+            "{question}"
+        );
+    }
 }

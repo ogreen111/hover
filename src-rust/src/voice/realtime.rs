@@ -77,6 +77,7 @@ async fn receipt_audio(
 // with its own function declaration, not in a spoken checklist.
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "For 'Show me the Downloads button in Safari' or 'Where is the Preview link in this window?', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
@@ -1752,6 +1753,7 @@ mod tests {
 
         struct Notes {
             frame: Frame,
+            expected_launches: usize,
             counts: Mutex<Counts>,
         }
 
@@ -1797,7 +1799,7 @@ mod tests {
             fn observe(&self, pixels: bool) -> Result<Frame> {
                 let mut counts = self.counts.lock().unwrap();
                 counts.reads += 1;
-                assert_eq!(counts.launches, 1);
+                assert_eq!(counts.launches, self.expected_launches);
                 assert!(!pixels);
                 Ok(self.frame.clone())
             }
@@ -1808,6 +1810,15 @@ mod tests {
         }
 
         fn setup(pid: u32, id: u64, pair: bool) -> (Lab, Arc<Notes>) {
+            setup_with_launches(pid, id, pair, 1)
+        }
+
+        fn setup_with_launches(
+            pid: u32,
+            id: u64,
+            pair: bool,
+            expected_launches: usize,
+        ) -> (Lab, Arc<Notes>) {
             let mut frame = Frame {
                 window: WindowInfo {
                     app: "Notes".into(),
@@ -1842,6 +1853,7 @@ mod tests {
             frame.index().unwrap();
             let device = Arc::new(Notes {
                 frame,
+                expected_launches,
                 counts: Mutex::default(),
             });
             let lab = lab_with(device.clone(), true);
@@ -1871,6 +1883,8 @@ mod tests {
                             if let Some(card) = lab.rt.card() {
                                 let allow = decision.take().expect("Unexpected approval request");
                                 assert!(card.label.contains("Notes"), "{}", card.label);
+                                assert!(card.label.to_lowercase().contains("preview"));
+                                assert!(card.details.contains("without clicking"));
                                 assert_eq!(*device.counts.lock().unwrap(), Counts::default());
                                 lab.rt.respond(&card.nonce, allow).unwrap();
                             }
@@ -1997,6 +2011,57 @@ mod tests {
                 lab.rt.prefs.write().unwrap().screen = screen;
                 refused(&request(&lab, &device, goal, None).await);
                 assert_eq!(*device.counts.lock().unwrap(), Counts::default());
+            }
+        }
+
+        #[tokio::test]
+        async fn phase64_provider_points_to_requested_role_after_only_required_approval() {
+            for (goal, approval, area) in [
+                ("Show me the Preview link in Notes", Some(true), "top right"),
+                (
+                    "Where is the Preview button in Notes?",
+                    Some(true),
+                    "top left",
+                ),
+                (
+                    "Where is the Preview link in this window?",
+                    None,
+                    "top right",
+                ),
+            ] {
+                let launches = usize::from(approval.is_some());
+                let (lab, device) = setup_with_launches(50, 500, true, launches);
+                let result = request(&lab, &device, goal, approval).await;
+                assert_eq!(result["located"], true, "{goal}: {result}");
+                assert_eq!(result["verified"], true, "{result}");
+                assert_eq!(result["area"], area);
+                assert_eq!(result["hops"], 0);
+                let counts = device.counts.lock().unwrap();
+                assert!(counts.reads > 0);
+                assert_eq!((counts.launches, counts.dispatches), (launches, 0));
+            }
+        }
+
+        #[tokio::test]
+        async fn phase64_provider_wrong_role_never_falls_back_to_button() {
+            let (lab, device) = setup_with_launches(50, 500, false, 0);
+            let goal = "Where is the Preview link in this window?";
+            refused(&request(&lab, &device, goal, None).await);
+            let counts = device.counts.lock().unwrap();
+            assert!(counts.reads > 0);
+            assert_eq!((counts.launches, counts.dispatches), (0, 0));
+        }
+
+        #[tokio::test]
+        async fn phase64_provider_blocks_unsupported_requests_before_desktop_access() {
+            for goal in [
+                "Show me the Preview checkbox in Notes",
+                "Show me the Preview link in UnknownApp",
+                "Show me the Preview link in Notes and click it",
+            ] {
+                let (lab, device) = setup(50, 500, true);
+                refused(&request(&lab, &device, goal, None).await);
+                assert_eq!(*device.counts.lock().unwrap(), Counts::default(), "{goal}");
             }
         }
     }

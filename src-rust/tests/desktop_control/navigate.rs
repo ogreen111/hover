@@ -2663,3 +2663,54 @@ async fn phase57_requires_a_voice_session_before_observing() {
     assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
     assert!(d.actions().is_empty());
 }
+
+#[tokio::test]
+async fn phase64_safari_button_requires_review_and_never_searches() {
+    for approve in [false, true] {
+        let d = ControlledDriver::new("macos", app_view("Safari", &["Downloads"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let mut reviewed = false;
+        let run = rt.run(
+            "show".into(),
+            "Show me the Downloads button in Safari".into(),
+            Origin::Local,
+        );
+        let result = tokio::select! {
+            r = run => r,
+            _ = async {
+                for _ in 0..200 {
+                    if let Some(card) = rt.card() {
+                        assert!(!reviewed && d.launches().is_empty());
+                        assert!(card.label.contains("Safari") && card.label.contains("downloads"));
+                        rt.respond(&card.nonce, approve).unwrap();
+                        reviewed = true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            } => panic!("no response"),
+        };
+        assert!(reviewed);
+        if approve {
+            assert_eq!(result.unwrap()["located"], true);
+            assert_eq!(d.launches(), ["Safari"]);
+        } else {
+            assert!(result.is_err() && d.launches().is_empty());
+        }
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase64_hidden_button_never_opens_a_disclosure() {
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    assert!(navigate(
+        d.clone(),
+        "Where is the Preview button in this window?",
+        false
+    )
+    .await
+    .is_err());
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+}
