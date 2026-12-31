@@ -1007,3 +1007,5 @@ Visual watches can detect a stable change beside a small animation in the same a
 During a timed guide, ask **What are you watching?** in the same call or type it during a local guide. The answer includes the current step and count. A target or area correction replaces the rest of the guide under the original deadline.
 
 Ask **Where is Preferences in this window?** or **Where can I find Preferences in this window?** to locate a visible control without naming its type. Hover does not open hidden controls or click the destination. If there is more than one match, specify a button or link.
+
+A first visual change watch waits for three consistent samples of a pixel change before stopping. Short blinks can pass without ending the watch. Slower animations can still look stable. A change near the deadline may arrive too late to verify. Continuous monitoring and control layout checks keep their original timing.

@@ -19,6 +19,7 @@ const AREAS: [&str; 9] = [
 #[derive(Default)]
 pub(super) struct Visual {
     previous: Vec<u8>,
+    candidate: Vec<bool>,
     baseline: Vec<u8>,
     ready: [[bool; 4]; 9],
 }
@@ -28,10 +29,13 @@ fn different(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Visual {
-    pub(super) fn observe(&mut self, sample: Vec<u8>) -> Result<Vec<&'static str>> {
+    pub(super) fn observe(&mut self, sample: Vec<u8>, first_change: bool) -> Result<Vec<&'static str>> {
         ensure!(sample.len() == SIDE * SIDE * 3, "Incomplete visual sample.");
         let last = std::mem::replace(&mut self.previous, sample);
         if last.is_empty() {
+            if first_change {
+                self.candidate.resize(SIDE * SIDE, false);
+            }
             self.baseline.resize(self.previous.len(), 0);
             return Ok(Vec::new());
         }
@@ -57,10 +61,16 @@ impl Visual {
                         let now = &self.previous[pixel.clone()];
                         let before = &last[pixel.clone()];
                         let base = &self.baseline[pixel];
-                        if different(now, before) {
-                            *moving += 1;
-                        } else if different(now, base) && different(before, base) {
-                            updates[part] += 1;
+                        let moved = different(now, before);
+                        let changed = !moved && different(now, base) && different(before, base);
+                        *moving += usize::from(moved);
+                        // Ending a watch is final. Require the same pixels to
+                        // persist for three samples to reject short blinks.
+                        if first_change {
+                            let prior = std::mem::replace(&mut self.candidate[offset / 3], changed);
+                            updates[part] += usize::from(prior && changed);
+                        } else {
+                            updates[part] += usize::from(changed);
                         }
                     }
                 }
@@ -99,9 +109,9 @@ mod tests {
     #[test]
     fn phase44_confirms_each_region_and_ignores_noise_and_flashes() {
         let mut watch = Visual::default();
-        assert!(watch.observe(vec![0; 4]).is_err());
+        assert!(watch.observe(vec![0; 4], false).is_err());
         let blank = vec![0; SIDE * SIDE * 3];
-        let mut read = |pixels: &Vec<u8>| watch.observe(pixels.clone()).unwrap();
+        let mut read = |pixels: &Vec<u8>| watch.observe(pixels.clone(), false).unwrap();
         assert!(read(&blank).is_empty());
         assert!(read(&blank).is_empty());
         let mut next = blank.clone();
@@ -133,7 +143,7 @@ mod tests {
                     sample[start + 60..start + 84].fill(200);
                 }
             }
-            let changed = watch.observe(sample).unwrap();
+            let changed = watch.observe(sample, false).unwrap();
             if i == 6 {
                 assert_eq!(changed, ["top left"]);
             } else {
@@ -157,7 +167,7 @@ mod tests {
                         sample[update..update + 24].fill(200);
                     }
                 }
-                let changes = watch.observe(sample).unwrap();
+                let changes = watch.observe(sample, false).unwrap();
                 assert_eq!(changes.len(), usize::from(i == 4 && visible), "{start} {width} {i}");
             }
         }
@@ -175,7 +185,17 @@ mod tests {
                     sample[start + 60..start + 84].fill(if i == 2 { 100 } else { 180 });
                 }
             }
-            assert_eq!(watch.observe(sample).unwrap().len(), usize::from(i == 3));
+            assert_eq!(watch.observe(sample, false).unwrap().len(), usize::from(i == 3));
+        }
+    }
+
+    #[test]
+    fn phase119_first_change_requires_three_consistent_samples() {
+        let mut watch = Visual::default();
+        for (i, value) in [0, 0, 180, 180, 0, 200, 200, 200].into_iter().enumerate() {
+            let mut sample = vec![0; SIDE * SIDE * 3];
+            sample[..96].fill(value);
+            assert_eq!(watch.observe(sample, true).unwrap().len(), usize::from(i == 7));
         }
     }
 }

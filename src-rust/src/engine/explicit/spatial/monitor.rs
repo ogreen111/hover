@@ -351,7 +351,7 @@ impl Run<'_> {
                 // window, document and layout. No pixels enter a frame or event.
                 let mut regions = pending
                     .take()
-                    .map(|sample| detector.observe(sample))
+                    .map(|sample| detector.observe(sample, mode == MonitorMode::FirstChange))
                     .transpose()?
                     .unwrap_or_default();
                 if !region.is_empty() {
