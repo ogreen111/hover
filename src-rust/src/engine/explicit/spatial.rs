@@ -208,10 +208,12 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     } else {
         (None, request.as_str())
     };
-    let overview = request == "what am i looking at";
+    let overview = request == "what am i looking at" || request.starts_with("what am i looking at in ");
     let following = request.starts_with("follow windows");
     if overview || following || request.starts_with("watch this window") {
-        let (command, mode) = if following {
+        let (command, mode) = if overview {
+            ("what am i looking at", MonitorMode::Pinned)
+        } else if following {
             ("follow windows in this app", MonitorMode::Follow)
         } else if request.starts_with("watch this window for the first layout change") {
             (
@@ -303,7 +305,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             }
         }
         let mut region = String::new();
-        let allows_area = !following && !overview;
+        let allows_area = !following;
         if allows_area {
             if let Some(area) = tail.and_then(|s| s.strip_prefix(" in the ")) {
                 let (name, duration) = area
@@ -318,13 +320,15 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 tail = Some(duration);
             }
         }
+        if overview && tail != Some("") {
+            return Some(Task::Invalid("Name one area, like “What am I looking at in the top right?”"));
+        }
         let minutes = match tail {
             Some("" | " for 1 minute" | " for one minute") => 1,
             Some(" for 2 minutes" | " for two minutes") => 2,
             Some(" for 3 minutes" | " for three minutes") => 3,
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
-            _ if overview => 0,
             _ if allows_area && (mode != MonitorMode::Pinned || label.is_some() || !region.is_empty()) => return Some(Task::Invalid(
                 "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
             )),
@@ -677,7 +681,12 @@ impl Run<'_> {
             };
             description.as_str()
         } else if matches!(guide.watch, Watch::Overview) {
-            "Describe visible controls and status locally without sending input"
+            if guide.region.is_empty() {
+                "Describe visible controls and status locally without sending input"
+            } else {
+                description = format!("Describe visible controls and status in the {} locally without sending input", guide.region);
+                &description
+            }
         } else if let Watch::Until(minutes) = guide.watch {
             let unit = if minutes == 1 { "minute" } else { "minutes" };
             let area = if guide.region.is_empty() {
@@ -791,7 +800,7 @@ impl Run<'_> {
         match guide.watch {
             Watch::Overview => {
                 return self
-                    .monitor_window(None, MonitorMode::Pinned, "", None)
+                    .monitor_window(None, MonitorMode::Pinned, &guide.region, None)
                     .await
             }
             Watch::Changes { minutes, mode } => {

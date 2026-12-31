@@ -1378,6 +1378,10 @@ async fn window_monitor_questions_require_local_context() {
         ("What changed recently?", Origin::Local),
         ("What changed recently?", Origin::Mcp),
         ("What am I looking at?", Origin::Mcp),
+        ("What am I looking at in the center?", Origin::Mcp),
+        ("What am I looking at in the top left?", Origin::Voice),
+        ("What am I looking at in the top right then click Save?", Origin::Local),
+        ("What am I looking at in the center for one minute?", Origin::Local),
         (MONITOR, Origin::Mcp),
     ] {
         let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
@@ -4033,5 +4037,33 @@ async fn phase84_can_narrow_again_without_restarting_the_watch() {
         .expect("watch could not be narrowed again");
         assert_eq!(result.unwrap()["area"], "bottom left", "{platform}");
         assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase104_overview_limits_controls_and_status_to_the_requested_area() {
+    for (area, count) in [("top right", 1), ("bottom-left", 0)] {
+        let f = scene("Notes", &[
+            ("AXButton", "PrivateDraft", 930., 40.),
+            ("AXLink", "PrivateLink", 80., 40.),
+            ("AXStaticText", "Loading", 930., 110.),
+        ]);
+        let d = ControlledDriver::new("macos", f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().extend([Ok(f.clone()), Ok(f.clone()), Ok(f)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let goal = format!("What am I looking at in the {area}?");
+        let res = rt.run("area".into(), goal, Origin::Local).await.unwrap();
+        let answer = res["answer"].as_str().unwrap();
+        assert!(answer.contains(&format!("{count} visible control")), "{answer}");
+        assert!(answer.contains(&area.replace('-', " ")), "{answer}");
+        assert_eq!(answer.contains("Loading or in progress."), area == "top right", "{answer}");
+        assert!(!answer.contains("link"));
+        assert_eq!(res["executed"], false);
+        assert!(!format!("{res:?} {:?}", events.lock().unwrap()).contains("Private"));
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
     }
 }

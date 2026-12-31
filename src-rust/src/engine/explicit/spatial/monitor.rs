@@ -341,7 +341,11 @@ impl Run<'_> {
             if previous.as_ref() == Some(&scene) {
                 failures = 0;
                 if minutes.is_none() {
-                    return Ok(json!({"answer":scene.overview(),"verified":true,"executed":false}));
+                    let mut answer = scene.overview();
+                    if !region.is_empty() {
+                        answer = format!("In the {region}: {answer}");
+                    }
+                    return Ok(json!({"answer":answer,"verified":true,"executed":false}));
                 }
                 // Consume pixels only after the next safe read confirms the same
                 // window, document and layout. No pixels enter a frame or event.

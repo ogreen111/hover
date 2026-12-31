@@ -957,3 +957,7 @@ Change both choices with **Watch for the text Completed or the text Cancelled in
 In Safety mode on Mac, type **Open Notes and watch this window until the Search button or the Retry button appears, if the first appears then find the Downloads link in Safari**. Review Notes first. Only Search appearing alone for two checks offers a separate Safari review. Retry appearing alone ends the task in Notes. If both appear together, Hover stops.
 
 Changing either target requires replacing the pair and cancels the Safari step. The same deadline covers both apps. Keep the first window in front until you approve the second app. Hover points without clicking. Guide and Dry Run show the condition without opening apps.
+
+### Phase 104 — Ask about one part of the window
+
+In Safety mode on Mac, type **What am I looking at in the top right?**. Hover checks the foreground window twice using local Accessibility data. It reports control counts and status in that area without including labels or taking screenshots. A dialog anywhere in the window stops the check. It sends no input and ends after the overview. Use **What am I looking at?** for the whole window.
