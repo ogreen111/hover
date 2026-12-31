@@ -3068,3 +3068,80 @@ async fn window_monitor_phase72_switch_during_verification_retires_the_old_chang
     assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
     assert_marker_privacy(&d, &brain, &events);
 }
+
+#[tokio::test]
+async fn phase73_short_watch_rechecks_same_named_controls_and_keeps_area_on_correction() {
+    let f = scene(
+        "Notes",
+        &[
+            ("AXButton", "Options", 80., 620.),
+            ("AXButton", "Options", 960., 40.),
+            ("AXButton", "Preview", 80., 620.),
+        ],
+    );
+    let d = marker_driver(f.clone());
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend((0..4).map(|_| Ok(f.clone())));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let run = rt.run(
+        "short".into(),
+        "Watch for the Preview button in the top-right.".into(),
+        Origin::Local,
+    );
+    let correction = async {
+        loop {
+            assert!(rt
+                .steer_watch(
+                    "short",
+                    "Watch for the Options button in the bottom left instead"
+                )
+                .is_err());
+            if rt
+                .steer_watch("short", "Watch for the Options button instead")
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::pin!(run);
+        tokio::select! {
+            reply = &mut run => panic!("ended before correction: {reply:?}"),
+            _ = correction => run.await,
+        }
+    })
+    .await
+    .unwrap();
+    let reply = reply.unwrap();
+    assert_eq!(reply["area"], "top right");
+    assert_eq!(reply["executed"], false);
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase73_invalid_scoped_watches_never_read_or_launch() {
+    for goal in [
+        "Watch for the Delete button in the top right",
+        "Watch for the Preview button in the upper corner",
+        "Watch for the Preview button in the top right then click More",
+        "Open Notes and watch for the Preview button in the top right",
+    ] {
+        let f = scene("Notes", &[]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        assert!(rt
+            .run("invalid".into(), goal.into(), Origin::Local)
+            .await
+            .is_err());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}

@@ -134,7 +134,7 @@ fn layout(frame: &Frame, region: &str) -> Layout {
 pub(in crate::engine) struct Guide {
     app: Option<&'static str>,
     label: Option<String>,
-    region: String,
+    pub(in crate::engine) region: String,
     visual: bool,
     query: Query,
     watch: Watch,
@@ -295,6 +295,24 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         let names = request
             .strip_prefix("watch for ")
             .or_else(|| request.strip_prefix("guide me to "))?;
+        let mut region = String::new();
+        let mut names = names;
+        if single {
+            if let Some((control, area)) = names.rsplit_once(" in the ") {
+                if safe_control(control.strip_prefix("the ").unwrap_or(control)) {
+                    region = area.replace('-', " ");
+                    if app.is_some() {
+                        return Some(Task::Invalid(
+                            "Open the app first, then watch for the control in this window.",
+                        ));
+                    }
+                    if !super::REGIONS.iter().flatten().any(|&r| r == region) {
+                        return Some(Task::Invalid("Choose top, middle or bottom with left or right, or use top center, center or bottom center."));
+                    }
+                    names = control;
+                }
+            }
+        }
         let mut labels = names
             .split(" then ")
             .take(6)
@@ -313,7 +331,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         return Some(Task::Guide(Guide {
             app,
             label: labels.pop_front(),
-            region: String::new(),
+            region,
             visual: false,
             query: Query::All,
             watch: Watch::Control,
@@ -524,6 +542,12 @@ impl Run<'_> {
                 format!("the {}", guide.region)
             };
             description = format!("Watch {area} locally for up to {minutes} {unit} and point to one verified control without clicking");
+            description.as_str()
+        } else if watching && !guide.region.is_empty() {
+            description = format!(
+                "Watch the {} for up to 20 seconds and point without clicking",
+                guide.region
+            );
             description.as_str()
         } else if watching {
             "Watch this window for up to 20 seconds and highlight matching controls without clicking"
@@ -904,16 +928,20 @@ impl Run<'_> {
                         highlights + 1,
                         total,
                         "watching",
-                        if timed_watch {
+                        if timed_watch || !guide.region.is_empty() {
                             let left = deadline
                                 .saturating_duration_since(std::time::Instant::now())
                                 .as_secs();
                             let area = if guide.region.is_empty() {
-                                "this window"
+                                "this window".to_owned()
                             } else {
-                                &guide.region
+                                format!("the {}", guide.region)
                             };
-                            timed = format!("Watching {area} · {left}s left");
+                            timed = if redirected {
+                                format!("Checking the new control in {area} · {left}s left")
+                            } else {
+                                format!("Watching {area} · {left}s left")
+                            };
                             &timed
                         } else if redirected {
                             "Checking the new control in this window"

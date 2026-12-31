@@ -752,7 +752,7 @@ On Mac in Safety mode, enable **Read the active window** and type **Watch this w
 
 Hover reads native controls locally once a second. It points only after two consecutive matching reads and never clicks. Moving or resizing the window requires fresh matching reads. Hover stops if two controls match in the chosen area, a dialog appears, focus leaves the window, or the title or page changes. In browsers and apps with embedded web content, it requires one visible web area with a readable address. Multiple visible frames or an address change, including a fragment change, stop the watch. Hover compares a local fingerprint of the address between reads. Same-address content updates are allowed. Use **Stop** to end the watch early.
 
-To change the target, type **Watch for the Export button instead**. The original window, area and deadline stay fixed. Longer watches are local typed requests. The existing short **Watch for** command is still available during voice calls.
+To change the target, type **Watch for the Options button instead**. The original window, area and deadline stay fixed. Longer watches are local typed requests. The existing short **Watch for** command is still available during voice calls.
 
 ### Phase 69 — Return to a manual step after switching windows
 
@@ -777,3 +777,9 @@ A browser or embedded web view must expose one visible web area with a readable 
 Type **Watch this window for the first visual change in the top right for two minutes** in Safety mode on Mac. Omit the area for the whole window or the duration for a one-minute limit. The same local sampling and permission requirements as Phase 44 apply.
 
 Hover establishes a baseline, then ends the watch when it verifies a control layout change or a persistent visual change in the chosen area. It reports the change without clicking. A brief flash can be missed. An accepted area change takes priority over a result still being checked. It starts a fresh comparison without extending the timer, so the new area may time out before verification.
+
+### Phase 73 — Watch for a control by position during a call
+
+Say or type **Watch for the Preview button in the bottom left**. Use one of the nine window areas. Hover checks the current window for up to 20 seconds and points only after it sees one matching control in that area twice. It never clicks.
+
+During that watch, **Actually, the Options button instead** on the same provider call or **Watch for the Options button instead** in the conversation changes the target and keeps the area. To change areas, stop and start a new watch. Use the typed Phase 70 request to open an app first.

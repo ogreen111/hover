@@ -25,9 +25,15 @@ impl Runtime {
         let label = watch
             .strip_prefix("watch for ")
             .context("Name one replacement control.")?;
+        let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(watch) else {
+            anyhow::bail!("Use one safe control name.");
+        };
         ensure!(
-            matches!(explicit::spatial::plan(watch), Some(tasks::Task::Guide(_)))
-                && !self.secrets().redactor.secret(label),
+            guide.region.is_empty(),
+            "To change areas, stop and start a new watch."
+        );
+        ensure!(
+            !self.secrets().redactor.secret(label),
             "Use one safe control name."
         );
         let mut slot = self.pending_watch.lock().unwrap();
