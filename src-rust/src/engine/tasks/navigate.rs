@@ -816,6 +816,120 @@ impl Choice {
     }
 }
 
+#[derive(Debug)]
+pub(in crate::engine) struct InterruptedBeforeInput;
+impl std::fmt::Display for InterruptedBeforeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A dialog or sheet interrupted navigation before the reviewed click. Resolve it manually.")
+    }
+}
+impl std::error::Error for InterruptedBeforeInput {}
+
+pub(in crate::engine) const PREVIEW_EXPIRED: &str =
+    "Navigation preview unavailable. Start a new route for a fresh review.";
+pub(in crate::engine) const PREVIEW: &str = "Preview interrupted navigation";
+
+pub(in crate::engine) fn preview_request(goal: &str) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    words.windows(3).any(|w| {
+        matches!(w[0], "preview" | "continue" | "resume")
+            && w[1] == "interrupted"
+            && w[2] == "navigation"
+    })
+}
+
+// No action, approval, image, document content or executable route survives.
+pub(in crate::engine) struct InterruptedRoute {
+    until: Instant,
+    sequence: u64,
+    settings: String,
+    window: WindowInfo,
+    identity: String,
+    destination: String,
+    target: String,
+}
+
+fn native_preview_frame(f: &Frame) -> bool {
+    f.source == "Accessibility"
+        && !navigation::is_browser(&f.window.app)
+        && f.document.is_none()
+        && f.page_digest.is_empty()
+        && f.x_page.url.is_empty()
+        && !f.restricted
+        && !f.browser_alert
+        && !f.controls_capped
+        && !guard::private_frame(f)
+        && !guard::sensitive_window(&f.window)
+        && !guard::danger(&f.all_text())
+        && guard::injection_region(f).is_none()
+        && !f.targets.iter().any(|t| t.protected || t.editable)
+        && !f.scene_signals.iter().any(|t| {
+            t.protected
+                || guard::danger(&t.label)
+                || guard::danger(&t.context)
+                || matches!(t.role.as_str(), "AXDialog" | "AXSheet" | "AXMenu")
+        })
+}
+
+impl InterruptedRoute {
+    fn current(&self, run: &Run<'_>) -> bool {
+        let e = run.engine;
+        e.lock.live(run.ticket)
+            && e.lock.sequence() == self.sequence
+            && Instant::now() < self.until
+            && *e.mode.lock().unwrap() == Mode::Drive
+            && e.device.drive_ready()
+            && signature((e.preferences(), e.device.permissions())) == self.settings
+    }
+}
+
+impl Run<'_> {
+    pub(in crate::engine) async fn preview_interrupted(
+        &mut self,
+        saved: InterruptedRoute,
+    ) -> Result<Value> {
+        ensure!(saved.current(self), PREVIEW_EXPIRED);
+        self.engine.event(
+            "request",
+            json!({"req_id":self.id,"goal":PREVIEW,"desktop":true,"widget":false}),
+        );
+        let mut area = None;
+        for pass in 0..2 {
+            if pass == 1 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            ensure!(saved.current(self), PREVIEW_EXPIRED);
+            let device = self.engine.device.clone();
+            let window = saved.window.clone();
+            tokio::task::spawn_blocking(move || device.check_dialog(&window)).await??;
+            ensure!(saved.current(self), PREVIEW_EXPIRED);
+            let f = self.checked_native_read(Some(&saved.window), true).await?;
+            ensure!(
+                saved.current(self)
+                    && native_preview_frame(&f)
+                    && signature((f.identity(), &f.scene_signals)) == saved.identity
+                    && !f.targets.iter().any(|t| name(t) == saved.destination),
+                PREVIEW_EXPIRED
+            );
+            let mut matches = f.targets.iter().filter(|t| signature(t) == saved.target);
+            let target = matches.next().context(PREVIEW_EXPIRED)?;
+            ensure!(
+                matches.next().is_none() && visible(&f, target) && target.role == "AXButton",
+                PREVIEW_EXPIRED
+            );
+            area = Some(explicit::position(f.window.bounds, target.rect));
+        }
+        let area = area.context(PREVIEW_EXPIRED)?;
+        ensure!(saved.current(self), PREVIEW_EXPIRED);
+        Ok(json!({"preview":true,"executed":false,"area":area,
+            "answer":format!("The reviewed button is still in the {area}. The destination is not visible yet. No click was sent. Start the route again for a new review.")}))
+    }
+}
+
 struct Pin {
     window: WindowInfo,
     document: Option<Rect>,
@@ -1871,6 +1985,66 @@ impl Run<'_> {
             {
                 Ok(Some(preview)) => return Ok(Outcome::Preview(preview)),
                 Ok(None) => false,
+                Err(error) if error.is::<InterruptedBeforeInput>() => {
+                    let e = self.engine;
+                    // Only the first review of a single, unchanged, typed native route.
+                    // The review and its approval are the only allowed interlock transitions.
+                    let seq = self.start_sequence.wrapping_add(2);
+                    if !self.typed_console
+                        || across
+                        || prior != 0
+                        || !used.is_empty()
+                        || redirected
+                        || route.app.is_some()
+                        || route.verb != Verb::Navigate
+                        || route.adaptive
+                        || route.after_expect.is_some()
+                        || route.click_expected
+                        || route.follow_up.is_some()
+                        || route.via.len() > 1
+                        || route.region.is_some()
+                        || route.role.is_some()
+                        || !c.p.local_only
+                        || c.p.vessel != crate::settings::Vessel::Local
+                        || !c.p.screen
+                        || self.mode != Mode::Drive
+                        || !native_preview_frame(&f)
+                        || action.target.role != "AXButton"
+                        || self.safe_finish_frame(&f).is_err()
+                        || guard::danger(&route.destination)
+                        || guard::injected(&route.destination)
+                        || !e.device.drive_ready()
+                        || e.preferences() != *c.p
+                    {
+                        return Err(error);
+                    }
+                    let slot = e.interrupted.clone();
+                    let until = Instant::now() + Duration::from_secs(45);
+                    {
+                        let mut pending = slot.lock().unwrap();
+                        ensure!(
+                            e.lock.live(self.ticket) && e.lock.sequence() == seq,
+                            "Stopped"
+                        );
+                        *pending = Some(InterruptedRoute {
+                            until,
+                            sequence: seq.wrapping_add(2), // Finish this run and begin the preview.
+                            settings: signature((c.p, e.device.permissions())),
+                            window: f.window.clone(),
+                            identity: signature((f.identity(), &f.scene_signals)),
+                            destination: route.destination,
+                            target: signature(&action.target),
+                        });
+                    }
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(until.into()).await;
+                        let mut pending = slot.lock().unwrap();
+                        if pending.as_ref().is_some_and(|p| p.until == until) {
+                            pending.take();
+                        }
+                    });
+                    bail!("{error} Within 45 seconds, type “{PREVIEW}” for a read-only check.")
+                }
                 Err(error) if error.is::<ManualStep>() => true,
                 Err(error) => {
                     let redirect = error.downcast::<Redirect>()?;

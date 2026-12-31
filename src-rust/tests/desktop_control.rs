@@ -116,6 +116,9 @@ struct ControlledDriver {
     visual_samples: Mutex<VecDeque<Vec<u8>>>,
     on_warmup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     button_reads: Mutex<VecDeque<Vec<(Target, Option<Rect>)>>>,
+    monitor_frame: Mutex<Option<Frame>>,
+    preview_reads: AtomicUsize,
+    pixel_reads: AtomicUsize,
     point_scans: AtomicUsize,
     dialog: std::sync::atomic::AtomicBool,
     covered: Mutex<Option<String>>,
@@ -142,6 +145,9 @@ impl ControlledDriver {
             visual_samples: Mutex::default(),
             on_warmup: Mutex::default(),
             button_reads: Mutex::default(),
+            monitor_frame: Mutex::default(),
+            preview_reads: AtomicUsize::new(0),
+            pixel_reads: AtomicUsize::new(0),
             point_scans: AtomicUsize::new(0),
             dialog: Default::default(),
             covered: Default::default(),
@@ -212,6 +218,13 @@ impl DesktopDriver for ControlledDriver {
         );
         Ok(())
     }
+    fn navigation_dialog(&self, _: &WindowInfo) -> Result<bool> {
+        anyhow::ensure!(
+            !self.focus_queue.lock().unwrap().front().is_some_and(Result::is_err),
+            "Focus inconclusive"
+        );
+        Ok(self.dialog.load(SeqCst))
+    }
     fn check_dialog(&self, _: &WindowInfo) -> Result<()> {
         anyhow::ensure!(!self.dialog.load(SeqCst), "Unexpected dialog");
         Ok(())
@@ -244,7 +257,21 @@ impl DesktopDriver for ControlledDriver {
         self.point_scans.fetch_add(1, SeqCst);
         self.observe(false)
     }
-    fn observe(&self, _: bool) -> Result<Frame> {
+    fn observe_preview(&self, front: (u32, u64)) -> Result<Frame> {
+        assert_eq!(*self.front.lock().unwrap(), Some(front));
+        self.preview_reads.fetch_add(1, SeqCst);
+        self.observe(false)
+    }
+    fn observe_monitor(&self, _: (u32, u64)) -> Result<Frame> {
+        if let Some(frame) = self.monitor_frame.lock().unwrap().clone() {
+            return Ok(frame);
+        }
+        self.observe(false)
+    }
+    fn observe(&self, pixels: bool) -> Result<Frame> {
+        if pixels {
+            self.pixel_reads.fetch_add(1, SeqCst);
+        }
         if let Some(hook) = self.on_read.lock().unwrap().as_mut() {
             hook();
         }

@@ -509,6 +509,7 @@ struct Run<'a> {
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
     typed_console: bool,
+    start_sequence: u64,
     offer_correction: bool,
     finder_pair: Option<agent::FinderCheckpoint>,
     correction_pin: Option<(u32, u64, String)>,
@@ -1931,6 +1932,7 @@ pub struct Runtime {
     recent: Mutex<VecDeque<String>>,
     pub(crate) answer_health: answers::Health,
     finish_receipt: Mutex<Option<FinishReceipt>>,
+    interrupted: Arc<Mutex<Option<tasks::navigate::InterruptedRoute>>>,
     chat: Mutex<Chat>,
     pub changed: Notify,
     active: Mutex<Option<u64>>,
@@ -1977,6 +1979,7 @@ impl Runtime {
             recent: Mutex::new(VecDeque::new()),
             answer_health: Default::default(),
             finish_receipt: Mutex::default(),
+            interrupted: Arc::default(),
             chat: Mutex::default(),
             changed: Notify::new(),
             active: Mutex::new(None),
@@ -2079,12 +2082,14 @@ impl Runtime {
             }
             *active_mode = mode;
         }
+        self.interrupted.lock().unwrap().take();
         self.finish_receipt.lock().unwrap().take();
         self.clear_markers();
         self.event("settings", self.snapshot());
         Ok(())
     }
     pub fn clear_chat(&self) {
+        self.interrupted.lock().unwrap().take();
         self.finish_receipt.lock().unwrap().take();
         *self.chat.lock().unwrap() = Chat::default();
     }
@@ -2136,6 +2141,7 @@ impl Runtime {
     }
     fn halt(&self, end_voice: bool) {
         self.lock.stop();
+        self.interrupted.lock().unwrap().take();
         self.clear_markers();
         self.stop_events.send_replace(());
         self.ui.stop();
@@ -3087,6 +3093,7 @@ impl Runtime {
             finish: None,
             typed_local: false,
             typed_console: false,
+            start_sequence: self.lock.sequence(),
             offer_correction: false,
             finder_pair: None,
             correction_pin: None,
@@ -3194,6 +3201,23 @@ impl Runtime {
             && origin == Origin::Local
             && call_chat.is_none()
             && (entry == Entry::Standard || reviewed);
+        let interrupted = self.interrupted.lock().unwrap().take();
+        if direct.is_none() && tasks::navigate::preview_request(&goal) {
+            use tasks::navigate::{PREVIEW, PREVIEW_EXPIRED};
+            ensure!(
+                console && !reviewed && goal.eq_ignore_ascii_case(PREVIEW),
+                PREVIEW_EXPIRED
+            );
+            let saved = interrupted.context(PREVIEW_EXPIRED)?;
+            let _session = self.session()?;
+            let (mut job, _) = self.begin_run(id, origin, chat, false, false, false, &stops, emergency)?;
+            job.bind_confirmed_window();
+            return tokio::select! { biased;
+                _ = self.cancelled(job.ticket) => bail!("Stopped"),
+                result = Box::pin(job.preview_interrupted(saved)) => result,
+            };
+        }
+        drop(interrupted);
         // Direct tools carry data, even when a prompt looks exactly like a command.
         let visual = if direct.is_none() { explicit::visual_request(&goal)? } else { None };
         if let Some(label) = visual {

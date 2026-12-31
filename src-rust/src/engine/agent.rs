@@ -1627,6 +1627,14 @@ impl Run<'_> {
     }
 
     pub(super) async fn finish_read(&mut self, pin: Option<&WindowInfo>) -> Result<Frame> {
+        self.checked_native_read(pin, false).await
+    }
+
+    pub(super) async fn checked_native_read(
+        &mut self,
+        pin: Option<&WindowInfo>,
+        preview: bool,
+    ) -> Result<Frame> {
         let engine = self.engine;
         let check = || -> Result<()> {
             let prefs = engine.preferences();
@@ -1663,7 +1671,11 @@ impl Run<'_> {
                 expected.is_none_or(|w| w == front),
                 "Finish window changed."
             );
-            let read = dev.observe_monitor(front);
+            let read = if preview {
+                dev.observe_preview(front)
+            } else {
+                dev.observe_monitor(front)
+            };
             dev.release_capture();
             let frame = read?;
             ensure!(
@@ -1695,7 +1707,7 @@ impl Run<'_> {
         Ok(frame)
     }
 
-    fn safe_finish_frame(&self, frame: &Frame) -> Result<()> {
+    pub(super) fn safe_finish_frame(&self, frame: &Frame) -> Result<()> {
         let keys = self.engine.secrets();
         ensure!(
             !navigation::is_browser(&frame.window.app)
@@ -3151,6 +3163,20 @@ impl Run<'_> {
             );
             None
         };
+        // Distinguish this pre-dispatch interruption from every later failure.
+        // Check before focus restoration or any screenshot-capable observation.
+        if seek && deadline.is_some() {
+            let device = engine.device.clone();
+            let window = f.window.clone();
+            // An inconclusive early probe must still go through focus retry,
+            // fresh observation and the mandatory dispatch-time dialog check.
+            if let Ok(true) =
+                tokio::task::spawn_blocking(move || device.navigation_dialog(&window)).await?
+            {
+                ensure!(deadline.is_some_and(|end| Instant::now() < end), "Review expired.");
+                return Err(tasks::navigate::InterruptedBeforeInput.into());
+            }
+        }
         self.note_windows(action, &f.window).await;
         let start = Instant::now();
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");

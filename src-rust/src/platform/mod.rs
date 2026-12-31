@@ -550,6 +550,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_icons(&self, front: (u32, u64)) -> Result<Frame> {
         self.observe_monitor(front)
     }
+    /// Match the annotated review tree without pixels or OCR, even on an empty tree.
+    fn observe_preview(&self, _front: (u32, u64)) -> Result<Frame> {
+        anyhow::bail!("Pinned navigation preview unavailable.")
+    }
     fn observe_monitor(&self, _front: (u32, u64)) -> Result<Frame> {
         if self.supports().platform == "macos" {
             self.observe_accessibility()
@@ -772,6 +776,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     /// Require a native hit on the reviewed control, not just its window.
     fn check_gesture_target(&self, _window: &WindowInfo, _target: &Target) -> Result<()> {
         anyhow::bail!("Cannot confirm the control under the pointer.")
+    }
+    /// Only a positively identified inline dialog returns true. Unknown stays an error.
+    fn navigation_dialog(&self, window: &WindowInfo) -> Result<bool> {
+        self.check_dialog(window).map(|_| false)
     }
     /// Check that a dialog or sheet isn't blocking the pinned window.
     fn check_dialog(&self, _window: &WindowInfo) -> Result<()> {

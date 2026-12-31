@@ -74,7 +74,7 @@ extern "C" {
         h: f64,
         finder_history: bool,
     ) -> bool;
-    fn rd_check_dialog(pid: i32, wid: u32, app: *const c_char) -> bool;
+    fn rd_check_dialog(pid: i32, wid: u32, app: *const c_char, modal: *mut bool) -> bool;
     fn rd_selected_text(pid: i32, wid: u32, app: *const c_char) -> *mut c_char;
     fn rd_top() -> *mut c_char;
     fn rd_top_on(display: u32) -> *mut c_char;
@@ -245,6 +245,9 @@ enum Scan<'a> {
         pixels: bool,
         confirmed: Option<(u32, u64)>,
     },
+    Preview {
+        confirmed: (u32, u64),
+    },
     AccessibilityOnly,
     Monitor,
     Icons,
@@ -257,7 +260,7 @@ impl Scan<'_> {
         if let Self::Standard {
             confirmed: Some(expected),
             ..
-        } = self
+        } | Self::Preview { confirmed: expected } = self
         {
             ensure!((window.pid, window.id) == expected, "{WINDOW_CHANGED}");
         }
@@ -718,6 +721,9 @@ impl Native {
         });
         let (ax, ax_ms) = scan_result?;
         self.check_window_response(&ax)?;
+        if matches!(scan, Scan::Preview { .. }) {
+            ensure!(!ax.changed && !ax.unread && ax.bounds.valid(), super::AX_UNAVAILABLE);
+        }
         if let Scan::Peer(pin) = scan {
             ensure!(
                 !ax.changed && win == *pin && ax.title == pin.title && ax.bounds.valid(),
@@ -849,7 +855,10 @@ impl Native {
                 !ax.unread && (!matches!(scan, Scan::Monitor | Scan::Icons) || ax.bounds.valid()),
                 super::AX_UNAVAILABLE
             );
-        } else {
+        }
+        // Preview uses the same labels and context as the reviewed Standard
+        // frame. It still requires Accessibility and cannot enter either capture path.
+        if !scan.text_only() || matches!(scan, Scan::Preview { .. }) {
             grid(&mut frame);
             annotate(&mut frame);
         }
@@ -1052,8 +1061,16 @@ fn accessibility_only_never_requests_an_image_or_local_ocr() {
     .images());
     assert!(!Scan::AccessibilityOnly.images());
     assert!(!Scan::Monitor.images());
+    let preview = Scan::Preview { confirmed: (17, 6) };
+    assert!(preview.text_only() && !preview.images());
+    assert!(preview.check_front(&frame.window).is_err());
+    frame.window.pid = 17;
+    frame.window.id = 6;
+    assert!(preview.check_front(&frame.window).is_ok());
     for source in ["Accessibility", "Accessibility (partial)"] {
         frame.source = source.into();
+        assert!(!preview.ocr(&frame, false));
+        assert!(!preview.ocr(&frame, true));
         assert!(!Scan::Monitor.ocr(&frame, false));
         assert!(!Scan::Monitor.ocr(&frame, true));
         assert!(!Scan::AccessibilityOnly.ocr(&frame, false));
@@ -1477,6 +1494,10 @@ impl DesktopDriver for Native {
         ensure!((expected.pid, expected.id) == front, "{WINDOW_CHANGED}");
         self.scan_window(Scan::Icons, None, Some(&expected), 0, false)
     }
+    fn observe_preview(&self, confirmed: (u32, u64)) -> Result<Frame> {
+        let _guard = SCAN.lock().unwrap();
+        self.scan_window(Scan::Preview { confirmed }, None, None, 0, false)
+    }
     fn observe_monitor(&self, front: (u32, u64)) -> Result<Frame> {
         // Another scan may have held the lock while the user switched apps.
         let _guard = SCAN.lock().unwrap();
@@ -1597,12 +1618,18 @@ impl DesktopDriver for Native {
         check_control_hit(window, target, false)
     }
     fn check_dialog(&self, window: &WindowInfo) -> Result<()> {
+        ensure!(!self.navigation_dialog(window)?, "Close any dialog or sheet and focus the original window.");
+        Ok(())
+    }
+    fn navigation_dialog(&self, window: &WindowInfo) -> Result<bool> {
         const BLOCKED: &str = "Close any dialog or sheet and focus the original window.";
         let pid = i32::try_from(window.pid).context(BLOCKED)?;
         let wid = u32::try_from(window.id).context(BLOCKED)?;
         let app = CString::new(window.app.as_str()).context(BLOCKED)?;
-        ensure!(unsafe { rd_check_dialog(pid, wid, app.as_ptr()) }, BLOCKED);
-        Ok(())
+        let mut modal = false;
+        let clear = unsafe { rd_check_dialog(pid, wid, app.as_ptr(), &mut modal) };
+        ensure!(clear || modal, BLOCKED);
+        Ok(modal)
     }
     fn visible_text_matches(&self, window: &WindowInfo, area: Rect, text: &str) -> bool {
         let _guard = SCAN.lock().unwrap();

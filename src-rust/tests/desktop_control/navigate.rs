@@ -4332,3 +4332,265 @@ async fn phase135_voice_and_first_app_only_never_launch_or_read() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+const PREVIEW_ROUTE: &str = "Preview interrupted navigation";
+
+async fn interrupt_first(rt: &Runtime, d: &ControlledDriver) -> Result<String> {
+    let (result, nonce) = tokio::join!(rt.run("route".into(), GOAL.into(), Origin::Local), async {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                if let Some(card) = rt.card() {
+                    d.dialog.store(true, SeqCst);
+                    rt.respond(&card.nonce, true).unwrap();
+                    return card.nonce;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    });
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(PREVIEW_ROUTE), "{error}");
+    assert!(d.actions().is_empty());
+    assert!(rt.card().is_none());
+    assert!(rt.respond(&nonce, true).is_err());
+    d.dialog.store(false, SeqCst);
+    Ok(nonce)
+}
+
+fn preview_fixture() -> (
+    Arc<Runtime>,
+    Arc<ControlledDriver>,
+    Arc<ScriptedBrain>,
+    tempfile::TempDir,
+) {
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    *d.front.lock().unwrap() = Some((50, 500));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    {
+        let mut p = rt.prefs.write().unwrap();
+        p.local_only = true;
+        p.vessel = Vessel::Local;
+        p.voice = reflexdesk::settings::Speech::Text;
+        p.reflex = false;
+        p.embedding = false;
+        p.workspace = false;
+        p.validate().unwrap();
+    }
+    (rt, d, brain, _dir)
+}
+
+#[tokio::test]
+async fn phase154_fresh_preview_never_dispatches_or_reuses_approval() -> Result<()> {
+    let (rt, d, brain, _dir) = preview_fixture();
+    let old = interrupt_first(&rt, &d).await?;
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(view(&["More"])), Ok(view(&["More"]))]);
+    let reply = rt
+        .run("preview".into(), PREVIEW_ROUTE.into(), Origin::Local)
+        .await?;
+    assert_eq!(reply["executed"], false);
+    assert_eq!(reply["preview"], true);
+    assert_eq!(reply["area"], "top left");
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert!(rt
+        .run("again".into(), PREVIEW_ROUTE.into(), Origin::Local)
+        .await
+        .is_err());
+    assert!(rt.card().is_none() && d.actions().is_empty());
+    let (result, ()) = tokio::join!(rt.run("fresh".into(), GOAL.into(), Origin::Local), async {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                if let Some(card) = rt.card() {
+                    assert_ne!(old, card.nonce);
+                    rt.respond(&card.nonce, false).unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    assert!(result.is_err());
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase154_rejects_stale_changed_blocked_and_near_miss_requests() -> Result<()> {
+    for case in [
+        "window",
+        "target",
+        "second",
+        "modal",
+        "stop",
+        "stale",
+        "settings",
+        "permission",
+        "voice",
+        "takeover",
+        "cancel",
+        "repeated",
+        "Preview interrupted navigation then click",
+        "Resume interrupted navigation",
+        "Preview  interrupted navigation",
+    ] {
+        let (rt, d, brain, _dir) = preview_fixture();
+        interrupt_first(&rt, &d).await?;
+        let mut goal = PREVIEW_ROUTE;
+        let mut reads = 0;
+        let mut first = view(&["More"]);
+        let mut second = first.clone();
+        match case {
+            "window" => *d.front.lock().unwrap() = Some((50, 501)),
+            "target" => {
+                first = view(&["Next"]);
+                reads = 1;
+            }
+            "second" => {
+                second.window.title = "Other".into();
+                reads = 2;
+            }
+            "modal" => d.dialog.store(true, SeqCst),
+            "stop" => rt.stop(),
+            "stale" => rt.lock.finish(rt.lock.begin().unwrap()),
+            "settings" => rt.prefs.write().unwrap().screen = false,
+            "permission" => d.ax_revoked.store(true, SeqCst),
+            "voice" => (),
+            "takeover" | "cancel" | "repeated" => {
+                reads = 1;
+                let runtime = Arc::downgrade(&rt);
+                let driver = Arc::downgrade(&d);
+                *d.on_read.lock().unwrap() = Some(Box::new(move || match case {
+                    "takeover" => runtime.upgrade().unwrap().lock.input(false, 1234),
+                    "cancel" => runtime.upgrade().unwrap().stop(),
+                    _ => driver.upgrade().unwrap().dialog.store(true, SeqCst),
+                }));
+            }
+            other => goal = other,
+        }
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(first), Ok(second)]);
+        let r = if case == "voice" {
+            rt.run_local_voice("preview".into(), goal.into()).await
+        } else {
+            rt.run("preview".into(), goal.into(), Origin::Local).await
+        };
+        assert!(r.is_err(), "{case}: {r:?}");
+        d.dialog.store(false, SeqCst);
+        assert!(
+            rt.run("again".into(), PREVIEW_ROUTE.into(), Origin::Local)
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 2 - reads, "{case}");
+        assert!(rt.card().is_none() && d.actions().is_empty(), "{case}");
+        assert_eq!(brain.call_count(), 0, "{case}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase154_dialog_after_dispatch_never_retries_or_offers_preview() {
+    let (rt, d, brain, _dir) = preview_fixture();
+    let driver = Arc::downgrade(&d);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(move |_, frame| {
+        driver.upgrade().unwrap().dialog.store(true, SeqCst);
+        *frame = view(&["Preferences"]);
+    }));
+    let result = tokio::select! {
+        result=rt.run("route".into(),GOAL.into(),Origin::Local)=>result,
+        _=async {
+            for _ in 0..400 {
+                if let Some(card)=rt.card() {
+                    assert!(d.actions().is_empty());
+                    rt.respond(&card.nonce,true).unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        }=>panic!("stalled"),
+    };
+    assert!(!result.unwrap_err().to_string().contains(PREVIEW_ROUTE));
+    d.dialog.store(false, SeqCst);
+    assert!(rt
+        .run("again".into(), PREVIEW_ROUTE.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(d.actions().len(), 1);
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase154_inconclusive_probe_preserves_focus_retry_and_final_dialog_gate() {
+    for blocked in [false, true] {
+        let (rt, d, brain, _dir) = preview_fixture();
+        *d.focus_queue.lock().unwrap() = VecDeque::from([
+            Err(anyhow::anyhow!("Focus changed, run the step again")),
+            Ok(()),
+        ]);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, frame| {
+            *frame = view(&["Preferences"]);
+        }));
+        let result = tokio::select! {
+            result = rt.run("drift".into(), GOAL.into(), Origin::Local) => result,
+            _ = async {
+                for _ in 0..400 {
+                    if let Some(card) = rt.card() {
+                        d.dialog.store(blocked, SeqCst);
+                        rt.respond(&card.nonce, true).unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            } => panic!("stalled"),
+        };
+        assert!(d.focus_calls.load(SeqCst) >= 2, "{result:?}");
+        assert_eq!(result.is_err(), blocked, "{result:?}");
+        assert_eq!(d.actions().len(), usize::from(!blocked));
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase154_annotated_preview_uses_matching_scan_without_capture() -> Result<()> {
+    for case in ["same", "label", "context", "status", "unsafe"] {
+        let (rt, d, brain, _dir) = preview_fixture();
+        let mut review = view(&["More"]);
+        review.targets[0].context = "Workspace tools".into();
+        *d.steady_frame.lock().unwrap() = review.clone();
+        interrupt_first(&rt, &d).await?;
+        let mut monitor = review.clone();
+        monitor.targets[0].context.clear();
+        let mut status = button("", "Workspace tools", 140., 80.);
+        status.role = "AXStaticText".into();
+        monitor.scene_signals.push(status.clone());
+        *d.monitor_frame.lock().unwrap() = Some(monitor);
+        match case {
+            "label" => review.targets[0].label = "Next".into(),
+            "context" => review.targets[0].context = "Other tools".into(),
+            "status" => review.scene_signals.push(status),
+            "unsafe" => {
+                status.label = "Delete account".into();
+                review.scene_signals.push(status);
+            }
+            _ => (),
+        }
+        *d.steady_frame.lock().unwrap() = review;
+        let pixels = d.pixel_reads.load(SeqCst);
+        let result = rt.run("preview".into(), PREVIEW_ROUTE.into(), Origin::Local).await;
+        assert_eq!(result.is_ok(), case == "same", "{case}: {result:?}");
+        assert_eq!(d.preview_reads.load(SeqCst), if case == "same" { 2 } else { 1 });
+        assert_eq!(d.pixel_reads.load(SeqCst), pixels);
+        assert!(d.actions().is_empty() && rt.card().is_none());
+        assert_eq!(brain.call_count(), 0);
+    }
+    Ok(())
+}

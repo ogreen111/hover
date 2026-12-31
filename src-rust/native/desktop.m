@@ -1233,7 +1233,7 @@ static BOOL selectionMatches(AXUIElementRef app, pid_t pid, uint32_t wid, NSStri
 }
 
 // Unsupported optional attributes are normal. A failed AX request is inconclusive.
-static BOOL dialogAttributesClear(AXUIElementRef window) {
+static BOOL dialogAttributesClear(AXUIElementRef window, bool *modal) {
     for (NSString *key in @[@"AXSubrole", @"AXModal", @"AXSheets", @"AXChildren"]) {
         CFTypeRef raw = NULL;
         AXError status = AXUIElementCopyAttributeValue(window, (__bridge CFStringRef)key, &raw);
@@ -1241,17 +1241,28 @@ static BOOL dialogAttributesClear(AXUIElementRef window) {
         if (status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue) continue;
         if (status != kAXErrorSuccess || !value) return NO;
         if ([key isEqual:@"AXSubrole"]) {
-            if (![value isKindOfClass:NSString.class] || [value containsString:@"Dialog"] ||
-                [value isEqual:@"AXSheet"]) return NO;
+            if (![value isKindOfClass:NSString.class]) return NO;
+            if ([value containsString:@"Dialog"] || [value isEqual:@"AXSheet"]) {
+                if (modal) *modal = true;
+                return NO;
+            }
         } else if ([key isEqual:@"AXModal"]) {
+            if (modal && [value isEqual:@YES]) *modal = true;
             if (![value isEqual:@NO]) return NO;
         } else {
             if (![value isKindOfClass:NSArray.class]) return NO;
-            if ([key isEqual:@"AXSheets"] && [value count]) return NO;
+            if ([key isEqual:@"AXSheets"] && [value count]) {
+                if (modal) *modal = true;
+                return NO;
+            }
             for (id child in value) {
                 if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) return NO;
                 id role = attribute((__bridge AXUIElementRef)child, @"AXRole");
-                if (!role || [role isEqual:@"AXSheet"] || [role isEqual:@"AXDialog"]) return NO;
+                if (!role) return NO;
+                if ([role isEqual:@"AXSheet"] || [role isEqual:@"AXDialog"]) {
+                    if (modal) *modal = true;
+                    return NO;
+                }
             }
         }
     }
@@ -1309,7 +1320,7 @@ static NSArray *checkedField(int pid, uint32_t wid, NSString *owner, NSString *a
         CFGetTypeID((__bridge CFTypeRef)field) != AXUIElementGetTypeID()) return nil;
     AXUIElementRef win = (__bridge AXUIElementRef)window, el = (__bridge AXUIElementRef)field;
     if (!selectionMatches(app, pid, wid, owner, window, field) || browserWindowIsPrivate(win) ||
-        !dialogAttributesClear(win) || ![attribute(el, @"AXRole") isEqual:@"AXTextField"] ||
+        !dialogAttributesClear(win, NULL) || ![attribute(el, @"AXRole") isEqual:@"AXTextField"] ||
         ![attribute(el, @"AXEnabled") isEqual:@YES]) return nil;
     if (!fieldNamed(el, anchorName) || !fieldInWindow(el, win)) return nil;
     id anchor = field;
@@ -1377,7 +1388,7 @@ bool rd_fill_field(void *handle, const char *value, bool (*live)(const void *), 
     }
 }
 
-bool rd_check_dialog(int pid, uint32_t wid, const char *expectedApp) {
+bool rd_check_dialog(int pid, uint32_t wid, const char *expectedApp, bool *modal) {
     @autoreleasepool {
         if (pid <= 0 || pid == getpid() || !wid || !expectedApp || !AXIsProcessTrusted()) return false;
         NSString *owner = [NSString stringWithUTF8String:expectedApp];
@@ -1385,7 +1396,56 @@ bool rd_check_dialog(int pid, uint32_t wid, const char *expectedApp) {
         if ((active == getpid() ? atomic_load(&lastExternalApp) : active) != pid) return false;
         NSDictionary *front = top();
         if (!owner.length || ![front[@"app"] isEqual:owner] || [front[@"pid"] intValue] != pid ||
-            [front[@"id"] unsignedIntValue] != wid) return false;
+            ![front[@"id"] unsignedIntValue]) return false;
+        if ([front[@"id"] unsignedIntValue] != wid) {
+            // A separate sheet can explain a block, never authorize input.
+            if (!modal) return false;
+            NSDictionary *child = nil, *parentInfo = nil;
+            for (NSDictionary *entry in visibleWindows()) {
+                if ([entry[(id)kCGWindowOwnerPID] intValue] != pid ||
+                    ![entry[(id)kCGWindowLayer] isEqual:@0]) continue;
+                NSDictionary *info = windowInfo(entry);
+                if (!child) {
+                    if (![info isEqual:front]) return false;
+                    child = entry;
+                } else {
+                    if ([info[@"id"] unsignedIntValue] != wid || ![info[@"app"] isEqual:owner])
+                        return false;
+                    parentInfo = info;
+                    break;
+                }
+            }
+            if (!parentInfo) return false;
+            AXUIElementRef source = axApplication(pid, .1);
+            if (!source) return false;
+            id focus = attribute(source, @"AXFocusedWindow");
+            id parent = uniqueWindowForBounds(source, parentInfo, NO);
+            CFRelease(source);
+            pid_t actual = 0;
+            AXUIElementRef win = (__bridge AXUIElementRef)parent;
+            if (!win || CFGetTypeID(win) != AXUIElementGetTypeID() ||
+                AXUIElementGetPid(win, &actual) != kAXErrorSuccess || actual != pid ||
+                ![attribute(win, @"AXRole") isEqual:@"AXWindow"]) return false;
+            id sheets = attribute(win, @"AXSheets");
+            if (![sheets isKindOfClass:NSArray.class] || [sheets count] != 1) return false;
+            id sheet = [sheets firstObject];
+            AXUIElementRef element = (__bridge AXUIElementRef)sheet;
+            if (!element || CFGetTypeID(element) != AXUIElementGetTypeID() ||
+                AXUIElementGetPid(element, &actual) != kAXErrorSuccess || actual != pid ||
+                ![attribute(element, @"AXRole") isEqual:@"AXSheet"] ||
+                (![attribute(element, @"AXParent") isEqual:parent] &&
+                 ![attribute(element, @"AXWindow") isEqual:parent]) ||
+                !nearlySameFrame(axBounds(element), windowRect(child)) ||
+                (![focus isEqual:parent] && ![focus isEqual:sheet])) return false;
+            source = axApplication(pid, .1);
+            if (!source) return false;
+            BOOL stable = [attribute(source, @"AXFocusedWindow") isEqual:focus];
+            CFRelease(source);
+            active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+            if (stable && (active == getpid() ? atomic_load(&lastExternalApp) : active) == pid &&
+                [top() isEqual:front]) *modal = true;
+            return false;
+        }
         AXUIElementRef app = axApplication(pid, .1);
         if (!app) return false;
         id window = attribute(app, @"AXFocusedWindow");
@@ -1395,8 +1455,8 @@ bool rd_check_dialog(int pid, uint32_t wid, const char *expectedApp) {
         AXUIElementRef focused = (__bridge AXUIElementRef)window;
         pid_t actual = 0;
         if (AXUIElementGetPid(focused, &actual) != kAXErrorSuccess || actual != pid ||
-            ![attribute(focused, @"AXRole") isEqual:@"AXWindow"] || !dialogAttributesClear(focused))
-            return false;
+            ![attribute(focused, @"AXRole") isEqual:@"AXWindow"]) return false;
+        if (!dialogAttributesClear(focused, modal)) return false;
 
         app = axApplication(pid, .1);
         if (!app) return false;
@@ -1877,7 +1937,7 @@ static BOOL solePeer(AXUIElementRef app, id win) {
     return win && [windows isKindOfClass:NSArray.class] && [windows count] == 1 &&
         [windows[0] isEqual:win] && [attribute(app, @"AXHidden") isEqual:@NO] &&
         [attribute((__bridge AXUIElementRef)win, @"AXMinimized") isEqual:@NO] &&
-        dialogAttributesClear((__bridge AXUIElementRef)win);
+        dialogAttributesClear((__bridge AXUIElementRef)win, NULL);
 }
 
 static NSString *progressContext(NSArray *values) {
@@ -2481,7 +2541,7 @@ static id sampleWindow(NSDictionary *expected, CGRect bounds) {
         (![control isEqual:pin] && ![attribute(field, @"AXWindow") isEqual:pin]) ||
         ![attribute(win, @"AXRole") isEqual:@"AXWindow"] ||
         ![attribute(win, @"AXSubrole") isEqual:@"AXStandardWindow"] ||
-        ![attribute(win, @"AXModal") isEqual:@NO] || !dialogAttributesClear(win) ||
+        ![attribute(win, @"AXModal") isEqual:@NO] || !dialogAttributesClear(win, NULL) ||
         [attribute(field, @"AXSubrole") isEqual:@"AXSecureTextField"] ||
         !sampleProtectionClear(field) || !sampleProtectionClear(win) ||
         browserWindowIsPrivate(win) || ![pin isEqual:attribute(app, @"AXFocusedWindow")] ||
