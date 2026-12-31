@@ -1122,3 +1122,11 @@ Hover keeps only in-memory fingerprints for this comparison. Two fresh Accessibi
 On Mac in Safety mode, try “Where’s the icon right of Downloads?”, “Point to the button left of Total” or “Show me the icon under Status in the top right”. You can also say “above” or “below”. Use the exact visible text. Start with “Point to”, “Where is”, “Where’s”, “Highlight” or “Show me”. An area narrows the icon search, but Hover won’t skip over another visible item to reach it.
 
 Hover checks the active window twice through Accessibility. The text and the enabled, unnamed button or pressable image must share a parent and align within 80 points. Separate groups, duplicate labels, moving controls and ambiguous matches can prevent a highlight. Hover points without clicking or guessing what the icon does. This lookup uses no window images. The icon stays out of the click index and planner.
+
+### Phase 150 — Check a second app after Refresh Metrics
+
+In the Mac console, choose Device only, the local planner and Safety. Keep the source window in front and one standard window of the second app visible. Type “Click Refresh Metrics, done when Hover Peer says synced”. Replace Hover Peer with the exact app name. The button can be Refresh, Refresh Status or Refresh Metrics. Use its exact label. Other endings include “shows saved”, “shows an error” and “shows the progress bar reaching 100%”.
+
+Review both app names before Hover reads their Accessibility content. If the state already appears twice, Hover skips the click. Otherwise, review the single click separately. Hover restores focus to the approved source window and checks both windows again. Hover leaves the second app in the background and checks its state locally for up to five seconds. A verified state means Hover observed it twice. It cannot prove what caused the change. If verification fails, check both windows before trying again.
+
+For the synthetic fixture, compile the same fixture as “Hover Source” and “Hover Peer”. Start the peer with `--peer UUID` and the source with `--source UUID`, using the same fresh UUID. The click creates an empty temporary file named `hover-fixture-UUID`. The peer displays Synced about a second later. Remove that test file after the run.

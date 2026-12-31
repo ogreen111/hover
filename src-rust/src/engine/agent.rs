@@ -6,7 +6,7 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 use explicit::spatial::{visual, Condition};
 
-pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition)>> {
+pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition, Option<String>)>> {
     static MARKER: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bdone\s+when\b").unwrap());
     let Some(marker) = MARKER.find(text) else {
@@ -27,16 +27,50 @@ pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition)>> {
         .trim()
         .trim_end_matches(['.', '!'])
         .to_ascii_lowercase();
-    let goal = format!("tell me when {suffix}");
+    let mut peer = None;
+    let mut goal = format!("tell me when {suffix}");
+    if let Some((name, state)) = suffix
+        .split_once(" says ")
+        .or_else(|| suffix.split_once(" shows "))
+    {
+        if clause.is_some() && name != "it" && request.starts_with("click ") {
+            ensure!(
+                matches!(
+                    request,
+                    "click refresh" | "click refresh metrics" | "click refresh status"
+                ) && !name.is_empty()
+                    && name.len() <= 80
+                    && name.split_whitespace().collect::<Vec<_>>().join(" ") == name
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || " .-_".contains(c))
+                    && !guard::danger(name)
+                    && !guard::injected(name),
+                "Use Refresh, Refresh Metrics or Refresh Status and one exact app name."
+            );
+            peer = Some(text[marker.end()..].trim()[..name.len()].to_owned());
+            let phrase = match state {
+                "saved" | "synced" => format!("it says {state}"),
+                "an error" => "an error appears".into(),
+                "the progress bar reaching 100%"
+                | "the progress bar reaches 100%"
+                | "the progress bar at 100%" => "the progress bar reaches 100%".into(),
+                _ => bail!("Unsupported peer state."),
+            };
+            goal = format!("tell me when {phrase}");
+        }
+    }
     let condition = Condition::parse(&goal)
         .filter(|(n, c)| *n == goal.len() && *c != Condition::LoadingStopped);
-    // A named click reserves even a malformed finish. For other actions,
-    // require an explicit delimiter and a complete supported screen state.
+    // A direct named click reserves malformed finishes. Other actions
+    // need a comma so literal message and search text keep their routes.
     static ACTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^(?:(?:double|right)[- ]?)?(?:click|tap|press|select|hit|push|launch|open|visit|navigate|go to|scroll|drag)\s").unwrap()
     });
     if button.is_none()
-        && (clause.is_none() || condition.is_none() || !ACTION.is_match(action))
+        && (clause.is_none()
+            || !ACTION.is_match(action)
+            || (condition.is_none() && !suffix.contains(" says ") && !suffix.contains(" shows ")))
     {
         return Ok(None);
     }
@@ -50,7 +84,15 @@ pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition)>> {
         .context("Use one safe, named button in the active window.")?;
     let (_, condition) = condition
         .context("Use one supported positive screen state after done when.")?;
-    Ok(Some((step, condition)))
+    Ok(Some((step, condition, peer)))
+}
+
+#[derive(PartialEq)]
+pub(super) struct Peer {
+    source: WindowInfo,
+    other: WindowInfo,
+    prefs: Prefs,
+    sequence: u64,
 }
 
 pub(super) struct FinderCheckpoint {
@@ -1371,6 +1413,161 @@ impl Run<'_> {
         bail!("The app opened without a usable window. Open a document and repeat just the remaining step. No follow-up input sent.")
     }
 
+    fn peer_windows(&self, name: &str) -> Result<Peer> {
+        let engine = self.engine;
+        let prefs = engine.preferences();
+        ensure!(
+            engine.lock.live(self.ticket)
+                && prefs.local_only
+                && prefs.screen
+                && prefs.vessel == crate::settings::Vessel::Local
+                && *engine.mode.lock().unwrap() == Mode::Drive
+                && std::env::var_os("REFLEXDESK_TARGET_PID").is_none(),
+            "Peer checks require local Safety."
+        );
+        let dev = &engine.device;
+        let front = dev.observe_front_window().context("Missing source.")?;
+        let displays = dev.accessibility_windows()?;
+        let windows = || displays.iter().flat_map(|d| &d.windows);
+        let source = windows()
+            .find(|w| (w.pid, w.id) == front)
+            .context("Missing source.")?;
+        let mut matches = windows().filter(|w| w.app == name);
+        let other = matches
+            .next()
+            .context("Open the named peer window first.")?;
+        ensure!(
+            matches.next().is_none()
+                && other.pid != source.pid
+                && source.app != name
+                && windows().filter(|w| w.pid == other.pid).count() == 1,
+            "Use one visible window in a different app."
+        );
+        let keys = engine.secrets();
+        for w in [source, other] {
+            ensure!(
+                w.pid != 0
+                    && w.id != 0
+                    && w.bounds.valid()
+                    && !w.app.is_empty()
+                    && !navigation::is_browser(&w.app)
+                    && !guard::private_window(w)
+                    && !guard::sensitive_window(w)
+                    && [&w.app, &w.title]
+                        .iter()
+                        .all(|s| !s.contains(char::is_control)
+                            && !guard::injected(s)
+                            && !guard::danger(s)
+                            && !keys.redactor.secret(s)),
+                "Unsafe window."
+            );
+        }
+        Ok(Peer {
+            source: source.clone(),
+            other: other.clone(),
+            prefs,
+            sequence: engine.lock.sequence(),
+        })
+    }
+
+    fn check_peer(&self, pin: &Peer) -> Result<()> {
+        ensure!(
+            self.engine.lock.live(self.ticket) && self.engine.lock.sequence() == pin.sequence,
+            "Peer check interrupted."
+        );
+        let current = self.peer_windows(&pin.other.app)?;
+        ensure!(current.sequence == pin.sequence, "Peer check interrupted.");
+        ensure!(current == *pin, "Reviewed windows changed.");
+        Ok(())
+    }
+
+    pub(super) fn check_peer_focus(
+        &self,
+        window: &WindowInfo,
+        approved: bool,
+    ) -> Result<Option<u64>> {
+        if let Some(pin) = &self.peer {
+            ensure!(
+                approved && *window == pin.source,
+                "Missing approved source."
+            );
+            self.check_peer(pin)?;
+            return Ok(Some(pin.sequence));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn authorize_peer(
+        &mut self,
+        c: &Session<'_>,
+        name: &str,
+        condition: Condition,
+        action: &str,
+    ) -> Result<()> {
+        let mut pin = self.peer_windows(name)?;
+        ensure!(
+            pin.prefs == *c.p
+                && self
+                    .confirmed_window
+                    .as_ref()
+                    .is_none_or(|w| (w.pid, w.id) == (pin.source.pid, pin.source.id)),
+            "Source changed."
+        );
+        self.review(Review {
+            nonce: Uuid::new_v4().to_string(),
+            req_id: self.id.clone(),
+            label: "Allow local window checks?".into(),
+            context: format!("{} and {}", pin.source.app, pin.other.app),
+            reason: format!(
+                "Read {} and check {} for {}. Review “{action}” separately. No input to {}.",
+                pin.source.app,
+                name,
+                condition.description(),
+                name
+            ),
+            details: "Local accessibility text only. Cancel if either app is unexpected.".into(),
+            probability: 1.,
+            rect: Rect::default(),
+            expires: review_expiry(),
+        })
+        .await?;
+        // Entering and approving a review each advance the interlock once.
+        pin.sequence = pin.sequence.wrapping_add(2);
+        self.check_peer(&pin)?;
+        self.peer = Some(pin);
+        Ok(())
+    }
+
+    pub(super) async fn finish_seen(
+        &self,
+        condition: Condition,
+        source: &Frame,
+        settling: bool,
+    ) -> Result<bool> {
+        let Some(pin) = &self.peer else {
+            return condition.seen(source);
+        };
+        let start = Instant::now();
+        self.check_peer(pin)?;
+        ensure!(source.window == pin.source, "Reviewed windows changed.");
+        let dev = self.engine.device.clone();
+        let window = pin.other.clone();
+        let mut frame = tokio::task::spawn_blocking(move || dev.observe_peer_window(&window))
+            .await?
+            .map_err(|_| anyhow::anyhow!("Peer unavailable."))?;
+        self.check_peer(pin)?;
+        ensure!(frame.window == pin.other, "Reviewed windows changed.");
+        ensure!(
+            !frame.restricted && frame.jpeg.is_empty() && start.elapsed() < Duration::from_secs(5),
+            "Peer check unsafe or stale."
+        );
+        frame.index()?;
+        let frame = self.engine.check_observation(frame, start)?;
+        ensure!(guard::injection_region(&frame).is_none(), "Unsafe peer.");
+        self.safe_finish_frame(&frame)?;
+        condition.peer_seen(&frame, settling)
+    }
+
     pub(super) async fn finish_read(&mut self, pin: Option<&WindowInfo>) -> Result<Frame> {
         let engine = self.engine;
         let check = || -> Result<()> {
@@ -1386,6 +1583,10 @@ impl Run<'_> {
             engine.device.require_control()
         };
         check()?;
+        if let Some(peer) = &self.peer {
+            self.check_peer(peer)?;
+        }
+        let pin = pin.or_else(|| self.peer.as_ref().map(|p| &p.source));
         let expected = pin
             .map(|w| (w.pid, w.id))
             .or_else(|| self.confirmed_window.as_ref().map(|w| (w.pid, w.id)));
@@ -1423,11 +1624,19 @@ impl Run<'_> {
         );
         frame.index()?;
         let frame = engine.check_observation(frame, start)?;
-        let frame = self.check_agent_frame(frame)?;
-        let keys = engine.secrets();
         ensure!(
-            pin.is_none_or(|w| *w == frame.window)
-                && !navigation::is_browser(&frame.window.app)
+            pin.is_none_or(|w| *w == frame.window),
+            "Finish window changed."
+        );
+        let frame = self.check_agent_frame(frame)?;
+        self.safe_finish_frame(&frame)?;
+        Ok(frame)
+    }
+
+    fn safe_finish_frame(&self, frame: &Frame) -> Result<()> {
+        let keys = self.engine.secrets();
+        ensure!(
+            !navigation::is_browser(&frame.window.app)
                 && frame.document.is_none()
                 && frame.page_digest.is_empty()
                 && frame.x_page.url.is_empty()
@@ -1450,7 +1659,7 @@ impl Run<'_> {
                     .any(|t| guard::injected(&t.label) || guard::injected(&t.context)),
             "Cannot verify a complete safe native window."
         );
-        Ok(frame)
+        Ok(())
     }
 
     async fn finish_pair(
@@ -1460,10 +1669,17 @@ impl Run<'_> {
     ) -> Result<(Frame, bool)> {
         let sequence = self.engine.lock.sequence();
         let first = self.finish_read(pin).await?;
-        let before = condition.seen(&first)?;
+        let before = self.finish_seen(condition, &first, pin.is_some()).await?;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let second = self.finish_read(Some(&first.window)).await?;
-        let after = condition.seen(&second)?;
+        let after = self.finish_seen(condition, &second, pin.is_some()).await?;
+        if self.peer.is_some() && pin.is_none() {
+            ensure!(
+                first.targets == second.targets
+                    && first.content_identity() == second.content_identity(),
+                "Source changed."
+            );
+        }
         ensure!(
             first.source == second.source && self.engine.lock.sequence() == sequence,
             "Finish evidence changed."
@@ -1489,6 +1705,7 @@ impl Run<'_> {
         let verified = loop {
             let pair = self.finish_pair(condition, Some(window));
             let matched = match tokio::time::timeout_at(deadline, pair).await {
+                Ok(Err(_)) if self.peer.is_some() && steps != 0 => break false,
                 Ok(read) => read?.1,
                 Err(_) => break false,
             };
@@ -1526,7 +1743,12 @@ impl Run<'_> {
         } else {
             "Finish condition not verified"
         };
-        let answer = format!("{status}: {}.", condition.description());
+        let sent = if self.peer.is_some() && steps != 0 {
+            "Clicked once. "
+        } else {
+            ""
+        };
+        let answer = format!("{sent}{status}: {}.", condition.description());
         self.log(
             if verified { "verified" } else { "unverified" },
             &answer,
@@ -1610,7 +1832,14 @@ impl Run<'_> {
                 "steps":0,"verified":true,"executed":false}),
                 );
             }
-            step.click_candidates(&frame)?;
+            let targets = step.click_candidates(&frame)?;
+            if self.peer.is_some() {
+                ensure!(
+                    matches!(targets.as_slice(),[t] if t.role=="AXButton" && !t.editable && !guard::danger(&t.context)
+                        && step.goal.strip_prefix("Click ").is_some_and(|label| t.label.eq_ignore_ascii_case(label))),
+                    "Use one safe native button with the exact requested label."
+                );
+            }
             cached_after = Some(frame);
         }
 
@@ -1907,6 +2136,7 @@ impl Run<'_> {
             if let (Some(condition), Some(step)) = (self.finish, &finish_step) {
                 let frame = observed.as_ref().context("No pinned finish window.")?;
                 match &mv {
+                    AgentMove::Done { .. } if self.peer.is_some()=>bail!("No click sent."),
                     AgentMove::Done { .. } => return self.finish_result(condition, &frame.window, 0).await,
                     AgentMove::Click { target: Some(id), double: false, .. } => {
                         ensure!(matches!(step.click_candidates(frame)?.as_slice(), [t] if t.id == *id),
@@ -2338,6 +2568,12 @@ impl Run<'_> {
             let commits =
                 guard::commits(&action) && !(looked_up && matches!(action.gesture, Gesture::Enter));
             let here = (f.window.pid, f.window.id);
+            if self.peer.is_some() {
+                ensure!(
+                    !commits && matches!(action.gesture, Gesture::Click),
+                    "Only a non-committing click is supported."
+                );
+            }
             // After a committing input whose outcome is unconfirmed, only scrolling is safe here.
             ensure!(
                 unresolved != Some(here) || matches!(action.gesture, Gesture::Scroll { .. }),
@@ -2737,6 +2973,9 @@ impl Run<'_> {
         }
         engine.device.require_control()?;
         let verdict = match verdict {
+            Verdict::Allow if self.peer.is_some() => {
+                Verdict::Confirm(format!("Review the single {} click.", action.target.label))
+            }
             Verdict::Allow if self.correction_pin.is_some() => {
                 Verdict::Confirm("Review the corrected step.".into())
             }
@@ -2806,6 +3045,9 @@ impl Run<'_> {
                 self.review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)))
                     .await?
             };
+            if let Some(peer) = &mut self.peer {
+                peer.sequence = peer.sequence.wrapping_add(2);
+            }
             if let Some(t) = self.tick.as_mut() {
                 *t += waiting.elapsed()
             }
@@ -3532,5 +3774,45 @@ mod tests {
             change(&mut altered);
             assert!(literal(&altered).is_none());
         }
+    }
+}
+
+#[test]
+fn phase150_literal_no_comma() {
+    for text in [
+        "Open Messages and tell Sam I'll be done when the build shows green",
+        "Click the search field and enter done when Sam says yes",
+    ] {
+        assert!(matches!(finish_request(text), Ok(None)), "{text}");
+    }
+}
+
+#[test]
+fn phase150_router() {
+    for state in [
+        "says synced",
+        "shows saved",
+        "shows an error",
+        "shows the progress bar reaching 100%",
+    ] {
+        let text = format!("Click Refresh Metrics, done when Hover Peer {state}");
+        let (step, _, name) = finish_request(&text).unwrap().unwrap();
+        assert_eq!(name.as_deref(), Some("Hover Peer"));
+        assert!(!step.goal.contains("Peer"));
+        assert!(
+            finish_request(&format!("tell Sam done when Hover Peer {state}"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    for text in [
+        "Click Send, done when Hover Peer says synced",
+        "Click Refresh All, done when Hover Peer says synced",
+        "Click Refresh Status done when Hover Peer says synced",
+        "Click Refresh Metrics, done when Hover Peer says synced then send",
+        "Click Refresh Metrics done when Hover Peer shows saved",
+        "Open Mail, done when Hover Peer says synced",
+    ] {
+        assert!(finish_request(text).is_err(), "{text}");
     }
 }

@@ -408,6 +408,22 @@ static void checkPickedWindow(void) {
     assert(raw && strstr(raw, "Selected body") && !strstr(raw, "Wrong window"));
     assert(strstr(raw, "\"scene_signals\":[]"));
     rd_free(raw);
+    NSMutableDictionary *peer = [picked mutableCopy];
+    peer[@"AXMinimized"] = @NO;
+    currentApp = @{@"AXHidden":@NO, @"AXFocusedWindow":front, @"AXWindows":@[peer]};
+    raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true);
+    assert(raw && strstr(raw, "AXStaticText") && !strstr(raw, "Wrong window"));
+    rd_free(raw);
+    peer[@"AXSheets"] = @[front];
+    assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true));
+    [peer removeObjectForKey:@"AXSheets"];
+    peer[@"AXMinimized"] = @YES;
+    assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true));
+    peer[@"AXMinimized"] = @NO;
+    currentApp = @{@"AXHidden":@YES, @"AXWindows":@[peer]};
+    assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true));
+    currentApp = @{@"AXHidden":@NO, @"AXWindows":@[peer,front]};
+    assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true));
     // Monitoring uses the focused window even without a picker list.
     currentApp = @{@"AXFocusedWindow":picked};
     raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, true, false);

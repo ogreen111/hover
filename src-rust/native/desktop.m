@@ -1870,6 +1870,16 @@ static id pickedWindow(AXUIElementRef app, CGRect bounds) {
     return selected;
 }
 
+// A monitored pick is read-only. Never enable manual accessibility or
+// fall back to a focused window, even when the selected tree is unavailable.
+static BOOL solePeer(AXUIElementRef app, id win) {
+    id windows = attribute(app, @"AXWindows");
+    return win && [windows isKindOfClass:NSArray.class] && [windows count] == 1 &&
+        [windows[0] isEqual:win] && [attribute(app, @"AXHidden") isEqual:@NO] &&
+        [attribute((__bridge AXUIElementRef)win, @"AXMinimized") isEqual:@NO] &&
+        dialogAttributesClear((__bridge AXUIElementRef)win);
+}
+
 static NSString *progressContext(NSArray *values) {
     if (values.count != 4 || ([values[3] isKindOfClass:NSNumber.class] && [values[3] boolValue]))
         return nil;
@@ -1903,8 +1913,9 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
         if (picked) {
             // Electron may not list its windows until manual accessibility
             // is enabled. Never probe the focused window for readiness here.
-            BOOL waitForTree = requestTree(app, pid, YES);
+            BOOL waitForTree = !monitor && requestTree(app, pid, YES);
             win = pickedWindow(app, bounds);
+            if (monitor && !solePeer(app, win)) win = nil;
             if (win && waitForTree) {
                 CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
                 while (!windowTreeReady(win) && CFAbsoluteTimeGetCurrent() - start < 1.5) usleep(40000);
@@ -2182,6 +2193,13 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
                     }
                 }
             }
+        }
+        if (picked && monitor) {
+            AXUIElementRef again = axApplication(pid, 0.12);
+            if (!again) return NULL;
+            BOOL stable = solePeer(again, win);
+            CFRelease(again);
+            if (!stable) return NULL;
         }
         if (picked && !nearlySameFrame(axBounds((__bridge AXUIElementRef)win), bounds)) return NULL;
         return encoded(@{

@@ -9,6 +9,55 @@ pub(in crate::engine) enum Condition {
 }
 
 impl Condition {
+    pub(in crate::engine) fn peer_seen(
+        self,
+        frame: &Frame,
+        settling: bool,
+    ) -> anyhow::Result<bool> {
+        let scene = Scene::read(frame, "");
+        anyhow::ensure!(!scene.dialog() && !scene.menu, "Peer obscured.");
+        match self {
+            Self::Maximum => {
+                let bars = frame
+                    .scene_signals
+                    .iter()
+                    .chain(&frame.targets)
+                    .filter(|t| {
+                        matches!(
+                            t.role.to_ascii_lowercase().trim_start_matches("ax"),
+                            "progressindicator" | "progressbar"
+                        )
+                    })
+                    .count();
+                if bars == 0 {
+                    return Ok(false);
+                }
+                anyhow::ensure!(
+                    bars == 1 && scene.progress.is_some(),
+                    "Need one readable peer progress bar."
+                );
+            }
+            Self::Indicator(name) => {
+                let family = if name == "Saved" {
+                    ["Saved", "Saving", "Save failure"]
+                } else {
+                    ["Synced", "Syncing", "Sync failure"]
+                };
+                anyhow::ensure!(
+                    settling
+                        || family
+                            .iter()
+                            .filter(|s| scene.indicators.contains(**s))
+                            .count()
+                            <= 1,
+                    "Ambiguous peer indicators."
+                );
+            }
+            _ => {}
+        }
+        Ok(self.matches(&scene, None))
+    }
+
     pub(in crate::engine) fn parse(request: &str) -> Option<(usize, Self)> {
         let goal = request
             .strip_prefix("tell me when ")

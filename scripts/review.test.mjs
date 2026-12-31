@@ -506,3 +506,19 @@ test('phase148 Finder hints expire without resuming or altering a newer review',
   assert.doesNotMatch(reason.textContent, /Go back/)
   assert.doesNotMatch(target.placeholder, /Go back/)
 })
+
+test('Phase 150 shows both apps before access and a separate one-time click', () => {
+  const ui = reviewUI()
+  const card = {
+    nonce: 'access', label: 'Allow local window checks?', context: 'Hover Source and Hover Peer',
+    reason: 'Read Hover Source and check Hover Peer for Synced. Review “Click refresh metrics” separately. No input to Hover Peer.',
+    rect: { w: 0, h: 0 }, expires: Date.now() + 45000, probability: 1,
+  }
+  ui.displayReview(card)
+  assert.equal(ui.$('#review-context').textContent, card.context)
+  assert.equal(ui.$('#reason').textContent, card.reason)
+  assert.equal(ui.$('[data-action="change-target"]').hidden, true)
+  ui.displayReview({ ...card, nonce: 'click', label: 'Click Refresh Metrics', context: 'Hover Source', rect: { w: 100, h: 24 }, reason: 'Review the single Refresh Metrics click.' })
+  assert.equal(ui.$('#review-context').textContent, 'Hover Source')
+  assert.equal(ui.$('#review-verb').textContent, 'Approve once')
+})

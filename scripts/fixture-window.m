@@ -10,6 +10,16 @@
 //   clang -fobjc-arc -framework Cocoa scripts/fixture-window.m -o /tmp/hover-fixture
 //   /tmp/hover-fixture
 #import <Cocoa/Cocoa.h>
+#import <fcntl.h>
+#import <unistd.h>
+
+// Run "Hover Peer" --peer UUID and "Hover Source" --source UUID with
+// the same fresh uuidgen value. No caller-supplied filesystem paths.
+static NSString *syncPath(const char *token) {
+    NSUUID *key = [[NSUUID alloc] initWithUUIDString:@(token)];
+    return key ? [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"hover-fixture-" stringByAppendingString:key.UUIDString]] : nil;
+}
 
 // --icons supplies one match, two ambiguous siblings and a close non-sibling.
 static void addIcons(NSView *view) {
@@ -45,12 +55,41 @@ static void addIcons(NSView *view) {
 @interface Board : NSObject <NSApplicationDelegate>
 @property(strong) NSWindow *window;
 @property(assign) BOOL icons;
+@property(copy) NSString *signalPath;
+@property(assign) BOOL peer;
+@property(strong) NSTextField *status;
+
 @property(copy) NSString *overlayMode;
 @property(assign) NSRect overlayRect;
 @end
 
 @implementation Board
+- (void)addSyncControls:(NSView *)root {
+    if (self.peer) {
+        self.status = [NSTextField labelWithString:@"Waiting"];
+        self.status.frame = NSMakeRect(40, 90, 200, 30);
+        [root addSubview:self.status];
+        [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+            if (access(self.signalPath.fileSystemRepresentation, F_OK) != 0) return;
+            [timer invalidate];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                self.status.stringValue = @"Synced";
+                printf("{\"synced\":true}\n");
+                fflush(stdout);
+            });
+        }];
+    } else {
+        NSButton *refresh = [NSButton buttonWithTitle:@"Refresh Metrics" target:self action:@selector(press:)];
+        refresh.frame = NSMakeRect(40, 90, 180, 36);
+        [root addSubview:refresh];
+    }
+}
 - (void)press:(NSButton *)sender {
+    if (self.signalPath) {
+        int fd = open(self.signalPath.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0) return;
+        close(fd);
+    }
     printf("{\"clicked\":\"%s\"}\n", sender.title.UTF8String);
     fflush(stdout);
     [sender removeFromSuperview];
@@ -82,9 +121,13 @@ static void addIcons(NSView *view) {
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     self.window.title = @"Hover Fixture";
+    if (self.signalPath) {
+        self.window.title = self.peer ? @"Hover Peer" : @"Hover Source";
+        [self addSyncControls:self.window.contentView];
+    }
     if (self.icons) addIcons(self.window.contentView);
     NSArray<NSString *> *titles = @[ @"Refresh", @"Export", @"Archive", @"Preview" ];
-    for (NSUInteger i = 0; !self.icons && i < titles.count; i++) {
+    for (NSUInteger i = 0; !self.signalPath && !self.icons && i < titles.count; i++) {
         NSButton *button = [NSButton buttonWithTitle:titles[i] target:self action:@selector(press:)];
         button.frame = NSMakeRect(40 + i * 170, 90, 140, 36);
         [self.window.contentView addSubview:button];
@@ -106,6 +149,11 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         Board *board = [Board new];
+        if (argc >= 2 && (!strcmp(argv[1], "--peer") || !strcmp(argv[1], "--source"))) {
+            if (argc != 3 || !(board.signalPath = syncPath(argv[2])) ||
+                access(board.signalPath.fileSystemRepresentation, F_OK) == 0) return 2;
+            board.peer = !strcmp(argv[1], "--peer");
+        }
         board.icons = argc == 2 && strcmp(argv[1], "--icons") == 0;
         if (argc >= 6 && (strcmp(argv[1], "--overlay=passthrough") == 0 ||
                           strcmp(argv[1], "--overlay=opaque") == 0)) {

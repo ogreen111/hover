@@ -15,6 +15,11 @@ struct Device {
     visual_case: &'static str,
     area_reads: AtomicUsize,
     area_seen: tokio::sync::Notify,
+    // 0 closed, 1 sync after click, 2 duplicate, 3 already synced, 4 unchanged, 5 protected.
+    peer_case: AtomicUsize,
+    peer_reads: AtomicUsize,
+    peer_after: AtomicUsize,
+    peer_focus: AtomicUsize,
     finish_samples: Mutex<VecDeque<&'static str>>,
     incomplete: AtomicUsize,
     settling: tokio::sync::Notify,
@@ -216,9 +221,100 @@ impl DesktopDriver for Device {
                 SeqCst,
             );
         }
+        if self.peer_case.load(SeqCst) != 0 {
+            assert_eq!((w.pid, w.id), (17, 6));
+            ensure!(self.peer_focus.load(SeqCst) == 0, "Hover still owns focus");
+        }
         self.window.dispatch(w, action, lock, t)
     }
+    fn accessibility_windows(&self) -> Result<Vec<Display>> {
+        let source = WindowInfo {
+            pid: 17,
+            id: 6,
+            app: "Notes".into(),
+            title: "Weekly".into(),
+            bounds: Rect {
+                x: 0.,
+                y: 0.,
+                w: 1000.,
+                h: 700.,
+            },
+        };
+        let other = WindowInfo {
+            app: "Hover Peer".into(),
+            title: "Fixture".into(),
+            pid: 18,
+            id: 7,
+            ..source.clone()
+        };
+        let mut windows = vec![source];
+        match self.peer_case.load(SeqCst) {
+            0 => {}
+            2 => windows.extend([other.clone(), WindowInfo { id: 8, ..other }]),
+            _ => windows.push(other),
+        }
+        Ok(vec![Display {
+            windows,
+            ..Default::default()
+        }])
+    }
+    fn observe_peer_window(&self, window: &WindowInfo) -> Result<Frame> {
+        assert_eq!(window.pid, 18);
+        self.peer_reads.fetch_add(1, SeqCst);
+        let mut frame = self.window.observe(false)?;
+        frame.window = window.clone();
+        frame.targets.clear();
+        let case = self.peer_case.load(SeqCst);
+        frame.restricted = case == 5;
+        let sent = self.window.writes.load(SeqCst) > 0;
+        let n = if sent {
+            self.peer_after.fetch_add(1, SeqCst)
+        } else {
+            0
+        };
+        if case == 7 || (case == 6 && sent && n == 1) {
+            frame.scene_signals.push(Target {
+                role: "AXStatus".into(),
+                label: "Syncing".into(),
+                rect: window.bounds,
+                ..Default::default()
+            });
+        }
+        if case == 8 && sent || case == 9 || case == 10 {
+            let bar = Target {
+                role: "AXProgressIndicator".into(),
+                context: if case == 9 {
+                    String::new()
+                } else {
+                    "progress:100".into()
+                },
+                rect: window.bounds,
+                ..Default::default()
+            };
+            frame.scene_signals.push(bar.clone());
+            if case == 10 {
+                frame.scene_signals.push(bar);
+            }
+        }
+        if case == 3 || case == 7 || (matches!(case, 1 | 6 | 11 | 12) && sent) {
+            frame.scene_signals.push(Target {
+                role: "AXStatus".into(),
+                label: "Synced".into(),
+                rect: Rect {
+                    x: 180.,
+                    y: 30.,
+                    w: 80.,
+                    h: 20.,
+                },
+                ..Default::default()
+            });
+        }
+        Ok(frame)
+    }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
+        if self.peer_focus.load(SeqCst) == 2 {
+            return Some((19, 8));
+        }
         (!self.finish_samples.lock().unwrap().is_empty()).then_some((17, 6))
     }
     fn visual_sample(&self, window: &WindowInfo) -> Result<Vec<u8>> {
@@ -247,6 +343,16 @@ impl DesktopDriver for Device {
         assert_eq!(pin, (17, 6));
         self.observations.fetch_add(1, SeqCst);
         let mut frame = self.window.observe(false)?;
+        if self.peer_case.load(SeqCst) != 0 {
+            for target in &mut frame.targets {
+                target.role = "AXButton".into();
+                match self.peer_case.load(SeqCst) {
+                    11 => target.label = "Refresh".into(),
+                    12 => target.label = "Refresh Status".into(),
+                    _ => {}
+                }
+            }
+        }
         let mut samples = self.finish_samples.lock().unwrap();
         let sample = if samples.len() > 1 {
             samples.pop_front().unwrap()
@@ -763,6 +869,10 @@ impl DesktopDriver for Device {
         Ok(())
     }
     fn focus(&self, window: &WindowInfo) -> Result<()> {
+        if self.peer_case.load(SeqCst) != 0 {
+            assert_eq!((window.pid, window.id), (17, 6));
+            self.peer_focus.store(0, SeqCst);
+        }
         let call = self.focus_calls.fetch_add(1, SeqCst) + 1;
         if self.field_prepares.load(SeqCst) > 0 {
             assert_eq!(
@@ -9906,5 +10016,206 @@ async fn phase148_variants_and_compounds_on_both_surfaces() {
             assert_eq!(lab.clicks(), 1);
             assert_eq!(lab.plan.histories.lock().unwrap().len(), 2);
         }
+    }
+}
+
+const PEER: &str = "Click Refresh Metrics, done when Hover Peer says synced";
+
+#[tokio::test]
+async fn phase150_peer_review_and_verification() {
+    for case in [1, 3, 4, 5] {
+        let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+        lab.d.peer_case.store(case, SeqCst);
+        let mut task = lab.start(PEER, Origin::Local);
+        let card = tokio::select! {r=lab.review()=>r,out=&mut task=>panic!("access {out:?}")};
+        assert!(card.context.contains("Hover Peer"));
+        assert_eq!(
+            (
+                lab.d.observations.load(SeqCst),
+                lab.d.peer_reads.load(SeqCst)
+            ),
+            (0, 0)
+        );
+        lab.rt.respond(&card.nonce, true).unwrap();
+        if case == 5 {
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(lab.clicks(), 0);
+            continue;
+        }
+        if case != 3 {
+            let click = tokio::select! {r=lab.review()=>r,out=&mut task=>panic!("click {out:?}")};
+            assert_ne!(click.nonce, card.nonce);
+            assert_eq!(lab.clicks(), 0);
+            assert!(lab.d.peer_reads.load(SeqCst) >= 2);
+            lab.rt.respond(&click.nonce, true).unwrap();
+        }
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result["verified"], case != 4, "{result}");
+        assert_eq!(lab.clicks(), usize::from(case != 3));
+        assert_eq!(lab.screens().len(), lab.clicks());
+        assert!(lab
+            .plan
+            .prior
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| !p.0.contains("Peer")));
+    }
+}
+
+#[tokio::test]
+async fn phase150_closed_ambiguous_or_lost_peer() {
+    for case in [0, 2] {
+        let lab = finish_lab(&[""], vec![]);
+        lab.d.peer_case.store(case, SeqCst);
+        assert!(lab.run(PEER).await.is_err());
+        assert_eq!(lab.d.peer_reads.load(SeqCst), 0);
+    }
+    let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+    lab.d.peer_case.store(1, SeqCst);
+    let task = lab.start(PEER, Origin::Local);
+    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+    let click = lab.review().await;
+    lab.d.peer_case.store(0, SeqCst);
+    lab.rt.respond(&click.nonce, true).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
+async fn phase150_cancel_access_and_stop_after_dispatch() {
+    for allow in [false, true] {
+        let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+        lab.d.peer_case.store(4, SeqCst);
+        let task = lab.start(PEER, Origin::Local);
+        lab.rt.respond(&lab.review().await.nonce, allow).unwrap();
+        if allow {
+            lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), lab.d.settling.notified())
+                .await
+                .unwrap();
+            lab.rt.stop();
+        }
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(lab.clicks(), usize::from(allow));
+        if !allow {
+            assert_eq!(
+                lab.d.observations.load(SeqCst) + lab.d.peer_reads.load(SeqCst),
+                0
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase150_planner_cannot_claim_success_or_switch_apps() {
+    for proposal in [done(), launch()] {
+        let lab = finish_lab(&[""], vec![proposal]);
+        lab.d.peer_case.store(1, SeqCst);
+        let task = lab.start(PEER, Origin::Local);
+        lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!((lab.clicks(), lab.launches()), (0, 0));
+    }
+}
+
+async fn peer_review(
+    lab: &Scenario,
+    goal: &str,
+    case: usize,
+) -> tokio::task::JoinHandle<Result<Value>> {
+    lab.d.peer_case.store(case, SeqCst);
+    let task = lab.start(goal, Origin::Local);
+    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+    task
+}
+
+#[tokio::test]
+async fn phase150_focus_after_review() {
+    for focus in [2, 1] {
+        let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+        let task = peer_review(&lab, PEER, 1).await;
+        let card = lab.review().await;
+        lab.d.peer_focus.store(focus, SeqCst);
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = task.await.unwrap();
+        if focus == 2 {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap()["verified"], true);
+        }
+        assert_eq!(lab.clicks(), usize::from(focus == 1));
+        assert_eq!(lab.d.focus_calls.load(SeqCst), lab.clicks());
+    }
+}
+
+#[tokio::test]
+async fn phase150_mixed_indicators_reset_only_after_dispatch() {
+    for case in [7, 6] {
+        let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+        let task = peer_review(&lab, PEER, case).await;
+        if case == 7 {
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(lab.clicks(), 0);
+            continue;
+        }
+        lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+        assert_eq!(task.await.unwrap().unwrap()["verified"], true);
+        assert_eq!(lab.clicks(), 1);
+        assert!(lab.d.peer_after.load(SeqCst) >= 4);
+    }
+}
+
+#[tokio::test]
+async fn phase150_progress_absent_then_complete() {
+    for case in [9, 10, 8] {
+        let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+        let mut task = peer_review(
+            &lab,
+            &PEER.replace("says synced", "shows the progress bar reaching 100%"),
+            case,
+        )
+        .await;
+        if case != 8 {
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(lab.clicks(), 0);
+            continue;
+        }
+        let card = tokio::select! {r=lab.review()=>r,res=&mut task=>panic!("{res:?}")};
+        lab.rt.respond(&card.nonce, true).unwrap();
+        assert_eq!(task.await.unwrap().unwrap()["verified"], true);
+        assert_eq!(lab.clicks(), 1);
+        assert!(lab.d.peer_after.load(SeqCst) >= 2);
+    }
+}
+
+#[tokio::test]
+async fn phase150_intervention_before_focus() {
+    let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+    let task = peer_review(&lab, PEER, 1).await;
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    lab.rt.lock.pause();
+    assert!(lab.rt.resume());
+    let err = task.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("interrupted"), "{err}");
+    assert_eq!((lab.clicks(), lab.d.focus_calls.load(SeqCst)), (0, 0));
+}
+
+#[tokio::test]
+async fn phase150_exact_refresh_variants() {
+    for (case, label) in [(11, "Refresh"), (12, "Refresh Status"), (1, "Refresh")] {
+        let lab = finish_lab(&[""], vec![click(label)]);
+        let task = peer_review(&lab, &PEER.replace("Refresh Metrics", label), case).await;
+        if case == 1 {
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(lab.clicks(), 0);
+            continue;
+        }
+        let card = lab.review().await;
+        assert!(card.label.contains(label));
+        lab.rt.respond(&card.nonce, true).unwrap();
+        assert_eq!(task.await.unwrap().unwrap()["verified"], true);
+        assert_eq!(lab.clicks(), 1);
     }
 }

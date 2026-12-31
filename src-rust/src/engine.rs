@@ -503,6 +503,7 @@ struct Run<'a> {
     confirmed_window: Option<ConfirmedWindow>,
     /// Windows that existed just before the last input.
     known_windows: Vec<u64>,
+    peer: Option<agent::Peer>,
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
     offer_correction: bool,
@@ -3001,6 +3002,7 @@ impl Runtime {
             literal_shortcut: false,
             confirmed_window: None,
             known_windows: Vec::new(),
+            peer: None,
             finish: None,
             typed_local: false,
             offer_correction: false,
@@ -3122,7 +3124,7 @@ impl Runtime {
                     origin == Origin::Local && entry == Entry::Standard && call_chat.is_none(),
                     "Type a finish condition in the Mac console."
                 );
-                let (step, condition) = finish?.context("Missing finish condition")?;
+                let (step, condition, peer) = finish?.context("Missing finish condition")?;
                 ensure!(self.device.supports().platform == "macos",
                     "Type a finish condition in the Mac console.");
                 ensure!(!keys.redactor.secret(&goal), "Remove sensitive values from the task");
@@ -3132,12 +3134,18 @@ impl Runtime {
                 job.bind_confirmed_window();
                 job.finish = Some(condition);
                 job.via = prefs.executor();
+                let goal = if peer.is_some() { "Reviewed two-app finish" } else { &goal };
                 let ctx = Session { http: &self.http, k: &keys, p: &prefs, store: &self.store };
                 self.event("request", json!({"req_id":job.id,"goal":goal,"desktop":true,"widget":false}));
                 self.event("desktop", json!({"req_id":job.id,"mode":job.mode}));
                 tokio::select! { biased;
                     _ = self.cancelled(job.ticket) => bail!("Stopped"),
-                    result = Box::pin(job.agent_loop(&ctx, &step.goal, None)) => result,
+                    result = Box::pin(async {
+                        if let Some(name) = peer {
+                            job.authorize_peer(&ctx, &name, condition,&step.goal).await?;
+                        }
+                        job.agent_loop(&ctx, &step.goal, None).await
+                    }) => result,
                 }
             })).await;
             let record = trace.summary();
@@ -4610,11 +4618,23 @@ impl Run<'_> {
             let dev = self.engine.device.clone();
             let pinned = window.clone();
             let confirmed = self.confirmed_window.is_some();
+            let peer = self
+                .check_peer_focus(window, after_review)?
+                .map(|seq| (self.engine.lock.clone(), self.ticket, seq));
             match tokio::task::spawn_blocking(move || {
                 // Do not refocus the old target over a new foreground window
                 // after review. Drivers without a front probe still have to
                 // pass the full fresh observation and validation below.
-                if confirmed {
+                if let Some((lock, ticket, seq)) = peer {
+                    ensure!(
+                        dev.observe_front_window() == Some((pinned.pid, pinned.id)),
+                        "Reviewed windows changed."
+                    );
+                    ensure!(
+                        lock.live(ticket) && lock.sequence() == seq,
+                        "Peer check interrupted."
+                    );
+                } else if confirmed {
                     if let Some(front) = dev.observe_front_window() {
                         ensure!(front == (pinned.pid, pinned.id), "{WINDOW_CHANGED}");
                     }
@@ -4664,8 +4684,16 @@ impl Run<'_> {
                 let visual = matches!(action.target.role.as_str(), "grid" | "ocr");
                 let latest = if let Some(condition) = self.finish {
                     let latest = self.finish_read(Some(window)).await?;
-                    ensure!(!condition.seen(&latest)?, "Finish state changed. No input sent.");
-                    latest
+                    ensure!(
+                        !self.finish_seen(condition, &latest, false).await?,
+                        "Finish state changed. No input sent."
+                    );
+                    // The background read may have taken time. Validate the source last.
+                    if self.peer.is_some() {
+                        self.finish_read(Some(window)).await?
+                    } else {
+                        latest
+                    }
                 } else if accessibility_only {
                     let frame = self.gesture_observation().await?;
                     ensure!(frame.window == *window, "The reviewed window changed.");

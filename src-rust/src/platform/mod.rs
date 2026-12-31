@@ -553,6 +553,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn accessibility_windows(&self) -> Result<Vec<Display>> {
         anyhow::bail!("Pick window via Accessibility is available on Mac only.")
     }
+    /// Read a sole visible native window without focusing or enabling its tree.
+    fn observe_peer_window(&self, _window: &WindowInfo) -> Result<Frame> {
+        anyhow::bail!("Peer observation unavailable.")
+    }
     fn observe_picked_window(&self, _window: &WindowInfo) -> Result<Frame> {
         anyhow::bail!("Pick window via Accessibility is available on Mac only.")
     }

@@ -246,6 +246,7 @@ enum Scan<'a> {
     Monitor,
     Icons,
     Picked(&'a WindowInfo),
+    Peer(&'a WindowInfo),
 }
 
 impl Scan<'_> {
@@ -355,7 +356,7 @@ fn document_ocr_requires_complete_text_inside_the_field() {
 }
 
 fn tree(win: &WindowInfo, scan: Scan<'_>) -> Result<(Tree, f64)> {
-    let picked = matches!(scan, Scan::Picked(_));
+    let picked = matches!(scan, Scan::Picked(_) | Scan::Peer(_));
     let b = win.bounds;
     let now = Instant::now();
     let raw = unsafe {
@@ -369,7 +370,7 @@ fn tree(win: &WindowInfo, scan: Scan<'_>) -> Result<(Tree, f64)> {
                 b.w,
                 b.h,
                 std::ptr::null(),
-                matches!(scan, Scan::Monitor),
+                matches!(scan, Scan::Monitor | Scan::Peer(_)),
                 picked,
             )
         }
@@ -638,7 +639,9 @@ impl Native {
             "Allow Accessibility for Hover to read controls. You can still open apps and search the web."
         );
         let selected = || match (scan, display) {
-            (Scan::Picked(chosen), _) => verify_picked(chosen, &self.displays(true)?),
+            (Scan::Picked(chosen) | Scan::Peer(chosen), _) => {
+                verify_picked(chosen, &self.displays(true)?)
+            }
             (_, Some(id)) => {
                 decode(unsafe { rd_top_on(id) }).context("No visible app window on that display")
             }
@@ -675,6 +678,12 @@ impl Native {
         });
         let (ax, ax_ms) = scan_result?;
         self.check_window_response(&ax)?;
+        if let Scan::Peer(pin) = scan {
+            ensure!(
+                !ax.changed && win == *pin && ax.title == pin.title && ax.bounds.valid(),
+                "Peer changed."
+            );
+        }
         if frame.window.title.is_empty() && !ax.title.is_empty() {
             frame.window.title.clone_from(&ax.title);
             ensure!(
@@ -1457,6 +1466,10 @@ impl DesktopDriver for Native {
             "Allow Accessibility for Hover to read window text on this Mac."
         );
         self.displays(true)
+    }
+    fn observe_peer_window(&self, window: &WindowInfo) -> Result<Frame> {
+        let _guard = SCAN.lock().unwrap();
+        self.scan_window(Scan::Peer(window), None, Some(window), 0, false)
     }
     fn observe_picked_window(&self, window: &WindowInfo) -> Result<Frame> {
         self.read_window(Scan::Picked(window), None)
