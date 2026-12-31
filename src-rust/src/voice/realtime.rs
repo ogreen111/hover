@@ -77,6 +77,7 @@ async fn receipt_audio(
 // with its own function declaration, not in a spoken checklist.
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
     "For 'Show me the Downloads button in Safari' or 'Where is the Preview link in this window?', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
@@ -1731,6 +1732,190 @@ mod tests {
         let reply = &batch["toolResponse"]["functionResponses"][0];
         assert_eq!(reply["id"], "find", "{reply}");
         reply["response"].clone()
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn phase65_provider_manual_navigation_never_dispatches() {
+        use crate::{
+            guard::Interlock,
+            model::{Action, Frame, Mode, Permissions, Rect, Target, WindowInfo},
+            platform::{Capabilities, DesktopDriver},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        #[derive(Default)]
+        struct Menu {
+            opened: AtomicBool,
+            blurred: AtomicBool,
+            dispatched: AtomicBool,
+        }
+
+        impl DesktopDriver for Menu {
+            fn supports(&self) -> Capabilities {
+                Capabilities {
+                    platform: "macos",
+                    ..Capabilities::everything()
+                }
+            }
+            fn permissions(&self) -> Permissions {
+                Permissions {
+                    accessibility: true,
+                    monitor: true,
+                    ..Default::default()
+                }
+            }
+            fn permissions_page(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+                Ok(())
+            }
+            fn observe_front_window(&self) -> Option<(u32, u64)> {
+                Some((50, if self.blurred.load(SeqCst) { 501 } else { 500 }))
+            }
+            fn observe(&self, _: bool) -> Result<Frame> {
+                let label = if self.opened.load(SeqCst) {
+                    "Preferences"
+                } else {
+                    "More"
+                };
+                let mut frame = Frame {
+                    window: WindowInfo {
+                        pid: 50,
+                        id: 500,
+                        app: "Fixture".into(),
+                        bounds: Rect {
+                            x: 0.,
+                            y: 0.,
+                            w: 1200.,
+                            h: 800.,
+                        },
+                        ..Default::default()
+                    },
+                    source: "Accessibility".into(),
+                    targets: vec![Target {
+                        label: label.into(),
+                        role: "AXButton".into(),
+                        rect: Rect {
+                            x: 60.,
+                            y: 50.,
+                            w: 120.,
+                            h: 36.,
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                frame.index()?;
+                Ok(frame)
+            }
+            fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+                self.dispatched.store(true, SeqCst);
+                anyhow::bail!("Unexpected navigation input")
+            }
+        }
+
+        for case in ["resume", "cancel", "stop", "focus"] {
+            let menu = Arc::new(Menu::default());
+            let lab = lab_with(menu.clone(), true);
+            let rt = &lab.rt;
+            *rt.mode.lock().unwrap() = Mode::Drive;
+            let chat = phase57_chat(&lab);
+            let run = lab.owner.tool(
+                rt,
+                &lab.id,
+                "route",
+                "run_desktop_task",
+                json!({"goal":"Navigate in this window to Preferences via More"}),
+            );
+            let local = async {
+                let (old, expires) = loop {
+                    if let Some(card) = rt.card() {
+                        break (card.nonce, card.expires);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                assert_eq!(rt.review_payload()["takeover"], true);
+                assert_eq!(rt.voice_route_nonce(&chat).as_deref(), Some(old.as_str()));
+                assert!(rt.resume_navigation(&old).is_err());
+                rt.take_over_navigation(&old).unwrap();
+                rt.lock.event(false);
+                assert_eq!(rt.lock.state(), "review");
+                assert!(!rt.resume());
+                let card = rt.card().unwrap();
+                assert_eq!(card.expires, expires);
+                let manual = card.nonce;
+                assert_ne!(old, manual);
+                let payload = rt.review_payload();
+                assert_eq!(payload["manual"], true);
+                assert_ne!(payload["takeover"], true);
+                assert_ne!(payload["steerable"], true);
+                assert_eq!(rt.voice_route_nonce(&chat), None);
+                for nonce in [&old, &manual] {
+                    assert!(rt.respond(nonce, true).is_err());
+                    assert!(rt
+                        .change_voice_route_at(&chat, Some(nonce), "Preview")
+                        .is_err());
+                    assert!(rt.take_over_navigation(nonce).is_err());
+                }
+                assert!(rt.resume_navigation(&old).is_err());
+                let correction = lab
+                    .owner
+                    .tool_reply(
+                        rt,
+                        &lab.id,
+                        "correction",
+                        "run_desktop_task",
+                        json!({"goal":"change the target to Preview"}),
+                    )
+                    .await;
+                assert_eq!(
+                    correction["error"],
+                    "Finish or cancel the manual step on the Mac first."
+                );
+                assert_eq!(rt.card().unwrap().nonce, manual);
+                match case {
+                    "cancel" => rt.respond(&manual, false).unwrap(),
+                    "stop" => {
+                        let stopped = lab
+                            .owner
+                            .tool_reply(
+                                rt,
+                                &lab.id,
+                                "stop",
+                                "run_desktop_task",
+                                json!({"goal":"stop the desktop task"}),
+                            )
+                            .await;
+                        assert_eq!(stopped["stopped"], true);
+                    }
+                    _ => {
+                        menu.opened.store(true, SeqCst);
+                        menu.blurred.store(case == "focus", SeqCst);
+                        rt.resume_navigation(&manual).unwrap();
+                    }
+                }
+                assert!(rt.resume_navigation(&manual).is_err());
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, local) })
+                .await
+                .unwrap_or_else(|_| panic!("Timed out during {case}"));
+            assert!(!menu.dispatched.load(SeqCst), "{case}");
+            assert!(rt.card().is_none(), "{case}");
+            if case == "resume" {
+                let result = result.unwrap();
+                assert_eq!(result["located"], true);
+                assert_eq!(result["verified"], true);
+                assert_eq!(result["manualSteps"], 1);
+                assert_eq!(result["hops"], 0);
+            } else if case == "focus" {
+                let reply = super::super::tool_error("run_desktop_task", &result.unwrap_err());
+                assert_eq!(reply["error"], "Navigation stopped because the original window lost focus. Return to it before trying again.");
+            } else {
+                assert!(result.is_err(), "{case}: {result:?}");
+            }
+        }
     }
 
     mod phase63 {

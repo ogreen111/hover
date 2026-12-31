@@ -638,7 +638,7 @@ On Mac in Safety mode, type **Navigate in this window to Preferences via More th
 
 Select **Resume navigation** before the original 45-second countdown ends. Hover checks the window again. If Preferences is now visible, Hover points to it. If Options has appeared, Hover offers a new review before clicking it. The skipped click cannot be approved or replayed. Manual steps count toward the existing navigation limit.
 
-**Cancel**, **Stop**, or a timeout ends navigation. Hover also stops if the window or page changes, a dialog blocks the view or it cannot verify progress. Actions already taken stay in effect. Takeover is available on typed navigation reviews, including adaptive and cross-app routes. Voice, direct gestures and other approvals keep their existing controls.
+**Cancel**, **Stop**, or a timeout ends navigation. Hover also stops if the window or page changes, a dialog blocks the view or it cannot verify progress. Actions already taken stay in effect. Takeover is available on typed navigation reviews, including adaptive and cross-app routes. Named steps in voice navigation also support takeover (Phase 65). Direct gestures and other approvals keep their existing controls.
 
 ### Numbered form fields and reviewed navigation
 
@@ -729,3 +729,9 @@ Use one supported app and one label. Keep **in this window** at the end. If two 
 Type or say **Show me the Downloads button in Safari** or **Where is the Preview link in this window?** Name a button or link and its app or window. You can narrow the location with **Where’s the Preview link in the top right in this window?**
 
 In Safety mode, an app name triggers a local review before the app opens. For **this window**, Hover checks the current window directly. Both requests only point. Hover needs a visible control whose native type matches your wording. If the type is unavailable, use the numbered control map. Voice requires a provider call.
+
+### Phase 65 — Take over a spoken navigation step
+
+During a provider voice call in Safety mode, say **Navigate in this window to Preferences via More**. When Hover offers to click More, select **I’ll do this step** on the Mac. Wait for the card to change, open More yourself, then choose **Resume navigation** on that card. The original 45-second deadline still applies.
+
+The assistant cannot approve or resume the step by voice. Hover checks the window and looks for the destination again. If another click is needed, it requires a new review. You can cancel the manual step or stop navigation at any time.

@@ -43,6 +43,8 @@ const stopMessages = {
   task_stopped: 'Task stopped.',
   desktop_paused: 'Paused by mouse or keyboard input, or stopped.',
   pause_timeout: 'The task was paused and timed out.',
+  navigation_manual: 'Finish or cancel the manual step on the Mac first.',
+  navigation_focus: 'Navigation stopped. Return to the original window before trying again.',
   desktop_running: 'Another desktop task is still running.',
   approval_expired: 'The approval expired. Ask again to get a new card.',
   approval_declined: 'Action declined.',

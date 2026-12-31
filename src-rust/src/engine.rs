@@ -339,8 +339,6 @@ impl Pending {
             ReviewKind::Navigation | ReviewKind::VoiceNavigation
         ) {
             payload["steerable"] = Value::Bool(true);
-        }
-        if self.kind == ReviewKind::Navigation {
             payload["takeover"] = Value::Bool(true);
         } else if self.kind == ReviewKind::Manual {
             payload["manual"] = Value::Bool(true);
@@ -1954,6 +1952,13 @@ impl Runtime {
         self.changed.notify_waiters();
         ok
     }
+    pub(crate) fn manual_navigation_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.kind == ReviewKind::Manual)
+    }
     pub fn card(&self) -> Option<Review> {
         self.pending
             .lock()
@@ -1980,7 +1985,7 @@ impl Runtime {
             let mut pending = self.pending.lock().unwrap();
             let item = pending.as_mut().context("No pending navigation")?;
             ensure!(
-                item.kind == ReviewKind::Navigation
+                matches!(item.kind, ReviewKind::Navigation | ReviewKind::VoiceNavigation)
                     && item.card.nonce == nonce
                     && item.created.elapsed().as_secs() < REVIEW_TTL
                     && self.lock.belongs(item.ticket)

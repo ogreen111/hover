@@ -40,6 +40,7 @@ pub(crate) fn instructions(native: bool) -> String {
     };
     format!(concat!(
         "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
     "For 'Show me the Downloads button in Safari' or 'Where is the Preview link in this window?', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
@@ -94,6 +95,16 @@ const STOP_REASONS: &[StopReason] = &[
         "pause_timeout",
         "The task was paused and timed out. Ask the caller whether to try again.",
         &["The task was paused and timed out."],
+    ),
+    (
+        "navigation_manual",
+        "Finish or cancel the manual step on the Mac first.",
+        &["Manual navigation pending"],
+    ),
+    (
+        "navigation_focus",
+        "Navigation stopped because the original window lost focus. Return to it before trying again.",
+        &["Return to the original window before resuming navigation."],
     ),
     (
         "desktop_running",
@@ -1102,6 +1113,10 @@ impl Voice {
             json!({"id":id,"type":"tool_started","callId":permit.call_id,"name":name,"summary":summary}),
         );
         let task = async {
+            ensure!(
+                name != "run_desktop_task" || !rt.manual_navigation_pending(),
+                "Manual navigation pending"
+            );
             if native_tools && name == "generate_image" {
                 let prompt = args["prompt"].as_str().context("Missing image prompt")?;
                 let ratio = args["ratio"]
