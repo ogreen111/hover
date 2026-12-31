@@ -895,3 +895,7 @@ Hover reports which control appeared first or second in your request and points 
 ### Phase 92 — Ask about a watch timer
 
 During a control or text watch that accepts corrections, type **How long is left?** or **How much time is left?** for an estimate based on the last local update. When a voice watch accepts corrections, use the same question in that call. The voice shortcut is available between checks and can be unavailable during a recheck. Hover checks the original timer without extending it or changing the target. This shortcut does not apply to approval cards or two-outcome watches.
+
+### Phase 93 — Find another control after a reviewed click
+
+In Safety mode on Mac, type **Click Tools in this window and expect Preferences, then find General**. If Preferences is already visible, Hover skips the click. Otherwise review the single Tools click. After checking that Preferences is stable, Hover looks for General twice in the same window while Preferences stays visible. Use a button or link for Preferences. The final control can also be a tab. Hover points to General without opening it. If the checks fail after the click, inspect the window before repeating the request.

@@ -3146,7 +3146,8 @@ async fn phase86_only_typed_local_safety_mode_can_request_a_click() {
 
 #[tokio::test]
 async fn phase87_each_find_leg_requires_fresh_launch_review_after_redirect() {
-    let goal = "Find the Filter button in Notes, then find the History link in Safari in the top right.";
+    let goal =
+        "Find the Filter button in Notes, then find the History link in Safari in the top right.";
     for deny_second in [false, true] {
         let mut last = safari(&["Copy Link", "Copy Link"]);
         last.targets[0].role = "AXLink".into();
@@ -3413,5 +3414,188 @@ async fn phase88_malformed_and_guide_requests_never_open_or_read() {
         assert!(rt.card().is_none() && d.launches().is_empty() && d.actions().is_empty());
         assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
         assert_eq!(brain.call_count(), 0);
+    }
+}
+
+const PHASE93_GOAL: &str = "Click Tools in this window and expect Preferences, then find General";
+
+#[tokio::test]
+async fn phase93_verifies_preferences_then_finds_general_on_two_fresh_reads() {
+    for clicked in [true, false] {
+        let preferences = view(&["Tools", "Preferences"]);
+        let mut general = view(&["Tools", "Preferences", "General"]);
+        general.targets[2].rect.x = 930.;
+        if clicked {
+            general.targets[2].role = "AXTab".into();
+        }
+        let reads = [
+            preferences.clone(),
+            preferences.clone(),
+            general.clone(),
+            general,
+        ];
+        let d = if clicked {
+            let d = ControlledDriver::new("macos", view(&["Tools"]));
+            let driver = Arc::downgrade(&d);
+            *d.on_dispatch.lock().unwrap() = Some(Box::new(move |action, _| {
+                assert_eq!(action.gesture, Gesture::Click);
+                assert_eq!(action.target.label, "Tools");
+                let driver = driver.upgrade().unwrap();
+                driver
+                    .observe_queue
+                    .lock()
+                    .unwrap()
+                    .extend(reads.iter().cloned().map(Ok));
+            }));
+            d
+        } else {
+            let d = ControlledDriver::new("macos", preferences);
+            d.observe_queue
+                .lock()
+                .unwrap()
+                .extend(reads.into_iter().map(Ok));
+            d
+        };
+        let result = if clicked {
+            reviewed_gesture(&d, PHASE93_GOAL, true, |_| {}).await
+        } else {
+            navigate(d.clone(), PHASE93_GOAL, false).await
+        }
+        .unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(result["clicked"], clicked);
+        assert_eq!(result["area"], "top right");
+        assert_eq!(result["hops"], usize::from(clicked));
+        assert_eq!(d.actions().len(), usize::from(clicked));
+        assert!(d.observe_queue.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase93_rejects_duplicate_general_or_vanished_preferences_on_recheck() {
+    for last in [
+        view(&["Preferences", "General", "General"]),
+        view(&["General"]),
+    ] {
+        let d = ControlledDriver::new("macos", last.clone());
+        d.observe_queue.lock().unwrap().extend([
+            Ok(view(&["Preferences"])),
+            Ok(view(&["Preferences"])),
+            Ok(view(&["Preferences", "General"])),
+            Ok(last),
+        ]);
+        let reason = navigate(d.clone(), PHASE93_GOAL, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(reason.contains("Nothing clicked"));
+        assert!(
+            reason.contains("More than one final control")
+                || reason.contains("expected control did not stay visible")
+        );
+        assert!(d.observe_queue.lock().unwrap().is_empty());
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase93_denial_never_clicks() {
+    let d = ControlledDriver::new("macos", view(&["Tools"]));
+    assert!(reviewed_gesture(&d, PHASE93_GOAL, false, |_| {})
+        .await
+        .is_err());
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase93_rejects_malformed_compounds_and_nonlocal_requests_before_observing() {
+    for (platform, mode, origin, goal) in [
+        ("macos", Mode::Drive, Origin::Voice, PHASE93_GOAL.to_owned()),
+        ("macos", Mode::Drive, Origin::Mcp, PHASE93_GOAL.to_owned()),
+        ("macos", Mode::Yolo, Origin::Local, PHASE93_GOAL.to_owned()),
+        (
+            "windows",
+            Mode::Drive,
+            Origin::Local,
+            PHASE93_GOAL.to_owned(),
+        ),
+        (
+            "macos",
+            Mode::Drive,
+            Origin::Local,
+            PHASE93_GOAL.replace("General", ""),
+        ),
+        (
+            "macos",
+            Mode::Drive,
+            Origin::Local,
+            PHASE93_GOAL.replace("then find", "then click"),
+        ),
+        (
+            "macos",
+            Mode::Drive,
+            Origin::Local,
+            format!("{PHASE93_GOAL}, then find More"),
+        ),
+        (
+            "macos",
+            Mode::Drive,
+            Origin::Local,
+            format!("{PHASE93_GOAL} via More"),
+        ),
+    ] {
+        let f = view(&["Tools"]);
+        let d = ControlledDriver::new(platform, f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("phase93".into(), goal.clone(), origin),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert!(rt.card().is_none() && d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase93_after_click_preserves_reason_and_never_retries() {
+    for (last, reason) in [
+        (view(&["General"]), "expected control did not stay visible"),
+        (
+            view(&["Preferences", "General", "General"]),
+            "More than one final control",
+        ),
+        (view(&["Preferences"]), "final control did not stay visible"),
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Tools"]));
+        let driver = Arc::downgrade(&d);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |_, frame| {
+            *frame = last.clone();
+            driver
+                .upgrade()
+                .unwrap()
+                .observe_queue
+                .lock()
+                .unwrap()
+                .extend([
+                    Ok(view(&["Preferences"])),
+                    Ok(view(&["Preferences"])),
+                    Ok(view(&["Preferences", "General"])),
+                ]);
+        }));
+        let err = reviewed_gesture(&d, PHASE93_GOAL, true, |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(reason) && err.contains("Clicked once"),
+            "{err}"
+        );
+        assert_eq!(d.actions().len(), 1);
     }
 }

@@ -19,6 +19,7 @@ pub(in crate::engine) struct Route {
     via: Vec<String>,
     region: Option<String>,
     role: Option<String>,
+    after_expect: Option<String>,
     follow_up: Option<(Box<FindProof>, Choice)>,
 }
 
@@ -276,8 +277,22 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             else {
                 return Some(invalid);
             };
+            let (destination, next) = match destination.split_once(", then find ") {
+                Some((expected, next)) => {
+                    if next == button
+                        || next == expected
+                        || next.contains(" in ")
+                        || !matches!(single(&format!("Navigate in this window to {next}")),
+                            Some(Task::Navigate(ref routes)) if routes.first().is_some_and(|r| r.destination == next))
+                    {
+                        return Some(invalid);
+                    }
+                    (expected, Some(next))
+                }
+                None => (destination, None),
+            };
             if text.contains(char::is_control)
-                || [button, destination].iter().any(|name| {
+                || [button, destination].into_iter().chain(next).any(|name| {
                     invalid_route_label(name)
                         || guard::danger(name)
                         || name.contains(" in the ")
@@ -295,6 +310,7 @@ pub(super) fn parse(text: &str) -> Option<Task> {
                 return Some(invalid);
             };
             routes[0].verb = Verb::Expect;
+            routes[0].after_expect = next.map(str::to_owned);
             return Some(Task::Navigate(routes));
         }
     }
@@ -561,6 +577,7 @@ fn single(text: &str) -> Option<Task> {
         via,
         region,
         role,
+        after_expect: None,
         follow_up: None,
     }]))
 }
@@ -832,6 +849,26 @@ enum Outcome {
     Preview(Value),
 }
 
+// Only return fixed messages. Device errors may contain private window data.
+fn verification_reason(error: anyhow::Error) -> String {
+    let cause = error.to_string();
+    let reason = match cause.as_str() {
+        "The window changed or cannot be checked safely. Navigation stopped."
+        | "Focus changed. I stopped before working in a different window."
+        | "More than one expected control appeared."
+        | "Expected control is unclear."
+        | "More than one final control appeared."
+        | "Final control is unclear."
+        | "The expected control did not stay visible."
+        | "The final control did not stay visible."
+        | "Screen access disabled."
+        | "Mode changed"
+        | "Stopped" => cause.as_str(),
+        _ => "Could not verify the expected control.",
+    };
+    reason.to_owned()
+}
+
 impl Run<'_> {
     pub(in crate::engine) async fn navigate_window(
         &mut self,
@@ -851,13 +888,16 @@ impl Run<'_> {
         );
         for label in routes
             .iter()
-            .flat_map(|r| r.via.iter().chain([&r.destination]))
+            .flat_map(|r| r.via.iter().chain([&r.destination]).chain(&r.after_expect))
         {
             ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
         }
         let reviewed_apps = (across || previous.is_some()) && routes[0].role.is_some();
         let expect = routes[0].verb == Verb::Expect;
-        let preview = if expect {
+        let chained = routes[0].after_expect.is_some();
+        let preview = if chained {
+            "Review at most one click. Verify the expected control twice, then find the final control twice in the same window without clicking it."
+        } else if expect {
             "If the expected control is missing, review one button click and check for the new control twice. Never repeat the click."
         } else if reviewed_apps {
             "Review each app before opening it, then point at the requested control without clicking."
@@ -1015,7 +1055,14 @@ impl Run<'_> {
             let mut result = json!({"verified":true,"located":true,"hops":hops,"redirected":redirected,"area":area});
             if expect {
                 result["clicked"] = json!(hops == 1);
-                answer = if hops == 1 {
+                answer = if chained {
+                    let action = if hops == 1 {
+                        "Clicked once."
+                    } else {
+                        "Nothing clicked."
+                    };
+                    format!("{action} Verified the expected control and found the final control in the {area}. I left it untouched.")
+                } else if hops == 1 {
                     format!("Clicked once. The expected control appeared in the {area}. I left it untouched.")
                 } else {
                     format!("The expected control is already in the {area}. Nothing clicked.")
@@ -1051,13 +1098,21 @@ impl Run<'_> {
         bail!("Missing navigation destination.")
     }
 
-    async fn confirm_expected(&mut self, pin: &Pin, destination: &str) -> Result<Outcome> {
-        self.report(
-            1,
-            2,
-            "running",
-            "Clicked once. Checking for the expected control",
-        );
+    async fn confirm_expected(
+        &mut self,
+        pin: &Pin,
+        route: &Route,
+        mut anchor: Option<Target>,
+    ) -> Result<Outcome> {
+        let clicked = anchor.is_none();
+        if clicked {
+            self.report(
+                1,
+                2,
+                "running",
+                "Clicked once. Checking for the expected control",
+            );
+        }
         let mut previous = None;
         for delay in [100, 150, 250, 400, 600, 800, 800, 800, 300] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -1079,18 +1134,54 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            let destination = if let Some(expected) = &anchor {
+                let mut controls = f.targets.iter().filter(|t| name(t) == route.destination);
+                ensure!(
+                    controls.next() == Some(expected) && controls.next().is_none(),
+                    "The expected control did not stay visible."
+                );
+                route
+                    .after_expect
+                    .as_deref()
+                    .context("Missing final control.")?
+            } else {
+                route.destination.as_str()
+            };
             let mut matches = f.targets.iter().filter(|t| name(t) == destination);
             let target = matches.next();
             ensure!(
                 matches.next().is_none(),
-                "More than one expected control appeared."
+                if anchor.is_some() {
+                    "More than one final control appeared."
+                } else {
+                    "More than one expected control appeared."
+                }
             );
             if let Some(t) = target {
+                let final_tab = anchor.is_some()
+                    && !t.editable
+                    && matches!(
+                        t.role.to_ascii_lowercase().as_str(),
+                        "axtab" | "axtabbutton" | "tab" | "tabbutton"
+                    );
                 ensure!(
-                    t.is_button_or_link() && visible(&f, t),
-                    "Expected control is unclear."
+                    (t.is_button_or_link() || final_tab) && visible(&f, t),
+                    if anchor.is_some() {
+                        "Final control is unclear."
+                    } else {
+                        "Expected control is unclear."
+                    }
                 );
                 if previous.as_ref() == Some(t) {
+                    if route.after_expect.is_some() && anchor.is_none() {
+                        anchor = Some(t.clone());
+                        previous = None;
+                        self.update_progress(
+                            "running",
+                            "Expected control verified. Checking the final control",
+                        );
+                        continue;
+                    }
                     let area = explicit::position(f.window.bounds, t.rect);
                     self.step = 2;
                     self.log(
@@ -1105,13 +1196,14 @@ impl Run<'_> {
                     return Ok(Outcome::Located {
                         area,
                         redirected: false,
-                        steps: 1,
+                        steps: usize::from(clicked),
                         manual: 0,
                     });
                 }
             }
             previous = target.cloned();
         }
+        ensure!(anchor.is_none(), "The final control did not stay visible.");
         bail!("The expected control did not stay visible.")
     }
 
@@ -1332,6 +1424,17 @@ impl Run<'_> {
                     "Destination ambiguous or clipped. {}",
                     match_hint(&f, &matches, route.role.as_deref(), route.region.as_deref())
                 );
+                if route.after_expect.is_some() {
+                    return tokio::time::timeout(
+                        Duration::from_secs(8),
+                        self.confirm_expected(&pin, &route, Some(target.clone())),
+                    )
+                    .await
+                    .context("Verification timed out. Nothing clicked.")?
+                    .map_err(|error| {
+                        anyhow::anyhow!("{} Nothing clicked.", verification_reason(error))
+                    });
+                }
                 let area = explicit::position(pin.window.bounds, target.rect);
                 self.log(
                     "point",
@@ -1493,27 +1596,17 @@ impl Run<'_> {
             if route.verb == Verb::Expect {
                 return tokio::time::timeout(
                     Duration::from_secs(8),
-                    self.confirm_expected(&pin, &route.destination),
+                    self.confirm_expected(&pin, &route, None),
                 )
                 .await
                 .context(
                     "Clicked once. Verification timed out. Check the window before trying again.",
                 )?
                 .map_err(|error| {
-                    // Device errors may contain private window data.
-                    let cause = error.to_string();
-                    let reason = match cause.as_str() {
-                        "The window changed or cannot be checked safely. Navigation stopped."
-                        | "Focus changed. I stopped before working in a different window."
-                        | "More than one expected control appeared."
-                        | "Expected control is unclear."
-                        | "The expected control did not stay visible."
-                        | "Screen access disabled."
-                        | "Mode changed"
-                        | "Stopped" => cause.as_str(),
-                        _ => "Could not verify the expected control.",
-                    };
-                    anyhow::anyhow!("Clicked once. {reason} I won't click again.")
+                    anyhow::anyhow!(
+                        "Clicked once. {} I won't click again.",
+                        verification_reason(error)
+                    )
                 });
             }
             if replan {
