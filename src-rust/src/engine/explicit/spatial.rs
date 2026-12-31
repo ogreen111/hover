@@ -984,7 +984,9 @@ impl Run<'_> {
                             if let Some(route) = guide.then_find.take() {
                                 let app = guide.app.context("No watch app.")?;
                                 let (pid, window) = expected.context("No watch window.")?;
-                                self.ready().await?;
+                                tokio::time::timeout_at(deadline.into(), self.ready())
+                                    .await
+                                    .context("Watch expired.")??;
                                 self.check_drive_mode()?;
                                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                                 ensure!(std::time::Instant::now() < deadline, "Watch expired.");
@@ -1002,8 +1004,14 @@ impl Run<'_> {
                                     pid,
                                     window,
                                 };
-                                let mut result =
-                                    self.navigate_window(c, vec![route], Some(pin)).await?;
+                                // Bound every pause in the second leg. The blocking launch
+                                // checks this deadline independently after checking focus.
+                                let mut result = tokio::time::timeout_at(
+                                    deadline.into(),
+                                    self.navigate_window(c, vec![route], Some(pin)),
+                                )
+                                .await
+                                .context("Watch expired.")??;
                                 let last = result["area"]
                                     .as_str()
                                     .context("Second control not verified.")?;
