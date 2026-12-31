@@ -2929,3 +2929,180 @@ async fn steer_watch_requires_active_id_and_two_new_matching_reads() {
     assert!(d.actions().is_empty() && d.launches().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn phase89_recheck_front_and_image_consent_after_ocr() {
+    for focus in [true, false] {
+        let d = phase89_driver();
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let driver = Arc::downgrade(&d);
+        let runtime = Arc::downgrade(&rt);
+        *d.on_read.lock().unwrap() = Some(Box::new(move || {
+            let d = driver.upgrade().unwrap();
+            if d.point_scans.load(SeqCst) > 0 {
+                if focus {
+                    *d.front.lock().unwrap() = Some((51, 501));
+                } else {
+                    runtime.upgrade().unwrap().prefs.write().unwrap().pixels = false;
+                }
+            }
+        }));
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rt.run("revoke".into(), PHASE89_WATCH.into(), Origin::Local),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(if focus {
+                "Focus changed"
+            } else {
+                "images disabled"
+            }),
+            "{err}"
+        );
+        assert_eq!(d.point_scans.load(SeqCst), 1);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+const PHASE89_WATCH: &str = "Watch this window until the text Ready appears in the top right";
+
+fn phase89_driver() -> Arc<ControlledDriver> {
+    let mut baseline = Frame {
+        window: sample_window("Notes", "Draft", 50, 500),
+        source: "Accessibility".into(),
+        targets: vec![button("el_001", "Help", 80., 620.)],
+        ..Default::default()
+    };
+    baseline.index().unwrap();
+    let d = ControlledDriver::new("macos", baseline.clone());
+    *d.front.lock().unwrap() = Some((baseline.window.pid, baseline.window.id));
+    d.observe_queue.lock().unwrap().push_back(Ok(baseline));
+    d
+}
+
+#[tokio::test]
+async fn phase89_text_watch_requires_two_safe_reads_of_the_pinned_window() {
+    for case in ["stable", "duplicate", "protected", "window"] {
+        let d = phase89_driver();
+        let mut found = d.steady_frame.lock().unwrap().clone();
+        found.source = "Accessibility + OCR".into();
+        let mut ready = button("el_002", "Ready", 960., 40.);
+        ready.role = "ocr".into();
+        found.targets.push(ready.clone());
+        found.index().unwrap();
+        let mut next = found.clone();
+        match case {
+            "stable" => {
+                let mut missing = found.clone();
+                missing.targets[1].label = "Loading".into();
+                missing.index().unwrap();
+                d.observe_queue.lock().unwrap().push_back(Ok(missing));
+            }
+            "duplicate" => {
+                ready.rect.y += 100.;
+                next.targets.push(ready);
+            }
+            "protected" => next.targets[1].protected = true,
+            "window" => next.window.id += 1,
+            _ => unreachable!(),
+        }
+        next.index().unwrap();
+        d.observe_queue.lock().unwrap().extend([
+            Ok(found),
+            Ok(next),
+            Err(anyhow::anyhow!("unexpected extra watch read")),
+        ]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            rt.run(
+                format!("phase89-{case}"),
+                PHASE89_WATCH.into(),
+                Origin::Local,
+            ),
+        )
+        .await
+        .expect("watch did not stop");
+        let success = case == "stable";
+        assert_eq!(
+            d.point_scans.load(SeqCst),
+            if success { 3 } else { 2 },
+            "{case}: {result:?}"
+        );
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{case}");
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        let pointed = events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["phase"] == "point");
+        assert_eq!(pointed, success, "{case}");
+        if success {
+            let reply = result.unwrap();
+            assert_eq!(reply["visual"], true);
+            assert_eq!(reply["verified"], false);
+            assert_eq!(reply["executed"], false);
+            assert_eq!(reply["area"], "top right");
+        } else {
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase89_text_watch_previews_or_rejects_before_opening_or_reading() {
+    for (goal, origin, mode) in [
+        (PHASE89_WATCH.to_owned(), Origin::Local, Mode::Guide),
+        (PHASE89_WATCH.to_owned(), Origin::Local, Mode::Drive), // Images disabled
+        (PHASE89_WATCH.to_owned(), Origin::Voice, Mode::Drive),
+        (PHASE89_WATCH.to_owned(), Origin::Mcp, Mode::Drive),
+        (
+            format!("{PHASE89_WATCH} then click Save"),
+            Origin::Local,
+            Mode::Drive,
+        ),
+        (
+            format!("Open Notes and {PHASE89_WATCH}"),
+            Origin::Local,
+            Mode::Drive,
+        ),
+        (
+            format!("{PHASE89_WATCH} for 0 minutes"),
+            Origin::Local,
+            Mode::Drive,
+        ),
+    ] {
+        let d = phase89_driver();
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rt.run("phase89-preview".into(), goal.clone(), origin),
+        )
+        .await
+        .expect("unexpected watch");
+        if matches!(mode, Mode::Guide) {
+            let reply = result.unwrap();
+            let preview = reply["proposed"].as_str().unwrap();
+            assert!(
+                preview.contains("top right") && preview.contains("1 minute"),
+                "{reply}"
+            );
+        } else {
+            assert!(result.is_err(), "{goal}: {result:?}");
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.point_scans.load(SeqCst), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

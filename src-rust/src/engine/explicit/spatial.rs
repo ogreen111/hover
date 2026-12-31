@@ -235,16 +235,31 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         let mut tail = request.strip_prefix(command);
         let mut label = None;
         let mut then_find = None;
+        let mut visual = false;
         if let Some(goal) = request.strip_prefix("watch this window until ") {
-            let invalid = Task::Invalid("Try “Watch this window until the Preview button appears in the top right for two minutes”.");
+            let invalid = Task::Invalid("Try “Watch this window until the Preview button appears” or “Watch this window until the text Ready appears”.");
             let Some((name, rest)) = goal.split_once(" appears") else {
                 return Some(invalid);
             };
             let name = name.strip_prefix("the ").unwrap_or(name);
-            if !safe_control(name)
-                || name
-                    .split_whitespace()
-                    .any(|w| matches!(w, "and" | "or" | "then" | "via"))
+            let name = if !safe_control(name) && name.starts_with("text ") {
+                let target = &name[5..];
+                if app.is_some()
+                    || !safe_control(&format!("{target} button"))
+                    || text.contains(char::is_control)
+                {
+                    return Some(invalid);
+                }
+                visual = true;
+                target
+            } else if safe_control(name) {
+                name
+            } else {
+                return Some(invalid);
+            };
+            if name
+                .split_whitespace()
+                .any(|w| matches!(w, "and" | "or" | "then" | "via"))
             {
                 return Some(invalid);
             }
@@ -299,7 +314,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         return Some(Task::Guide(Guide {
             app,
             region,
-            visual: false,
+            visual,
             query: Query::All,
             watch: if label.is_some() {
                 Watch::Until(minutes)
@@ -462,6 +477,11 @@ fn phrase_rect(parts: &[Rect]) -> Rect {
 }
 
 fn visual_match(f: &Frame, label: &str, region: &str) -> Result<(Vec<Rect>, Rect)> {
+    visual_candidate(f, label, region)?
+        .context("Could not confirm one visible text match. Nothing clicked.")
+}
+
+fn visual_candidate(f: &Frame, label: &str, region: &str) -> Result<Option<(Vec<Rect>, Rect)>> {
     ensure!(
         !f.source.contains("(OCR unavailable)"),
         "Local text recognition is unavailable. Check Screen Recording access and try again."
@@ -479,6 +499,7 @@ fn visual_match(f: &Frame, label: &str, region: &str) -> Result<(Vec<Rect>, Rect
     let parts = match (word, pieces) {
         (Some(t), None) if !t.editable && !t.protected => vec![t.rect],
         (None, Some(parts)) => parts,
+        (None, None) => return Ok(None),
         _ => anyhow::bail!(MISS),
     };
     let rect = phrase_rect(&parts);
@@ -490,7 +511,7 @@ fn visual_match(f: &Frame, label: &str, region: &str) -> Result<(Vec<Rect>, Rect
         MISS
     );
     ensure!(in_area(rect), MISS);
-    Ok((parts, rect))
+    Ok(Some((parts, rect)))
 }
 
 impl Run<'_> {
@@ -615,7 +636,11 @@ impl Run<'_> {
             } else {
                 format!("the {}", guide.region)
             };
-            description = format!("Watch {area} locally for up to {minutes} {unit} and point to one verified control without clicking");
+            description = if guide.visual {
+                format!("Read the whole window locally for up to {minutes} {unit} and point to matching text in {area}. No clicks or image sharing.")
+            } else {
+                format!("Watch {area} locally for up to {minutes} {unit} and point to one verified control without clicking")
+            };
             description.as_str()
         } else if watching && !guide.region.is_empty() {
             description = format!(
@@ -739,6 +764,7 @@ impl Run<'_> {
         let mut highlights = 0;
         let mut match_after = 0;
         let mut retries = 0;
+        let text_watch = timed_watch && guide.visual;
         for attempt in 0.. {
             if attempt
                 == if watching {
@@ -770,7 +796,18 @@ impl Run<'_> {
                 }
             }
             self.check_drive_mode()?;
-            let f = if native_watch {
+            if text_watch {
+                let prefs = self.engine.prefs.read().unwrap();
+                ensure!(
+                    prefs.screen && prefs.pixels,
+                    "Enable Include window images for a text watch."
+                );
+            }
+            let f = if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
+                self.ready().await?;
+                let scan = self.point_scan(pin.window.clone()).await?;
+                self.check_agent_frame(scan)?
+            } else if native_watch {
                 ensure!(
                     self.engine.prefs.read().unwrap().screen,
                     "Screen access disabled."
@@ -825,10 +862,6 @@ impl Run<'_> {
                 };
                 let frame = self.engine.check_observation(frame, start)?;
                 self.check_agent_frame(frame)?
-            } else if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
-                self.ready().await?;
-                let scan = self.point_scan(pin.window.clone()).await?;
-                self.check_agent_frame(scan)?
             } else {
                 let observed = self.agent_observation(false, expected).await;
                 self.engine.device.release_capture();
@@ -860,12 +893,26 @@ impl Run<'_> {
             if watching {
                 let device = self.engine.device.clone();
                 let window = f.window.clone();
-                tokio::task::spawn_blocking(move || device.check_dialog(&window)).await??;
+                tokio::task::spawn_blocking(move || {
+                    device.check_dialog(&window)?;
+                    if text_watch {
+                        ensure!(
+                            device.observe_front_window() == Some((window.pid, window.id)),
+                            "Focus changed. Watch stopped."
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
                 self.check_drive_mode()?;
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                 if std::time::Instant::now() >= deadline {
                     break;
                 }
+            }
+            if text_watch {
+                let prefs = self.engine.prefs.read().unwrap();
+                ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
             }
             // Keep the window pin and deadline, discard the old route and its match evidence.
             let replacement = if watching {
@@ -897,7 +944,7 @@ impl Run<'_> {
                     );
                 }
             }
-            if guide.visual && attempt == 0 {
+            if guide.visual && !text_watch && attempt == 0 {
                 self.report(1, 2, "running", second);
                 previous = Some(f);
                 continue;
@@ -928,13 +975,33 @@ impl Run<'_> {
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                 if let Some(label) = &guide.label {
                     if guide.visual {
-                        let (parts, rect) = visual_match(&f, label, &guide.region)?;
-                        if attempt == 2 {
-                            ensure!(
-                                before.source == f.source
-                                    && visual_match(before, label, &guide.region)?.0 == parts,
-                                "The visible text moved. Nothing clicked."
-                            );
+                        let confirmed = if text_watch {
+                            match visual_candidate(&f, label, &guide.region)? {
+                                Some((parts, rect))
+                                    if attempt >= 2
+                                        && before.source == f.source
+                                        && before.window.bounds == f.window.bounds
+                                        && visual_candidate(before, label, &guide.region)?
+                                            .is_some_and(|(prior, _)| prior == parts) =>
+                                {
+                                    Some(rect)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            let (parts, rect) = visual_match(&f, label, &guide.region)?;
+                            if attempt == 2 {
+                                ensure!(
+                                    before.source == f.source
+                                        && visual_match(before, label, &guide.region)?.0 == parts,
+                                    "The visible text moved. Nothing clicked."
+                                );
+                                Some(rect)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(rect) = confirmed {
                             let area = super::position(f.window.bounds, rect);
                             self.step = 2;
                             self.log(
@@ -947,7 +1014,7 @@ impl Run<'_> {
                             )?;
                             self.report(2, 2, "running", "Text located");
                             return Ok(
-                                json!({"located":true,"visual":true,"verified":false,"area":area,
+                                json!({"located":true,"visual":true,"verified":false,"executed":false,"area":area,
                                 "answer":format!("I found matching text in the {area}. I can’t confirm it’s a control. Nothing clicked.")}),
                             );
                         }
@@ -1093,7 +1160,9 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(accepts_area);
+                if !text_watch {
+                    self.offer_watch(accepts_area);
+                }
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0
@@ -1114,6 +1183,8 @@ impl Run<'_> {
                             };
                             timed = if redirected {
                                 format!("Checking the new control in {area} · {left}s left")
+                            } else if text_watch {
+                                format!("Local text watch · {area} · {left}s left")
                             } else {
                                 format!("Watching {area} · {left}s left")
                             };

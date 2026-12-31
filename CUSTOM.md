@@ -873,3 +873,9 @@ Hover keeps the same app, control type, area and remaining steps. The old approv
 In Safety mode on Mac, type **Open Notes and watch this window until the Search button appears, then find the Downloads link in Safari.** Use two different supported apps. The watch lasts one minute by default. You can add **in the top left for two minutes** before the comma.
 
 Review each app separately. Hover waits for two matching checks in the first window before asking to open the second app. Keep the first window in front through the second approval. Because a second launch is planned, taking over with your mouse or keyboard can pause the watch. Resume before the timer expires. Changing the watch target drops the second step. Expiry, cancellation or a lost window stops the route. Hover points without clicking. Guide and Dry Run preview both steps.
+
+### Phase 89 — Watch for visible text
+
+With **Include window images** and Screen Recording enabled, type **Watch this window until the text Ready appears in the top right** in Safety mode on Mac. Keep the same window in front. Hover reads the whole window locally, even when you name an area. The default is one minute. Add **for two minutes** or choose up to five minutes. Use Stop to end early.
+
+Hover points only after two consecutive matching text reads. This is a visual hint. It does not verify a clickable control or click it. A duplicate or editable match, a protected window or a change of focus stops the watch. No app launch, remote model or image sharing is involved. For accessible controls, use **Watch this window until the Ready button appears**.
