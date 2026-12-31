@@ -3098,6 +3098,16 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn phase113_stale_status_does_not_start_a_watch() {
+        for goal in ["What are you watching?", "Where are you watching?"] {
+            assert!(crate::voice::is_correction(goal, false));
+            let reply = phase61_find(phase57_lab(), goal).await;
+            assert!(reply["error"].is_string(), "{reply}");
+        }
+        assert!(!crate::voice::is_correction("What are you watching then click Save", true));
+    }
+
     async fn change_voice_pair(goal: &str, correction: &str, area: &str) {
         let mut lab = phase57_lab();
         let chat = phase57_chat(&lab);
@@ -3108,6 +3118,22 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let ticket = lab.rt.voice_watch_ticket(&chat).unwrap();
+            let status = |key| {
+                lab.owner
+                    .transcribed_control(
+                        &lab.rt,
+                        &lab.id,
+                        Interruption::parse("What are you watching?").unwrap(),
+                        &Steering::Watch(key),
+                    )
+                    .unwrap()
+            };
+            assert!(status(ticket.wrapping_add(1))["error"].is_string());
+            let answer = status(ticket);
+            let region = if goal.contains("bottom left") { "bottom left" } else { "whole window" };
+            let text = answer["answer"].as_str().unwrap();
+            assert!(text.contains(region) && text.contains("two controls") && text.contains("left."));
+            assert!(!text.contains("Ready") && !text.contains("Preview") && !text.contains("Retry"));
             assert!(lab.rt.voice_watch_change(&chat, "Watch for the Preview button instead").is_err());
             let control = Interruption::parse_for(correction, true).unwrap();
             if correction.starts_with("Actually") {

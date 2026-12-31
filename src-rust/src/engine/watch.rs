@@ -38,6 +38,10 @@ impl Runtime {
     }
 
     pub(crate) fn voice_watch_time(&self, ticket: u64) -> Result<Value> {
+        self.voice_watch_status(ticket, false)
+    }
+
+    pub(crate) fn voice_watch_status(&self, ticket: u64, scope: bool) -> Result<Value> {
         let pending = self.pending_watch.lock().unwrap();
         let watch = pending
             .as_ref()
@@ -46,7 +50,20 @@ impl Runtime {
         let seconds = watch.seconds_left();
         ensure!(seconds > 0, "Watch expired.");
         let unit = if seconds == 1 { "second" } else { "seconds" };
-        Ok(json!({"remainingSeconds":seconds,"answer":format!("{seconds} {unit} left.")}))
+        let time = format!("{seconds} {unit} left.");
+        let answer = if scope {
+            ensure!(!watch.text && watch.replacement.is_none(), "Watch unavailable.");
+            let area = if watch.region.is_empty() {
+                "whole window"
+            } else {
+                Self::watch_area(&watch.region).context("Watch unavailable.")?
+            };
+            let kind = if watch.pair { "either of two controls" } else { "a control" };
+            format!("Watching for {kind} in the {area}. {time}")
+        } else {
+            time
+        };
+        Ok(json!({"remainingSeconds":seconds,"answer":answer}))
     }
 
     pub fn steer_watch(&self, id: &str, goal: &str) -> Result<()> {

@@ -993,3 +993,7 @@ In Safety mode on Mac, say **Help me find Advanced Settings in this window**. Ho
 ### Phase 112 — Check the current watch
 
 Type **What are you watching?** or **Where are you watching?** during a timed watch. Hover reports the kind of watch, its area or window number and the time left locally. When following a window, Hover reports its number. It leaves out target names and window titles and keeps the original deadline. With no watch running, Hover says so locally.
+
+### Phase 113 — Ask about a control watch by voice
+
+Voice status covers only control watches started in the same call. Ask **What are you watching?** Hover reports the number of targets, the area and the remaining time without repeating labels or starting another inspection. If a correction is pending, wait for the update and ask again.

@@ -6,6 +6,7 @@ pub(super) enum Interruption {
     Stop,
     Silence,
     TimeLeft,
+    WatchStatus,
     Watch(String),
     Destination(String),
     Target(String),
@@ -38,7 +39,12 @@ impl Steering {
 pub(crate) fn is_correction(text: &str, active: bool) -> bool {
     matches!(
         Interruption::parse_for(text, active),
-        Some(Interruption::Watch(_) | Interruption::Destination(_) | Interruption::Target(_))
+        Some(
+            Interruption::WatchStatus
+                | Interruption::Watch(_)
+                | Interruption::Destination(_)
+                | Interruption::Target(_)
+        )
     )
 }
 
@@ -72,8 +78,14 @@ impl Interruption {
         if matches!(command, "stop speaking" | "stop talking" | "pause speaking") {
             return Some(Self::Silence);
         }
+        if matches!(command, "what are you watching" | "where are you watching") {
+            return Some(Self::WatchStatus);
+        }
         // A delayed region change must never start a new desktop task.
-        if let Some(area) = command.strip_prefix("watch the ").and_then(|s| s.strip_suffix(" instead")) {
+        if let Some(area) = command
+            .strip_prefix("watch the ")
+            .and_then(|s| s.strip_suffix(" instead"))
+        {
             Runtime::watch_area(area)?;
             return Some(Self::Watch(command.to_owned()));
         }
@@ -167,6 +179,13 @@ impl Interruption {
             (Self::Silence, _) => {
                 Ok(json!({"answer":"Speech interrupted. Keep listening without replying."}))
             }
+            (Self::WatchStatus, Steering::Watch(ticket)) => {
+                ensure!(
+                    rt.voice_watch_ticket(chat) == Some(*ticket),
+                    "Watch unavailable."
+                );
+                rt.voice_watch_status(*ticket, true)
+            }
             (Self::TimeLeft, Steering::Watch(ticket)) => rt.voice_watch_time(*ticket),
             (Self::Watch(goal), Steering::Watch(ticket)) => {
                 rt.change_voice_watch_at(Some(*ticket), &goal)
@@ -219,8 +238,10 @@ impl Voice {
         if control == Interruption::Stop {
             self.permit(id, "", STOP)?;
         }
-        let timing = control == Interruption::TimeLeft;
+        let status = control == Interruption::WatchStatus;
+        let timing = matches!(control, Interruption::TimeLeft | Interruption::WatchStatus);
         let goal = match &control {
+            Interruption::WatchStatus => "what are you watching".to_owned(),
             Interruption::TimeLeft => "how long is left".to_owned(),
             Interruption::Watch(goal) => goal.clone(),
             Interruption::Destination(label) | Interruption::Target(label) => {
@@ -238,7 +259,9 @@ impl Voice {
             );
         }
         Ok(control.apply(rt, id, &chat, steering).unwrap_or_else(|_| {
-            if timing {
+            if status {
+                json!({"error":"Watch status unavailable. If a correction is pending, ask again after it takes effect."})
+            } else if timing {
                 json!({"error":"Watch expired or unavailable."})
             } else {
                 json!({"error":"Could not change this target. Check the current watch or review."})
