@@ -4238,3 +4238,28 @@ async fn phase114_tour_deadline_reports_partial_progress() {
     assert!(err.to_string().contains("1 of 2"), "{err}");
     assert_marker_privacy(&d, &brain, &events);
 }
+
+#[tokio::test]
+async fn window_monitor_phase116_stable_update_beside_a_spinner() {
+    let d = marker_driver(scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]));
+    for i in 0..6 {
+        let mut pixels = vec![0; 96 * 96 * 3];
+        for row in 0..8 {
+            let start = row * 96 * 3;
+            pixels[start..start + 24].fill(if i % 2 == 0 { 180 } else { 40 });
+            if i >= 2 {
+                pixels[start + 60..start + 84].fill(200);
+            }
+        }
+        d.visual_samples.lock().unwrap().push_back(pixels);
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt.run("spinner".into(), format!("{FIRST_VISUAL_CHANGE} in the top left"), Origin::Local)
+        .await.unwrap();
+    assert_eq!(result["changes"], 1);
+    assert_eq!(result["executed"], false);
+    assert!(result["answer"].as_str().unwrap().contains("Visual change in top left"));
+    assert_marker_privacy(&d, &brain, &events);
+}

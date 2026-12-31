@@ -1001,3 +1001,5 @@ Voice status covers only control watches started in the same call. Ask **What ar
 Type **Guide me to the More button then the Preview button for two minutes** to follow two to five controls in the current Mac window. Steps must stay in the same window and page without opening a dialog. The full sequence shares one deadline of one to five minutes. Hover points without clicking. Each next control must appear after the previous step. Changing the target or area cancels the remaining steps.
 
 During a Safety call, say **Guide me to the Tools button then the General button for one minute**. You operate the controls. The whole sequence must fit the call’s watch limit. Hover only points and stops when the window or page changes.
+
+Visual watches can detect a stable change beside a small animation in the same area. Hover checks four parts of each area independently and reports only the area name. Heavy motion in the same part as the update can still hide it.
