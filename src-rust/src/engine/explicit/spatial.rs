@@ -621,7 +621,6 @@ impl Run<'_> {
                 && self.chat.is_some()
                 && guide.app.is_none()
                 && guide.then_find.is_none()
-                && guide.next.is_empty()
                 && !guide.visual;
             let spoken_overview = in_call
                 && matches!(guide.watch, Watch::Overview)

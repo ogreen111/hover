@@ -2449,6 +2449,7 @@ mod tests {
             visible: bool,
             fail_after_click: bool,
             switch_after_click: bool,
+            tour_reads: Option<AtomicUsize>,
             clicks: AtomicUsize,
         }
 
@@ -2475,11 +2476,16 @@ mod tests {
             fn observe_front_window(&self) -> Option<(u32, u64)> {
                 Some((50, 500))
             }
+            fn observe_monitor(&self, front: (u32, u64)) -> Result<Frame> {
+                assert_eq!(self.observe_front_window(), Some(front));
+                self.observe(false)
+            }
             fn observe(&self, _: bool) -> Result<Frame> {
                 if self.fail_after_click && self.clicks.load(SeqCst) > 0 {
                     anyhow::bail!("Private fixture window title");
                 }
-                let label = if self.visible || self.clicks.load(SeqCst) > 0 {
+                let advanced = self.tour_reads.as_ref().is_some_and(|n| n.fetch_add(1, SeqCst) >= 2);
+                let label = if advanced || self.visible || self.clicks.load(SeqCst) > 0 {
                     "Preferences"
                 } else {
                     "Tools"
@@ -2529,6 +2535,33 @@ mod tests {
                 assert_eq!(action.target.label, "Tools");
                 Ok(())
             }
+        }
+
+        #[tokio::test]
+        async fn phase115_call_guides_without_dispatch_or_review() {
+            let menu = Arc::new(Menu {
+                tour_reads: Some(AtomicUsize::new(0)),
+                ..Default::default()
+            });
+            let mut lab = lab_with(menu.clone(), true);
+            let chat = phase57_chat(&lab);
+            let goal = "Guide me to the Tools button then the General button for one minute";
+            *lab.rt.mode.lock().unwrap() = Mode::Guide;
+            let error = lab.rt.voice_desktop(goal, &chat).await.unwrap_err();
+            assert!(error.to_string().contains("Use Safety mode"), "{error}");
+            *lab.rt.mode.lock().unwrap() = Mode::Drive;
+            let long = goal.replace("one minute", "five minutes");
+            let error = lab.rt.voice_desktop(&long, &chat).await.unwrap_err();
+            assert!(error.to_string().contains("during this call"), "{error}");
+            assert_eq!(menu.tour_reads.as_ref().unwrap().load(SeqCst), 0);
+            lab.owner.schedule(lab.rt.clone(), &lab.id, &[task("tour", goal)]).unwrap();
+            let batch = timeout(Duration::from_secs(8), lab.replies.recv()).await.unwrap().unwrap();
+            let reply = &batch["toolResponse"]["functionResponses"][0]["response"];
+            assert_eq!(reply["highlights"], 2, "{reply}");
+            assert_eq!(reply["area"], "top right");
+            assert_eq!(reply["executed"], false);
+            assert!(lab.rt.voice_watch_ticket(&chat).is_none() && lab.rt.card().is_none());
+            assert_eq!(menu.clicks.load(SeqCst), 0);
         }
 
         const GOAL: &str = "Click Tools in this window and expect Preferences";
