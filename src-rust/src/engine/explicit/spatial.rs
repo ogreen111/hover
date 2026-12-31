@@ -45,6 +45,15 @@ fn visible(f: &Frame) -> impl Iterator<Item = (&Target, &'static str)> {
     })
 }
 
+// Match Rect equality for finite coordinates, including signed zero.
+fn geometry(rect: Rect) -> [u64; 4] {
+    [rect.x, rect.y, rect.w, rect.h].map(|v| if v == 0. { 0 } else { v.to_bits() })
+}
+
+fn control_index(f: &Frame) -> std::collections::HashSet<(&str, &'static str, [u64; 4])> {
+    visible(f).map(|(t, role)| (t.label.as_str(), role, geometry(t.rect))).collect()
+}
+
 fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Target>> {
     const MISS: &str = "I couldn’t confirm one visible matching control in that region.";
     let label = label.trim();
@@ -1269,16 +1278,16 @@ impl Run<'_> {
                             if now.is_none() && was.is_none() && prior.is_some_and(|t| t.rect == target.rect) {
                                 // A second stable control distinguishes loss of the target
                                 // from a transient empty or replaced accessibility tree.
+                                let earlier = control_index(before);
                                 witnesses.extend(visible(&f).filter(|(t, role)| {
                                     t.rect != target.rect && !t.label.trim().is_empty()
-                                        && visible(before).any(|(old, kind)| {
-                                            kind == *role && old.label == t.label && old.rect == t.rect
-                                        })
+                                        && earlier.contains(&(t.label.as_str(), *role, geometry(t.rect)))
                                 }).map(|(t, role)| (t.label.clone(), role, t.rect)));
                             }
-                        } else {
+                        } else if !witnesses.is_empty() {
+                            let remaining = control_index(&f);
                             witnesses.retain(|(name, role, rect)| {
-                                visible(&f).any(|(t, kind)| kind == *role && t.label == *name && t.rect == *rect)
+                                remaining.contains(&(name.as_str(), *role, geometry(*rect)))
                             });
                             if !witnesses.is_empty() && prior.is_none() {
                                 if guide.successor.is_some() {
@@ -1698,6 +1707,21 @@ mod tests {
             ..Default::default()
         });
         f
+    }
+
+    #[test]
+    fn phase136_control_index_matches_visible_geometry_role_and_label() {
+        let mut f = frame();
+        f.window.bounds.x = -100.;
+        f.targets[0].rect.x = -0.;
+        let rect = Rect { x: 0., ..f.targets[0].rect };
+        let index = control_index(&f);
+        assert!(index.contains(&("Export", "button", geometry(rect))));
+        assert!(!index.contains(&("export", "button", geometry(rect))));
+        assert!(!index.contains(&("Export", "link", geometry(rect))));
+        assert!(!index.contains(&("Export", "button", geometry(Rect { x: 0.01, ..rect }))));
+        f.targets[0].protected = true;
+        assert!(control_index(&f).is_empty());
     }
 
     #[test]
