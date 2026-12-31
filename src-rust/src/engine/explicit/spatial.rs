@@ -915,6 +915,7 @@ impl Run<'_> {
         let mut timed_steps = timed_watch && !guide.next.is_empty();
         let mut highlights = 0;
         let mut skipped = 0;
+        let mut skipped_steps = Vec::new();
         let mut match_after = 0;
         let mut retries = 0;
         let text_guide = timed_steps && guide.visual;
@@ -1091,8 +1092,9 @@ impl Run<'_> {
                     guide.label = Some(next);
                     guide.region = area;
                     skipped += 1;
+                    skipped_steps.push(highlights + skipped);
                     steps[highlights + skipped] = "Skipped at your request, not verified";
-                    self.engine.event("plan", json!({"req_id":self.id,"steps":steps}));
+                    self.engine.event("plan", json!({"req_id":self.id,"steps":steps,"skippedSteps":skipped_steps}));
                 }
                 let area_only = change.label.is_none();
                 if let Some(label) = change.label {
@@ -1117,7 +1119,7 @@ impl Run<'_> {
                         "Verify and highlight the replacement control"
                     };
                     self.engine
-                        .event("plan", json!({"req_id":self.id,"steps":steps}));
+                        .event("plan", json!({"req_id":self.id,"steps":steps,"skippedSteps":skipped_steps}));
                 }
             }
             if watching && !text_watch {

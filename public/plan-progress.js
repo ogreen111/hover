@@ -15,17 +15,25 @@ export function planProgress(box, onExpiry) {
 
   let watchDeadline, pendingRegion
 
+  const skipped = new Set()
+
+  function verifiedCount() {
+    let count = progress.completed
+    for (const index of skipped) if (index < progress.completed) count--
+    return count
+  }
+
   function render() {
     if (!box) return
     const rows = steps.map((step, i) => {
-      const verified = steps.length === progress?.total && i < progress.completed
+      const verified = steps.length === progress?.total && i < progress.completed && !skipped.has(i)
       const number = verified ? '✓' : String(i + 1).padStart(2, '0')
       return `<div><b>${number}</b>${safe(step)}</div>`
     })
     if (progress && !timedMonitor()) {
-      const { completed, total, detail } = progress
+      const { total, detail } = progress
       rows.unshift(
-        `<section role="status">${safe(summary())} verified${detail ? ' · ' + safe(detail) : ''}<progress aria-label="Verified steps" value="${completed}" max="${total}"></progress></section>`,
+        `<section role="status">${safe(summary())} verified${detail ? ' · ' + safe(detail) : ''}<progress aria-label="Verified steps" value="${verifiedCount()}" max="${total}"></progress></section>`,
       )
     }
     box.innerHTML = rows.join('')
@@ -45,7 +53,7 @@ export function planProgress(box, onExpiry) {
       return progress.visualRegion ? `Local visual watch · ${progress.visualRegion}` : 'Local visual watch'
     }
     if (monitor()?.following === true) return `Following · Window ${progress.windowNumber}`
-    return progress && `${labels[progress.status]} · ${progress.completed}/${progress.total}`
+    return progress && `${labels[progress.status]} · ${verifiedCount()}/${progress.total}`
   }
 
   function watchingId() {
@@ -146,6 +154,7 @@ export function planProgress(box, onExpiry) {
     }
     clearTimeout(heartbeat)
     id = requestId
+    skipped.clear()
     steps = []
     progress = null
     pendingRegion = null
@@ -161,6 +170,10 @@ export function planProgress(box, onExpiry) {
     if (kind === 'plan') {
       if (!Array.isArray(event.steps)) return false
       steps = event.steps
+      skipped.clear()
+      if (Array.isArray(event.skippedSteps)) {
+        for (const i of event.skippedSteps) if (Number.isInteger(i) && i >= 0 && i < steps.length) skipped.add(i)
+      }
     } else {
       const { status, completed, total } = event
       if (

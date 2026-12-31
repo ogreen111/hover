@@ -1343,3 +1343,22 @@ test('skip only the current nonfinal native guide step', async () => {
     assert.equal(ui.input.value, goal)
   }
 })
+
+test('skipped guide steps advance the cursor without verification credit', () => {
+  const box = {}
+  const plan = planProgress(box)
+  plan.start('a')
+  const steps = ['Window', 'First skipped', 'Verified', 'Second skipped', 'Next']
+  plan.update('plan', { req_id: 'a', steps, skippedSteps: [1, 3] })
+  plan.update('plan_progress', { ...event, guided: true, steerable: true, status: 'watching', completed: 4, total: 5 })
+  assert.equal(plan.guideStep().step, 4)
+  assert.equal(plan.summary(), 'Watching · 2/5')
+  assert.match(box.innerHTML, /value="2" max="5"/)
+  assert.doesNotMatch(box.innerHTML, /✓<\/b>(First|Second)/)
+  assert.match(box.innerHTML, /✓<\/b>Verified/)
+  plan.update('plan_progress', { ...event, status: 'complete', completed: 5, total: 5 })
+  assert.equal(plan.summary(), 'Complete · 3/5')
+  plan.start('b')
+  plan.update('plan_progress', { ...event, req_id: 'b', completed: 2 })
+  assert.equal(plan.summary(), 'Running · 2/2')
+})

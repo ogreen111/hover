@@ -4506,6 +4506,7 @@ async fn phase130_skip_preserves_the_next_region_and_requires_two_fresh_reads() 
     assert_marker_privacy(&d, &brain, &events);
     let log = events.lock().unwrap();
     assert!(log.iter().any(|(kind, payload)| kind == "plan"
+        && payload["skippedSteps"] == serde_json::json!([1])
         && payload["steps"][1] == "Skipped at your request, not verified"));
     let points = log.iter()
         .filter(|(_, v)| v["phase"] == "point")
