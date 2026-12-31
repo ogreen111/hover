@@ -40,7 +40,7 @@ pub(crate) fn instructions(native: bool) -> String {
     };
     format!(concat!(
         "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
-    "For Navigate in this window to requests, forward the full route once to run_desktop_task. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
+    "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
         "Act on requests using the available tools as needed. Use run_desktop_task for desktop actions and follow-ups, including opening apps, browsing and shopping. ",
         "Pass start a briefing, briefing status and cancel my briefing verbatim to run_desktop_task. ",
         "For deep research reports, requests comparing reviews and prices, or Google Places comparisons, pass the full request verbatim to run_desktop_task. Wait for the user to review all spending and saving. Never repeat a paid lookup automatically. ",
@@ -325,6 +325,15 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
             return reason;
         }
         // Only return fixed guidance. Keep labels and screen details local.
+        if message == "Only the window title matched. Bring the control into view." {
+            return Some((
+                "desktop_target",
+                "Only the window title matched. Bring the control into view and try again.",
+            ));
+        }
+        if message.starts_with("No matching visible control.") {
+            return Some(("desktop_target", "Bring the control into view and repeat Find with its exact label. No input was sent."));
+        }
         if message.starts_with("No matching button or link of the requested type") {
             return Some((
                 "desktop_target",
@@ -2765,12 +2774,20 @@ mod tests {
     }
     #[tokio::test]
     async fn phase57_point_only_batch_cannot_authorize_a_sibling_write() {
-        for reverse in [false, true] {
+        for (goal, reverse) in [
+            (
+                "Please navigate in this window to Preview as a link.",
+                false,
+            ),
+            ("Please navigate in this window to Preview as a link.", true),
+            ("Find Preview in this window.", false),
+            ("Find Preview as a button in this window.", true),
+        ] {
             let lab = AudioLab::new();
             let (id, mut replies) = lab.connected();
             let mut calls = [
                 json!({"id":"write","name":"save_memory","args":{"fact":"discarded blueberry"}}),
-                json!({"id":"point","name":"run_desktop_task","args":{"goal":"Please navigate in this window to Preview as a link."}}),
+                json!({"id":"point","name":"run_desktop_task","args":{"goal":goal}}),
             ];
             if reverse {
                 calls.reverse();

@@ -3,9 +3,16 @@
 use super::*;
 use crate::engine::launch::Handoff;
 
+#[derive(PartialEq)]
+enum Verb {
+    Navigate,
+    Find,
+    Take,
+}
+
 pub(in crate::engine) struct Route {
     app: Option<&'static str>,
-    explicit_navigation: bool,
+    verb: Verb,
     pub(super) adaptive: bool,
     destination: String,
     via: Vec<String>,
@@ -83,9 +90,29 @@ impl std::fmt::Display for ManualStep {
 }
 impl std::error::Error for ManualStep {}
 
+impl Route {
+    fn voice_locator(&self) -> bool {
+        self.app.is_none()
+            && !self.adaptive
+            && self.via.is_empty()
+            && (self.verb == Verb::Find || (self.verb == Verb::Navigate && self.role.is_some()))
+    }
+
+    fn allows_voice(&self, mode: Mode) -> bool {
+        if self.app.is_some() || self.adaptive {
+            return false;
+        }
+        if self.voice_locator() {
+            return mode == Mode::Drive
+                && (self.verb != Verb::Find || !invalid_route_label(&self.destination));
+        }
+        self.verb == Verb::Navigate && self.role.is_none() && !self.via.is_empty()
+    }
+}
+
 pub(crate) fn is_voice_locator(goal: &str) -> bool {
     matches!(parse(goal), Some(Task::Navigate(routes))
-        if matches!(routes.as_slice(), [route] if route.explicit_navigation && route.role.is_some()))
+        if matches!(routes.as_slice(), [route] if route.voice_locator()))
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
@@ -208,11 +235,10 @@ fn single(text: &str) -> Option<Task> {
         (None, core)
     };
     let mut words = request.split_whitespace();
-    let verb = words.next()?.to_ascii_lowercase();
-    let prefix: &[&str] = match verb.as_str() {
-        "navigate" => &["in", "this", "window"],
-        "take" => &["me", "to"],
-        "find" => &[],
+    let (verb, prefix): (Verb, &[&str]) = match words.next()?.to_ascii_lowercase().as_str() {
+        "navigate" => (Verb::Navigate, &["in", "this", "window"]),
+        "take" => (Verb::Take, &["me", "to"]),
+        "find" => (Verb::Find, &[]),
         _ => return None,
     };
     for word in prefix {
@@ -221,7 +247,7 @@ fn single(text: &str) -> Option<Task> {
         }
     }
     let invalid = Task::Invalid("Name a destination and up to five navigation buttons. Try “Navigate in this window to Preferences via Tools then Options”.");
-    if verb == "navigate" && !words.next().is_some_and(|s| s.eq_ignore_ascii_case("to")) {
+    if verb == Verb::Navigate && !words.next().is_some_and(|s| s.eq_ignore_ascii_case("to")) {
         return Some(invalid);
     }
     let rest = words.collect::<Vec<_>>().join(" ").to_lowercase();
@@ -233,7 +259,7 @@ fn single(text: &str) -> Option<Task> {
         None => (rest.as_str(), vec![]),
     };
     // Unscoped Find and Take me to requests belong to other routes.
-    let destination = if verb == "navigate" {
+    let destination = if verb == Verb::Navigate {
         destination
     } else {
         if destination == "in this window" || destination.ends_with(" in this window via") {
@@ -292,7 +318,7 @@ fn single(text: &str) -> Option<Task> {
     }
     Some(Task::Navigate(vec![Route {
         app,
-        explicit_navigation: verb == "navigate",
+        verb,
         adaptive: false,
         destination: destination.into(),
         via,
@@ -496,14 +522,8 @@ impl Run<'_> {
         ensure!(
             self.origin == Origin::Local
                 || (self.origin == Origin::Voice
-                    && !adaptive
                     && self.chat.is_some()
-                    && matches!(routes.as_slice(), [route] if route.explicit_navigation
-                    && route.app.is_none()
-                    && match route.role {
-                        Some(_) => self.mode == Mode::Drive && route.via.is_empty(),
-                        None => !route.via.is_empty(),
-                    })),
+                    && matches!(routes.as_slice(), [route] if route.allows_voice(self.mode))),
             "Type navigation requests directly in Hover."
         );
         for label in routes
@@ -861,6 +881,11 @@ impl Run<'_> {
             ensure!(
                 !has_destination(&f),
                 "Only the window title matched. Bring the control into view."
+            );
+            // A spoken Find can only point. Never offer a disclosure click.
+            ensure!(
+                self.origin != Origin::Voice || route.verb != Verb::Find,
+                "No matching visible control. Check the label and try again."
             );
             ensure!(
                 !across || prior + used.len() < LIMIT,

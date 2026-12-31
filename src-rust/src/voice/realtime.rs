@@ -77,7 +77,7 @@ async fn receipt_audio(
 // with its own function declaration, not in a spoken checklist.
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
-    "For Navigate in this window to requests, forward the full route once to run_desktop_task. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
+    "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
     "Use the available tools to carry out requests. For a desktop task or follow-up, call run_desktop_task with the speaker's goal, constraints and references in their own words. Pass references to earlier actions verbatim. ",
     "If speech sounds like 'read screen' (for example 'greet screen', 'reed screen', or 'read the screen'), call inspect_screen rather than run_desktop_task. ",
     "For Apple Notes, Reminders, Calendar events, browser searches followed by opening results, or research briefs, pass the exact request once to run_desktop_task, including the destination. Never split it into a separate search and typing action. Wait for the user to request delivery of a prepared brief. ",
@@ -1710,6 +1710,96 @@ mod tests {
         navigation_targets([("Preview", "AXButton"), ("Preview", "AXLink")])
     }
 
+    async fn phase61_find(mut lab: Lab, goal: &str) -> Value {
+        let call = json!({"id":"find","name":"run_desktop_task","args":{"goal":goal}});
+        lab.owner
+            .schedule(lab.rt.clone(), &lab.id, &[call])
+            .unwrap();
+        let batch = timeout(Duration::from_secs(3), lab.replies.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{goal} timed out, review pending: {}",
+                    lab.rt.card().is_some()
+                )
+            })
+            .unwrap();
+        assert!(lab.rt.card().is_none(), "{goal}");
+        let reply = &batch["toolResponse"]["functionResponses"][0];
+        assert_eq!(reply["id"], "find", "{reply}");
+        reply["response"].clone()
+    }
+
+    #[tokio::test]
+    async fn phase61_provider_find_only_points_in_this_window() {
+        for (lab, goal) in [
+            (navigation_lab(), "Find Preview in this window"),
+            (phase57_lab(), "Find Preview as a link in this window"),
+            (
+                phase57_lab(),
+                "Find Preview in the top right in this window",
+            ),
+        ] {
+            let result = phase61_find(lab, goal).await;
+            assert_eq!(result["verified"], true, "{goal}: {result}");
+            assert_eq!(result["located"], true, "{goal}: {result}");
+            assert_eq!(result["area"], "top right", "{goal}: {result}");
+            assert_eq!(result["hops"], 0, "{goal}: {result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn phase61_provider_find_rejects_without_review() {
+        for (lab, goal, hint) in [
+            (
+                navigation_lab(),
+                "Find Preferences in this window",
+                Some("exact label"),
+            ),
+            (
+                navigation_lab(),
+                "Find Preview as a link in this window",
+                Some("control type"),
+            ),
+            (
+                phase57_lab(),
+                "Find Preview in this window",
+                Some("position"),
+            ),
+            (
+                navigation_lab(),
+                "Find Preview in this window via More",
+                None,
+            ),
+            (
+                navigation_lab(),
+                "Open Notes and find Preview in this window",
+                None,
+            ),
+        ] {
+            let result = phase61_find(lab, goal).await;
+            let error = result["error"].as_str().unwrap();
+            assert!(
+                !error.contains("Preview") && !error.contains("Preferences"),
+                "{error}"
+            );
+            if let Some(hint) = hint {
+                assert!(error.contains(hint), "{goal}: {result}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phase61_provider_find_requires_safety() {
+        use crate::model::Mode;
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Yolo] {
+            let lab = navigation_lab();
+            *lab.rt.mode.lock().unwrap() = mode;
+            let result = phase61_find(lab, "Find Preview in this window").await;
+            assert!(result["error"].is_string(), "{mode:?}: {result}");
+        }
+    }
+
     #[tokio::test]
     async fn phase57_voice_points_to_the_requested_native_type() {
         let lab = phase57_lab();
@@ -1806,7 +1896,7 @@ mod tests {
             "Navigate in this window to Preview as a button via More",
             "Open Notes and find Preview as a button in this window",
             "Navigate in this window to Preview",
-            "Find Preview as a button in this window",
+            "Take me to Preview as a button in this window",
         ] {
             let result = timeout(Duration::from_secs(3), lab.rt.voice_desktop(goal, &chat))
                 .await

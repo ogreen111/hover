@@ -705,3 +705,9 @@ Hover samples the whole window locally and reports only changes in that area. A 
 During a verified visual watch, open the conversation and choose **Watch area**. Pick a square on the grid or return to **Whole window**. The timer keeps counting down. Hover clears the previous area’s history and counts, then verifies a new baseline before reporting changes. The final counts cover only the last area. If time runs out before it settles, Hover tells you it could not verify that area. The picker is unavailable while Hover rechecks the window.
 
 Changing the reporting area never selects another window, extends the watch or sends keyboard or mouse input. The original window, image permissions and Safety mode are still required. This control is local to Hover. It does not enable spoken or remote changes.
+
+### Phase 61 — Find a visible control by voice
+
+During a provider voice call in Safety mode on Mac, enable **Read the active window** and say **Find Preview in this window**. If several controls match, try **Find Preview as a link in this window** or **Find Preview in the top right in this window**. Hover points to a single verified match. If it cannot see the control, bring it into view and repeat the request.
+
+This spoken shortcut cannot launch another app, use a **via** path or click a disclosure to search for a missing control. The provider must pass the request as a single desktop call. Local dictation is unchanged.

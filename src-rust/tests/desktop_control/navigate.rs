@@ -544,6 +544,7 @@ async fn natural_navigation_rejects_invalid_paths_and_non_typed_input_before_obs
             "Find Settings in this window via Tools then Tools",
             Origin::Local,
         ),
+        // Voice requires an active provider chat, even for point-only Find.
         ("Find Settings in this window", Origin::Voice),
         ("Take me to Settings in this window", Origin::Mcp),
     ] {
