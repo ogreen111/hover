@@ -899,3 +899,7 @@ During a control or text watch that accepts corrections, type **How long is left
 ### Phase 93 — Find another control after a reviewed click
 
 In Safety mode on Mac, type **Click Tools in this window and expect Preferences, then find General**. If Preferences is already visible, Hover skips the click. Otherwise review the single Tools click. After checking that Preferences is stable, Hover looks for General twice in the same window while Preferences stays visible. Use a button or link for Preferences. The final control can also be a tab. Hover points to General without opening it. If the checks fail after the click, inspect the window before repeating the request.
+
+### Phase 94 — Name the app first when finding controls
+
+Try **In Notes, show me the Search button**, **Where’s Safari’s Downloads link?** or **In this window find the Preferences button in the top left**. These questions use the same button and link checks as Find. In Safety mode, Hover asks before opening a named app, then points without clicking. Use “this window” to stay in the current app.

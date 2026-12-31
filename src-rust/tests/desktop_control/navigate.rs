@@ -3627,3 +3627,105 @@ async fn phase93_after_click_preserves_reason_and_never_retries() {
         assert_eq!(d.actions().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn phase94_app_find_requires_fresh_review() {
+    for (goal, app, label, role) in [
+        (
+            "In Notes, show me the Search button",
+            "Notes",
+            "Search",
+            "button",
+        ),
+        (
+            "Where’s Safari’s Downloads link?",
+            "Safari",
+            "Downloads",
+            "link",
+        ),
+        (
+            "Show me the Search button in Notes",
+            "Notes",
+            "Search",
+            "button",
+        ),
+    ] {
+        let mut frame = app_view(app, &[label, label]);
+        frame.targets[usize::from(role == "link")].role = "AXLink".into();
+        frame.targets[1].rect.x = 930.;
+        let d = ControlledDriver::new("macos", frame);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let mut previous: Option<String> = None;
+        for approve in [true, false] {
+            let review = async {
+                let card = pending_review(&rt).await;
+                assert!(card.label.contains(app) && card.label.contains(role));
+                assert!(card.label.to_lowercase().contains(&label.to_lowercase()));
+                assert!(card.details.contains("without clicking"));
+                assert_eq!(d.launches().len(), usize::from(!approve));
+                if let Some(old) = previous.as_deref() {
+                    assert_ne!(old, card.nonce);
+                    assert!(rt.respond(old, true).is_err());
+                }
+                rt.respond(&card.nonce, approve).unwrap();
+                previous = Some(card.nonce);
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                tokio::join!(rt.run(format!("route-{approve}"), goal.into(), Origin::Local), review)
+            })
+            .await
+            .unwrap();
+            if approve {
+                let reply = result.unwrap();
+                assert_eq!(reply["located"], true);
+                assert_eq!(reply["verified"], true);
+                assert_eq!(reply["area"], "top right");
+                assert_eq!(reply["hops"], 0);
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(d.launches(), [app]);
+            assert!(d.actions().is_empty());
+            assert_eq!(brain.call_count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase94_window_find_matches_role_and_region() {
+    let goal = "In this window find the Preferences button in the top left";
+    for present in [true, false] {
+        let mut frame = view(&["Preferences", "Preferences", "Preferences"]);
+        frame.targets[0].role = "AXLink".into();
+        frame.targets[2].rect.x = 930.;
+        if !present {
+            frame.targets[1].role = "AXLink".into();
+        }
+        let d = ControlledDriver::new("macos", frame);
+        let result = navigate(d.clone(), goal, true).await;
+        if present {
+            let reply = result.unwrap();
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["area"], "top left");
+            assert_eq!(reply["hops"], 0);
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase94_rejects_compounds() {
+    for goal in [
+        "In Notes, show me the Search button and click it",
+        "Where’s Safari’s Downloads link, then click Delete?",
+        "In this window find the Preferences button in the top left and open Safari",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Search", "Downloads", "Preferences"]));
+        assert!(navigate(d.clone(), goal, true).await.is_err(), "{goal}");
+        assert!(d.actions().is_empty() && d.launches().is_empty(), "{goal}");
+    }
+}

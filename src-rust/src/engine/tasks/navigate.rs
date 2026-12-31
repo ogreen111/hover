@@ -257,8 +257,46 @@ fn control_question(text: &str, core: &str) -> Option<Task> {
     Some(Task::Navigate(routes))
 }
 
+// Normalize only role-qualified questions. The ordinary Find parser still
+// validates the label and area and owns the launch approval.
+fn scope_first(text: &str, core: &str) -> Option<Task> {
+    static FIRST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^in ([\p{L} ]+?),? (?:find|show me|where is|where['’]s) (?:the )?(.+ (?:button|link))\b(.*)$"
+    ).unwrap()
+    });
+    static OWNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^(?:find|show me|where is|where['’]s) ([\p{L} ]+?)['’]s (.+ (?:button|link))\b(.*)$"
+    ).unwrap()
+    });
+    let normalized = core
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let parts = FIRST
+        .captures(&normalized)
+        .or_else(|| OWNER.captures(&normalized))?;
+    let (scope, target, area) = (&parts[1], &parts[2], &parts[3]);
+    let invalid = Task::Invalid("Name one button or link in this window or a supported app.");
+    if scope != "this window" && navigation::application(scope).is_none() {
+        return None;
+    }
+    if (!area.is_empty() && !area.starts_with(" in the ")) || target.contains(" on this site ") {
+        return Some(invalid);
+    }
+    Some(
+        control_question(text, &format!("show me the {target} in {scope}{area}"))
+            .unwrap_or(invalid),
+    )
+}
+
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
+    if let Some(task) = scope_first(text, core) {
+        return Some(task);
+    }
     if core
         .split_whitespace()
         .next()?
@@ -987,7 +1025,7 @@ impl Run<'_> {
                 self.sequence_started = true;
                 let launch = loop {
                     let mut nav = navigation::Navigation::app(app);
-                    if reviewed_apps {
+                    if handoff.app_find() && route.role.is_some() {
                         let kind = route.role.as_deref().context("Name a button or link.")?;
                         nav.label = format!("{app} and find the “{}” {kind}", route.destination);
                         if let Some(area) = &route.region {
@@ -1858,5 +1896,62 @@ fn phase81_preserves_literal_checkbox_and_explicit_navigation() {
         assert_eq!(routes[0].destination, literal);
         assert_eq!(routes[0].role, None);
         assert_eq!(routes[0].via.is_empty(), !goal.contains(" via "));
+    }
+}
+
+#[test]
+fn phase94_scope_first_and_possessive_preserve_the_same_find_route() {
+    for (goal, app, area) in [
+        ("In Safari, find the Downloads link", Some("Safari"), None),
+        ("Where’s Safari’s Downloads link?", Some("Safari"), None),
+        (
+            "Could you show me Google Chrome's Downloads link in the top right?",
+            Some("Google Chrome"),
+            Some("top right"),
+        ),
+        (
+            "In this window show me the Downloads link in the top-right",
+            None,
+            Some("top right"),
+        ),
+    ] {
+        let Some(Task::Navigate(routes)) = parse(goal) else {
+            panic!("{goal}")
+        };
+        assert_eq!(routes.len(), 1);
+        let route = &routes[0];
+        assert!(route.voice_locator() && route.via.is_empty());
+        assert_eq!(route.app, app);
+        assert_eq!(route.region.as_deref(), area);
+        assert_eq!(route.role.as_deref(), Some("link"));
+        assert_eq!(route.destination, "downloads");
+    }
+    for label in ["Copy Link", "Zoom In", "Sign In"] {
+        let goal = format!("In Safari, show me the {label} button");
+        let Some(Task::Navigate(routes)) = parse(&goal) else {
+            panic!("{goal}")
+        };
+        assert_eq!(routes[0].destination, label.to_lowercase());
+    }
+    for other in [
+        "Where’s UnknownApp’s Downloads link?",
+        "Find my friend's profile link",
+        "In UnknownApp, show me the Search button",
+    ] {
+        assert!(parse(other).is_none(), "{other}");
+    }
+    for bad in [
+        "In Safari, show me the Downloads link then click it",
+        "Where is Safari's Downloads link in Notes?",
+        "In Notes, find the Search button or Delete button",
+        "Show me Safari's Downloads link in the top right via More",
+    ] {
+        assert!(matches!(parse(bad), Some(Task::Invalid(_))), "{bad}");
+    }
+    for other in [
+        "In Safari, find weather for Saturday",
+        "Where is New York's train station?",
+    ] {
+        assert!(parse(other).is_none(), "{other}");
     }
 }
