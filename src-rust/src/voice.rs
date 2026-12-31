@@ -1846,6 +1846,13 @@ mod tests {
             pub widget_on_browser: AtomicBool,
         }
         impl DesktopDriver for Tabs {
+            fn observe_monitor(&self, front: (u32, u64)) -> Result<Frame> {
+                assert_eq!(self.observe_front_window(), Some(front));
+                let mut frame = self.observe(false)?;
+                frame.document = Some(frame.window.bounds);
+                frame.page_digest = "fixture".into();
+                Ok(frame)
+            }
             fn observe_front_window(&self) -> Option<(u32, u64)> {
                 self.frame.as_ref().map(|f| (f.window.pid, f.window.id))
             }

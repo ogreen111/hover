@@ -783,3 +783,8 @@ Hover establishes a baseline, then ends the watch when it verifies a control lay
 Say or type **Watch for the Preview button in the bottom left**. Use one of the nine window areas. Hover checks the current window for up to 20 seconds and points only after it sees one matching control in that area twice. It never clicks.
 
 During that watch, **Actually, the Options button instead** on the same provider call or **Watch for the Options button instead** in the conversation changes the target and keeps the area. To change areas, stop and start a new watch. Use the typed Phase 70 request to open an app first.
+
+### Phase 74 — Recover from a temporary Accessibility read failure
+
+On Mac, short watches with a named area use Accessibility throughout, even when a loading window fills with controls. Once a scoped or timed control watch has verified its window, Hover can retry up to two temporary read failures within the original time limit. It keeps the window and page checks in place and requires two fresh matching observations before pointing. A failed first read, a focus change or a protected window stops the watch.
+A scoped Mac watch requires native controls. In a browser it also requires one visible web area with a readable address. A missing or ambiguous page stops the watch.

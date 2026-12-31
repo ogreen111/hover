@@ -635,6 +635,12 @@ impl Run<'_> {
             _ => {}
         }
         let timed_watch = matches!(guide.watch, Watch::Until(_));
+        // A sparse window may lose its OCR supplement when a control appears.
+        // Use one pinned native source throughout a scoped Mac watch.
+        let native_watch = timed_watch
+            || (watching
+                && !guide.region.is_empty()
+                && self.engine.device.supports().platform == "macos");
         let interval_ms = if timed_watch { 1000 } else { 400 };
         let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
         // A watch only observes and points. The user must be able to reveal controls.
@@ -643,6 +649,7 @@ impl Run<'_> {
         }
         let mut highlights = 0;
         let mut match_after = 0;
+        let mut retries = 0;
         for attempt in 0.. {
             if attempt
                 == if watching {
@@ -657,7 +664,7 @@ impl Run<'_> {
                 tokio::time::timeout_at(deadline.into(), self.ready())
                     .await
                     .context("Watch expired.")??;
-                if expected.is_some() || timed_watch {
+                if expected.is_some() || native_watch {
                     let device = self.engine.device.clone();
                     let front = tokio::task::spawn_blocking(move || device.observe_front_window())
                         .await?
@@ -674,7 +681,7 @@ impl Run<'_> {
                 }
             }
             self.check_drive_mode()?;
-            let f = if timed_watch {
+            let f = if native_watch {
                 ensure!(
                     self.engine.prefs.read().unwrap().screen,
                     "Screen access disabled."
@@ -685,21 +692,48 @@ impl Run<'_> {
                 let frame = tokio::task::spawn_blocking(move || {
                     let frame = device.observe_monitor(front);
                     device.release_capture();
+                    ensure!(
+                        device.observe_front_window() == Some(front),
+                        "Focus changed. Watch stopped."
+                    );
                     let frame = frame?;
                     ensure!(
-                        (frame.window.pid, frame.window.id) == front
-                            && device.observe_front_window() == Some(front),
+                        (frame.window.pid, frame.window.id) == front,
                         "Focus changed. Watch stopped."
                     );
                     Ok::<_, anyhow::Error>(frame)
                 })
-                .await??;
+                .await?;
                 self.check_drive_mode()?;
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                 ensure!(
                     self.engine.prefs.read().unwrap().screen,
                     "Screen access disabled."
                 );
+                let frame = match frame {
+                    Err(error)
+                        if previous.is_some()
+                            && retries < 2
+                            && error.to_string() == crate::platform::AX_UNAVAILABLE =>
+                    {
+                        // Keep the document pin but never match across a failed read.
+                        retries += 1;
+                        match_after = attempt + 2;
+                        self.report(
+                            highlights + 1,
+                            total,
+                            "recovering",
+                            "Accessibility did not respond. Rechecking the same window.",
+                        );
+                        tokio::time::sleep(
+                            Duration::from_millis(interval_ms)
+                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                        )
+                        .await;
+                        continue;
+                    }
+                    result => result?,
+                };
                 let frame = self.engine.check_observation(frame, start)?;
                 self.check_agent_frame(frame)?
             } else if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
@@ -727,7 +761,7 @@ impl Run<'_> {
                     && !f.targets.iter().any(|t| t.protected),
                 "Cannot verify a complete, safe window."
             );
-            if timed_watch {
+            if native_watch {
                 verify_web_area(&f)?;
                 ensure!(
                     !scene::Scene::read(&f, "").dialog(),
@@ -793,7 +827,7 @@ impl Run<'_> {
                         } else {
                             before.window.bounds == f.window.bounds && before.document == f.document
                         })
-                        && (!timed_watch || before.page_digest == f.page_digest)
+                        && (!native_watch || before.page_digest == f.page_digest)
                         && before.x_page.url == f.x_page.url
                         && (guide.visual || before.source == f.source),
                     "Window changed during inspection."
@@ -922,7 +956,10 @@ impl Run<'_> {
             }
             if watching {
                 self.offer_watch();
-                if redirected || attempt % (4000 / interval_ms) == 0 {
+                if redirected
+                    || (native_watch && attempt + 1 == match_after)
+                    || attempt % (4000 / interval_ms) == 0
+                {
                     let timed;
                     self.report(
                         highlights + 1,

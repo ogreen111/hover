@@ -3145,3 +3145,129 @@ async fn phase73_invalid_scoped_watches_never_read_or_launch() {
         assert_marker_privacy(&d, &brain, &events);
     }
 }
+
+#[tokio::test]
+async fn phase74_timed_watch_recovers_only_on_the_pinned_window() {
+    let missing = || anyhow::anyhow!("Accessibility could not read this window. Nothing shared.");
+    for case in [
+        "recover",
+        "resize",
+        "new page",
+        "limit",
+        "other error",
+        "focus",
+        "first",
+    ] {
+        let mut f = scene("Safari", &[("AXButton", "Preview", 960., 40.)]);
+        f.document = Some(f.window.bounds);
+        f.page_digest = "old".into();
+        let d = marker_driver(f.clone());
+        let mut queue = vec![Ok(f.clone()), Err(missing())];
+        let expected = match case {
+            "recover" | "resize" => {
+                if case == "resize" {
+                    f.window.bounds.w += 10.;
+                    f.document = Some(f.window.bounds);
+                }
+                queue.extend([Ok(f.clone()), Ok(f.clone())]);
+                1
+            }
+            "new page" => {
+                let mut changed = f.clone();
+                changed.page_digest = "new".into();
+                queue.push(Ok(changed));
+                1
+            }
+            "limit" => {
+                queue.extend([Err(missing()), Err(missing())]);
+                2
+            }
+            "other error" => {
+                queue[1] = Err(anyhow::anyhow!("Protected window excluded"));
+                0
+            }
+            "focus" => {
+                d.front_queue
+                    .lock()
+                    .unwrap()
+                    .extend([(50, 500), (50, 500), (50, 500), (55, 500)]);
+                0
+            }
+            _ => {
+                queue.remove(0).unwrap();
+                0
+            }
+        };
+        queue.push(Ok(f));
+        d.observe_queue.lock().unwrap().extend(queue);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            rt.run("retry".into(), UNTIL_REGION.into(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        match case {
+            "recover" | "resize" => assert_eq!(result.unwrap()["verified"], true),
+            _ => {
+                let message = match case {
+                    "new page" => "Window changed during inspection.",
+                    "focus" => "Focus changed. Watch stopped.",
+                    "other error" => "Protected window excluded",
+                    _ => "Accessibility could not read this window. Nothing shared.",
+                };
+                assert_eq!(result.unwrap_err().to_string(), message, "{case}");
+            }
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{case}");
+        let retries = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(kind, v)| kind == "plan_progress" && v["status"] == "recovering")
+            .count();
+        assert_eq!(retries, expected, "{case}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase74_short_scoped_watch_rechecks_the_page_after_a_failed_read() {
+    for changed in [false, true] {
+        let mut f = scene("Safari", &[]);
+        f.document = Some(f.window.bounds);
+        f.page_digest = "initial".into();
+        let d = marker_driver(f.clone());
+        let mut ready = scene("Safari", &[("AXLink", "Preferences", 960., 40.)]);
+        ready.document = f.document;
+        ready.page_digest = if changed { "new" } else { "initial" }.into();
+        d.observe_queue.lock().unwrap().extend([
+            Ok(f),
+            Err(anyhow::anyhow!(
+                "Accessibility could not read this window. Nothing shared."
+            )),
+            Ok(ready.clone()),
+            Ok(ready),
+        ]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt
+            .run(
+                "scoped".into(),
+                "Watch for the Preferences link in the top right".into(),
+                Origin::Local,
+            )
+            .await;
+        if changed {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Window changed during inspection."
+            );
+        } else {
+            assert_eq!(result.unwrap()["area"], "top right");
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), usize::from(changed));
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
