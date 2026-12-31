@@ -2955,6 +2955,11 @@ async fn window_monitor_phase72_stops_at_first_verified_layout_or_pixel_change()
                 outside,
                 inside.clone(),
                 inside.clone(),
+                inside.clone(),
+                inside.clone(),
+                inside.clone(),
+                inside.clone(),
+                inside.clone(),
                 inside,
             ]);
         } else {
@@ -3035,8 +3040,8 @@ async fn window_monitor_phase72_switch_during_verification_retires_the_old_chang
     let mut reads = 0;
     *d.on_read.lock().unwrap() = Some(Box::new(move || {
         reads += 1;
-        // Redirect on the verification read after the third changed sample.
-        if reads == 6 {
+        // Redirect on the verification read after the eighth changed sample.
+        if reads == 11 {
             let revision = progress
                 .lock()
                 .unwrap()
@@ -3061,7 +3066,17 @@ async fn window_monitor_phase72_switch_during_verification_retires_the_old_chang
         left.clone(),
         left.clone(),
         left.clone(),
+        left.clone(),
+        left.clone(),
+        left.clone(),
+        left.clone(),
+        left.clone(),
         left,
+        right.clone(),
+        right.clone(),
+        right.clone(),
+        right.clone(),
+        right.clone(),
         right.clone(),
         right.clone(),
         right,
@@ -3079,6 +3094,16 @@ async fn window_monitor_phase72_switch_during_verification_retires_the_old_chang
             f.clone(),
             f.clone(),
             f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            f.clone(),
+            other.clone(),
+            other.clone(),
+            other.clone(),
+            other.clone(),
+            other.clone(),
             other.clone(),
             other.clone(),
             other.clone(),
@@ -3087,7 +3112,7 @@ async fn window_monitor_phase72_switch_during_verification_retires_the_old_chang
         .map(Ok),
     );
     let reply = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(12),
         rt.run("race".into(), FIRST_VISUAL_CHANGE.into(), Origin::Local),
     )
     .await
@@ -4248,7 +4273,7 @@ async fn phase114_tour_deadline_reports_partial_progress() {
 #[tokio::test]
 async fn window_monitor_phase116_stable_update_beside_a_spinner() {
     let d = marker_driver(scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]));
-    for i in 0..6 {
+    for i in 0..11 {
         let mut pixels = vec![0; 96 * 96 * 3];
         for row in 0..8 {
             let start = row * 96 * 3;
@@ -4280,7 +4305,8 @@ async fn window_monitor_phase119_two_sample_blink_does_not_end_a_first_change_wa
     update[192..288].fill(210);
     d.visual_samples.lock().unwrap().extend([
         blank.clone(), blank.clone(), blink.clone(), blink, blank.clone(),
-        update.clone(), update.clone(), update, blank,
+        update.clone(), update.clone(), update.clone(),
+        update.clone(), update.clone(), update.clone(), update.clone(), update, blank,
     ]);
     let brain = ScriptedBrain::new(vec![]);
     let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);

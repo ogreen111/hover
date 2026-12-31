@@ -19,7 +19,7 @@ const AREAS: [&str; 9] = [
 #[derive(Default)]
 pub(super) struct Visual {
     previous: Vec<u8>,
-    candidate: Vec<bool>,
+    streak: Vec<u8>,
     baseline: Vec<u8>,
     ready: [[bool; 4]; 9],
 }
@@ -34,7 +34,7 @@ impl Visual {
         let last = std::mem::replace(&mut self.previous, sample);
         if last.is_empty() {
             if first_change {
-                self.candidate.resize(SIDE * SIDE, false);
+                self.streak.resize(SIDE * SIDE, 0);
             }
             self.baseline.resize(self.previous.len(), 0);
             return Ok(Vec::new());
@@ -65,10 +65,11 @@ impl Visual {
                         let changed = !moved && different(now, base) && different(before, base);
                         *moving += usize::from(moved);
                         // Ending a watch is final. Require the same pixels to
-                        // persist for three samples to reject short blinks.
+                        // persist for eight samples to reject short blinks.
                         if first_change {
-                            let prior = std::mem::replace(&mut self.candidate[offset / 3], changed);
-                            updates[part] += usize::from(prior && changed);
+                            let streak = &mut self.streak[offset / 3];
+                            *streak = if changed { streak.saturating_add(1) } else { 0 };
+                            updates[part] += usize::from(*streak >= 7);
                         } else {
                             updates[part] += usize::from(changed);
                         }
@@ -190,12 +191,20 @@ mod tests {
     }
 
     #[test]
-    fn phase119_first_change_requires_three_consistent_samples() {
+    fn phase119_first_change_requires_eight_consistent_samples() {
         let mut watch = Visual::default();
-        for (i, value) in [0, 0, 180, 180, 0, 200, 200, 200].into_iter().enumerate() {
+        for (i, value) in [
+            0, 0, 180, 180, 180, 180, 180, 180, 180, 0, 200, 200, 200, 200, 200, 200, 200, 200,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut sample = vec![0; SIDE * SIDE * 3];
             sample[..96].fill(value);
-            assert_eq!(watch.observe(sample, true).unwrap().len(), usize::from(i == 7));
+            assert_eq!(
+                watch.observe(sample, true).unwrap().len(),
+                usize::from(i == 17)
+            );
         }
     }
 }

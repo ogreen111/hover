@@ -1,6 +1,10 @@
 use super::{scene::Scene, *};
 use std::time::Instant;
 
+// Keep the usual 400 ms average sleep, but vary the gaps so that
+// a repeating animation is less likely to look stationary.
+const FIRST_CHANGE_DELAYS: [u64; 7] = [830, 440, 480, 550, 130, 160, 210];
+
 #[derive(Default)]
 struct Changes {
     baseline: Option<Scene>,
@@ -137,6 +141,7 @@ impl Run<'_> {
         let visual = mode.visual();
         let mut detector = visual::Visual::default();
         let mut pending = None;
+        let mut delays = FIRST_CHANGE_DELAYS.into_iter().cycle();
         let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
         self.engine.lock.hands_off(self.ticket);
         let mut changes = Changes::default();
@@ -431,7 +436,13 @@ impl Run<'_> {
                 ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
             }
             previous = Some(scene);
-            let delay = if minutes.is_some() { 400 } else { 100 };
+            let delay = if mode == MonitorMode::FirstChange {
+                delays.next().unwrap()
+            } else if minutes.is_some() {
+                400
+            } else {
+                100
+            };
             tokio::time::sleep(
                 Duration::from_millis(delay)
                     .min(deadline.saturating_duration_since(Instant::now())),
@@ -474,5 +485,71 @@ mod tests {
         };
         assert_eq!(old.finish(true, false).unwrap()["changes"], 4);
         assert_eq!(old.finish(true, true).unwrap(), ended);
+    }
+
+    #[test]
+    fn phase123_no_half_cycle_contains_all_eight_samples() {
+        // For any starting phase, a blink can appear steady only if all
+        // sample times fit in one half-cycle. Check the largest circular gap.
+        for half in [290, 500, 610] {
+            for cost in 0..=600 {
+                for start in 0..FIRST_CHANGE_DELAYS.len() {
+                    let mut times = [0; 8];
+                    for (i, delay) in FIRST_CHANGE_DELAYS
+                        .iter()
+                        .cycle()
+                        .skip(start)
+                        .take(7)
+                        .enumerate()
+                    {
+                        times[i + 1] = (times[i] + cost + delay) % (half * 2);
+                    }
+                    times.sort_unstable();
+                    assert!(
+                        times[7] > half && times.windows(2).all(|t| t[1] - t[0] < half),
+                        "blink {half}, delay {cost}, offset {start}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase123_first_change_avoids_sampling_in_sync_with_a_blink() {
+        for half in [290, 500, 610] {
+            for reads in [
+                &[80, 180, 100, 220, 130, 280, 120][..],
+                &[100],
+                &[230],
+                &[350],
+                &[600],
+            ] {
+                let mut detector = visual::Visual::default();
+                let mut elapsed = 0;
+                let mut found = false;
+                for (i, delay) in FIRST_CHANGE_DELAYS
+                    .into_iter()
+                    .cycle()
+                    .take(100)
+                    .enumerate()
+                {
+                    let mut sample = vec![0; 96 * 96 * 3];
+                    if i >= 2 && elapsed % (half * 2) < half {
+                        sample[..96].fill(255);
+                    }
+                    if elapsed >= 30000 {
+                        sample[192..288].fill(180);
+                    }
+                    let changes = detector.observe(sample, true).unwrap();
+                    if !changes.is_empty() {
+                        assert_eq!(changes, ["top right"], "{half} ms blink at {elapsed}");
+                        found = true;
+                        break;
+                    }
+                    elapsed += reads[i % reads.len()] + delay;
+                }
+                assert!(found, "missed stable update with {half} ms blink");
+            }
+        }
     }
 }

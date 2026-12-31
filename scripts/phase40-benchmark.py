@@ -18,7 +18,7 @@ GUIDANCE = ("coaching_", "live_guide_", "steer_navigation_", "natural_navigation
 def main():
     counts = Counter()
     for binary, filters in [
-        (["--lib"], (*LEARNING, "phase45_", "phase48_", "phase49_", "phase57_", "phase60_", "phase61_", "phase62_", "phase63_", "phase64_", "phase65_", "phase66_", "phase81_", "phase92_", "phase97_", "phase100_", "phase101_", "phase106_", "phase108_", "phase109_", "phase111_", "phase113_", "phase115_", "phase116_", "phase117_", "phase118_", "phase119_", "phase120_", "phase121_", "phase122_")),
+        (["--lib"], (*LEARNING, "phase45_", "phase48_", "phase49_", "phase57_", "phase60_", "phase61_", "phase62_", "phase63_", "phase64_", "phase65_", "phase66_", "phase81_", "phase92_", "phase97_", "phase100_", "phase101_", "phase106_", "phase108_", "phase109_", "phase111_", "phase113_", "phase115_", "phase116_", "phase117_", "phase118_", "phase119_", "phase120_", "phase121_", "phase122_", "phase123_")),
         (["--test", "loop"], ["phase31_", "phase85_"]),
         (["--test", "desktop_control"], ["navigate::", "approval_refresh::", "phase29_", "phase28_", "phase49_", "phase68_", "phase70_", "phase73_", "phase74_", "phase75_", "phase80_", "phase83_", "phase84_", "phase89_", "phase90_", "phase91_", "phase98_", "phase102_", "phase104_", "phase107_", "phase114_", "phase116_", "phase119_", "phase121_", "phase122_", *GUIDANCE]),
     ]:
@@ -44,7 +44,7 @@ def main():
                 print(f"{name} {status}", file=sys.stderr)
                 return 1
             counts[phase] += 1
-    for phase in (*range(28, 41), 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101, 102, 103, 104, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, *GUIDANCE):
+    for phase in (*range(28, 41), 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101, 102, 103, 104, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, *GUIDANCE):
         label = f"Phase {phase}" if isinstance(phase, int) else phase.rstrip("_").replace("_", " ")
         print(f"{label}  {counts[phase]} passed")
         if not counts[phase]:
