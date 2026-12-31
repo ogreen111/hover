@@ -3207,3 +3207,147 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+const PHASE91_WATCH: &str = "Watch this window until the Ready button or the Retry link appears";
+
+#[tokio::test]
+async fn phase91_requires_one_stable_outcome_and_stops_on_conflict() {
+    for (case, suffix, reads, outcome) in [
+        ("first", "", &["ready", "ready"][..], Some(1)),
+        (
+            "switch",
+            " in the middle right",
+            &["outside", "outside", "ready", "retry", "retry"],
+            Some(2),
+        ),
+        ("reset", "", &["ready", "retry", "ready", "ready"], Some(1)),
+        ("same label", "", &["retry", "retry"], Some(2)),
+        ("scope", " in the middle right", &["split", "split"], Some(2)),
+        ("moved", "", &["ready", "moved", "moved"], Some(1)),
+        ("both", "", &["ready", "both"], None),
+        ("unsafe", "", &["ready", "protected"], None),
+    ] {
+        let d = phase89_driver();
+        let base = d.steady_frame.lock().unwrap().clone();
+        for &read in reads {
+            let mut frame = base.clone();
+            if read != "retry" {
+                let x = match read {
+                    "outside" | "split" => 100.,
+                    "moved" => 800.,
+                    _ => 960.,
+                };
+                let mut ready = button("el_002", "Ready", x, 380.);
+                ready.protected = read == "protected";
+                frame.targets.push(ready);
+            }
+            if matches!(read, "retry" | "both" | "split") {
+                let mut retry = button("el_003", "Retry", 960., 460.);
+                if case == "same label" {
+                    retry.label = "Ready".into();
+                }
+                retry.role = "AXLink".into();
+                frame.targets.push(retry);
+            }
+            frame.index().unwrap();
+            d.observe_queue.lock().unwrap().push_back(Ok(frame));
+        }
+        d.observe_queue.lock().unwrap().push_back(Ok(base));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let goal = if case == "same label" {
+            PHASE91_WATCH.replace("Retry link", "Ready link")
+        } else {
+            format!("{PHASE91_WATCH}{suffix}")
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(9),
+            rt.run(
+                case.into(),
+                goal,
+                Origin::Local,
+            ),
+        )
+        .await
+        .expect("watch did not stop");
+        assert_eq!(
+            d.observe_queue.lock().unwrap().len(),
+            1,
+            "{case}: {result:?}"
+        );
+        let events = events.lock().unwrap();
+        assert!(
+            !events.iter().any(|(_, v)| v["steerable"] == true),
+            "{case}"
+        );
+        let pointed = events.iter().any(|(_, v)| v["phase"] == "point");
+        assert_eq!(pointed, outcome.is_some(), "{case}");
+        if let Some(position) = outcome {
+            let reply = result.unwrap();
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["outcome"], position);
+        } else {
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(d.point_scans.load(SeqCst), 0);
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase91_rejects_invalid_or_untrusted_choices_before_reading() {
+    for (platform, origin, goal) in [
+        ("macos", Origin::Voice, PHASE91_WATCH),
+        ("macos", Origin::Mcp, PHASE91_WATCH),
+        ("windows", Origin::Local, PHASE91_WATCH),
+        (
+            "macos",
+            Origin::Local,
+            "Watch this window until the Ready button or appears",
+        ),
+        (
+            "macos",
+            Origin::Local,
+            "Watch this window until the Ready button or the Ready button appears",
+        ),
+        (
+            "macos",
+            Origin::Local,
+            "Watch this window until the Ready button or the text Retry appears",
+        ),
+        (
+            "macos",
+            Origin::Local,
+            "Watch this window until the text Ready or the Retry link appears",
+        ),
+        (
+            "macos",
+            Origin::Local,
+            "Watch this window until the Ready button or the Retry link appears then click Save",
+        ),
+        (
+            "macos",
+            Origin::Local,
+            "Open Notes and watch this window until the Ready button or the Retry link appears",
+        ),
+    ] {
+        let f = phase13_window();
+        let d = ControlledDriver::new(platform, f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rt.run("reject".into(), goal.into(), origin),
+        )
+        .await
+        .expect("unexpected watch");
+        assert!(result.is_err(), "{goal}: {result:?}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.point_scans.load(SeqCst), 0);
+        assert!(d.launches().is_empty() && d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

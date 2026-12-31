@@ -141,6 +141,7 @@ pub(in crate::engine) struct Guide {
     query: Query,
     watch: Watch,
     next: std::collections::VecDeque<String>,
+    alternative: Option<String>,
     then_find: Option<Route>,
 }
 
@@ -234,6 +235,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         }
         let mut tail = request.strip_prefix(command);
         let mut label = None;
+        let mut alternative = None;
         let mut then_find = None;
         let mut visual = false;
         if let Some(goal) = request.strip_prefix("watch this window until ") {
@@ -242,7 +244,21 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 return Some(invalid);
             };
             let name = name.strip_prefix("the ").unwrap_or(name);
-            let name = if name.starts_with("text ") {
+            let name = if let Some((first, other)) = name.split_once(" or the ") {
+                if app.is_some()
+                    || text.contains(char::is_control)
+                    || first.starts_with("text ")
+                    || other.starts_with("text ")
+                    || first == other
+                    || !safe_control(first)
+                    || !safe_control(other)
+                    || other.split_whitespace().any(|w| matches!(w, "and" | "or" | "then" | "via"))
+                {
+                    return Some(invalid);
+                }
+                alternative = Some(other.to_owned());
+                first
+            } else if name.starts_with("text ") {
                 let target = &name[5..];
                 if app.is_some()
                     || safe_control(name)
@@ -326,6 +342,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             },
             label,
             next: Default::default(),
+            alternative,
             then_find,
         }));
     }
@@ -376,6 +393,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             query: Query::All,
             watch: Watch::Control,
             next: labels,
+            alternative: None,
             then_find: None,
         }));
     }
@@ -406,6 +424,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         region: String::new(),
         watch: Watch::Off,
         next: Default::default(),
+        alternative: None,
         then_find: None,
         visual: false,
         query: Query::Plan { goal, coach },
@@ -420,6 +439,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
             region: String::new(),
             watch: Watch::Off,
             next: Default::default(),
+            alternative: None,
             then_find: None,
             visual: false,
             query,
@@ -456,6 +476,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
         query: Query::All,
         watch: Watch::Off,
         next: Default::default(),
+        alternative: None,
         then_find: None,
         visual: m.get(2).is_some(),
         label: m.get(2).or_else(|| m.get(3)).map(|s| s.as_str().to_owned()),
@@ -523,7 +544,7 @@ impl Run<'_> {
         mut guide: Guide,
     ) -> Result<Value> {
         guide.query.validate(&c.k.redactor)?;
-        for label in guide.label.iter().chain(guide.next.iter()) {
+        for label in guide.label.iter().chain(&guide.next).chain(&guide.alternative) {
             ensure!(
                 !c.k.redactor.secret(label) && !guard::injected(label),
                 "Use a plain control label."
@@ -638,7 +659,9 @@ impl Run<'_> {
             } else {
                 format!("the {}", guide.region)
             };
-            description = if guide.visual {
+            description = if guide.alternative.is_some() {
+                format!("Watch {area} locally for up to {minutes} {unit}. Point to the first control seen alone twice. Stop if both appear. No clicks.")
+            } else if guide.visual {
                 format!("Read the whole window locally for up to {minutes} {unit} and point to matching text in {area}. No clicks or image sharing.")
             } else {
                 format!("Watch {area} locally for up to {minutes} {unit} and point to one verified control without clicking")
@@ -961,13 +984,21 @@ impl Run<'_> {
                 previous = Some(f);
                 continue;
             }
-            let current = guide
-                .label
-                .as_ref()
+            let mut label = guide.label.as_deref();
+            let mut current = label
                 .filter(|_| !guide.visual && !redirected)
                 .map(|label| locate(&f, label, &guide.region))
                 .transpose()?
                 .flatten();
+            let mut outcome = 1;
+            if let Some(other) = guide.alternative.as_deref() {
+                if let Some(target) = locate(&f, other, &guide.region)? {
+                    ensure!(current.is_none(), "Both controls appeared. Watch stopped.");
+                    label = Some(other);
+                    current = Some(target);
+                    outcome = 2;
+                }
+            }
             if let Some(before) = &previous {
                 ensure!(
                     before.window.pid == f.window.pid
@@ -985,7 +1016,7 @@ impl Run<'_> {
                     "Window changed during inspection."
                 );
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
-                if let Some(label) = &guide.label {
+                if let Some(label) = label {
                     if guide.visual {
                         let confirmed = if text_watch {
                             match visual_candidate(&f, label, &guide.region)? {
@@ -1101,6 +1132,12 @@ impl Run<'_> {
                                 return Ok(result);
                             }
                             self.report(total, total, "running", "Control verified");
+                            if guide.alternative.is_some() {
+                                let which = if outcome == 1 { "first" } else { "second" };
+                                return Ok(json!({"verified":true,"located":true,"area":area,
+                                    "executed":false,"outcome":outcome,
+                                    "answer":format!("I found the {which} control in the {area}. Nothing clicked.")}));
+                            }
                             if follow.is_some() {
                                 return Ok(
                                     json!({"verified":true,"located":true,"area":area,"executed":false,"answer":format!("Replacement found in the {area}. I skipped the second app. Nothing clicked.")}),
@@ -1172,7 +1209,9 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(accepts_area, text_watch, deadline);
+                if guide.alternative.is_none() {
+                    self.offer_watch(accepts_area, text_watch, deadline);
+                }
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0
@@ -1191,7 +1230,9 @@ impl Run<'_> {
                             } else {
                                 format!("the {}", guide.region)
                             };
-                            timed = if text_watch {
+                            timed = if guide.alternative.is_some() {
+                                format!("Watching locally for either control in {area} · {left}s left")
+                            } else if text_watch {
                                 format!("Local text watch · {area} · {left}s left")
                             } else if redirected {
                                 format!("Checking the new control in {area} · {left}s left")

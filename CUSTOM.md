@@ -885,3 +885,9 @@ Hover points only after two consecutive matching text reads. This is a visual hi
 During a text watch, type **Watch for the text Finished instead**. Add an area before “instead” to move the search, for example **Watch for the text Finished in the middle right instead**. Use **in the whole window** to remove the area restriction.
 
 Hover keeps the window, deadline and image permissions. It discards any earlier match and requires two new reads. To switch between a text hint and an accessible control, stop and start a new watch.
+
+### Phase 91 — Watch for either of two controls
+
+In Safety mode on Mac, type **Watch this window until the Ready button or the Retry link appears**. Use two different named controls with their roles. Add **in the middle right for two minutes** to limit both to the same area. The usual one to five minute limit applies.
+
+Hover reports which control appeared first or second in your request and points after two consistent reads of that control alone. If both appear together, Hover stops. This watch uses local accessibility data and stays in the active window. It cannot open another app, click, or change targets. Stop and start a new watch to change the pair.
