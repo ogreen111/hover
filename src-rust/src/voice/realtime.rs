@@ -2745,6 +2745,15 @@ mod tests {
 
         #[tokio::test]
         async fn phase122_spoken_correction_keeps_next_step() {
+            correct_first_step("Tools", "Watch the top left for step 1 instead").await;
+        }
+
+        #[tokio::test]
+        async fn phase129_replace_current_control_without_losing_the_next_step() {
+            correct_first_step("More", "Watch for the Tools button in the top left for step one instead").await;
+        }
+
+        async fn correct_first_step(initial: &str, change: &str) {
             let menu = Arc::new(Menu {
                 regional_tour: true,
                 advance_after: Some(4),
@@ -2755,14 +2764,25 @@ mod tests {
             let chat = phase57_chat(&lab);
             *lab.rt.mode.lock().unwrap() = Mode::Drive;
             let goal = "Guide me to the Tools button in the center then the General button in the top right for one minute";
-            lab.owner.schedule(lab.rt.clone(), &lab.id, &[task("tour", goal)]).unwrap();
+            let goal = goal.replace("Tools", initial);
+            lab.owner.schedule(lab.rt.clone(), &lab.id, &[task("tour", &goal)]).unwrap();
             timeout(Duration::from_secs(4), async {
                 while lab.rt.voice_watch_ticket(&chat).is_none() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
             assert!(lab.rt.voice_watch_change(&chat, "Watch the top left for step 2 instead").is_err());
-            let receipt = lab.rt.voice_watch_change(&chat, "Watch the top left for step 1 instead").unwrap();
+            for invalid in ["Watch for the Tools button for step two instead",
+                "Watch for the General button for step one instead",
+                "Watch for the Delete button for step one instead",
+                "Watch for the text Ready for step one instead",
+                "Watch for the Tools button or the More button for step one instead",
+                "Watch for the Tools button for step 6 instead"] {
+                assert!(lab.rt.voice_watch_change(&chat, invalid).is_err(), "{invalid}");
+            }
+            assert!(matches!(Interruption::parse(change), Some(Interruption::Watch(_))));
+            let receipt = lab.rt.voice_watch_change(&chat, change).unwrap();
+            assert_eq!(receipt["answer"].as_str().unwrap().contains("Later steps"), change.starts_with("Watch for "));
             assert!(receipt["answer"].as_str().unwrap().contains("deadline stay the same"));
             let batch = timeout(Duration::from_secs(10), lab.replies.recv()).await.unwrap().unwrap();
             let reply = &batch["toolResponse"]["functionResponses"][0]["response"];

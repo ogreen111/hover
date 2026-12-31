@@ -1428,7 +1428,7 @@ async function submitComposer() {
           notify('That guide step is not active.')
           return
         }
-        return sendWatchChange(input, draft, id, goal, match[1].toLowerCase().replace('-', ' '))
+        return sendWatchChange(input, draft, id, goal, 'Watch the ' + match[1] + ' instead')
       }
       return sendWatchChange(input, draft, id, goal)
     }
@@ -1497,6 +1497,15 @@ async function submitComposer() {
     notify('That watch is no longer available.')
     return
   }
+  const numbered = / for step ([1-5]|one|two|three|four|five) instead[?.!]*$/i.exec(goal)
+  const targetGoal = numbered ? goal.slice(0, numbered.index) + ' instead' : goal
+  if (numbered) {
+    const step = Number(numbered[1]) || ['one', 'two', 'three', 'four', 'five'].indexOf(numbered[1].toLowerCase()) + 1
+    if (plan.textWatch() || plan.pairWatch() || step !== plan.guideStep()?.step) {
+      notify('Name one control for the active guide step.')
+      return
+    }
+  }
   if (plan.textWatch()) {
     if (!textCorrection(goal, plan.pairWatch())) {
       notify(plan.pairWatch() ? 'Name two phrases, like “Watch for the text Ready or the text Failed instead”.' : 'Name one text target, like “Watch for the text Ready instead”.')
@@ -1512,18 +1521,20 @@ async function submitComposer() {
       return
     }
   } else if (
-    !/^watch for the [\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)(?: in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)))? instead$/iu.test(goal) ||
+    !/^watch for the [\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)(?: in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)))? instead$/iu.test(targetGoal) ||
     / then | or the /i.test(goal)
   ) {
     notify('Name one control, like “Watch for the Preview button instead”. For timed or area watches, you can name a new area too.')
     return
   }
-  return sendWatchChange(input, draft, id, goal)
+  return sendWatchChange(input, draft, id, goal, numbered ? targetGoal : undefined)
 }
-async function sendWatchChange(input, draft, id, goal, stepArea) {
+async function sendWatchChange(input, draft, id, goal, numberedGoal) {
   draftWatch = id
-  const area = goal.match(/(?:^watch the| in the) (whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)) instead[?.!]*$/i)?.[1]
-  const undo = plan.guideStep() ? plan.expectRegion(stepArea ?? null) : area && plan.expectRegion(area.toLowerCase().replace('-', ' '))
+  const area = (numberedGoal ?? goal).match(/(?:^watch the| in the) (whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)) instead[?.!]*$/i)?.[1]
+  const region = area?.toLowerCase().replace('-', ' ')
+  // A numbered correction without an area keeps the current scope.
+  const undo = plan.guideStep() && !numberedGoal ? plan.expectRegion(null) : region && plan.expectRegion(region)
   try {
     const receipt = await send('steer_watch', { id, goal })
     if (receipt?.dropsSteps === true && activeWatch() === id) notify('Correction requested. This replaces the remaining steps and keeps the deadline.')

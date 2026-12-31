@@ -1298,3 +1298,29 @@ test('conditional text guidance numbers the pair only for a two-step handoff', (
     assert.doesNotMatch(watching('', { ...progress, ...change }).plan.watchScope(), /Step/)
   }
 })
+
+test('replace a control for the active guide step and keep later steps', async () => {
+  const progress = { ...watch, completed: 2, total: 4, remainingSeconds: 30, watchRegion: 'center', guided: true }
+  for (const area of ['', ' in the top right', ' in the whole window']) {
+    const goal = 'Watch for the Tools button' + area + ' for step two instead'
+    const ui = watching(goal, progress)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+    ui.plan.update('plan_progress', { ...progress, watchRegion: area === '' ? 'center' : area.includes('whole') ? '' : 'top right' })
+    assert.match(ui.plan.watchScope(), /Step 2 of 3/)
+    for (const override of [{ completed: 1 }, { guided: false }, { textWatch: true }, { pairWatch: true }]) {
+      const rejected = watching(goal, { ...progress, ...override })
+      await rejected.submitComposer()
+      assert.equal(rejected.calls.length, 0)
+    }
+  }
+})
+
+test('a rejected duplicate keeps the correction draft and restores the active scope', async () => {
+  const goal = 'Watch for the Preview button in the top right for step one instead'
+  const ui = watching(goal, { ...watch, completed: 1, total: 3, remainingSeconds: 30, watchRegion: 'center', guided: true })
+  ui.send = async () => { throw Error('That control is already a later step.') }
+  await assert.rejects(ui.submitComposer(), /later step/)
+  assert.equal(ui.input.value, goal)
+  assert.match(ui.plan.watchScope(), /Step 1 of 2.*center/)
+})

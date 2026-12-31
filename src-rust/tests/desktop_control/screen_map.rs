@@ -4412,11 +4412,20 @@ async fn phase121_timed_guide_rejects_invalid_regions_before_observing() {
 
 #[tokio::test]
 async fn phase122_correcting_step_one_preserves_the_next_region() {
+    correct_tour_step("More", "Watch the top left for step one instead").await;
+}
+
+#[tokio::test]
+async fn phase129_correct_control_keeps_the_next_region() {
+    correct_tour_step("Help", "Watch for the More button in the top left for step one instead").await;
+}
+
+async fn correct_tour_step(initial: &str, goal: &str) {
     let blank = scene("Notes", &[]);
     let d = marker_driver(blank.clone());
     let brain = ScriptedBrain::new(vec![]);
     let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
-    let tour = PHASE121_TOUR.replace("top left", "bottom left");
+    let tour = PHASE121_TOUR.replace("top left", "bottom left").replace("More", initial);
     let steer = async {
         while !events.lock().unwrap().iter().any(|(_, v)| {
             v["status"] == "watching" && v["completed"] == 1 && v["steerable"] == true
@@ -4424,7 +4433,8 @@ async fn phase122_correcting_step_one_preserves_the_next_region() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(rt.steer_watch("tour", "Watch the top left for step two instead").unwrap_err().to_string(), "That guide step is not active.");
-        let goal = "Watch the top left for step one instead";
+        assert!(rt.steer_watch("tour", "Watch for the Preview button for step one instead")
+            .unwrap_err().to_string().contains("later step"));
         assert!(matches!(rt.steer_watch("tour", goal), Ok(false)));
         let both = |label| scene("Notes", &[("AXButton", label, 80., 40.), ("AXButton", label, 960., 40.)]);
         let more = both("More");

@@ -140,7 +140,7 @@ pub(in crate::engine) struct Guide {
     pub(in crate::engine) visual: bool,
     query: Query,
     watch: Watch,
-    next: std::collections::VecDeque<(String, String)>,
+    pub(in crate::engine) next: std::collections::VecDeque<(String, String)>,
     pub(in crate::engine) alternative: Option<String>,
     then_find: Option<(Route, u8)>,
     point_when: Option<u8>,
@@ -1207,7 +1207,7 @@ impl Run<'_> {
                                 switching_source = true;
                                 match_after = attempt + 2;
                                 highlights = 1;
-                                self.offer_watch(true, &guide.region, false, false, deadline, Some((2, 2)));
+                                self.offer_watch(true, &guide, deadline, Some((2, 2)));
                                 let scope = if guide.region.is_empty() {
                                     "this window".to_owned()
                                 } else {
@@ -1264,7 +1264,7 @@ impl Run<'_> {
                             if let Some((next, region)) = guide.next.pop_front() {
                                 guide.region = region;
                                 guide.label = Some(next);
-                                self.offer_watch(accepts_area, &guide.region, false, false, deadline,
+                                self.offer_watch(accepts_area, &guide, deadline,
                                     timed_steps.then_some((highlights + 1, total - 1)));
                                 self.report(
                                     highlights + 1,
@@ -1417,7 +1417,7 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(accepts_area, &guide.region, text_watch, guide.alternative.is_some(), deadline,
+                self.offer_watch(accepts_area, &guide, deadline,
                     timed_steps.then_some((highlights + 1, total - 1)));
                 if redirected
                     || (native_watch && attempt + 1 == match_after)

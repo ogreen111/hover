@@ -1012,7 +1012,7 @@ A first visual change watch waits for eight consistent samples of a pixel change
 
 For a timed guide, type or say **Guide me to the More button in the top left then the Preview button in the top right for one minute**. Each step checks its own area. Without an area that step checks the whole window. A later control must first appear in its requested area after the previous step. The timer covers the whole guide. Hover points and you operate the controls.
 
-To change just the current guide step, type or say **Watch the top right for step two instead**. Hover accepts the step number only while that step is active. It checks the control again and keeps the later steps and the original deadline.
+To change just the current guide step, type or say **Watch the top right for step two instead**. To change the current control, type or say **Watch for the Help button in the top right for step two instead**. Omit the area to keep the current one. Hover rejects a control already named in a later step and keeps the current guide running. Hover accepts the step number only while that step is active. It checks the control again and keeps the later steps and the original deadline.
 
 On Mac, type **Watch this window until the text Ready appears in the top right for one minute, then point to the Help button**. With Include window images enabled, Hover checks the phrase twice locally, stops reading images, then verifies the control twice anywhere in the same window. To narrow the second check independently, end with **then point to the Help button in the bottom right**. Both steps share the timer. Hover never clicks. An ordinary watch correction cancels the follow-up.
 

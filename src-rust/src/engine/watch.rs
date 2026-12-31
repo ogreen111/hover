@@ -18,6 +18,7 @@ pub(super) struct PendingWatch {
     pair: bool,
     deadline: Instant,
     guide: Option<(usize, usize)>,
+    later: Vec<String>,
     replacement: Option<Replacement>,
 }
 
@@ -43,15 +44,23 @@ impl Runtime {
         let Some((region, step)) = area.split_once(" for step ") else {
             return Some((Self::watch_area(area)?, None));
         };
-        let index = match step {
+        Some((Self::watch_area(region)?, Some(Self::step_number(step)?)))
+    }
+
+    fn step_number(step: &str) -> Option<usize> {
+        Some(match step {
             "one" | "1" => 1,
             "two" | "2" => 2,
             "three" | "3" => 3,
             "four" | "4" => 4,
             "five" | "5" => 5,
             _ => return None,
-        };
-        Some((Self::watch_area(region)?, Some(index)))
+        })
+    }
+
+    fn numbered_target(watch: &str) -> Option<(&str, usize)> {
+        let (target, number) = watch.rsplit_once(" for step ")?;
+        Some((target, Self::step_number(number)?))
     }
 
     pub(crate) fn voice_watch_time(&self, ticket: u64) -> Result<Value> {
@@ -110,6 +119,8 @@ impl Runtime {
         watch
             .strip_prefix("watch for ")
             .context("Name one replacement control.")?;
+        let (watch, step) = Self::numbered_target(watch)
+            .map_or((watch, None), |(target, step)| (target, Some(step)));
         let whole = watch.strip_suffix(" in the whole window");
         let core = whole.unwrap_or(watch);
         let pair = core.contains(" or the ");
@@ -176,7 +187,12 @@ impl Runtime {
                 "Start a new watch with an area before changing areas."
             );
             let area = (whole.is_some() || !guide.region.is_empty()).then_some(guide.region);
-            Ok(Replacement { label: Some(label), alternative: guide.alternative, area, keep_steps: false })
+            if let Some(step) = step {
+                ensure!(!text && !pair && pending.guide.is_some_and(|(current, _)| current == step),
+                    "Name one control for the active guide step.");
+                ensure!(!pending.later.contains(&label), "That control is already a later step.");
+            }
+            Ok(Replacement { label: Some(label), alternative: guide.alternative, area, keep_steps: step.is_some() })
         })
     }
 
@@ -221,8 +237,12 @@ impl Runtime {
         if self.queue_watch_change(goal, |watch| ticket == Some(watch.ticket))? {
             return Ok(json!({"answer":"Correction requested. This replaces the remaining steps and keeps the deadline."}));
         }
-        if crate::utterance::core(goal).to_lowercase().starts_with("watch the ") {
+        let request = crate::utterance::core(goal).to_lowercase();
+        if request.starts_with("watch the ") {
             return Ok(json!({"answer":"Requested a new watch area. The targets and deadline stay the same."}));
+        }
+        if request.strip_suffix(" instead").and_then(Self::numbered_target).is_some() {
+            return Ok(json!({"answer":"Requested a new control. Later steps and the deadline stay the same."}));
         }
         Ok(json!({"answer":"Requested a new watch target. No input sent."}))
     }
@@ -240,9 +260,7 @@ impl Run<'_> {
     pub(super) fn offer_watch(
         &self,
         accepts_area: bool,
-        region: &str,
-        text: bool,
-        pair: bool,
+        target: &explicit::spatial::Guide,
         deadline: Instant,
         guide: Option<(usize, usize)>,
     ) {
@@ -255,9 +273,10 @@ impl Run<'_> {
             ticket: self.ticket,
             id: self.id.clone(),
             accepts_area,
-            region: region.to_owned(),
-            text,
-            pair,
+            region: target.region.clone(),
+            text: target.visual,
+            pair: target.alternative.is_some(),
+            later: target.next.iter().map(|(name, _)| name.clone()).collect(),
             deadline,
             guide,
             replacement: None,
