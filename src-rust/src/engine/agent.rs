@@ -694,7 +694,18 @@ impl Run<'_> {
         expected: Option<(u32, u64)>,
     ) -> Result<Frame> {
         self.ready().await?;
-        let frame = self.engine.observe(pixels).await?;
+        let frame = match expected {
+            Some(pin)
+                if pin.0 != 0
+                    && pin.1 != 0
+                    && self.engine.device.supports().platform == "macos" =>
+            {
+                self.engine
+                    .observe_with(move |dev| dev.observe_pinned(pin, pixels))
+                    .await?
+            }
+            _ => self.engine.observe(pixels).await?,
+        };
         if let Some((pid, id)) = expected {
             ensure!(
                 frame.window.pid == pid && (id == 0 || frame.window.id == id),

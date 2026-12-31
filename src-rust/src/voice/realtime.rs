@@ -2171,7 +2171,8 @@ mod tests {
                 let (lab, device) = setup(pid, id, false);
                 refused(&request(&lab, &device, GOAL, Some(true)).await);
                 let counts = device.counts.lock().unwrap();
-                assert!(counts.reads > 0);
+                assert!(counts.front_checks > 0);
+                assert_eq!(counts.reads, 0);
                 assert_eq!((counts.launches, counts.dispatches), (1, 0));
             }
         }

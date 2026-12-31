@@ -2898,3 +2898,41 @@ async fn phase76_rejects_entire_request_before_launch_read_or_planning() {
         assert_eq!(brain.call_count(), 0, "{goal}");
     }
 }
+
+#[tokio::test]
+async fn phase82_replacement_app_never_supplies_a_scan_after_launch_or_retry() {
+    for retry in [false, true] {
+        let frame = app_view("Notes", &["Settings"]);
+        let expected = (frame.window.pid, frame.window.id);
+        let d = ControlledDriver::new("macos", frame.clone());
+        *d.front.lock().unwrap() = Some((expected.0, expected.1 + 1));
+        if retry {
+            d.front_queue.lock().unwrap().push_back(expected);
+            d.observe_queue
+                .lock()
+                .unwrap()
+                .push_back(Err(anyhow::anyhow!("Window changed during scan")));
+        }
+        d.observe_queue.lock().unwrap().push_back(Ok(frame));
+        let error = run_route(d.clone(), NOTES, true, &["Notes"])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Focus changed"), "{error}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase82_same_window_can_recover_a_transient_scan_without_relaunching() {
+    let frame = app_view("Notes", &["Settings"]);
+    let d = ControlledDriver::new("macos", frame.clone());
+    *d.front.lock().unwrap() = Some((frame.window.pid, frame.window.id));
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow::anyhow!("Window changed during scan")));
+    let reply = run_route(d.clone(), NOTES, true, &["Notes"]).await.unwrap();
+    assert_eq!(reply["located"], true);
+    assert!(d.actions().is_empty());
+}

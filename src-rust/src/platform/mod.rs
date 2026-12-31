@@ -505,6 +505,16 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    /// Recheck the requested window before each scan, including retries.
+    fn observe_pinned(&self, pin: (u32, u64), pixels: bool) -> Result<Frame> {
+        if let Some(front) = self.observe_front_window() {
+            ensure!(
+                front == pin,
+                "Focus changed. I stopped before working in a different window."
+            );
+        }
+        self.observe(pixels)
+    }
     /// One authorized window only. Return 96×96 RGB pixels in top-down row order.
     fn visual_sample(&self, _window: &WindowInfo) -> Result<Vec<u8>> {
         anyhow::bail!("Visual sampling is unavailable.")

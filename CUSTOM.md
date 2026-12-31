@@ -833,3 +833,7 @@ Say or type **Find the Downloads button in Safari**. If two controls have the sa
 Hover reviews the app launch before opening it and points without clicking. Use a button or link label, with no extra steps.
 
 For a literal label ending in a role word, omit the article. **Find Copy link in this window** looks for the label “Copy link”. **Find the Copy link in this window** looks for a link named “Copy”.
+
+### Phase 82 — Check the window before retrying a scan
+
+When the agent knows both Mac process and window IDs, it checks them before each scan and retry. If the window changes while a read is queued, Hover stops. A transient scan failure can still retry in the same window without repeating an app launch.

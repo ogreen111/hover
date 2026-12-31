@@ -1234,6 +1234,21 @@ impl DesktopDriver for Native {
     fn observe(&self, pixels: bool) -> Result<Frame> {
         self.read_window(Scan::Standard { pixels }, None)
     }
+    fn observe_pinned(&self, pin: (u32, u64), pixels: bool) -> Result<Frame> {
+        let _guard = SCAN.lock().unwrap();
+        let expected = top()?;
+        ensure!(
+            (expected.pid, expected.id) == pin,
+            "Focus changed. I stopped before working in a different window."
+        );
+        self.scan_window(
+            Scan::Standard { pixels },
+            None,
+            Some(&expected),
+            RESCANS,
+            false,
+        )
+    }
     fn observe_accessibility(&self) -> Result<Frame> {
         self.read_window(Scan::AccessibilityOnly, None)
     }
