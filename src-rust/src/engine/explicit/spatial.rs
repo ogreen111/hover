@@ -490,8 +490,9 @@ fn visual_candidate(f: &Frame, label: &str, region: &str) -> Result<Option<(Vec<
     const MISS: &str = "Could not confirm one visible text match. Nothing clicked.";
     let bounds = f.window.bounds;
     let in_area = |r| region.is_empty() || super::position(bounds, r) == region;
+    let wanted = super::visual_phrase::normalized(label);
     let mut words = f.targets.iter().filter(|t| {
-        t.role == "ocr" && t.label.trim().eq_ignore_ascii_case(label) && in_area(t.rect)
+        t.role == "ocr" && in_area(t.rect) && super::visual_phrase::normalized(&t.label) == wanted
     });
     let word = words.next();
     ensure!(words.next().is_none(), MISS);

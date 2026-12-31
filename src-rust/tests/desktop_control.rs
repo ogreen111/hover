@@ -2988,11 +2988,12 @@ fn phase89_driver() -> Arc<ControlledDriver> {
 
 #[tokio::test]
 async fn phase89_text_watch_requires_two_safe_reads_of_the_pinned_window() {
-    for case in ["stable", "duplicate", "protected", "window"] {
+    for case in ["stable", "duplicate", "protected", "window", "unicode"] {
         let d = phase89_driver();
         let mut found = d.steady_frame.lock().unwrap().clone();
         found.source = "Accessibility + OCR".into();
-        let mut ready = button("el_002", "Ready", 960., 40.);
+        let label = if case == "unicode" { "État" } else { "Ready" };
+        let mut ready = button("el_002", label, 960., 40.);
         ready.role = "ocr".into();
         found.targets.push(ready.clone());
         found.index().unwrap();
@@ -3004,6 +3005,7 @@ async fn phase89_text_watch_requires_two_safe_reads_of_the_pinned_window() {
                 missing.index().unwrap();
                 d.observe_queue.lock().unwrap().push_back(Ok(missing));
             }
+            "unicode" => {}
             "duplicate" => {
                 ready.rect.y += 100.;
                 next.targets.push(ready);
@@ -3025,16 +3027,16 @@ async fn phase89_text_watch_requires_two_safe_reads_of_the_pinned_window() {
             std::time::Duration::from_secs(6),
             rt.run(
                 format!("phase89-{case}"),
-                PHASE89_WATCH.into(),
+                PHASE89_WATCH.replace("Ready", label),
                 Origin::Local,
             ),
         )
         .await
         .expect("watch did not stop");
-        let success = case == "stable";
+        let success = matches!(case, "stable" | "unicode");
         assert_eq!(
             d.point_scans.load(SeqCst),
-            if success { 3 } else { 2 },
+            if case == "stable" { 3 } else { 2 },
             "{case}: {result:?}"
         );
         assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{case}");

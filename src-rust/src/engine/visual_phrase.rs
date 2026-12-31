@@ -1,6 +1,6 @@
 use super::*;
 
-fn normalized(label: &str) -> String {
+pub(super) fn normalized(label: &str) -> String {
     label
         .split_whitespace()
         .collect::<Vec<_>>()
