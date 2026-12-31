@@ -262,12 +262,12 @@ fn control_question(text: &str, core: &str) -> Option<Task> {
 fn scope_first(text: &str, core: &str) -> Option<Task> {
     static FIRST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)^in ([\p{L} ]+?),? (?:find|show me|where is|where['’]s) (?:the )?(.+ (?:button|link))\b(.*)$"
+        r"(?i)^in ([\p{L}0-9 ]+?),? (?:find|show me|where is|where['’]s) (?:the )?(.+ (?:button|link))\b(.*)$"
     ).unwrap()
     });
     static OWNER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)^(?:find|show me|where is|where['’]s) ([\p{L} ]+?)['’]s (.+ (?:button|link))\b(.*)$"
+        r"(?i)^(?:find|show me|where is|where['’]s) ([\p{L}0-9 ]+?)['’]s (.+ (?:button|link))\b(.*)$"
     ).unwrap()
     });
     let normalized = core
@@ -1903,6 +1903,8 @@ fn phase81_preserves_literal_checkbox_and_explicit_navigation() {
 fn phase94_scope_first_and_possessive_preserve_the_same_find_route() {
     for (goal, app, area) in [
         ("In Safari, find the Downloads link", Some("Safari"), None),
+        ("In T3 Code, find the Downloads link", Some("T3 Code"), None),
+        ("Show me T3 Code’s Downloads link", Some("T3 Code"), None),
         ("Where’s Safari’s Downloads link?", Some("Safari"), None),
         (
             "Could you show me Google Chrome's Downloads link in the top right?",
@@ -1926,6 +1928,8 @@ fn phase94_scope_first_and_possessive_preserve_the_same_find_route() {
         assert_eq!(route.role.as_deref(), Some("link"));
         assert_eq!(route.destination, "downloads");
     }
+    // Numeric aliases must still pass the sensitive-window check.
+    assert!(matches!(parse("Show me iTerm2’s Downloads link"), Some(Task::Invalid(_))));
     for label in ["Copy Link", "Zoom In", "Sign In"] {
         let goal = format!("In Safari, show me the {label} button");
         let Some(Task::Navigate(routes)) = parse(&goal) else {
