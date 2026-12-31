@@ -4532,3 +4532,94 @@ async fn phase130_single_control_watch_rejects_skip() {
     assert_eq!(result.unwrap()["executed"], false);
     assert_marker_privacy(&d, &brain, &events);
 }
+
+
+#[tokio::test]
+async fn phase131_resume_requires_fresh_reads_and_keeps_the_next_step() {
+    check_paused_tour(false).await;
+}
+
+#[tokio::test]
+async fn phase131_stop_ends_a_paused_guide() {
+    check_paused_tour(true).await;
+}
+
+async fn check_paused_tour(stop: bool) {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let pause = "Pause the guide";
+    let resume = "Resume the guide";
+    let blank = scene("Notes", &[]);
+    let d = marker_driver(blank.clone());
+    // The same control is present immediately before and after the pause.
+    d.observe_queue.lock().unwrap().push_back(Ok(scene("Notes", &[("AXButton", "More", 80., 40.)])));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let steer = async {
+        let progress = || events.lock().unwrap().iter().rev()
+            .find(|(kind, v)| kind == "plan_progress" && v["status"] == "watching")
+            .map(|(_, v)| v.clone()).unwrap_or(Value::Null);
+        while progress()["steerable"] != true {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rt.steer_watch("tour", resume).is_err());
+        assert!(rt.steer_watch("stale", pause).is_err());
+        assert!(matches!(rt.steer_watch("tour", pause), Ok(false)));
+        while progress()["guidePaused"] != true {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let paused = progress();
+        assert_eq!(paused["completed"], 1);
+        assert!(rt.steer_watch("stale", resume).is_err());
+        for bad in [pause, "Watch the bottom left for step one instead", "Skip step one"] {
+            assert!(rt.steer_watch("tour", bad).is_err(), "{bad}");
+        }
+        let more = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+        d.observe_queue.lock().unwrap().extend([Ok(more.clone()), Ok(blank.clone())]);
+        if stop {
+            rt.stop();
+            return;
+        }
+        sleep(Duration::from_millis(1500)).await;
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
+        assert!(matches!(rt.steer_watch("tour", resume), Ok(false)));
+        assert!(rt.steer_watch("tour", resume).is_err());
+        // A single match followed by a blank must not advance the guide.
+        while !d.observe_queue.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!events.lock().unwrap().iter().any(|(_, v)| v["phase"] == "point"));
+        let resumed = progress();
+        assert_ne!(resumed["guidePaused"], true);
+        assert!(resumed["remainingSeconds"].as_u64().unwrap()
+            < paused["remainingSeconds"].as_u64().unwrap());
+        let preview = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+        d.observe_queue.lock().unwrap().extend([
+            Ok(more.clone()), Ok(more), Ok(preview.clone()), Ok(preview), Ok(blank),
+        ]);
+    };
+    let (result, ()) = timeout(Duration::from_secs(12), async {
+        tokio::join!(rt.run("tour".into(), PHASE121_TOUR.into(), Origin::Local), steer)
+    }).await.unwrap();
+    for command in [pause, resume] {
+        assert!(rt.steer_watch("tour", command).is_err());
+    }
+    assert_marker_privacy(&d, &brain, &events);
+    assert_eq!(d.focus_calls.load(SeqCst), 0);
+    let log = events.lock().unwrap();
+    let points = log.iter().filter(|(_, v)| v["phase"] == "point")
+        .map(|(_, v)| (v["step"].as_u64().unwrap(), v["reason"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    if stop {
+        assert!(result.is_err());
+        assert!(points.is_empty());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
+    } else {
+        let reply = result.unwrap();
+        assert_eq!(reply["highlights"], 2);
+        assert_eq!(reply["executed"], false);
+        assert_eq!(points, [(1, "top left"), (2, "top right")]);
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    }
+}

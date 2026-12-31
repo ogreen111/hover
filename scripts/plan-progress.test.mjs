@@ -1344,6 +1344,21 @@ test('skip only the current nonfinal native guide step', async () => {
   }
 })
 
+test('pause and resume stay bound to the active native guide', async () => {
+  const progress = { ...watch, completed: 1, total: 3, remainingSeconds: 30, watchRegion: 'center', guided: true }
+  for (const [goal, guidePaused] of [['Pause the guide', false], ['Pause the guide please', false], ['Resume the guide.', true]]) {
+    const ui = watching(goal, { ...progress, guidePaused })
+    if (guidePaused) assert.match(ui.plan.watchScope(), /Guide paused/)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+    for (const change of [{ guided: false }, { textWatch: true }, { guidePaused: !guidePaused }]) {
+      const rejected = watching(goal, { ...progress, guidePaused, ...change })
+      await rejected.submitComposer()
+      assert.equal(rejected.calls.length, 0)
+    }
+  }
+})
+
 test('skipped guide steps advance the cursor without verification credit', () => {
   const box = {}
   const plan = planProgress(box)

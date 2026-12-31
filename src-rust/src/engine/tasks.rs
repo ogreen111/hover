@@ -545,7 +545,10 @@ impl Run<'_> {
         if let Some((completed, total)) = self.progress {
             let mut progress = json!({"req_id":self.id,"completed":completed,"total":total,"status":status,"detail":detail});
             if status == "watching" {
-                if let Some((text, pair, seconds, region, guide)) = self.active_watch_status() {
+                if let Some((text, pair, seconds, region, guide, paused)) = self.active_watch_status() {
+                    if paused {
+                        progress["guidePaused"] = json!(true);
+                    }
                     if guide {
                         progress["guided"] = json!(true);
                     }

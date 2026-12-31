@@ -1363,13 +1363,22 @@ function trackWatchDraft() {
   else draftTimeWatch ??= activeWatch()
   if (!goal) draftMonitor = null
   else draftMonitor ??= plan.monitorId()
-  if (!/^(?:watch (?:for|the) |skip step\b)/i.test(goal)) draftWatch = null
+  if (!/^(?:watch (?:for|the) |skip step\b|(?:pause|resume) the guide)/i.test(goal)) draftWatch = null
   else if (!draftWatch) draftWatch = activeWatch()
 }
 async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  if (/^(pause|resume) the guide(?:,? please)?[?.!]*$/i.test(goal)) {
+    const id = activeWatch()
+    if (!id || (draftWatch && draftWatch !== id) || !plan.guideStep() || plan.textWatch() ||
+        plan.guidePaused() !== /^resume/i.test(goal)) {
+      notify('Use Pause the guide while a control guide is running, or Resume the guide while paused.')
+      return
+    }
+    return sendWatchChange(input, draft, id, goal, goal)
+  }
   if (/^skip\s+step\b/i.test(goal)) {
     const id = activeWatch()
     const current = plan.guideStep()

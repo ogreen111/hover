@@ -19,6 +19,8 @@ pub(super) struct PendingWatch {
     pair: bool,
     deadline: Instant,
     guide: Option<(usize, usize)>,
+    paused: bool,
+    resumed: bool,
     later: Vec<String>,
     replacement: Option<Replacement>,
 }
@@ -78,7 +80,9 @@ impl Runtime {
         ensure!(seconds > 0, "Watch expired.");
         let unit = if seconds == 1 { "second" } else { "seconds" };
         let time = format!("{seconds} {unit} left.");
-        let answer = if scope {
+        let answer = if watch.paused {
+            format!("Guide paused. {time}")
+        } else if scope {
             ensure!(!watch.text && watch.replacement.is_none(), "Watch unavailable.");
             let area = if watch.region.is_empty() {
                 "whole window"
@@ -104,6 +108,18 @@ impl Runtime {
         matches: impl FnOnce(&PendingWatch) -> bool,
     ) -> Result<bool> {
         let request = crate::utterance::core(goal).to_lowercase();
+        if matches!(request.as_str(), "pause the guide" | "resume the guide") {
+            let mut slot = self.pending_watch.lock().unwrap();
+            let pending = slot.as_mut().context("No guide is active.")?;
+            let pause = request == "pause the guide";
+            ensure!(matches(pending) && self.lock.live(pending.ticket)
+                && Instant::now() < pending.deadline && pending.guide.is_some()
+                && !pending.text && !pending.pair && pending.replacement.is_none()
+                && pending.paused != pause, "That guide change is unavailable.");
+            pending.paused = pause;
+            pending.resumed = !pause;
+            return Ok(false);
+        }
         if let Some(number) = request.strip_prefix("skip step ") {
             let step = Self::step_number(number).context("Name one guide step.")?;
             return self.update_watch(matches, |pending| {
@@ -223,8 +239,8 @@ impl Runtime {
             "This watch ended."
         );
         ensure!(
-            pending.replacement.is_none(),
-            "A change is already pending."
+            pending.replacement.is_none() && !pending.paused,
+            "A change is already pending or the guide is paused."
         );
         let replacement = change(pending)?;
         let drops_steps = !replacement.keep_steps && pending.guide.is_some_and(|(step, count)| step < count);
@@ -255,6 +271,12 @@ impl Runtime {
             return Ok(json!({"answer":"Correction requested. This replaces the remaining steps and keeps the deadline."}));
         }
         let request = crate::utterance::core(goal).to_lowercase();
+        if request == "pause the guide" {
+            return Ok(json!({"answer":"Guide pause requested. The timer keeps running."}));
+        }
+        if request == "resume the guide" {
+            return Ok(json!({"answer":"Resume requested. I will check the same window again."}));
+        }
         if request.starts_with("skip step ") {
             return Ok(json!({"answer":"Requested a skip. The deadline stays the same. Nothing clicked."}));
         }
@@ -277,6 +299,32 @@ impl Runtime {
 }
 
 impl Run<'_> {
+    // Check before reading, and atomically close the steering slot after a read.
+    // Never use samples from opposite sides of a pause as one verification.
+    pub(super) async fn guide_checkpoint(&self, consume: bool) -> Result<Option<(Option<Replacement>, bool)>> {
+        let mut announced = false;
+        loop {
+            {
+                let mut slot = self.engine.pending_watch.lock().unwrap();
+                let Some(watch) = slot.as_mut().filter(|w| w.ticket == self.ticket) else {
+                    return Ok(Some((None, false)));
+                };
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                if Instant::now() >= watch.deadline { return Ok(None); }
+                if !watch.paused {
+                    let resumed = std::mem::take(&mut watch.resumed);
+                    let change = if consume { slot.take().and_then(|w| w.replacement) } else { None };
+                    return Ok(Some((change, resumed)));
+                }
+            }
+            if !announced {
+                self.update_progress("watching", "Guide paused. Timer running. Say or type Resume the guide.");
+                announced = true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub(super) fn offer_watch(
         &self,
         accepts_area: bool,
@@ -296,6 +344,8 @@ impl Run<'_> {
             region: target.region.clone(),
             text: target.visual,
             pair: target.alternative.is_some(),
+            paused: false,
+            resumed: false,
             later: target.next.iter().map(|(name, _)| name.clone()).collect(),
             deadline,
             guide,
@@ -303,15 +353,15 @@ impl Run<'_> {
         });
     }
 
-    pub(super) fn active_watch_status(&self) -> Option<(bool, bool, u64, String, bool)> {
+    pub(super) fn active_watch_status(&self) -> Option<(bool, bool, u64, String, bool, bool)> {
         self.engine
             .pending_watch
             .lock()
             .unwrap()
             .as_ref()
             .filter(|w| w.ticket == self.ticket)
-            .map(|w| (w.text, w.pair, w.seconds_left(), w.region.clone(), w.guide.is_some()))
-            .filter(|(_, _, seconds, _, _)| *seconds > 0)
+            .map(|w| (w.text, w.pair, w.seconds_left(), w.region.clone(), w.guide.is_some(), w.paused))
+            .filter(|(_, _, seconds, _, _, _)| *seconds > 0)
     }
 }
 

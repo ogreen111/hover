@@ -931,6 +931,13 @@ impl Run<'_> {
             {
                 break;
             }
+            if timed_steps {
+                let Some((_, resumed)) = self.guide_checkpoint(false).await? else { break };
+                if resumed {
+                    match_after = attempt + 1;
+                    self.update_progress("watching", "Resuming. Rechecking the same window.");
+                }
+            }
             if watching {
                 match tokio::time::timeout_at(deadline.into(), self.ready()).await {
                     Ok(result) => result?,
@@ -1078,11 +1085,17 @@ impl Run<'_> {
                 ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
             }
             // Keep the window pin and deadline, discard the old route and its match evidence.
-            let replacement = if watching {
-                self.engine.take_watch(self.ticket)
+            let (replacement, resumed) = if timed_steps {
+                let Some(state) = self.guide_checkpoint(true).await? else { break };
+                state
+            } else if watching {
+                (self.engine.take_watch(self.ticket), false)
             } else {
-                None
+                (None, false)
             };
+            if resumed {
+                match_after = attempt + 2;
+            }
             let redirected = replacement.is_some();
             if let Some(change) = replacement {
                 // This read may already have been underway when the correction arrived.
@@ -1434,7 +1447,7 @@ impl Run<'_> {
             if watching {
                 self.offer_watch(accepts_area, &guide, deadline,
                     timed_steps.then_some((highlights + skipped + 1, total - 1)));
-                if redirected
+                if redirected || resumed
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0
                 {

@@ -2758,6 +2758,11 @@ mod tests {
             correct_first_step("More", "Skip step one").await;
         }
 
+        #[tokio::test]
+        async fn phase131_pause_and_resume_only_in_current_call() {
+            correct_first_step("Tools", "Pause the guide").await;
+        }
+
         async fn correct_first_step(initial: &str, change: &str) {
             let menu = Arc::new(Menu {
                 regional_tour: true,
@@ -2769,7 +2774,9 @@ mod tests {
             let chat = phase57_chat(&lab);
             *lab.rt.mode.lock().unwrap() = Mode::Drive;
             let goal = "Guide me to the Tools button in the center then the General button in the top right for one minute";
+            let pause = change == "Pause the guide";
             let goal = goal.replace("Tools", initial);
+            let goal = if pause { goal.replace("center", "top left") } else { goal };
             lab.owner.schedule(lab.rt.clone(), &lab.id, &[task("tour", &goal)]).unwrap();
             timeout(Duration::from_secs(4), async {
                 while lab.rt.voice_watch_ticket(&chat).is_none() {
@@ -2789,8 +2796,17 @@ mod tests {
             assert!(lab.rt.voice_watch_change(&chat, "Skip step two").is_err());
             let skip = change == "Skip step one";
             let receipt = lab.rt.voice_watch_change(&chat, change).unwrap();
+            if pause {
+                assert!(receipt["answer"].as_str().unwrap().contains("pause"));
+                assert!(lab.rt.change_voice_watch_at(None, "Resume the guide").is_err());
+                assert!(lab.rt.voice_watch_change(&chat, "Skip step one").is_err());
+                let ticket = lab.rt.voice_watch_ticket(&chat).unwrap();
+                assert!(lab.rt.voice_watch_status(ticket, true).unwrap()["answer"].as_str().unwrap().contains("paused"));
+                assert!(matches!(Interruption::parse("Resume the guide"), Some(Interruption::Watch(_))));
+                lab.rt.voice_watch_change(&chat, "Resume the guide").unwrap();
+            }
             assert_eq!(receipt["answer"].as_str().unwrap().contains("Later steps"), change.starts_with("Watch for "));
-            assert!(receipt["answer"].as_str().unwrap().contains(if skip { "skip" } else { "deadline stay the same" }));
+            assert!(receipt["answer"].as_str().unwrap().contains(if skip { "skip" } else if pause { "pause" } else { "deadline stay the same" }));
             let batch = timeout(Duration::from_secs(10), lab.replies.recv()).await.unwrap().unwrap();
             let reply = &batch["toolResponse"]["functionResponses"][0]["response"];
             assert_eq!(reply["highlights"], if skip { 1 } else { 2 }, "{reply}");

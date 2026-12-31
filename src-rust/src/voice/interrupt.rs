@@ -81,7 +81,7 @@ impl Interruption {
         if matches!(command, "what are you watching" | "where are you watching") {
             return Some(Self::WatchStatus);
         }
-        if command.starts_with("skip step ") {
+        if matches!(command, "pause the guide" | "resume the guide") || command.starts_with("skip step ") {
             return Some(Self::Watch(command.to_owned()));
         }
         // A delayed region change must never start a new desktop task.

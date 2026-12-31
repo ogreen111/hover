@@ -112,7 +112,12 @@ export function planProgress(box, onExpiry) {
       ? { step, count: total - 1 } : null
   }
 
+  function guidePaused() {
+    return !!guideStep() && progress.guidePaused === true
+  }
+
   function watchScope() {
+    if (guidePaused()) return 'Guide paused · timer still running'
     if (pendingRegion) return null
     const current = monitor()
     if (current?.following === true) return `Following window ${current.windowNumber}`
@@ -213,5 +218,5 @@ export function planProgress(box, onExpiry) {
     return true
   }
 
-  return { start, update, finish, summary, watchId, watchSeconds, watchScope, guideStep, expectRegion, pairWatch, textWatch, watchDetail, monitor, monitorId: () => monitorId }
+  return { start, update, finish, summary, watchId, watchSeconds, watchScope, guideStep, guidePaused, expectRegion, pairWatch, textWatch, watchDetail, monitor, monitorId: () => monitorId }
 }
