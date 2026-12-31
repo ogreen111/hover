@@ -3577,3 +3577,126 @@ async fn phase102_rejects_invalid_or_untrusted_text_pairs_before_reading() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+const PHASE124_WATCH: &str = "Watch this window until the text Ready appears in the top right for one minute, then point to the Help button";
+
+#[tokio::test]
+async fn phase124_text_then_point_requires_two_fresh_native_reads() {
+    for case in ["stable", "window", "title", "ambiguous"] {
+        let d = phase89_driver();
+        let native = d.steady_frame.lock().unwrap().clone();
+        let mut found = native.clone();
+        found.source = "Accessibility + OCR".into();
+        let mut ready = button("el_002", "Ready", 960., 40.);
+        ready.role = "ocr".into();
+        found.targets.push(ready);
+        found.index().unwrap();
+
+        let mut native = native;
+        let mut last = native.clone();
+        match case {
+            "stable" => {}
+            "title" => native.window.title = "Another document".into(),
+            "window" => last.window.id += 1,
+            "ambiguous" => last.targets.push(button("el_003", "Help", 320., 620.)),
+            _ => unreachable!(),
+        }
+        last.index().unwrap();
+        d.observe_queue.lock().unwrap().extend([
+            Ok(found.clone()),
+            Ok(found),
+            Ok(native),
+            Ok(last),
+            Err(anyhow::anyhow!("unexpected extra read")),
+        ]);
+        let driver = Arc::downgrade(&d);
+        let mut scans = [0, 1, 2, 2, 2].into_iter();
+        *d.on_read.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(driver.upgrade().unwrap().point_scans.load(SeqCst), scans.next().unwrap());
+        }));
+
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            rt.run(case.into(), PHASE124_WATCH.into(), Origin::Local),
+        )
+        .await
+        .expect("text then point did not stop");
+        if case == "title" {
+            assert!(result.as_ref().unwrap_err().to_string().contains("Window changed during inspection"));
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), if case == "title" { 2 } else { 1 }, "{case}: {result:?}");
+        assert_eq!(d.point_scans.load(SeqCst), 2);
+        assert_eq!(d.focus_calls.load(SeqCst), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        let pointed = events.lock().unwrap().iter().any(|(_, v)| v["phase"] == "point");
+        assert_eq!(pointed, case == "stable", "{case}: {result:?}");
+        if case == "stable" {
+            let reply = result.unwrap();
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["area"], "bottom left");
+            assert_eq!(reply["executed"], false);
+        } else {
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase124_rejects_invalid_control_compound_action_and_voice_before_reading() {
+    for (origin, goal) in [
+        (Origin::Local, PHASE124_WATCH.replace("Help button", "Help widget")),
+        (Origin::Local, format!("{PHASE124_WATCH}, then click Save")),
+        (Origin::Voice, PHASE124_WATCH.to_owned()),
+    ] {
+        let d = phase89_driver();
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rt.run("reject".into(), goal.clone(), origin),
+        )
+        .await
+        .expect("unexpected watch");
+        assert!(result.is_err(), "{goal}: {result:?}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.point_scans.load(SeqCst), 0);
+        assert_eq!(d.focus_calls.load(SeqCst), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase124_ordinary_text_correction_cancels_the_control_step() {
+    let d = phase89_driver();
+    let mut frame = d.steady_frame.lock().unwrap().clone();
+    frame.source = "Accessibility + OCR".into();
+    let mut word = button("el_002", "Finished", 960., 40.);
+    word.role = "ocr".into();
+    frame.targets.push(word);
+    frame.index().unwrap();
+    *d.steady_frame.lock().unwrap() = frame;
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let change = async {
+        while !events.lock().unwrap().iter().any(|(_, v)| v["textWatch"] == true && v["steerable"] == true) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(rt.steer_watch("text", "Watch for the text Finished instead").unwrap());
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(rt.run("text".into(), PHASE124_WATCH.into(), Origin::Local), change)
+    }).await.unwrap();
+    let reply = result.unwrap();
+    assert_eq!(reply["visual"], true);
+    assert_eq!(reply["verified"], false);
+    assert_eq!(reply["area"], "top right");
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

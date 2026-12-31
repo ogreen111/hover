@@ -250,6 +250,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         let mut label = None;
         let mut alternative = None;
         let mut then_find = None;
+        let mut next = std::collections::VecDeque::new();
         let mut visual = false;
         if let Some(goal) = request.strip_prefix("watch this window until ") {
             let invalid = Task::Invalid("Try “Watch this window until the Preview button appears” or “Watch this window until the text Ready appears”.");
@@ -304,7 +305,15 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             } else {
                 rest.split_once(", then find the ").map(|leg| (leg, 1))
             };
-            if let Some(((duration, leg), trigger)) = handoff {
+            if let Some((duration, control)) = rest.split_once(", then point to the ") {
+                if !visual || alternative.is_some() || !safe_control(control)
+                    || control.split_whitespace().any(|w| matches!(w, "and" | "or" | "then" | "via"))
+                {
+                    return Some(invalid);
+                }
+                next.push_back((control.to_owned(), String::new()));
+                tail = Some(duration);
+            } else if let Some(((duration, leg), trigger)) = handoff {
                 let Some(route) = app.and_then(|first| Route::after_watch(text, leg, first)) else {
                     return Some(invalid);
                 };
@@ -365,7 +374,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 Watch::Changes { minutes, mode }
             },
             label,
-            next: Default::default(),
+            next,
             alternative,
             then_find,
         }));
@@ -733,7 +742,9 @@ impl Run<'_> {
             } else {
                 format!("the {}", guide.region)
             };
-            description = if !guide.next.is_empty() {
+            description = if guide.visual && !guide.next.is_empty() {
+                format!("Read the whole window locally for up to {minutes} {unit}. Check the text twice in {area}, then verify and point to the control in this window. No clicks or image sharing.")
+            } else if !guide.next.is_empty() {
                 format!("Point to each control in order in this window. Wait up to {minutes} {unit} total. No clicks.")
             } else if guide.visual && guide.alternative.is_some() {
                 format!("Read the whole window locally for up to {minutes} {unit}. Point to either phrase seen alone twice in {area}. Stop if both appear. No clicks or image sharing.")
@@ -871,8 +882,10 @@ impl Run<'_> {
         let mut highlights = 0;
         let mut match_after = 0;
         let mut retries = 0;
-        let text_watch = timed_watch && guide.visual;
+        let text_guide = timed_steps && guide.visual;
+        let mut switching_source = false;
         for attempt in 0.. {
+            let text_watch = timed_watch && guide.visual;
             if attempt
                 == if watching {
                     seconds * 1000 / interval_ms
@@ -1063,7 +1076,7 @@ impl Run<'_> {
                         .event("plan", json!({"req_id":self.id,"steps":steps}));
                 }
             }
-            if watching {
+            if watching && !text_watch {
                 for (next, area) in &guide.next {
                     ensure!(
                         locate(&f, next, area)?.is_none(),
@@ -1104,10 +1117,11 @@ impl Run<'_> {
                         })
                         && (!native_watch || before.page_digest == f.page_digest)
                         && before.x_page.url == f.x_page.url
-                        && (guide.visual || before.source == f.source),
+                        && (guide.visual || switching_source || before.source == f.source),
                     "Window changed during inspection."
                 );
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                switching_source = false;
                 if let Some(label) = label {
                     if guide.visual {
                         let confirmed = if text_watch {
@@ -1147,6 +1161,22 @@ impl Run<'_> {
                             }
                         };
                         if let Some(rect) = confirmed {
+                            if let Some((control, region)) = guide.next.pop_front() {
+                                // Retain the window and document pin across the OCR → AX transition.
+                                // Only the next two native reads can prove the control.
+                                guide.visual = false;
+                                guide.label = Some(control);
+                                guide.region = region;
+                                switching_source = true;
+                                match_after = attempt + 2;
+                                highlights = 1;
+                                self.offer_watch(true, &guide.region, false, false, deadline, Some((2, 2)));
+                                self.report(2, total, "watching", "Text confirmed. Checking the control in this window");
+                                previous = Some(f);
+                                tokio::time::sleep(Duration::from_millis(interval_ms)
+                                    .min(deadline.saturating_duration_since(std::time::Instant::now()))).await;
+                                continue;
+                            }
                             let area = super::position(f.window.bounds, rect);
                             self.step = 2;
                             self.log(
@@ -1260,6 +1290,10 @@ impl Run<'_> {
                                 return Ok(json!({"verified":true,"located":true,"area":area,
                                     "executed":false,"outcome":outcome,
                                     "answer":format!("I found the {which} control in the {area}. Nothing clicked.")}));
+                            }
+                            if text_guide {
+                                return Ok(json!({"located":true,"verified":true,"highlights":1,"executed":false,"area":area,
+                                    "answer":format!("I saw the text and verified the control in the {area}. Nothing clicked.")}));
                             }
                             if follow.is_some() {
                                 return Ok(
@@ -1402,6 +1436,9 @@ impl Run<'_> {
             expected = Some((f.window.pid, f.window.id));
             previous = Some(f);
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if text_guide && timed_steps {
+            anyhow::bail!("Watch ended before I could confirm both the text and the control. Nothing clicked.");
         }
         if timed_steps {
             anyhow::bail!("Watch ended. I showed {highlights} of {} controls. Nothing clicked.", total - 1);

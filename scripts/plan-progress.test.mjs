@@ -1282,3 +1282,11 @@ test('a numbered area correction keeps the guide and waits for confirmed progres
     assert.equal(ui.calls.length, 0)
   }
 })
+
+test('visual guidance shows the text step and the later control separately', () => {
+  const progress = { ...textWatch, completed: 1, total: 3, remainingSeconds: 50, watchRegion: 'top right', guided: true }
+  const ui = watching('', progress)
+  assert.match(ui.plan.watchScope(), /Step 1 of 2.*Watching for text.*top right/)
+  ui.plan.update('plan_progress', { ...watch, completed: 2, total: 3, remainingSeconds: 45, watchRegion: '', guided: true })
+  assert.match(ui.plan.watchScope(), /Step 2 of 2.*Watching for a control.*whole window/)
+})
