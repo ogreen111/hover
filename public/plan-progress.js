@@ -53,7 +53,7 @@ export function planProgress(box, onExpiry) {
       return progress.visualRegion ? `Local visual watch · ${progress.visualRegion}` : 'Local visual watch'
     }
     if (monitor()?.following === true) return `Following · Window ${progress.windowNumber}`
-    return progress && `${labels[progress.status]} · ${verifiedCount()}/${progress.total}`
+    return progress && `${guidePaused() ? 'Guide paused' : labels[progress.status]} · ${verifiedCount()}/${progress.total}`
   }
 
   function watchingId() {

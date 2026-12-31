@@ -203,6 +203,29 @@ fn watch_minutes(duration: &str) -> Option<u64> {
 
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let request = crate::utterance::core(text).to_lowercase();
+    if let Some(goal) = request.strip_prefix("tell me when the ")
+        .or_else(|| request.strip_prefix("let me know when the "))
+    {
+        for (verb, canonical) in [
+            (" appears", "appears"), (" shows up", "appears"),
+            (" disappears", "disappears"), (" goes away", "disappears"),
+        ] {
+            if let Some((target, tail)) = goal.rsplit_once(verb) {
+                if target.starts_with("text ") {
+                    return Some(Task::Invalid("For visible text, type “Watch this window until the text Ready appears”."));
+                }
+                if ![" button", " link", " tab", " checkbox", " switch", " menu item"]
+                    .iter().any(|role| target.ends_with(role))
+                {
+                    return None;
+                }
+                if !safe_control(target) || text.contains(char::is_control) || tail.contains(',') {
+                    return Some(Task::Invalid("Name one control without follow-up actions."));
+                }
+                return plan(&format!("watch this window until the {target} {canonical}{tail}"));
+            }
+        }
+    }
     if request
         .split_whitespace()
         .eq(["what", "changed", "recently"])
@@ -1580,6 +1603,13 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use crate::model::Rect;
+
+    #[test]
+    fn phase133_unrelated_notifications_stay_out_of_control_watches() {
+        assert!(plan("Let me know when the rain goes away").is_none());
+        assert!(plan("Tell me when the forecast shows up").is_none());
+        assert!(matches!(plan("Tell me when the text Ready appears"), Some(Task::Invalid(_))));
+    }
 
     #[test]
     fn explicit_text_before_a_named_role_still_uses_vision() {

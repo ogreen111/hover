@@ -3395,6 +3395,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phase133_natural_watch_uses_the_requested_region() {
+        for goal in [
+            "Tell me when the Preview button shows up in the top left for one minute.",
+            "Please let me know when the Preview button appears in the top left",
+        ] {
+            let reply = phase61_find(phase57_lab(), goal).await;
+            assert_eq!(reply["verified"], true, "{reply}");
+            assert_eq!(reply["executed"], false);
+            assert_eq!(reply["area"], "top left");
+        }
+    }
+
+    #[tokio::test]
     async fn phase101_voice_reports_only_the_matching_outcome() {
         for (pair, outcome) in [
             ("Preview button or the Options link", 1),

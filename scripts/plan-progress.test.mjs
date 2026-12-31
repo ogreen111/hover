@@ -1349,6 +1349,7 @@ test('pause and resume stay bound to the active native guide', async () => {
   for (const [goal, guidePaused] of [['Pause the guide', false], ['Pause the guide please', false], ['Resume the guide.', true]]) {
     const ui = watching(goal, { ...progress, guidePaused })
     if (guidePaused) assert.match(ui.plan.watchScope(), /Guide paused/)
+    assert.equal(ui.plan.summary(), guidePaused ? "Guide paused · 1/3" : "Watching · 1/3")
     await ui.submitComposer()
     assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
     for (const change of [{ guided: false }, { textWatch: true }, { guidePaused: !guidePaused }]) {

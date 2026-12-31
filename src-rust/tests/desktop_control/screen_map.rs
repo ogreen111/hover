@@ -4718,3 +4718,19 @@ async fn phase132_empty_or_unrelated_frames_cannot_verify_disappearance() {
         phase132_run(PHASE132_GOAL, Origin::Local, &[&p, &p, frame, frame, &stop], 5..=5, false).await;
     }
 }
+
+#[tokio::test]
+async fn phase133_natural_watch_keeps_the_window_pin_and_rejects_followups() {
+    let p = scene("Notes", &[("AXButton", "Help", 80., 40.), ("AXButton", "Loading", 960., 40.)]);
+    let a = scene("Notes", &[("AXButton", "Help", 80., 40.)]);
+    phase132_run("Please let me know when the Loading button goes away.", Origin::Local,
+        &[&p, &p, &a, &a], 4..=4, true).await;
+    for invalid in [
+        "Tell me when the Loading button disappears and open Notes",
+        "Let me know when the Loading button shows up for six minutes",
+        "Tell me when the Loading button appears, then click it",
+        "Tell me when the text Ready appears, then point to the Help button",
+    ] {
+        phase132_run(invalid, Origin::Local, &[&p], 0..=0, false).await;
+    }
+}
