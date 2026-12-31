@@ -59,9 +59,6 @@ impl Runtime {
     }
 
     fn numbered_target(watch: &str) -> Option<(&str, usize)> {
-        if watch.starts_with("watch for the text ") {
-            return None;
-        }
         let (target, number) = watch.rsplit_once(" for step ")?;
         Some((target, Self::step_number(number)?))
     }
@@ -122,7 +119,10 @@ impl Runtime {
         watch
             .strip_prefix("watch for ")
             .context("Name one replacement control.")?;
+        // Only an OCR watch treats the suffix as literal text. Native controls
+        // can also start with “Text”, as in “Text Size button”.
         let (watch, step) = Self::numbered_target(watch)
+            .filter(|_| !self.pending_watch.lock().unwrap().as_ref().is_some_and(|w| w.text))
             .map_or((watch, None), |(target, step)| (target, Some(step)));
         let whole = watch.strip_suffix(" in the whole window");
         let core = whole.unwrap_or(watch);

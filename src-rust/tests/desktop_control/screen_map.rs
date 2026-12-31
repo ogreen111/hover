@@ -4418,6 +4418,7 @@ async fn phase122_correcting_step_one_preserves_the_next_region() {
 #[tokio::test]
 async fn phase129_correct_control_keeps_the_next_region() {
     correct_tour_step("Help", "Watch for the More button in the top left for step one instead").await;
+    correct_tour_step("Help", "Watch for the Text Size button in the top left for step one instead").await;
 }
 
 async fn correct_tour_step(initial: &str, goal: &str) {
@@ -4437,7 +4438,7 @@ async fn correct_tour_step(initial: &str, goal: &str) {
             .unwrap_err().to_string().contains("later step"));
         assert!(matches!(rt.steer_watch("tour", goal), Ok(false)));
         let both = |label| scene("Notes", &[("AXButton", label, 80., 40.), ("AXButton", label, 960., 40.)]);
-        let more = both("More");
+        let more = both(if goal.contains("Text Size") { "Text Size" } else { "More" });
         let preview = both("Preview");
         d.observe_queue.lock().unwrap().extend([
             Ok(blank), Ok(more.clone()), Ok(more), Ok(preview.clone()), Ok(preview),
