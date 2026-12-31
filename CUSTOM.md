@@ -759,3 +759,9 @@ To change the target, type **Watch for the Export button instead**. The original
 If you choose **Resume navigation** while a different window is in front, the manual review stays open. Return to the original window yourself and choose **Resume navigation** again. Hover keeps the original 45-second deadline. You can still cancel or stop the task.
 
 Hover does not switch windows for you. After resume, it rechecks the window and the result of your step. If focus changes again or the result is unsafe or unclear, it stops without replaying the skipped click.
+
+### Phase 70 — Open an app and wait for a control
+
+In Safety mode on Mac, type **Open Notes, then watch this window until the Preview button appears in the top right for two minutes**. Substitute a supported app and a control you expect to appear. Review the app and time limit before allowing the launch. Denying the request leaves the app unopened.
+
+The timer starts after Hover verifies the opened window. Hover points without pressing the control. The same focus, web page and two-read checks as Phase 68 apply. App watches require local typed input with screen access and Device only turned off.

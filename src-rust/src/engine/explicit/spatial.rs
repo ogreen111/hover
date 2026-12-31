@@ -1,4 +1,5 @@
 use super::{json, tasks::Task, Duration, Mode, Run, Session, Value};
+use crate::engine::launch::Handoff;
 use crate::engine::screen_map::{self, Query};
 use crate::navigation;
 use regex::Regex;
@@ -172,6 +173,21 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             "Start “Watch this window for changes” first. No previous window is saved.",
         ));
     }
+    // Resolve the entire request before launching anything. Planning alone never launches an app.
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^open (.+?),? (?:and then |and |then )((?:show me how to|watch for|watch this window until|guide me to) .+)$",
+        )
+        .unwrap()
+    });
+    let (app, request) = if let Some(parts) = OPEN.captures(&request) {
+        let Some(app) = navigation::application(&parts[1]) else {
+            return Some(Task::Invalid("Name one supported app to inspect."));
+        };
+        (Some(app), parts.get(2)?.as_str())
+    } else {
+        (None, request.as_str())
+    };
     let overview = request == "what am i looking at";
     let following = request.starts_with("follow windows");
     if overview || following || request.starts_with("watch this window") {
@@ -237,7 +253,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             }
         };
         return Some(Task::Guide(Guide {
-            app: None,
+            app,
             region,
             visual: false,
             query: Query::All,
@@ -252,21 +268,6 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             next: Default::default(),
         }));
     }
-    // Resolve the entire request before launching anything. Planning alone never launches an app.
-    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^open (.+?),? (?:and then |and |then )((?:show me how to|watch for|guide me to) .+)$",
-        )
-        .unwrap()
-    });
-    let (app, request) = if let Some(parts) = OPEN.captures(&request) {
-        let Some(app) = navigation::application(&parts[1]) else {
-            return Some(Task::Invalid("Name one supported app to inspect."));
-        };
-        (Some(app), parts.get(2)?.as_str())
-    } else {
-        (None, request.as_str())
-    };
     if request.starts_with("watch for ") || request.starts_with("guide me to ") {
         let invalid = Task::Invalid("Try “Watch for the Preview button” or “Guide me to the More button then the Preview button”.");
         let single = request.starts_with("watch for ");
@@ -554,8 +555,14 @@ impl Run<'_> {
             );
             self.engine.device.require_control()?;
             self.sequence_started = true;
+            let handoff = if let Watch::Until(minutes) = guide.watch {
+                ensure!(!c.p.local_only, "Device only is enabled.");
+                Handoff::AppWatch(minutes)
+            } else {
+                Handoff::Single
+            };
             let launch = self
-                .launch(c, navigation::Navigation::app(app), None, 0., true)
+                .launch_from(c, navigation::Navigation::app(app), None, 0., true, handoff)
                 .await?;
             let pid = launch
                 .pid

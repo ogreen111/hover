@@ -38,6 +38,7 @@ pub(super) fn search_matches(terms: &str, document: &str) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Handoff {
     AppFind,
+    AppWatch(u64),
     Single,
     First,
     Next {
@@ -309,7 +310,7 @@ impl Run<'_> {
         {
             verdict = Verdict::Confirm("Review the proposed destination".into());
         }
-        if matches!(handoff, Handoff::AppFind) && verdict == Verdict::Allow {
+        if matches!(handoff, Handoff::AppFind | Handoff::AppWatch(_)) && verdict == Verdict::Allow {
             verdict = Verdict::Confirm(
                 "Open the app and inspect its window to point at a control without clicking".into(),
             );
@@ -355,7 +356,10 @@ impl Run<'_> {
                     label: proposal.clone(),
                     context: short(nav.target(), 360),
                     reason: reason.clone(),
-                    details: if matches!(handoff, Handoff::AppFind) {
+                    details: if let Handoff::AppWatch(minutes) = handoff {
+                        let unit = if minutes == 1 { "minute" } else { "minutes" };
+                        format!("Open {}{on_display} and watch its window locally for up to {minutes} {unit}. Point only, without clicking.", nav.target())
+                    } else if matches!(handoff, Handoff::AppFind) {
                         format!("Open {}{on_display} and inspect its window. Point only, without clicking.", nav.target())
                     } else {
                         format!("Open {}{in_app}{on_display}", nav.target())
@@ -482,7 +486,7 @@ impl Run<'_> {
         let search = nav.google_terms.as_deref().filter(|_| {
             explicit && self.origin != Origin::Mcp && display.is_none() && browser.is_some()
         });
-        if matches!(handoff, Handoff::AppFind) {
+        if matches!(handoff, Handoff::AppFind | Handoff::AppWatch(_)) {
             self.check_drive_mode()?;
             let prefs = engine.prefs.read().unwrap();
             ensure!(

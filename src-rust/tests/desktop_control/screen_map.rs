@@ -2658,3 +2658,165 @@ async fn phase68_until_respects_observation_guards() {
         assert_marker_privacy(&d, &brain, &events);
     }
 }
+
+const PHASE70_OPEN: &str = "Open Notes and watch this window until the Preview button appears";
+const PHASE70_REGION: &str =
+    "Open Notes, then watch this window until the Preview button appears in the top right for two minutes";
+
+#[tokio::test]
+async fn phase70_launch_requires_approval_and_two_fresh_matching_reads() {
+    for (goal, case) in [
+        (PHASE70_OPEN, "success"),
+        (PHASE70_REGION, "success"),
+        (PHASE70_OPEN, "deny"),
+        (PHASE70_OPEN, "revoked"),
+        (PHASE70_OPEN, "device only"),
+        (PHASE70_OPEN, "focus"),
+        (PHASE70_OPEN, "replacement"),
+        (PHASE70_REGION, "wrong app"),
+    ] {
+        let found = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+        let d = marker_driver(found.clone());
+        if case == "focus" {
+            *d.front.lock().unwrap() = Some((50, 501));
+        }
+        let mut second = found.clone();
+        match case {
+            "replacement" => second.window.id += 1,
+            "wrong app" => second.window.app = "Safari".into(),
+            _ => {}
+        }
+        let mut reads = vec![found.clone(), second, found];
+        if goal == PHASE70_REGION && case == "success" {
+            reads.insert(0, scene("Notes", &[("AXButton", "Preview", 80., 620.)]));
+        }
+        let count = reads.len();
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend(reads.into_iter().map(Ok));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let mut reviewed = false;
+        let result = tokio::select! {
+            r = rt.run("open-until".into(), goal.into(), Origin::Local) => r,
+            _ = async {
+                for _ in 0..400 {
+                    if let Some(card) = rt.card() {
+                        assert!(!reviewed && d.launches().is_empty());
+                        assert_eq!(d.observe_queue.lock().unwrap().len(), count);
+                        assert!(card.details.contains("without clicking"));
+                        let limit = if goal == PHASE70_OPEN { "1 minute" } else { "2 minutes" };
+                        assert!(card.details.contains(limit));
+                        if case == "revoked" {
+                            rt.prefs.write().unwrap().screen = false;
+                        } else if case == "device only" {
+                            rt.prefs.write().unwrap().local_only = true;
+                        }
+                        rt.respond(&card.nonce, case != "deny").unwrap();
+                        reviewed = true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            } => panic!("watch stalled: {case}"),
+        };
+        assert!(reviewed, "{goal}: {result:?}");
+        if matches!(case, "deny" | "revoked" | "device only") {
+            assert!(d.launches().is_empty());
+            assert_eq!(d.observe_queue.lock().unwrap().len(), count);
+        } else {
+            assert_eq!(d.launches(), ["Notes"]);
+            assert_eq!(
+                d.observe_queue.lock().unwrap().len(),
+                if case == "focus" { count } else { 1 },
+                "{case}"
+            );
+        }
+        if case == "success" {
+            let reply = result.unwrap();
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["area"], "top right");
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert!(!events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, v)| v["phase"] == "point"));
+        }
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase70_invalid_or_unavailable_watch_never_launches() {
+    for (goal, origin, screen) in [
+        (format!("{PHASE70_OPEN} for 0 minutes"), Origin::Local, true),
+        (format!("{PHASE70_OPEN} for 6 minutes"), Origin::Local, true),
+        (
+            PHASE70_REGION.replace("top right", "elsewhere"),
+            Origin::Local,
+            true,
+        ),
+        (
+            PHASE70_OPEN.replace("Preview", "Delete"),
+            Origin::Local,
+            true,
+        ),
+        (
+            format!("{PHASE70_REGION} then click Save"),
+            Origin::Local,
+            true,
+        ),
+        (PHASE70_OPEN.to_owned(), Origin::Voice, true),
+        (PHASE70_REGION.to_owned(), Origin::Local, false),
+    ] {
+        let f = scene("Notes", &[]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, screen);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("open-until".into(), goal.clone(), origin),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("unexpected wait: {goal}"));
+        assert!(result.is_err(), "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase70_preview_and_device_only_do_not_open_or_read() {
+    for mode in [Mode::Guide, Mode::DryRun, Mode::Drive] {
+        let f = scene("Notes", &[]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        rt.prefs.write().unwrap().local_only = mode == Mode::Drive;
+        let goal =
+            "Open Notes and then watch this window until the Preview button appears for 3 minutes";
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("preview".into(), goal.into(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        if mode == Mode::Drive {
+            assert!(result.is_err());
+        } else {
+            assert!(result.unwrap()["proposed"]
+                .as_str()
+                .unwrap()
+                .contains("3 minutes"));
+        }
+        assert!(rt.card().is_none() && d.launches().is_empty());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
