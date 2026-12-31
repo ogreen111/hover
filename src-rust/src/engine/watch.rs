@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct Replacement {
-    pub label: String,
+    pub label: Option<String>,
     pub alternative: Option<String>,
     pub area: Option<String>,
 }
@@ -53,6 +53,19 @@ impl Runtime {
         let watch = request
             .strip_suffix(" instead")
             .context("End the correction with instead.")?;
+        if let Some(area) = watch.strip_prefix("watch the ") {
+            let area = area.replace('-', " ");
+            let region = if area == "whole window" {
+                String::new()
+            } else {
+                ensure!(explicit::REGIONS.iter().flatten().any(|&r| r == area), "Choose one watch area.");
+                area
+            };
+            return self.update_watch(matches, |pending| {
+                ensure!(pending.accepts_area, "Start a timed or scoped watch to change areas.");
+                Ok(Replacement { label: None, alternative: None, area: Some(region) })
+            });
+        }
         watch
             .strip_prefix("watch for ")
             .context("Name one replacement control.")?;
@@ -108,6 +121,29 @@ impl Runtime {
                     .is_some_and(|other| self.secrets().redactor.secret(other)),
             "Use one safe control name."
         );
+        self.update_watch(matches, |pending| {
+            ensure!(
+                pending.text == text && pending.pair == pair,
+                "Keep the same kind of watch."
+            );
+            ensure!(
+                pending.accepts_area || whole.is_none(),
+                "Already watching the whole window. Leave out the area to change controls."
+            );
+            ensure!(
+                pending.accepts_area || guide.region.is_empty(),
+                "Start a new watch with an area before changing areas."
+            );
+            let area = (whole.is_some() || !guide.region.is_empty()).then_some(guide.region);
+            Ok(Replacement { label: Some(label), alternative: guide.alternative, area })
+        })
+    }
+
+    fn update_watch(
+        &self,
+        matches: impl FnOnce(&PendingWatch) -> bool,
+        change: impl FnOnce(&PendingWatch) -> Result<Replacement>,
+    ) -> Result<()> {
         let mut slot = self.pending_watch.lock().unwrap();
         let pending = slot
             .as_mut()
@@ -117,28 +153,10 @@ impl Runtime {
             "This watch ended."
         );
         ensure!(
-            pending.text == text && pending.pair == pair,
-            "Keep the same kind of watch."
-        );
-        ensure!(
-            pending.accepts_area || whole.is_none(),
-            "Already watching the whole window. Leave out the area to change controls."
-        );
-        ensure!(
-            pending.accepts_area || guide.region.is_empty(),
-            "Start a new watch with an area before changing areas."
-        );
-        ensure!(
             pending.replacement.is_none(),
             "A change is already pending."
         );
-        // No area keeps the current scope. Only an explicit whole-window request clears it.
-        let area = (whole.is_some() || !guide.region.is_empty()).then_some(guide.region);
-        pending.replacement = Some(Replacement {
-            label,
-            alternative: guide.alternative,
-            area,
-        });
+        pending.replacement = Some(change(pending)?);
         Ok(())
     }
 

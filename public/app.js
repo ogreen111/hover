@@ -1363,7 +1363,7 @@ function trackWatchDraft() {
   else draftTimeWatch ??= activeWatch()
   if (!goal) draftMonitor = null
   else draftMonitor ??= plan.monitorId()
-  if (!/^watch for /i.test(goal)) draftWatch = null
+  if (!/^watch (?:for|the) /i.test(goal)) draftWatch = null
   else if (!draftWatch) draftWatch = activeWatch()
 }
 async function submitComposer() {
@@ -1395,6 +1395,24 @@ async function submitComposer() {
   }
   draftTimeWatch = null
   if (/^watch\s+the\b.*\binstead\b/is.test(goal)) {
+    if (draftWatch || (activeWatch() && !draftMonitor && !draftArea)) {
+      const id = activeWatch()
+      if (!id || draftWatch !== id) {
+        if (id) draftWatch = id
+        else if (activeMonitor()) {
+          draftWatch = null
+          draftMonitor = plan.monitorId()
+          draftArea = areaWatch
+        }
+        notify(id || activeMonitor() ? 'That watch ended. Submit again to change the current area.' : 'That watch is no longer available.')
+        return
+      }
+      if (!/^watch the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)) instead[?.!]*$/i.test(goal)) {
+        notify('Choose one area, like “Watch the top right instead”.')
+        return
+      }
+      return sendWatchChange(input, draft, id, goal)
+    }
     const match = /^watch the ([a-z -]+) instead[?.!]*$/i.exec(goal.replace(/\s+/g, ' '))
     const area = match?.[1].toLowerCase().replaceAll('-', ' ')
     if (!area || ![...all('#monitor-area button')].some(b => b.dataset.area === area)) {
@@ -1481,6 +1499,9 @@ async function submitComposer() {
     notify('Name one control, like “Watch for the Preview button instead”. For timed or area watches, you can name a new area too.')
     return
   }
+  return sendWatchChange(input, draft, id, goal)
+}
+async function sendWatchChange(input, draft, id, goal) {
   draftWatch = id
   await send('steer_watch', { id, goal })
   if (input.value === draft && draftWatch === id) {

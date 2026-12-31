@@ -969,3 +969,7 @@ During a timed visual, layout or follow watch, type **How long is left?**. Hover
 ### Phase 106 — Ask about a region during a call
 
 In Safety mode on Mac, ask **What am I looking at in the top right?** during a call. Hover checks that region twice using Accessibility. The voice provider receives a short summary of control counts, types, positions and status. This check sends no control labels, screenshots or input. Use the typed overview for a local answer or the whole window.
+
+### Phase 107 — Move a watch without repeating its targets
+
+During a timed or region-specific control or text watch, type **Watch the middle right instead**. Type **Watch the whole window instead** to widen the search. Hover keeps the original target or pair and deadline. It requires two fresh matching checks after the change. Changing the area cancels any planned follow-up in another app.

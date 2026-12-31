@@ -998,8 +998,11 @@ impl Run<'_> {
             if let Some(change) = replacement {
                 // This read may already have been underway when the correction arrived.
                 match_after = attempt + 2;
-                guide.label = Some(change.label);
-                guide.alternative = change.alternative;
+                let area_only = change.label.is_none();
+                if let Some(label) = change.label {
+                    guide.label = Some(label);
+                    guide.alternative = change.alternative;
+                }
                 if let Some(area) = change.area {
                     guide.region = area;
                 }
@@ -1007,7 +1010,9 @@ impl Run<'_> {
                 guide.then_find = None;
                 total = highlights + 2;
                 steps.truncate(total);
-                steps[total - 1] = if text_watch {
+                steps[total - 1] = if area_only {
+                    "Check for the same target in the updated area twice"
+                } else if text_watch {
                     "Check for the replacement text twice"
                 } else {
                     "Verify and highlight the replacement control"

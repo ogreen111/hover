@@ -1126,3 +1126,24 @@ test('recovering and untimed monitors retain time questions locally', async () =
   assert.equal(ui.input.value, goal)
   assert.deepEqual(ui.calls, [])
 })
+
+test('area-only corrections preserve the active watch and reject stale drafts', async () => {
+  for (const progress of [watch, textWatch, { ...watch, pairWatch: true }, { ...textWatch, pairWatch: true }]) {
+    const goal = 'Watch the top-right instead.'
+    const ui = watching(goal, progress)
+    ui.run = () => assert.fail('area change reached planner')
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+    assert.equal(ui.input.value, '')
+    ui.input.value = goal
+    ui.trackWatchDraft()
+    ui.plan.start('b')
+    ui.currentReq = 'b'
+    ui.plan.update('plan_progress', { ...progress, req_id: 'b' })
+    await ui.submitComposer()
+    assert.equal(ui.input.value, goal)
+    assert.equal(ui.calls.length, 1)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls[1], ['steer_watch', 'b', goal])
+  }
+})

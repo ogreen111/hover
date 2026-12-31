@@ -2899,6 +2899,7 @@ async fn steer_watch_requires_active_id_and_two_new_matching_reads() {
                     .any(|(_, v)| v["steerable"] == true)
                 {
                     assert!(rt.steer_watch("wrong", goal).is_err());
+                    assert!(rt.steer_watch("w", "Watch the top right instead").is_err());
                     for bad in [
                         "Open Notes and watch for the Preview button instead",
                         "Watch for the Delete button instead",
@@ -3149,10 +3150,18 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
             "Watch for the text Finished in the whole window instead",
         ),
         ("top right", "Watch for the text Finished instead"),
+        ("bottom left", "Watch the whole window instead"),
+        ("bottom left", "Watch the top right instead"),
         ("bottom left", "Watch for the text Error or the text Finished in the top right instead"),
     ] {
         let pair = correction.contains(" or the ");
-        let labels = if pair { "Loading or the text Starting" } else { "Loading" };
+        let labels = if pair {
+            "Loading or the text Starting"
+        } else if correction.starts_with("Watch the ") {
+            "Finished"
+        } else {
+            "Loading"
+        };
         let d = phase89_driver();
         let mut f = d.steady_frame.lock().unwrap().clone();
         f.source = "Accessibility + Vision".into();
@@ -3376,6 +3385,15 @@ async fn phase91_rejects_invalid_or_untrusted_choices_before_reading() {
 
 #[tokio::test]
 async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
+    steer_pair("Preview button or the More link", "Watch for the View in the browser button or the Retry link in the middle right instead").await;
+}
+
+#[tokio::test]
+async fn phase107_move_pair_without_renaming_either_target() {
+    steer_pair("View in the browser button or the Retry link", "Watch the middle-right instead").await;
+}
+
+async fn steer_pair(names: &str, correction: &str) {
     let d = phase89_driver();
     let base = d.steady_frame.lock().unwrap().clone();
     let mut split = base.clone();
@@ -3394,7 +3412,6 @@ async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
     ]);
     let brain = ScriptedBrain::new(vec![]);
     let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
-    let correction = "Watch for the View in the browser button or the Retry link in the middle right instead";
     let change = async {
         loop {
             if events.lock().unwrap().iter().any(|(name, v)| {
@@ -3417,6 +3434,8 @@ async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
             "Watch for the Ready button or the Ready button instead",
             "Watch for the Ready then Save button or the Retry link instead",
             "Watch for the Ready button or the Retry link for five minutes instead",
+            "Watch the middle right then click instead",
+            "Watch the far right instead",
         ] {
             assert!(rt.steer_watch("pair", invalid).is_err(), "{invalid}");
         }
@@ -3427,7 +3446,7 @@ async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
         tokio::join!(
             rt.run(
                 "pair".into(),
-                "Watch this window until the Preview button or the More link appears in the middle left for one minute".into(),
+                format!("Watch this window until the {names} appears in the middle left for one minute"),
                 Origin::Local
             ),
             change
