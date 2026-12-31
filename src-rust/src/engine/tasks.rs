@@ -662,7 +662,7 @@ impl Run<'_> {
         }
         if let Task::Navigate(routes) = task {
             let across = routes.len() > 1;
-            let result = self.navigate_window(c, routes).await;
+            let result = self.navigate_window(c, routes, None).await;
             if across {
                 if let Some((done, total)) = self.progress {
                     return result.map_err(|err| anyhow::anyhow!(

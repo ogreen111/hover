@@ -107,6 +107,30 @@ impl std::fmt::Display for ManualStep {
 impl std::error::Error for ManualStep {}
 
 impl Route {
+    pub(in crate::engine) fn after_watch(
+        text: &str,
+        leg: &str,
+        first: &'static str,
+    ) -> Option<Self> {
+        let Task::Navigate(mut routes) = control_question(text, &format!("show me {leg}"))? else {
+            return None;
+        };
+        let route = routes.pop()?;
+        (route.app? != first && !guard::danger(&route.destination) && route.via.is_empty())
+            .then_some(route)
+    }
+
+    pub(in crate::engine) fn follow_up_app(
+        &self,
+        redactor: &guard::Redactor,
+    ) -> Result<&'static str> {
+        ensure!(
+            !redactor.secret(&self.destination),
+            "Use a plain control label."
+        );
+        self.app.context("Name a second app.")
+    }
+
     fn voice_locator(&self) -> bool {
         !self.adaptive
             && self.via.is_empty()
@@ -809,10 +833,11 @@ enum Outcome {
 }
 
 impl Run<'_> {
-    pub(super) async fn navigate_window(
+    pub(in crate::engine) async fn navigate_window(
         &mut self,
         c: &Session<'_>,
         routes: Vec<Route>,
+        previous: Option<Handoff<'_>>,
     ) -> Result<Value> {
         let total = routes.len();
         let across = total > 1;
@@ -830,7 +855,7 @@ impl Run<'_> {
         {
             ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
         }
-        let reviewed_apps = across && routes[0].role.is_some();
+        let reviewed_apps = (across || previous.is_some()) && routes[0].role.is_some();
         let expect = routes[0].verb == Verb::Expect;
         let preview = if expect {
             "If the expected control is missing, review one button click and check for the new control twice. Never repeat the click."
@@ -870,7 +895,9 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         self.via = "Direct · Reviewed navigation".into();
-        let mut handoff = if routes[0].app.is_some()
+        let mut handoff = if let Some(pin) = previous {
+            pin
+        } else if routes[0].app.is_some()
             && (self.origin == Origin::Voice || routes[0].role.is_some())
         {
             ensure!(!c.p.local_only, "Device only is enabled.");

@@ -40,7 +40,7 @@ pub(super) enum Handoff<'a> {
     AppFind {
         editable: bool,
     },
-    AppWatch(u64),
+    AppWatch(u64, Option<&'static str>),
     LayoutWatch(&'a str),
     Single,
     First,
@@ -323,8 +323,8 @@ impl Run<'_> {
         {
             verdict = Verdict::Confirm("Review the proposed destination".into());
         }
-        let review_app =
-            handoff.app_find() || matches!(handoff, Handoff::AppWatch(_) | Handoff::LayoutWatch(_));
+        let review_app = handoff.app_find()
+            || matches!(handoff, Handoff::AppWatch(..) | Handoff::LayoutWatch(_));
         if review_app && verdict == Verdict::Allow {
             verdict = Verdict::Confirm(if matches!(handoff, Handoff::LayoutWatch(_)) {
                 "Review opening the app and watching its layout locally.".into()
@@ -375,9 +375,12 @@ impl Run<'_> {
                     reason: reason.clone(),
                     details: if let Handoff::LayoutWatch(description) = handoff {
                         format!("Open {}{on_display}. {description}", nav.target())
-                    } else if let Handoff::AppWatch(minutes) = handoff {
+                    } else if let Handoff::AppWatch(minutes, follow) = handoff {
                         let unit = if minutes == 1 { "minute" } else { "minutes" };
-                        format!("Open {}{on_display} and watch its window locally for up to {minutes} {unit}. Point only, without clicking.", nav.target())
+                        let next = follow
+                            .map(|app| format!(" If verified, review opening {app} separately."))
+                            .unwrap_or_default();
+                        format!("Open {}{on_display} and watch its window locally for up to {minutes} {unit}. Point only, without clicking.{next}", nav.target())
                     } else if handoff.app_find() {
                         format!("Open {}{on_display} and inspect its window. Point only, without clicking.", nav.target())
                     } else {

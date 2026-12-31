@@ -867,3 +867,9 @@ If the expected control is already visible, Hover points without clicking. Other
 Type **Find the Search button in Notes, then find the Downloads link in Safari** in Safety mode. On each app’s approval card you can choose **Change target**, enter just a new control name, then select **Review change**. For example, replace Downloads with History.
 
 Hover keeps the same app, control type, area and remaining steps. The old approval expires immediately after a valid change. Check the new card and approve or cancel. One correction is available per app. Changing a name never opens an app by itself. Hover points without clicking.
+
+### Phase 88 — Wait in one app, then find a control in another
+
+In Safety mode on Mac, type **Open Notes and watch this window until the Search button appears, then find the Downloads link in Safari.** Use two different supported apps. The watch lasts one minute by default. You can add **in the top left for two minutes** before the comma.
+
+Review each app separately. Hover waits for two matching checks in the first window before asking to open the second app. Keep the first window in front through the second approval. Because a second launch is planned, taking over with your mouse or keyboard can pause the watch. Resume before the timer expires. Changing the watch target drops the second step. Expiry, cancellation or a lost window stops the route. Hover points without clicking. Guide and Dry Run preview both steps.

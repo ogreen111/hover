@@ -3242,3 +3242,176 @@ async fn phase87_invalid_changes_leave_the_same_approval_pending() {
     assert!(d.actions().is_empty() && d.launches().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+const PHASE88_GOAL: &str = "Open Notes and watch this window until the Search button appears, then find the Downloads link in Safari.";
+
+#[tokio::test]
+async fn phase88_watch_then_find_reviews_each_launch_and_only_points() {
+    for case in [
+        "success",
+        "deny first",
+        "deny second",
+        "focus",
+        "device only",
+        "redirect",
+    ] {
+        let mut last = safari(&["Downloads"]);
+        last.targets[0].role = "AXLink".into();
+        last.targets[0].rect.x = 930.;
+        let d = ControlledDriver::new("macos", last);
+        let notes = app_view("Notes", &["Search", "Options"]);
+        *d.front.lock().unwrap() = Some((notes.window.pid, notes.window.id));
+        queue_visit(&d, notes.clone());
+        if case == "success" {
+            // A fleeting match cannot count toward the final pair.
+            let mut reads = d.observe_queue.lock().unwrap();
+            reads.insert(1, Ok(app_view("Notes", &["Options"])));
+            reads.push_back(Ok(notes));
+        } else if case == "redirect" {
+            *d.steady_frame.lock().unwrap() = notes;
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let review = async {
+            let first = pending_review(&rt).await;
+            assert!(first.label.contains("Notes") && first.details.contains("Safari"));
+            assert!(d.launches().is_empty());
+            assert_eq!(
+                d.observe_queue.lock().unwrap().len(),
+                if case == "success" { 4 } else { 2 }
+            );
+            rt.respond(&first.nonce, case != "deny first").unwrap();
+            if case == "deny first" {
+                return;
+            }
+            if case == "redirect" {
+                while !events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, v)| v["steerable"] == true)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                rt.steer_watch("phase88", "Watch for the Options button instead")
+                    .unwrap();
+                return;
+            }
+            if case == "success" {
+                while d.observe_queue.lock().unwrap().len() == 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                rt.lock.input(false, 100);
+                assert_eq!(rt.lock.state(), "paused");
+                assert!(rt.resume());
+            }
+            while rt.card().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let second = rt.card().unwrap();
+            assert_ne!(first.nonce, second.nonce);
+            assert!(rt
+                .steer_watch("phase88", "Watch for the Options button instead")
+                .is_err());
+            assert!(rt
+                .redirect_navigation(&second.nonce, "Preferences")
+                .is_err());
+            assert!(
+                second.label.contains("Safari")
+                    && second.label.to_lowercase().contains("downloads")
+            );
+            assert_eq!(d.launches(), ["Notes"]);
+            assert!(d.observe_queue.lock().unwrap().is_empty());
+            assert!(rt.respond(&first.nonce, true).is_err());
+            match case {
+                "focus" => {
+                    *d.front.lock().unwrap() = Some((50, 501));
+                    d.launch_queue.lock().unwrap().front_mut().unwrap().window += 1;
+                }
+                "success" => *d.front.lock().unwrap() = Some((60, 600)),
+                "device only" => rt.prefs.write().unwrap().local_only = true,
+                _ => {}
+            }
+            rt.respond(&second.nonce, case != "deny second").unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(
+                rt.run("phase88".into(), PHASE88_GOAL.into(), Origin::Local),
+                review
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("stalled: {case}"));
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        if case == "success" {
+            let reply = result.unwrap();
+            assert_eq!(d.launches(), ["Notes", "Safari"]);
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["appsCompleted"], 2);
+            assert_eq!(reply["area"], "top right");
+            assert!(events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, v)| v["phase"] == "point"));
+        } else if case == "redirect" {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert_eq!(d.launches(), ["Notes"]);
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert_eq!(
+                d.launches(),
+                &["Notes"][..usize::from(case != "deny first")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase88_malformed_and_guide_requests_never_open_or_read() {
+    for (mode, goal) in [
+        (Mode::Guide, PHASE88_GOAL.to_owned()),
+        (
+            Mode::Guide,
+            PHASE88_GOAL.replace("appears,", "appears in the top left for two minutes,"),
+        ),
+        (Mode::Drive, PHASE88_GOAL.replace("Safari", "Notes")),
+        (Mode::Drive, PHASE88_GOAL.replace("Downloads", "Delete")),
+        (
+            Mode::Drive,
+            PHASE88_GOAL.replace("Downloads", "Downloads via More"),
+        ),
+        (
+            Mode::Drive,
+            PHASE88_GOAL.replace("Safari", "Safari, then find the Tools link in Notes"),
+        ),
+        (Mode::Drive, PHASE88_GOAL.replace("then find", "then click")),
+        (
+            Mode::Drive,
+            PHASE88_GOAL.replace("in Safari.", "in Safari then click Save."),
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", view(&[]));
+        queue_notes(&d);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("phase88".into(), goal.clone(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        if mode == Mode::Guide {
+            let reply = result.unwrap();
+            let preview = reply["proposed"].as_str().unwrap();
+            assert!(preview.contains("Notes") && preview.contains("Safari"));
+        } else {
+            assert!(result.is_err(), "{goal}");
+        }
+        assert!(rt.card().is_none() && d.launches().is_empty() && d.actions().is_empty());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
+        assert_eq!(brain.call_count(), 0);
+    }
+}
