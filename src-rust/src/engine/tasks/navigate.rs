@@ -103,8 +103,8 @@ impl Route {
             return false;
         }
         if self.voice_locator() {
-            return mode == Mode::Drive
-                && (self.verb != Verb::Find || !invalid_route_label(&self.destination));
+            // The parsed label is literal here, even for controls like “Open File”.
+            return mode == Mode::Drive;
         }
         self.verb == Verb::Navigate && self.role.is_none() && !self.via.is_empty()
     }

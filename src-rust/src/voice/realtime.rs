@@ -1733,6 +1733,14 @@ mod tests {
     #[tokio::test]
     async fn phase61_provider_find_only_points_in_this_window() {
         for (lab, goal) in [
+            (
+                navigation_targets([("More", "AXButton"), ("Open File", "AXButton")]),
+                "Find Open File in this window",
+            ),
+            (
+                navigation_targets([("More", "AXButton"), ("Find Friends", "AXLink")]),
+                "Find Find Friends as a link in the top right in this window",
+            ),
             (navigation_lab(), "Find Preview in this window"),
             (phase57_lab(), "Find Preview as a link in this window"),
             (
