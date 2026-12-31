@@ -273,7 +273,7 @@ impl Run<'_> {
             _ => bail!("Could not validate the Chrome tab."),
         };
         let action = Action::resolve(&frame, &step, &pick)?;
-        self.before_input(&window, &action, deadline, false, |latest| {
+        self.before_input(&window, &frame.page_digest, &action, deadline, false, |latest| {
             ensure!(
                 latest.window == window,
                 "Chrome window changed before closing. No input sent."

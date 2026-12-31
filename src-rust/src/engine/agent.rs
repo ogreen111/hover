@@ -2080,7 +2080,7 @@ impl Run<'_> {
             && matches!(action.gesture, Gesture::Type { .. })
             && action.target.role != "GrokComposer";
         let latest = self
-            .before_input(&f.window, action, deadline, direct_gesture, |latest| {
+            .before_input(&f.window, &f.page_digest, action, deadline, direct_gesture, |latest| {
                 if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some() {
                     ensure!(
                         textedit_area(latest).is_some()

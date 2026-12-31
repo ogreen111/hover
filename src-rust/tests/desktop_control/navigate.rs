@@ -1339,6 +1339,7 @@ async fn phase48_previews_without_observing_and_rejects_ineligible_requests() {
 async fn phase48_focus_changes_dialogs_and_partial_reads_cancel_approval() {
     for change in [
         "window",
+        "page",
         "dialog",
         "partial",
         "alert",
@@ -1350,6 +1351,7 @@ async fn phase48_focus_changes_dialogs_and_partial_reads_cancel_approval() {
             let mut f = d.steady_frame.lock().unwrap();
             match change {
                 "window" => f.window.id += 1,
+                "page" => f.page_digest = "new".into(),
                 "dialog" => d.dialog.store(true, SeqCst),
                 "partial" => f.controls_capped = true,
                 "alert" => f.browser_alert = true,
@@ -2935,4 +2937,54 @@ async fn phase82_same_window_can_recover_a_transient_scan_without_relaunching() 
     let reply = run_route(d.clone(), NOTES, true, &["Notes"]).await.unwrap();
     assert_eq!(reply["located"], true);
     assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase85_same_title_page_replacement_stops_before_pointing() {
+    for (before, after) in [("one", "two"), ("one", ""), ("", "two"), ("one", "one")] {
+        let mut first = view(&["Preferences"]);
+        first.document = Some(first.window.bounds);
+        first.page_digest = before.into();
+        let mut latest = first.clone();
+        latest.page_digest = after.into();
+        let d = ControlledDriver::new("macos", latest);
+        d.observe_queue.lock().unwrap().push_back(Ok(first));
+        let result = navigate(d.clone(), GOAL, true).await;
+        if before == after {
+            assert_eq!(result.unwrap()["located"], true);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("window changed"));
+        }
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase85_same_title_page_change_retires_click_approval() {
+    let mut f = view(&["More"]);
+    f.document = Some(f.window.bounds);
+    f.page_digest = "original".into();
+    let d = ControlledDriver::new("macos", f);
+    let result = reviewed_gesture(&d, GOAL, true, |_| {
+        d.steady_frame.lock().unwrap().page_digest = "replacement".into();
+    })
+    .await;
+    assert!(result.unwrap_err().to_string().contains("web page changed"));
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase85_navigation_does_not_continue_onto_a_new_address_after_a_reviewed_click() {
+    let mut f = view(&["More"]);
+    f.document = Some(f.window.bounds);
+    f.page_digest = "first".into();
+    let d = ControlledDriver::new("macos", f);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| {
+        *f = view(&["Show sidebar"]);
+        f.document = Some(f.window.bounds);
+        f.page_digest = "next".into();
+    }));
+    let error = navigate(d.clone(), GOAL, true).await.unwrap_err();
+    assert!(error.to_string().contains("window changed"), "{error}");
+    assert_eq!(d.actions().len(), 1);
 }

@@ -847,3 +847,11 @@ A short **Watch for** request that starts without an area can only change contro
 ### Phase 84 — Return a control watch to the whole window
 
 During an area watch, type or say **Watch for the Preview button in the whole window instead**. Hover searches the same window and document without the area filter. Two matching controls stop the watch without pointing. Leaving out **in the whole window** keeps the current area. The original time limit still applies.
+
+### Phase 85 — Stop navigation when a page changes under the same title
+
+When macOS identifies a single visible web page, Hover compares its local address fingerprint while navigating and again before the agent sends input. If the fingerprint changes, disappears or becomes available partway through, start a fresh request. A matching title alone cannot carry approval to another identified page.
+
+This check cannot distinguish pages that expose the same address or never expose an address. Existing control and window checks still apply.
+
+A legitimate link to a new address also ends the current route. A disappearing web area or a second visible web area can stop an in-progress review, even during a refresh. Wait for the page to settle before asking again.

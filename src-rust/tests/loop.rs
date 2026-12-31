@@ -19,6 +19,7 @@ struct TestWindow {
     chrome: bool,
     tab_reads: AtomicUsize,
     moved: AtomicBool,
+    changed_page: AtomicBool,
     external: bool,
     stale: bool,
     malicious: bool,
@@ -97,6 +98,11 @@ impl DesktopDriver for TestWindow {
         }
         let opened = self.opens_window && self.writes.load(SeqCst) > 0;
         let mut f = Frame {
+            page_digest: if self.changed_page.load(SeqCst) {
+                "replacement".into()
+            } else {
+                String::new()
+            },
             window: WindowInfo {
                 id: if opened { 7 } else { 6 },
                 pid: 17,
@@ -2118,6 +2124,41 @@ async fn named_chrome_tab_verifies_identity_and_never_retries() {
         } else {
             assert!(result.is_err());
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase85_new_page_identity_revokes_approval_before_control_or_tab_input() {
+    for chrome in [false, true] {
+        let lab = Lab::new(
+            TestWindow {
+                chrome,
+                external: !chrome,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let task = if chrome {
+            let rt = lab.rt.clone();
+            tokio::spawn(async move {
+                rt.run(
+                    "req".into(),
+                    "Close the Example Domain tab in Chrome".into(),
+                    Origin::Local,
+                )
+                .await
+            })
+        } else {
+            lab.start(Origin::Local)
+        };
+        let review = lab.pending().await;
+        lab.d.changed_page.store(true, SeqCst);
+        lab.rt.respond(&review.nonce, true).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("web page changed"), "{error}");
+        assert_eq!(lab.count(), 0);
     }
 }
 

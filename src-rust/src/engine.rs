@@ -4307,6 +4307,7 @@ impl Run<'_> {
     async fn before_input(
         &mut self,
         window: &WindowInfo,
+        page_digest: &str,
         action: &Action,
         approval_deadline: Option<Instant>,
         accessibility_only: bool,
@@ -4330,6 +4331,10 @@ impl Run<'_> {
                         .await?
                 };
                 ensure!(!guard::private_frame(&latest), "Protected window excluded");
+                ensure!(
+                    latest.page_digest == page_digest,
+                    "The web page changed or could no longer be verified. No input sent."
+                );
                 // An accessibility refresh can briefly remove all controls.
                 // Only wait before an unreviewed, ordinary click. Re-run focus,
                 // safety and the caller's full frame verification before dispatch.
@@ -5393,7 +5398,7 @@ impl Run<'_> {
                 self.note_windows(&action, &raw).await;
                 let started = Instant::now();
                 let ready = self
-                    .before_input(&raw, &action, deadline, false, |latest| {
+                    .before_input(&raw, &f.page_digest, &action, deadline, false, |latest| {
                         // Nothing was reviewed and nothing was sent, so read
                         // the window again and choose again. An approved or
                         // risky action still stops.

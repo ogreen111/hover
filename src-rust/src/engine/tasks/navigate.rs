@@ -571,6 +571,7 @@ impl Choice {
 struct Pin {
     window: WindowInfo,
     document: Option<Rect>,
+    page_digest: String,
     source: String,
     url: String,
 }
@@ -581,6 +582,7 @@ fn check(f: &Frame, pin: &Pin) -> Result<()> {
             && f.source == pin.source
             && f.document == pin.document
             && f.x_page.url == pin.url
+            && f.page_digest == pin.page_digest
             && pin.window.pid != 0
             && pin.window.id != 0
             && pin.window.bounds.valid()
@@ -944,6 +946,7 @@ impl Run<'_> {
         let mut pin = Pin {
             window: f.window.clone(),
             document: f.document,
+            page_digest: f.page_digest.clone(),
             source: f.source.clone(),
             url: f.x_page.url.clone(),
         };
@@ -1379,6 +1382,7 @@ fn phase62_expired_choice_is_rejected_before_observation() {
             pin: Pin {
                 window: WindowInfo::default(),
                 document: None,
+                page_digest: String::new(),
                 source: String::new(),
                 url: String::new(),
             },
