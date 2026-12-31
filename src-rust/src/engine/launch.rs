@@ -37,6 +37,7 @@ pub(super) fn search_matches(terms: &str, document: &str) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handoff {
+    VoiceFind,
     Single,
     First,
     Next {
@@ -308,6 +309,11 @@ impl Run<'_> {
         {
             verdict = Verdict::Confirm("Review the proposed destination".into());
         }
+        if matches!(handoff, Handoff::VoiceFind) && verdict == Verdict::Allow {
+            verdict = Verdict::Confirm(
+                "Open the app and inspect its window to point at a control without clicking".into(),
+            );
+        }
         frame.clocks.safety = elapsed(start);
         let in_app = nav.browser.map(|b| format!(" in {b}")).unwrap_or_default();
         let display = self.display.as_ref().map(|d| d.id);
@@ -349,7 +355,11 @@ impl Run<'_> {
                     label: proposal.clone(),
                     context: short(nav.target(), 360),
                     reason: reason.clone(),
-                    details: format!("Open {}{in_app}{on_display}", nav.target()),
+                    details: if matches!(handoff, Handoff::VoiceFind) {
+                        format!("Open {}{on_display} and inspect its window. Point only, without clicking.", nav.target())
+                    } else {
+                        format!("Open {}{in_app}{on_display}", nav.target())
+                    },
                     probability: pick.external,
                     rect: frame.window.bounds,
                     expires: review_expiry(),
@@ -472,6 +482,14 @@ impl Run<'_> {
         let search = nav.google_terms.as_deref().filter(|_| {
             explicit && self.origin != Origin::Mcp && display.is_none() && browser.is_some()
         });
+        if matches!(handoff, Handoff::VoiceFind) {
+            self.check_drive_mode()?;
+            let prefs = engine.prefs.read().unwrap();
+            ensure!(
+                reviewed && prefs.screen && !prefs.local_only,
+                "Voice navigation stopped."
+            );
+        }
         if matches!(handoff, Handoff::First) {
             self.sequence_started = true;
         }

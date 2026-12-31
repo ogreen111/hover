@@ -93,21 +93,22 @@ impl std::error::Error for ManualStep {}
 
 impl Route {
     fn voice_locator(&self) -> bool {
-        self.app.is_none()
-            && !self.adaptive
+        !self.adaptive
             && self.via.is_empty()
-            && (self.verb == Verb::Find || (self.verb == Verb::Navigate && self.role.is_some()))
+            && (self.verb == Verb::Find
+                || (self.app.is_none() && self.verb == Verb::Navigate && self.role.is_some()))
     }
 
     fn allows_voice(&self, mode: Mode) -> bool {
-        if self.app.is_some() || self.adaptive {
-            return false;
-        }
         if self.voice_locator() {
             // The parsed label is literal here, even for controls like “Open File”.
             return mode == Mode::Drive;
         }
-        self.verb == Verb::Navigate && self.role.is_none() && !self.via.is_empty()
+        self.app.is_none()
+            && !self.adaptive
+            && self.verb == Verb::Navigate
+            && self.role.is_none()
+            && !self.via.is_empty()
     }
 }
 
@@ -651,7 +652,10 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         self.via = "Direct · Reviewed navigation".into();
-        let mut handoff = if across {
+        let mut handoff = if self.origin == Origin::Voice && routes[0].app.is_some() {
+            ensure!(!c.p.local_only, "Device only is enabled.");
+            Handoff::VoiceFind
+        } else if across {
             Handoff::First
         } else {
             Handoff::Single
@@ -681,9 +685,11 @@ impl Run<'_> {
                 self.check_drive_mode()?;
                 self.engine.device.require_control()?;
                 self.sequence_started = true;
-                let launch = self
-                    .launch_from(c, navigation::Navigation::app(app), None, 0., true, handoff)
-                    .await?;
+                let mut nav = navigation::Navigation::app(app);
+                if matches!(handoff, Handoff::VoiceFind) {
+                    nav.label = format!("{app} and find “{}”", route.destination);
+                }
+                let launch = self.launch_from(c, nav, None, 0., true, handoff).await?;
                 let pid = launch
                     .pid
                     .filter(|&pid| pid != 0 && launch.window != 0)
@@ -962,6 +968,8 @@ impl Run<'_> {
                         pair: [a, b].map(|t| (t.rect, t.role.clone())),
                     });
                     ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                    // A clarification rechecks the pinned window and can never reopen the app.
+                    route.app = None;
                     chat.lock().unwrap().find_choice = Some(FindChoice { route, proof });
                     bail!("Two controls match. Specify a type or position.");
                 }

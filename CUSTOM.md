@@ -717,3 +717,9 @@ This spoken shortcut cannot launch another app, use a **via** path or click a di
 When Hover asks which of two visible controls you mean, say **the link**, **the button**, **the one on the right**, **the left one**, **the top one** or **the bottom one**. Hover checks the window, control types and positions again before pointing. It never clicks either match.
 
 Reply on the same provider call within a minute. Stop, a different task or a changed window can invalidate the choice. If the controls move or the choice is unclear, repeat the full Find request.
+
+### Phase 63 — Open an app and point by voice
+
+In a provider call with Safety mode and **Read the active window** enabled on Mac, say **Open Notes and find Search in this window**. Review the app on screen. If you approve, Hover opens the app, checks its window and points to the visible control. It does not click it or search hidden panels.
+
+Use one supported app and one label. Keep **in this window** at the end. If two controls match, a short reply such as **the left one** checks the same window again without opening the app a second time. Denying the request stops it before launch.

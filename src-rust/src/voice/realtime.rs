@@ -77,6 +77,7 @@ async fn receipt_audio(
 // with its own function declaration, not in a spoken checklist.
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
     "Use the available tools to carry out requests. For a desktop task or follow-up, call run_desktop_task with the speaker's goal, constraints and references in their own words. Pass references to earlier actions verbatim. ",
@@ -1731,6 +1732,275 @@ mod tests {
         reply["response"].clone()
     }
 
+    mod phase63 {
+        use super::*;
+        use crate::{
+            guard::Interlock,
+            model::{Action, Frame, Mode, Permissions, Rect, Target, WindowInfo},
+            platform::{Capabilities, DesktopDriver, LaunchInfo},
+        };
+
+        const GOAL: &str = "Open Notes and find Preview in this window";
+
+        #[derive(Default, Debug, PartialEq)]
+        struct Counts {
+            launches: usize,
+            reads: usize,
+            front_checks: usize,
+            dispatches: usize,
+        }
+
+        struct Notes {
+            frame: Frame,
+            counts: Mutex<Counts>,
+        }
+
+        impl DesktopDriver for Notes {
+            fn supports(&self) -> Capabilities {
+                Capabilities {
+                    platform: "macos",
+                    ..Capabilities::everything()
+                }
+            }
+            fn permissions(&self) -> Permissions {
+                Permissions {
+                    accessibility: true,
+                    monitor: true,
+                    ..Default::default()
+                }
+            }
+            fn permissions_page(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+                Ok(())
+            }
+            fn open_app(&self, app: &str) -> Result<()> {
+                self.counts.lock().unwrap().launches += 1;
+                assert_eq!(app, "Notes");
+                Ok(())
+            }
+            fn launch_info(&self, _: Option<u32>) -> Result<LaunchInfo> {
+                let counts = self.counts.lock().unwrap();
+                assert_eq!(counts.launches, 1);
+                Ok(LaunchInfo {
+                    app: "Notes".into(),
+                    pid: 50,
+                    window: 500,
+                    ..Default::default()
+                })
+            }
+            fn observe_front_window(&self) -> Option<(u32, u64)> {
+                self.counts.lock().unwrap().front_checks += 1;
+                Some((self.frame.window.pid, self.frame.window.id))
+            }
+            fn observe(&self, pixels: bool) -> Result<Frame> {
+                let mut counts = self.counts.lock().unwrap();
+                counts.reads += 1;
+                assert_eq!(counts.launches, 1);
+                assert!(!pixels);
+                Ok(self.frame.clone())
+            }
+            fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+                self.counts.lock().unwrap().dispatches += 1;
+                anyhow::bail!("Pointing must never send input")
+            }
+        }
+
+        fn setup(pid: u32, id: u64, pair: bool) -> (Lab, Arc<Notes>) {
+            let mut frame = Frame {
+                window: WindowInfo {
+                    app: "Notes".into(),
+                    pid,
+                    id,
+                    bounds: Rect {
+                        x: 0.,
+                        y: 0.,
+                        w: 1200.,
+                        h: 800.,
+                    },
+                    ..Default::default()
+                },
+                source: "Accessibility".into(),
+                targets: [(60., "AXButton"), (960., "AXLink")]
+                    .into_iter()
+                    .take(if pair { 2 } else { 1 })
+                    .map(|(x, role)| Target {
+                        label: "Preview".into(),
+                        role: role.into(),
+                        rect: Rect {
+                            x,
+                            y: 50.,
+                            w: 90.,
+                            h: 36.,
+                        },
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            frame.index().unwrap();
+            let device = Arc::new(Notes {
+                frame,
+                counts: Mutex::default(),
+            });
+            let lab = lab_with(device.clone(), true);
+            *lab.rt.mode.lock().unwrap() = Mode::Drive;
+            (lab, device)
+        }
+
+        async fn request(lab: &Lab, device: &Notes, goal: &str, approval: Option<bool>) -> Value {
+            timeout(Duration::from_secs(3), async {
+                let call = lab.owner.tool_reply(
+                    &lab.rt,
+                    &lab.id,
+                    if goal == "the link" { "choice" } else { "find" },
+                    "run_desktop_task",
+                    json!({"goal":goal}),
+                );
+                tokio::pin!(call);
+                let mut decision = approval;
+                loop {
+                    tokio::select! {
+                        result = &mut call => {
+                            assert!(decision.is_none(), "Missing launch review: {result}");
+                            assert!(lab.rt.card().is_none());
+                            return result;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                            if let Some(card) = lab.rt.card() {
+                                let allow = decision.take().expect("Unexpected approval request");
+                                assert!(card.label.contains("Notes"), "{}", card.label);
+                                assert_eq!(*device.counts.lock().unwrap(), Counts::default());
+                                lab.rt.respond(&card.nonce, allow).unwrap();
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Timed out: {goal}"))
+        }
+
+        fn refused(result: &Value) {
+            assert!(result["error"].is_string(), "{result}");
+            assert_ne!(result["located"], true, "{result}");
+            assert_ne!(result["verified"], true, "{result}");
+        }
+
+        #[tokio::test]
+        async fn phase63_device_only_blocks_before_approval() {
+            let (lab, device) = setup(50, 500, false);
+            lab.rt.prefs.write().unwrap().local_only = true;
+            refused(&request(&lab, &device, GOAL, None).await);
+            assert_eq!(*device.counts.lock().unwrap(), Counts::default());
+        }
+
+        #[tokio::test]
+        async fn phase63_access_revoked_during_approval() {
+            for device_only in [false, true] {
+                let (lab, device) = setup(50, 500, false);
+                let call = lab.owner.tool_reply(
+                    &lab.rt,
+                    &lab.id,
+                    "find",
+                    "run_desktop_task",
+                    json!({"goal":GOAL}),
+                );
+                let revoke = async {
+                    loop {
+                        if let Some(card) = lab.rt.card() {
+                            assert!(card.details.contains("without clicking"));
+                            assert!(card.label.to_lowercase().contains("preview"));
+                            if device_only {
+                                lab.rt.prefs.write().unwrap().local_only = true;
+                            } else {
+                                lab.rt.prefs.write().unwrap().screen = false;
+                            }
+                            lab.rt.respond(&card.nonce, true).unwrap();
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let (result, _) =
+                    timeout(Duration::from_secs(3), async { tokio::join!(call, revoke) })
+                        .await
+                        .unwrap();
+                refused(&result);
+                assert_eq!(*device.counts.lock().unwrap(), Counts::default());
+            }
+        }
+        #[tokio::test]
+        async fn phase63_denied_launch_never_reads_or_sends_input() {
+            let (lab, device) = setup(50, 500, false);
+            refused(&request(&lab, &device, GOAL, Some(false)).await);
+            assert_eq!(*device.counts.lock().unwrap(), Counts::default());
+        }
+
+        #[tokio::test]
+        async fn phase63_approved_launch_points_once_or_clarifies_without_relaunch() {
+            for pair in [false, true] {
+                let (lab, device) = setup(50, 500, pair);
+                let mut result = request(&lab, &device, GOAL, Some(true)).await;
+                if pair {
+                    refused(&result);
+                    assert!(
+                        result["error"].as_str().unwrap().contains("position"),
+                        "{result}"
+                    );
+                    assert_eq!(device.counts.lock().unwrap().launches, 1);
+                    result = request(&lab, &device, "the link", None).await;
+                }
+                assert_eq!(result["located"], true, "{result}");
+                assert_eq!(result["verified"], true, "{result}");
+                assert_eq!(result["area"], if pair { "top right" } else { "top left" });
+                assert_eq!(result["hops"], 0);
+                let counts = device.counts.lock().unwrap();
+                assert!(counts.reads > 0);
+                assert_eq!((counts.launches, counts.dispatches), (1, 0));
+            }
+        }
+
+        #[tokio::test]
+        async fn phase63_same_app_name_cannot_substitute_another_process_or_window() {
+            for (pid, id) in [(51, 500), (50, 501)] {
+                let (lab, device) = setup(pid, id, false);
+                refused(&request(&lab, &device, GOAL, Some(true)).await);
+                let counts = device.counts.lock().unwrap();
+                assert!(counts.reads > 0);
+                assert_eq!((counts.launches, counts.dispatches), (1, 0));
+            }
+        }
+
+        #[tokio::test]
+        async fn phase63_blocked_modes_and_routes_never_request_approval_or_touch_desktop() {
+            for (mode, screen, goal) in [
+                (Mode::DryRun, true, GOAL),
+                (Mode::Guide, true, GOAL),
+                (Mode::Background, true, GOAL),
+                (Mode::Yolo, true, GOAL),
+                (Mode::Drive, false, GOAL),
+                (
+                    Mode::Drive,
+                    true,
+                    "Open Notes and find Preview in this window via More",
+                ),
+                (
+                    Mode::Drive,
+                    true,
+                    "Navigate across apps: find Preview in Notes then find Downloads in Safari",
+                ),
+            ] {
+                let (lab, device) = setup(50, 500, false);
+                *lab.rt.mode.lock().unwrap() = mode;
+                lab.rt.prefs.write().unwrap().screen = screen;
+                refused(&request(&lab, &device, goal, None).await);
+                assert_eq!(*device.counts.lock().unwrap(), Counts::default());
+            }
+        }
+    }
+
     mod phase62 {
         use super::*;
         use crate::model::Mode;
@@ -1952,7 +2222,7 @@ mod tests {
             ),
             (
                 navigation_lab(),
-                "Open Notes and find Preview in this window",
+                "Open Notes and take me to Preview in this window",
                 None,
             ),
         ] {
