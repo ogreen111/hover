@@ -965,3 +965,7 @@ In Safety mode on Mac, type **What am I looking at in the top right?**. Hover ch
 ### Phase 105 — Check the remaining watch time
 
 During a timed visual, layout or follow watch, type **How long is left?**. Hover answers locally from the latest countdown without interrupting the watch or extending its deadline. If the watch changes or stops while you type, Hover keeps your question for review.
+
+### Phase 106 — Ask about a region during a call
+
+In Safety mode on Mac, ask **What am I looking at in the top right?** during a call. Hover checks that region twice using Accessibility. The voice provider receives a short summary of control counts, types, positions and status. This check sends no control labels, screenshots or input. Use the typed overview for a local answer or the whole window.

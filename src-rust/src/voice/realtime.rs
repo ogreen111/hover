@@ -2650,6 +2650,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phase106_provider_scoped_overview_only_reports_roles_and_counts() {
+        let lab = navigation_targets([("PrivateLeft", "AXButton"), ("PrivateRight", "AXLink")]);
+        let result = phase61_find(lab, "What am I looking at in the top right?").await;
+        assert_eq!(result["verified"], true, "{result}");
+        assert_eq!(result["executed"], false, "{result}");
+        assert_eq!(
+            result["answer"],
+            "In the top right: 1 visible control. link ×1 (top right).",
+            "{result}"
+        );
+        assert!(!result.to_string().to_lowercase().contains("private"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn phase106_provider_refuses_unscoped_compound_and_ongoing_requests() {
+        for goal in [
+            "What am I looking at?",
+            "What am I looking at in the top right and click Preview?",
+            "What am I looking at in the top right for one minute?",
+            "Watch this window for changes in the top right for one minute",
+        ] {
+            let result = phase61_find(phase57_lab(), goal).await;
+            assert!(result["error"].is_string(), "{goal}: {result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn phase106_provider_scoped_overview_requires_safety() {
+        use crate::model::Mode;
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Yolo] {
+            let lab = phase57_lab();
+            *lab.rt.mode.lock().unwrap() = mode;
+            let result = phase61_find(lab, "What am I looking at in the top right?").await;
+            assert!(result["error"].is_string(), "{mode:?}: {result}");
+        }
+    }
+
+    #[tokio::test]
     async fn phase61_provider_find_only_points_in_this_window() {
         for (lab, goal) in [
             (

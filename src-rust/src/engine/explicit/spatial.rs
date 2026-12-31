@@ -590,12 +590,17 @@ impl Run<'_> {
             guide.watch,
             Watch::Overview | Watch::Changes { .. } | Watch::Until(_)
         ) {
-            let spoken_control = self.origin == super::Origin::Voice
+            let in_call = self.origin == super::Origin::Voice
                 && self.chat.is_some()
-                && matches!(guide.watch, Watch::Until(_))
                 && guide.app.is_none()
                 && guide.then_find.is_none()
                 && !guide.visual;
+            let spoken_overview = in_call
+                && matches!(guide.watch, Watch::Overview)
+                && !guide.region.is_empty()
+                && self.mode == Mode::Drive
+                && self.engine.device.supports().platform == "macos";
+            let spoken_control = in_call && matches!(guide.watch, Watch::Until(_));
             if spoken_control {
                 ensure!(self.mode == Mode::Drive, "Use Safety mode for a timed watch during a call.");
                 let limit = crate::voice::tool_limit(c.p.voice).as_secs() / 60;
@@ -606,7 +611,7 @@ impl Run<'_> {
                 );
             }
             ensure!(
-                self.origin == super::Origin::Local || spoken_control,
+                self.origin == super::Origin::Local || spoken_control || spoken_overview,
                 "Ask about this window locally."
             );
         }
