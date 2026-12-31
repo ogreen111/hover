@@ -250,7 +250,7 @@ export function localVoice({ send, ready, run, notify, queued }) {
       cancel()
       return send('local_voice_watch', { id, revision, settings, goal }).then(result => {
         if (!current()) return
-        if (result.queued) queued(original)
+        if (result.queued) queued(original, result.areaChanged ? 'area' : 'state')
         notify(result.answer)
         if (aloud) speak(result.answer)
       }, error => { if (current()) notify(String(error), true) })

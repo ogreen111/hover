@@ -704,10 +704,13 @@ let monitorSelection = null
 let areaWatch = null
 function localVoiceWatch() {
   const monitor = activeMonitor()
-  if (!monitor?.watchState || monitor.req_id !== currentReq || connected || voiceStarting || preferenceChange ||
+  const visual = monitor?.visual === true && state.prefs.pixels &&
+    ['Visual changes', 'First visual change', 'Quiet'].includes(monitor.watchMode)
+  if (!(visual || (monitor?.layout === true && monitor.watchState)) ||
+      monitor.req_id !== currentReq || connected || voiceStarting || preferenceChange ||
       state.mode !== 'drive' || !state.prefs.local_only || !state.prefs.screen || !plan.watchSeconds()) return null
   return areaWatch?.id === currentReq && areaWatch.target === monitor.watchState && !areaWatch.pending &&
-    areaWatch.revision === monitor.areaRevision ? areaWatch : null
+    areaWatch.revision === monitor.areaRevision && areaWatch.watchMode === monitor.watchMode ? areaWatch : null
 }
 function updatePlan(kind, payload) {
   if (kind === 'plan_progress' && areaWatch && payload.req_id === areaWatch.id &&
@@ -728,7 +731,7 @@ function renderArea(monitor) {
       monitorSelection = null
       picker.open = false
     }
-    areaWatch = { id: monitor.req_id, revision, retired, region, target: monitor.watchState, pending: false,
+    areaWatch = { id: monitor.req_id, revision, retired, region, target: monitor.watchState, watchMode: monitor.watchMode, pending: false,
       scope: sameArea ? areaWatch.scope : revision }
   }
   picker.hidden = !verified || (floating && widgetView !== 'expanded')
@@ -2435,14 +2438,16 @@ async function init() {
     })
     dictation = localVoice({
       send, notify,
-      queued: watch => markMonitorPending(watch, 'state'),
+      queued: (watch, kind) => markMonitorPending(watch, kind),
       run: (goal, aloud, options) => protect(null, () => run('', '', { goal, aloud, ...options })),
       ready: () => {
-        if (areaWatch?.pending && activeMonitor()?.watchState)
+        if (areaWatch?.pending && activeMonitor())
           return { error: 'Updating watch. Use the console Stop button to cancel.' }
         const watch = localVoiceWatch()
         if (watch) return { mic: state.prefs.mic, settings: state.settings_id, watch,
-          label: 'This watch only · ' + watch.target + ' · Ask for status, change the state or say Stop.' }
+          label: 'This watch only · ' + (watch.watchMode || watch.target) +
+            ' · Ask for status, watch the center or whole window instead' +
+            (watch.target ? ', change the state' : '') + ' or say Stop.' }
         if (!state || connected || currentReq || preferenceChange || state.state !== 'idle')
           return { error: 'Finish the current task or call first.' }
         if (state.mode === 'yolo') return { error: 'Switch to Safety or Preview first.' }

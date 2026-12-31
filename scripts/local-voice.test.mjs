@@ -241,7 +241,8 @@ test('reviewed Local Voice transcripts stay linked to the watch captured before 
     await field('record').onclick()
     assert.equal(field('transcript').value, text)
   }
-  for (const goal of ['What are you waiting for?', 'How long is left?', 'Watch for sync failure instead', 'Stop']) {
+  for (const goal of ['What are you waiting for?', 'How long is left?', 'Watch for sync failure instead',
+    'What are you watching?', 'Watch the center instead', 'Watch the whole window instead', 'Stop']) {
     await record(goal)
     assert.deepEqual(calls, [])
     await field('submit').onclick()

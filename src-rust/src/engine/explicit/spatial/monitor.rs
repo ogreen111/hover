@@ -88,6 +88,17 @@ fn state_timeout(goal: scene::Condition) -> Value {
         "answer":format!("Time expired. I could not verify this state: {}. No input sent.", goal.description())})
 }
 
+impl MonitorMode {
+    fn visual_description(self) -> Option<&'static str> {
+        match self {
+            Self::Visual => Some("Visual changes"),
+            Self::FirstChange => Some("First visual change"),
+            Self::Quiet => Some("Quiet"),
+            _ => None,
+        }
+    }
+}
+
 impl Run<'_> {
     fn publish_scene(
         &mut self,
@@ -118,6 +129,9 @@ impl Run<'_> {
             }
             if let Some(revision) = revision {
                 event["areaRevision"] = json!(revision);
+                if let Some(label) = mode.visual_description().filter(|_| self.typed_console) {
+                    event["watchMode"] = json!(label);
+                }
             }
             event[if visual { "visual" } else { "layout" }] = json!(true);
             event["remainingSeconds"] = json!(remaining);
@@ -480,7 +494,8 @@ impl Run<'_> {
                     }
                 }
                 if !published || tick || updated {
-                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region, state));
+                    let visual_mode = mode.visual_description().filter(|_| self.typed_console);
+                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region, state, visual_mode));
                     if !steerable || revision.is_some() {
                         self.publish_scene(Some(&changes), follow, watch_time, revision);
                     }

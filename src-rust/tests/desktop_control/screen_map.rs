@@ -6467,3 +6467,162 @@ async fn phase153_stop_or_focus_loss_during_warmup_never_captures() {
         assert_marker_privacy(&d, &brain, &events);
     }
 }
+
+#[tokio::test]
+async fn window_monitor_phase156_reviewed_area_commands_are_scoped_and_single_use() {
+    for (goal, mode) in [
+        (VISUAL_WATCH, "Visual changes"),
+        (FIRST_VISUAL_CHANGE, "First visual change"),
+        (WAIT_SAVED, "Saved"),
+    ] {
+        let d = marker_driver(notices(&["Saving"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        let visual = goal != WAIT_SAVED;
+        rt.prefs.write().unwrap().pixels = visual;
+        let settings = reflexdesk::model::signature(rt.preferences());
+        if visual {
+            d.visual_samples
+                .lock()
+                .unwrap()
+                .extend((0..24).map(|_| vec![0; 96 * 96 * 3]));
+        }
+        let say = |rev: &str, text: &str| rt.local_voice_watch("area", rev, &settings, text);
+        let (result, last) =
+            tokio::join!(rt.run("area".into(), goal.into(), Origin::Local), async {
+                let first = monitor_offer(&events, "").await;
+                let rev = first["areaRevision"].as_str().unwrap();
+                let status = say(rev, "What are you watching?").unwrap();
+                assert!(status["answer"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{mode} · whole window · ")));
+                assert!(!status.to_string().contains("Saving"));
+                assert_eq!(status["executed"], false);
+                if visual {
+                    assert_eq!(first["watchMode"], mode);
+                    assert!(say(rev, "Watch for saved instead").is_err());
+                }
+                for invalid in [
+                    "Watch the whole window instead",
+                    "Watch the center instead and stop",
+                    "Watch the center instead\nStop",
+                    "password: synthetic",
+                    &"x".repeat(129),
+                ] {
+                    assert!(say(rev, invalid).is_err());
+                }
+                assert!(rt
+                    .local_voice_watch("other", rev, &settings, "Stop")
+                    .is_err());
+                assert!(rt.local_voice_watch("area", rev, "old", "Stop").is_err());
+                let change = say(rev, "Watch the center instead").unwrap();
+                assert_eq!(change["areaChanged"], true);
+                assert_eq!(change["queued"], true);
+                assert!(say(rev, "Stop").is_err());
+                let next = monitor_offer(&events, rev).await;
+                let current = next["areaRevision"].as_str().unwrap();
+                assert!(say(rev, "Stop").is_err());
+                assert!(say(current, "What are you watching?").unwrap()["answer"]
+                    .as_str()
+                    .unwrap()
+                    .contains(" · center · "));
+                assert!(say(current, "Watch the center instead").is_err());
+                say(current, "Watch the whole window instead.").unwrap();
+                let last = monitor_offer(&events, current).await;
+                assert!(
+                    last["remainingSeconds"].as_u64().unwrap()
+                        <= first["remainingSeconds"].as_u64().unwrap()
+                );
+                let end = last["areaRevision"].as_str().unwrap();
+                assert!(say(end, "What are you watching?").unwrap()["answer"]
+                    .as_str()
+                    .unwrap()
+                    .contains("whole window"));
+                assert_eq!(say(end, "Stop").unwrap()["answer"], "Watch stopped.");
+                end.to_owned()
+            });
+        assert!(result.is_err());
+        assert!(say(&last, "Stop").is_err());
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase156_quiet_redirect_requires_new_motion() {
+    let d = marker_driver(scene("Notes", &[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    watch_voice_settings(&rt);
+    rt.prefs.write().unwrap().pixels = true;
+    let settings = reflexdesk::model::signature(rt.preferences());
+    d.visual_samples.lock().unwrap().extend(
+        [0, 80, 160, 240]
+            .into_iter()
+            .chain([240; 32])
+            .map(|level| vec![level; 96 * 96 * 3]),
+    );
+    let say = |rev: &str, text: &str| rt.local_voice_watch("quiet", rev, &settings, text);
+    let (result, ()) = tokio::join!(
+        rt.run("quiet".into(), QUIET_WINDOW.into(), Origin::Local),
+        async {
+            let first = monitor_offer(&events, "").await;
+            let rev = first["areaRevision"].as_str().unwrap();
+            assert_eq!(first["watchMode"], "Quiet");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !events.lock().unwrap().iter().any(|(_, e)| {
+                    e["lastChange"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Movement"))
+                }) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(say(rev, "What are you watching?").unwrap()["answer"]
+                .as_str()
+                .unwrap()
+                .starts_with("Quiet · whole window · "));
+            say(rev, "Watch the center instead").unwrap();
+            let next = monitor_offer(&events, rev).await;
+            let current = next["areaRevision"].as_str().unwrap();
+            assert_eq!(next["visualRegion"], "center");
+            assert_eq!(next["recentChanges"], "No verified changes yet.");
+            // A flat sample stream must not complete on the previous area's movement.
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            assert!(say(current, "How long is left?").is_ok());
+            assert!(say(rev, "Stop").is_err());
+            say(current, "Stop").unwrap();
+        }
+    );
+    assert!(result.is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase156_plain_layout_stays_typed_only() {
+    let d = marker_driver(scene("Notes", &[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let settings = watch_voice_settings(&rt);
+    let (result, ()) = tokio::join!(
+        rt.run("layout".into(), FIRST_LAYOUT_CHANGE.into(), Origin::Local),
+        async {
+            let first = monitor_offer(&events, "").await;
+            let rev = first["areaRevision"].as_str().unwrap();
+            assert!(first.get("watchMode").is_none());
+            for text in ["What are you watching?", "Watch the center instead", "Stop"] {
+                assert!(rt
+                    .local_voice_watch("layout", rev, &settings, text)
+                    .is_err());
+            }
+            rt.steer_visual_area("layout", rev, "center").unwrap();
+            assert_eq!(monitor_offer(&events, rev).await["layoutRegion"], "center");
+            rt.stop();
+        }
+    );
+    assert!(result.is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}

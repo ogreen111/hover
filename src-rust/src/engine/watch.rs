@@ -380,6 +380,7 @@ pub(super) struct AreaOffer {
     current: String,
     deadline: Instant,
     state: Option<Condition>,
+    visual_mode: Option<&'static str>,
     replacement: Option<MonitorChange>,
 }
 
@@ -439,7 +440,11 @@ impl Runtime {
             .to_ascii_lowercase();
         let mut slot = self.pending_area.lock().unwrap();
         let offer = self.monitor_offer(&mut slot, id, revision)?;
-        let state = offer.state.context("Use a screen state watch.")?;
+        let mode = match (offer.state, offer.visual_mode) {
+            (Some(state), None) => state.description(),
+            (None, Some(mode)) if prefs.pixels && grants.capture => mode,
+            _ => bail!("Use a verified state or visual watch."),
+        };
         let seconds = offer
             .deadline
             .saturating_duration_since(Instant::now())
@@ -453,7 +458,7 @@ impl Runtime {
                 } else {
                     &offer.current
                 };
-                format!("{} · {area} · {seconds} seconds left.", state.description())
+                format!("{mode} · {area} · {seconds} seconds left.")
             }
             "how long is left" | "how much time is left" => format!("{seconds} seconds left."),
             "stop" | "stop watching" | "stop the watch" => {
@@ -461,7 +466,14 @@ impl Runtime {
                 self.lock.finish(offer.ticket);
                 "Watch stopped.".into()
             }
+            "watch the center instead" | "watch the whole window instead" => {
+                let region = if command == "watch the center instead" { "center" } else { "" };
+                ensure!(offer.current != region, "Choose a different area.");
+                offer.replacement = Some(MonitorChange::Area(region));
+                "Area change queued. Waiting for two fresh readings.".into()
+            }
             _ => {
+                let state = offer.state.context("Use a screen state watch.")?;
                 let request = match command.as_str() {
                     "watch for 100% instead" => "tell me when the progress bar reaches 100%",
                     "watch for loading to stop instead" => "tell me when loading stops",
@@ -485,7 +497,8 @@ impl Runtime {
                 "Change queued. Waiting for two fresh readings.".into()
             }
         };
-        Ok(json!({"answer":answer,"executed":false,"queued":offer.replacement.is_some()}))
+        Ok(json!({"answer":answer,"executed":false,"queued":offer.replacement.is_some(),
+            "areaChanged":matches!(offer.replacement, Some(MonitorChange::Area(_)))}))
     }
 
     fn monitor_offer<'a>(
@@ -577,7 +590,13 @@ impl AreaSession<'_> {
         Some(next)
     }
 
-    pub(super) fn offer(&self, id: &str, region: &str, state: Option<Condition>) -> Option<String> {
+    pub(super) fn offer(
+        &self,
+        id: &str,
+        region: &str,
+        state: Option<Condition>,
+        visual_mode: Option<&'static str>,
+    ) -> Option<String> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         if !self.engine.lock.live(self.ticket) || Instant::now() >= self.deadline {
             return None;
@@ -595,6 +614,7 @@ impl AreaSession<'_> {
             revision: revision.clone(),
             current: region.to_owned(),
             state,
+            visual_mode,
             deadline: self.deadline,
             replacement: None,
         });

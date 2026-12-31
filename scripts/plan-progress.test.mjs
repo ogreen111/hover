@@ -1745,3 +1745,62 @@ test('phase148 Finder Back hint needs an eligible checkpoint and explicit typed 
   assert.doesNotMatch(edit.placeholder, /Go back/)
   assert.equal(edit.value, '')
 })
+
+test('reviewed visual and quiet commands require a verified current watch with images enabled', t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', prefs: { local_only: true, screen: true, pixels: true } })
+  ui.updatePlan('plan_progress', verified)
+  assert.equal(ui.localVoiceWatch(), null)
+  for (const watchMode of ['Visual changes', 'First visual change', 'Quiet']) {
+    const offer = { ...verified, watchMode, areaRevision: watchMode }
+    ui.updatePlan('plan_progress', offer)
+    const link = ui.localVoiceWatch()
+    assert.equal(link.revision, watchMode)
+    assert.equal(link.watchMode, watchMode)
+    ui.state.prefs.pixels = false
+    assert.equal(ui.localVoiceWatch(), null)
+    ui.state.prefs.pixels = true
+    ui.markMonitorPending(link, 'area')
+    assert.equal(ui.localVoiceWatch(), null)
+    assert.equal(ui.answer.textContent, 'Updating watch area…')
+  }
+})
+
+test('reviewed quiet area edits stay on their captured watch and cannot start a new task', async t => {
+  const { localVoice } = await import('../public/local-voice.js')
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', prefs: { local_only: true, screen: true, pixels: true } })
+  const offer = { ...verified, watchMode: 'Quiet' }
+  ui.updatePlan('plan_progress', offer)
+  const fields = {}, calls = []
+  const field = id => fields[id] ??= { value: '', showModal() { this.open = true }, close() { this.open = false } }
+  globalThis.document = { getElementById: field, addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  localVoice({
+    ready: () => ({ watch: ui.localVoiceWatch(), settings: 'device', label: 'Quiet' }),
+    queued: (watch, kind) => ui.markMonitorPending(watch, kind),
+    notify() {},
+    run: () => assert.fail('watch command started a task'),
+    send: async (op, data) => {
+      calls.push([op, data])
+      return { queued: true, areaChanged: true, answer: 'Queued' }
+    },
+  })
+  field('local-open').onclick()
+  assert.equal(field('local-auto').disabled, true)
+  const goal = 'Watch the center instead'
+  field('local-transcript').value = goal
+  await field('local-submit').onclick()
+  assert.deepEqual(calls, [['local_voice_watch', { id: offer.req_id, revision: offer.areaRevision, settings: 'device', goal }]])
+  assert.equal(ui.answer.textContent, 'Updating watch area…')
+  assert.equal(ui.localVoiceWatch(), null)
+  ui.updatePlan('plan_progress', { ...offer, areaRevision: 'center', visualRegion: 'center' })
+  field('local-open').onclick()
+  field('local-transcript').value = 'Stop'
+  ui.updatePlan('plan_progress', { ...offer, areaRevision: 'next' })
+  await field('local-submit').onclick()
+  assert.equal(calls.length, 1)
+  assert.match(field('local-status').textContent, /Watch changed/)
+})
