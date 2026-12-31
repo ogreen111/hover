@@ -3096,6 +3096,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phase120_role_free_question_stays_in_the_current_window() {
+        let lab = navigation_targets([("Preferences", "AXButton")]);
+        let reply = phase61_find(lab, "Where can I find Preferences in this window in the top-left?").await;
+        assert_eq!(reply["located"], true, "{reply}");
+        assert_eq!(reply["area"], "top left");
+    }
+
+    #[tokio::test]
     async fn phase101_voice_pair_requires_safety_time_and_standalone_request() {
         let mut lab = phase57_lab();
         let chat = phase57_chat(&lab);

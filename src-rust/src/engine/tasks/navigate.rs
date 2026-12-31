@@ -475,14 +475,30 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             .filter(|rest| rest.contains("in this window"))
         {
             let invalid = Task::Invalid("Ask about one control, like “Where is Preferences in this window?”");
-            let Some(label) = rest.strip_suffix(" in this window") else {
-                return Some(invalid);
-            };
-            if request.starts_with("where can i find ") {
+            if request.starts_with("where can i find ")
+                && (rest.ends_with(" in this window") || rest.contains(" in this window in the "))
+            {
                 if let Some(question) = control_question(text, &format!("where’s {rest}")) {
                     return Some(question);
                 }
             }
+            let (label, area) = if let Some(head) = rest.strip_suffix(" in this window") {
+                head.rsplit_once(" in the ").map_or((head, None), |(name, area)| (name, Some(area)))
+            } else if let Some((name, area)) = rest.split_once(" in this window in the ") {
+                (name, Some(area))
+            } else {
+                return Some(invalid);
+            };
+            let position = match area {
+                Some(area) => {
+                    let area = area.replace('-', " ");
+                    if label.contains(" in the ") || !explicit::REGIONS.iter().flatten().any(|&r| r == area) {
+                        return Some(invalid);
+                    }
+                    format!(" in the {area}")
+                }
+                None => String::new(),
+            };
             let label = label.strip_prefix("the ").unwrap_or(label);
             if text.contains(char::is_control) || invalid_route_label(label)
                 || guard::danger(label)
@@ -491,7 +507,7 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             {
                 return Some(invalid);
             }
-            return single(&format!("Find {label} in this window")).or(Some(invalid));
+            return single(&format!("Find {label}{position} in this window")).or(Some(invalid));
         }
     }
     if core
@@ -2183,5 +2199,34 @@ fn phase118_window_questions_do_not_allow_a_path_or_action() {
         let Some(Task::Navigate(routes)) = parse(&goal) else { panic!("{goal}") };
         assert_eq!(routes[0].destination, label.to_lowercase());
         assert!(routes[0].voice_locator() && routes[0].app.is_none());
+    }
+}
+
+#[test]
+fn phase120_region_before_or_after_window_is_point_only() {
+    for &area in explicit::REGIONS.iter().flatten() {
+        for scope in [format!("in the {area} in this window"), format!("in this window in the {}", area.replace(' ', "-"))] {
+            let goal = format!("Where’s Zoom In {scope}?");
+            let Some(Task::Navigate(routes)) = parse(&goal) else { panic!("{goal}") };
+            assert_eq!(routes[0].destination, "zoom in");
+            assert_eq!(routes[0].region.as_deref(), Some(area));
+            assert!(routes[0].voice_locator() && routes[0].app.is_none());
+        }
+    }
+    let Some(Task::Navigate(routes)) =
+        parse("Where can I find the Preview link in this window in the top right?")
+    else { panic!("missing scoped link") };
+    assert_eq!(routes[0].destination, "preview");
+    assert_eq!(routes[0].role.as_deref(), Some("link"));
+    assert_eq!(routes[0].region.as_deref(), Some("top right"));
+    assert!(routes[0].app.is_none());
+    for goal in [
+        "Where is More via Tools in this window in the center?",
+        "Where can I find More in Notes in the center in this window?",
+        "Where is More in the center in this window in the top right?",
+        "Where is More in this window in the bottom right then click it?",
+        "Where is More in this window in Notes?",
+    ] {
+        assert!(matches!(parse(goal), Some(Task::Invalid(_))), "{goal}");
     }
 }

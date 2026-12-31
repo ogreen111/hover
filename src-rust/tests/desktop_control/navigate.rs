@@ -4211,3 +4211,16 @@ async fn phase118_window_questions_point_without_discovery_or_launch() {
         assert!(d.actions().is_empty() && d.launches().is_empty());
     }
 }
+
+#[tokio::test]
+async fn phase120_region_disambiguates_without_clicking() {
+    for area in ["top right", "bottom center", "top left"] {
+        let mut frame = view(&["Preferences", "Preferences", "Preferences"]);
+        frame.targets[2].rect.x = 930.;
+        let d = ControlledDriver::new("macos", frame);
+        let goal = format!("Where can I find Preferences in this window in the {area}?");
+        let result = navigate(d.clone(), &goal, false).await;
+        assert_eq!(result.is_ok_and(|v| v["located"] == true && v["area"] == area), area == "top right");
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+    }
+}
