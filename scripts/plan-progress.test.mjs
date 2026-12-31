@@ -830,3 +830,15 @@ test('an unrelated draft can run after the monitor ends', async t => {
   await ui.submitComposer()
   assert.deepEqual(ui.calls, [goal])
 })
+
+test('an active watch accepts a replacement control with one window area', async () => {
+  for (const area of ['top left', 'middle-right', 'center', 'bottom center']) {
+    const goal = 'Watch for the Preferences link in the ' + area + ' instead'
+    const ui = watching(goal)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+  }
+  const ui = watching('Watch for the Preferences link in the middle center instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
+})

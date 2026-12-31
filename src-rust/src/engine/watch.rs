@@ -1,11 +1,12 @@
 // Steering is available only between reads of an active control watch.
-// A replacement carries one control label, never an executable task.
+// A replacement carries one control label and an optional area, never an executable task.
 use super::*;
 
 pub(super) struct PendingWatch {
     ticket: u64,
     id: String,
-    replacement: Option<String>,
+    scoped: bool,
+    replacement: Option<(String, String)>,
 }
 
 impl Runtime {
@@ -22,18 +23,15 @@ impl Runtime {
         let watch = request
             .strip_suffix(" instead")
             .context("End the correction with instead.")?;
-        let label = watch
+        watch
             .strip_prefix("watch for ")
             .context("Name one replacement control.")?;
         let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(watch) else {
             anyhow::bail!("Use one safe control name.");
         };
+        let label = guide.label.context("Name one replacement control.")?;
         ensure!(
-            guide.region.is_empty(),
-            "To change areas, stop and start a new watch."
-        );
-        ensure!(
-            !self.secrets().redactor.secret(label),
+            !self.secrets().redactor.secret(&label),
             "Use one safe control name."
         );
         let mut slot = self.pending_watch.lock().unwrap();
@@ -45,10 +43,14 @@ impl Runtime {
             "This watch ended."
         );
         ensure!(
+            pending.scoped || guide.region.is_empty(),
+            "Start a new watch with an area before changing areas."
+        );
+        ensure!(
             pending.replacement.is_none(),
             "A change is already pending."
         );
-        pending.replacement = Some(label.strip_prefix("the ").unwrap_or(label).to_owned());
+        pending.replacement = Some((label, guide.region));
         Ok(())
     }
 
@@ -71,7 +73,7 @@ impl Runtime {
         Ok(json!({"answer":"Requested a new watch target. No input sent."}))
     }
 
-    pub(super) fn take_watch(&self, ticket: u64) -> Option<String> {
+    pub(super) fn take_watch(&self, ticket: u64) -> Option<(String, String)> {
         let mut slot = self.pending_watch.lock().unwrap();
         if slot.as_ref().is_some_and(|w| w.ticket == ticket) {
             return slot.take()?.replacement;
@@ -81,7 +83,7 @@ impl Runtime {
 }
 
 impl Run<'_> {
-    pub(super) fn offer_watch(&self) {
+    pub(super) fn offer_watch(&self, scoped: bool) {
         if self.origin == Origin::Voice {
             if let Some(chat) = self.chat {
                 chat.lock().unwrap().watch_ticket = Some(self.ticket);
@@ -90,6 +92,7 @@ impl Run<'_> {
         *self.engine.pending_watch.lock().unwrap() = Some(PendingWatch {
             ticket: self.ticket,
             id: self.id.clone(),
+            scoped,
             replacement: None,
         });
     }

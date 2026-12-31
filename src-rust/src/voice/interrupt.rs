@@ -103,6 +103,9 @@ impl Interruption {
                 label
             } else {
                 let label = target.strip_prefix("the ")?;
+                let control = label
+                    .rsplit_once(" in the ")
+                    .map_or(label, |(name, _)| name);
                 if ![
                     " button",
                     " link",
@@ -112,7 +115,7 @@ impl Interruption {
                     " menu item",
                 ]
                 .iter()
-                .any(|kind| label.ends_with(kind))
+                .any(|kind| label.ends_with(kind) || control.ends_with(kind))
                 {
                     return None;
                 }
@@ -284,6 +287,12 @@ mod tests {
                 ))
             );
         }
+        assert_eq!(
+            Interruption::parse("Actually, the Preview link in the bottom right instead."),
+            Some(Interruption::Watch(
+                "watch for preview link in the bottom right instead".into()
+            ))
+        );
         for cue in [
             "don't stop",
             "Stop by the store",

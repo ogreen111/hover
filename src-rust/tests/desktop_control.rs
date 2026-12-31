@@ -2905,6 +2905,7 @@ async fn steer_watch_requires_active_id_and_two_new_matching_reads() {
                         "Click Preview",
                         "Watch for the Preview button",
                         "Watch for the Preview button then Continue button instead",
+                        "Watch for the Preview button in the top left instead",
                     ] {
                         assert!(rt.steer_watch("w", bad).is_err(), "{bad}");
                     }

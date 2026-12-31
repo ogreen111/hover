@@ -133,7 +133,7 @@ fn layout(frame: &Frame, region: &str) -> Layout {
 
 pub(in crate::engine) struct Guide {
     app: Option<&'static str>,
-    label: Option<String>,
+    pub(in crate::engine) label: Option<String>,
     pub(in crate::engine) region: String,
     visual: bool,
     query: Query,
@@ -785,10 +785,13 @@ impl Run<'_> {
                 None
             };
             let redirected = replacement.is_some();
-            if let Some(label) = replacement {
+            if let Some((label, area)) = replacement {
                 // This read may already have been underway when the correction arrived.
                 match_after = attempt + 2;
                 guide.label = Some(label);
+                if !area.is_empty() {
+                    guide.region = area;
+                }
                 guide.next.clear();
                 total = highlights + 2;
                 steps.truncate(total);
@@ -877,7 +880,7 @@ impl Run<'_> {
                             highlights += 1;
                             if let Some(next) = guide.next.pop_front() {
                                 guide.label = Some(next);
-                                self.offer_watch();
+                                self.offer_watch(!guide.region.is_empty());
                                 self.report(
                                     highlights + 1,
                                     total,
@@ -955,7 +958,7 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch();
+                self.offer_watch(!guide.region.is_empty());
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0

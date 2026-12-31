@@ -3096,7 +3096,7 @@ async fn phase73_short_watch_rechecks_same_named_controls_and_keeps_area_on_corr
             assert!(rt
                 .steer_watch(
                     "short",
-                    "Watch for the Options button in the bottom left instead"
+                    "Watch for the Options button in the unknown corner instead"
                 )
                 .is_err());
             if rt
@@ -3270,4 +3270,65 @@ async fn phase74_short_scoped_watch_rechecks_the_page_after_a_failed_read() {
         assert_eq!(d.observe_queue.lock().unwrap().len(), usize::from(changed));
         assert_marker_privacy(&d, &brain, &events);
     }
+}
+
+#[tokio::test]
+async fn phase75_short_watch_changes_area_and_requires_two_fresh_matches() {
+    let f = scene(
+        "Notes",
+        &[
+            ("AXButton", "Options", 960., 40.),
+            ("AXButton", "Options", 80., 620.),
+        ],
+    );
+    let d = marker_driver(f.clone());
+    // Initial read, read receiving the correction, then two fresh matches.
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend((0..4).map(|_| Ok(f.clone())));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let goal = "Watch for the Options button in the bottom left instead";
+    let run = rt.run(
+        "short".into(),
+        "Watch for the Preview button in the top right".into(),
+        Origin::Local,
+    );
+    let correction = async {
+        while !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["steerable"] == true)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(rt.steer_watch("stale", goal).is_err());
+        for bad in [
+            "Watch for the Options button in the upper corner instead",
+            "Watch for the Delete button in the bottom left instead",
+        ] {
+            assert!(rt.steer_watch("short", bad).is_err(), "{bad}");
+        }
+        rt.steer_watch("short", goal).unwrap();
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 3);
+    };
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::pin!(run);
+        tokio::select! {
+            reply = &mut run => panic!("ended before correction: {reply:?}"),
+            _ = correction => run.await,
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply["located"], true);
+    assert_eq!(reply["verified"], true);
+    assert_eq!(reply["area"], "bottom left");
+    assert_eq!(reply["executed"], false);
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert!(rt.steer_watch("short", goal).is_err());
+    assert_marker_privacy(&d, &brain, &events);
 }
