@@ -52,6 +52,17 @@ fn invalid_route_label(label: &str) -> bool {
 // Do not include user text in error messages or debug output.
 pub(in crate::engine) struct Redirect(Route);
 impl Redirect {
+    pub(in crate::engine) fn plain_find_label(&self) -> bool {
+        let name = &self.0.destination;
+        self.0.region.is_none()
+            && self.0.role.is_none()
+            && !invalid_route_label(name)
+            && !guard::danger(name)
+            && !name
+                .split_whitespace()
+                .any(|w| matches!(w, "in" | "as" | "or" | "button" | "link" | "instead"))
+    }
+
     pub(in crate::engine) fn parse(text: &str, redactor: &guard::Redactor) -> Result<Self> {
         ensure!(
             text.len() <= 128 && !text.contains(char::is_control) && !redactor.secret(text),
@@ -860,7 +871,9 @@ impl Run<'_> {
             && (self.origin == Origin::Voice || routes[0].role.is_some())
         {
             ensure!(!c.p.local_only, "Device only is enabled.");
-            Handoff::AppFind
+            Handoff::AppFind {
+                editable: reviewed_apps,
+            }
         } else if across {
             Handoff::First
         } else {
@@ -878,7 +891,7 @@ impl Run<'_> {
         let mut hops = 0;
         let mut manual_steps = 0;
         let mut replans = 0;
-        for (i, route) in routes.into_iter().enumerate() {
+        for (i, mut route) in routes.into_iter().enumerate() {
             self.ready().await?;
             if across {
                 self.report(i, total, "running", "Checking the next app");
@@ -891,14 +904,34 @@ impl Run<'_> {
                 self.check_drive_mode()?;
                 self.engine.device.require_control()?;
                 self.sequence_started = true;
-                let mut nav = navigation::Navigation::app(app);
-                if reviewed_apps {
-                    let kind = route.role.as_deref().context("Name a button or link.")?;
-                    nav.label = format!("{app} and find the “{}” {kind}", route.destination);
-                } else if handoff.app_find() {
-                    nav.label = format!("{app} and find “{}”", route.destination);
-                }
-                let launch = self.launch_from(c, nav, None, 0., true, handoff).await?;
+                let launch = loop {
+                    let mut nav = navigation::Navigation::app(app);
+                    if reviewed_apps {
+                        let kind = route.role.as_deref().context("Name a button or link.")?;
+                        nav.label = format!("{app} and find the “{}” {kind}", route.destination);
+                        if let Some(area) = &route.region {
+                            nav.label.push_str(&format!(" in the {area}"));
+                        }
+                    } else if handoff.app_find() {
+                        nav.label = format!("{app} and find “{}”", route.destination);
+                    }
+                    match self.launch_from(c, nav, None, 0., true, handoff).await {
+                        Ok(launch) => break launch,
+                        Err(error) if reviewed_apps && error.is::<Redirect>() => {
+                            let editable = match &mut handoff {
+                                Handoff::AppFind { editable } | Handoff::Next { editable, .. } => {
+                                    editable
+                                }
+                                _ => return Err(error),
+                            };
+                            ensure!(*editable, "The target has already changed.");
+                            *editable = false;
+                            route.destination = error.downcast::<Redirect>()?.0.destination;
+                            self.check_drive_mode()?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
                 let pid = launch
                     .pid
                     .filter(|&pid| pid != 0 && launch.window != 0)
@@ -913,6 +946,7 @@ impl Run<'_> {
                 );
                 handoff = Handoff::Next {
                     find: reviewed_apps,
+                    editable: reviewed_apps,
                     app,
                     pid,
                     window: launch.window,

@@ -3143,3 +3143,102 @@ async fn phase86_only_typed_local_safety_mode_can_request_a_click() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn phase87_each_find_leg_requires_fresh_launch_review_after_redirect() {
+    let goal = "Find the Filter button in Notes, then find the History link in Safari in the top right.";
+    for deny_second in [false, true] {
+        let mut last = safari(&["Downloads", "Downloads"]);
+        last.targets[0].role = "AXLink".into();
+        last.targets[1].role = "AXLink".into();
+        last.targets[1].rect.x = 930.;
+        let d = ControlledDriver::new("macos", last);
+        let mut first = app_view("Notes", &["Search", "Search"]);
+        first.targets[0].role = "AXLink".into();
+        queue_visit(&d, first);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let review = async {
+            let legs = [
+                ("Notes", "filter", "button", "Search"),
+                ("Safari", "history", "link", "Downloads"),
+            ];
+            for (i, (app, wrong, role, target)) in legs.into_iter().enumerate() {
+                let old = pending_review(&rt).await;
+                assert!(old.label.contains(app) && old.label.to_lowercase().contains(wrong));
+                assert!(rt.take_over_navigation(&old.nonce).is_err());
+                rt.redirect_navigation(&old.nonce, target).unwrap();
+                let fresh = pending_review(&rt).await;
+                assert_ne!(fresh.nonce, old.nonce);
+                if i == 1 {
+                    assert!(fresh.label.contains("top right"));
+                }
+                assert!(fresh.label.contains(app) && fresh.label.contains(role));
+                assert!(fresh.label.to_lowercase().contains(&target.to_lowercase()));
+                assert!(rt.respond(&old.nonce, true).is_err());
+                assert!(rt.redirect_navigation(&old.nonce, "Help").is_err());
+                assert!(rt.take_over_navigation(&fresh.nonce).is_err());
+                assert!(rt.redirect_navigation(&fresh.nonce, "Help").is_err());
+                assert_eq!(d.launches(), &["Notes", "Safari"][..i]);
+                rt.respond(&fresh.nonce, i == 0 || !deny_second).unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::join!(rt.run("route".into(), goal.into(), Origin::Local), review)
+        })
+        .await
+        .unwrap();
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty());
+        if deny_second {
+            assert!(result.is_err());
+            assert_eq!(d.launches(), ["Notes"]);
+        } else {
+            let reply = result.unwrap();
+            assert_eq!(d.launches(), ["Notes", "Safari"]);
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["appsCompleted"], 2);
+            assert_eq!(reply["area"], "top right");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase87_invalid_changes_leave_the_same_approval_pending() {
+    let d = ControlledDriver::new("macos", safari(&["Downloads"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let review = async {
+        let card = pending_review(&rt).await;
+        for label in [
+            "Delete",
+            "Search via More",
+            "Search in Safari",
+            "Search as a link",
+            "Search in the top right",
+            "Search button",
+            "Open Notes",
+            "Search Or Downloads",
+            "Search Button",
+            "Search Instead",
+        ] {
+            assert!(
+                rt.redirect_navigation(&card.nonce, label).is_err(),
+                "{label}"
+            );
+            assert_eq!(rt.card().unwrap().nonce, card.nonce);
+        }
+        rt.redirect_navigation(&card.nonce, "Settings").unwrap();
+        let fresh = pending_review(&rt).await;
+        assert_ne!(fresh.nonce, card.nonce);
+        assert!(fresh.label.contains("settings"));
+        rt.respond(&fresh.nonce, false).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        rt.run("route".into(), PHASE76_FIND.into(), Origin::Local),
+        review
+    );
+    assert!(result.is_err());
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

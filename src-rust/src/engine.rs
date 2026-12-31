@@ -319,6 +319,7 @@ enum ReviewReply {
 enum ReviewKind {
     Standard,
     VoiceNavigation,
+    FindLaunch,
     Navigation,
     Manual,
 }
@@ -341,6 +342,9 @@ impl Pending {
         ) {
             payload["steerable"] = Value::Bool(true);
             payload["takeover"] = Value::Bool(true);
+        } else if self.kind == ReviewKind::FindLaunch {
+            payload["steerable"] = Value::Bool(true);
+            payload["findLaunch"] = Value::Bool(true);
         } else if self.kind == ReviewKind::Manual {
             payload["manual"] = Value::Bool(true);
         }
@@ -2089,6 +2093,9 @@ impl Runtime {
                 item.kind != ReviewKind::Manual,
                 "Manual steps cannot be approved."
             ),
+            ReviewReply::Redirect(target) if item.kind == ReviewKind::FindLaunch => {
+                ensure!(target.plain_find_label(), "Use just the new control name.");
+            }
             ReviewReply::Redirect(_) => ensure!(
                 matches!(
                     item.kind,
@@ -4391,8 +4398,22 @@ impl Run<'_> {
     }
     async fn review_with_redirect(
         &self,
+        card: Review,
+        navigation_window: Option<(u32, u64)>,
+    ) -> Result<Instant> {
+        let kind = match (navigation_window.is_some(), self.origin) {
+            (true, Origin::Local) => ReviewKind::Navigation,
+            (true, Origin::Voice) => ReviewKind::VoiceNavigation,
+            _ => ReviewKind::Standard,
+        };
+        self.wait_for_review(card, navigation_window, kind).await
+    }
+
+    async fn wait_for_review(
+        &self,
         mut card: Review,
         navigation_window: Option<(u32, u64)>,
+        kind: ReviewKind,
     ) -> Result<Instant> {
         // Input can pause the run while a target is being chosen. Wait for
         // Resume, as every other step does, and start the approval clock then.
@@ -4406,8 +4427,7 @@ impl Run<'_> {
         let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
         let (tx, rx) = oneshot::channel();
         card.expires = review_expiry();
-        let steerable = navigation_window.is_some();
-        if steerable && self.origin == Origin::Voice {
+        if kind == ReviewKind::VoiceNavigation {
             if let Some(chat) = self.chat {
                 chat.lock().unwrap().route_nonce = Some(card.nonce.clone());
             }
@@ -4419,11 +4439,7 @@ impl Run<'_> {
             created: Instant::now(),
             answer: tx,
             progress: self.progress,
-            kind: match (steerable, self.origin) {
-                (true, Origin::Local) => ReviewKind::Navigation,
-                (true, Origin::Voice) => ReviewKind::VoiceNavigation,
-                _ => ReviewKind::Standard,
-            },
+            kind,
         };
         let payload = pending.payload();
         *self.engine.pending.lock().unwrap() = Some(pending);

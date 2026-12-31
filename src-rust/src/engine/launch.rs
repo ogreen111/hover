@@ -37,13 +37,16 @@ pub(super) fn search_matches(terms: &str, document: &str) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handoff<'a> {
-    AppFind,
+    AppFind {
+        editable: bool,
+    },
     AppWatch(u64),
     LayoutWatch(&'a str),
     Single,
     First,
     Next {
         find: bool,
+        editable: bool,
         app: &'static str,
         pid: u32,
         window: u64,
@@ -52,7 +55,7 @@ pub(super) enum Handoff<'a> {
 
 impl Handoff<'_> {
     pub(super) fn app_find(self) -> bool {
-        matches!(self, Self::AppFind | Self::Next { find: true, .. })
+        matches!(self, Self::AppFind { .. } | Self::Next { find: true, .. })
     }
 }
 
@@ -211,6 +214,7 @@ impl Run<'_> {
             self.report(index + 1, apps.len(), "running", "App window verified");
             previous = Handoff::Next {
                 find: false,
+                editable: false,
                 app,
                 pid,
                 window: receipt.window,
@@ -391,7 +395,22 @@ impl Run<'_> {
                     Some(&pick),
                     None,
                 )?;
-                self.review(card).await?;
+                if self.origin == Origin::Local
+                    && matches!(
+                        handoff,
+                        Handoff::AppFind { editable: true }
+                            | Handoff::Next {
+                                find: true,
+                                editable: true,
+                                ..
+                            }
+                    )
+                {
+                    self.wait_for_review(card, None, ReviewKind::FindLaunch)
+                        .await?;
+                } else {
+                    self.review(card).await?;
+                }
                 reviewed = true;
                 self.tick = Some(Instant::now());
             }
@@ -513,7 +532,9 @@ impl Run<'_> {
             self.sequence_started = true;
         }
         let previous = match handoff {
-            Handoff::Next { app, pid, window, .. } => Some((app, pid, window)),
+            Handoff::Next {
+                app, pid, window, ..
+            } => Some((app, pid, window)),
             _ => None,
         };
         // Running on a blocking thread must not let a cancelled request launch later.

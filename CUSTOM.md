@@ -861,3 +861,9 @@ A legitimate link to a new address also ends the current route. A disappearing w
 Type **Click Tools in this window and expect Preferences** in Safety mode on Mac. Use the exact name of a visible navigation button and the name of a button or link you expect to appear. Guide and Dry Run preview the request without reading the screen.
 
 If the expected control is already visible, Hover points without clicking. Otherwise, review the single click. Hover then requires the same control on two consecutive checks of the same window and page. If only text matches before review, Hover stops without clicking. It stops on ambiguity, a different window or a changed page. Menu items and plain text do not count. Verification ends within eight seconds, so slow results may need a separate Find request. A missing result does not undo the click or trigger another one.
+
+### Phase 87 — Correct a control before opening an app
+
+Type **Find the Search button in Notes, then find the Downloads link in Safari** in Safety mode. On each app’s approval card you can choose **Change target**, enter just a new control name, then select **Review change**. For example, replace Downloads with History.
+
+Hover keeps the same app, control type, area and remaining steps. The old approval expires immediately after a valid change. Check the new card and approve or cancel. One correction is available per app. Changing a name never opens an app by itself. Hover points without clicking.

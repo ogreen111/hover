@@ -1569,6 +1569,9 @@ function displayReview(card) {
     target = $('#navigation-target'),
     find = $('[data-action="redirect"]'),
     approve = $('[data-action="approve"]')
+  const findLaunch = card.findLaunch === true
+  find.textContent = findLaunch ? 'Review change' : 'Find instead'
+  target.placeholder = findLaunch ? 'Control name only' : 'Settings or Export in the top right'
   change.hidden = manual || card.steerable !== true
   takeover.hidden = manual || card.takeover !== true
   resume.hidden = !manual
@@ -1632,7 +1635,9 @@ function displayReview(card) {
     takeover.hidden = change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
     target.hidden = find.hidden = false
     $('#action-title').textContent = $('#action-title').title = 'Change target'
-    $('#reason').textContent = 'Find instead skips the pending click. Enter one destination without a “via” path.'
+    $('#reason').textContent = findLaunch
+      ? 'Enter a new name for the same app, control type and area. Review the change before opening the app.'
+      : 'Find instead skips the pending click. Enter one destination without a “via” path.'
     tick()
     target.focus()
   }
@@ -1663,7 +1668,9 @@ function displayReview(card) {
     } catch {
       if (reviewId !== card.nonce) return
       confirmed = false
-      $('#reason').textContent = 'Could not change the target. Check the destination or cancel.'
+      $('#reason').textContent = findLaunch
+        ? 'Enter just the control name. Leave out the app, type and area.'
+        : 'Could not change the target. Check the destination or cancel.'
       tick()
       target.focus()
     }

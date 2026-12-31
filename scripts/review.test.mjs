@@ -345,3 +345,25 @@ test('A late window warning cannot change a newer review', async () => {
   assert.equal(ui.$('#reason').textContent, navigation.reason)
   assert.equal(ui.$('[data-action="resume-navigation"]').hidden, true)
 })
+
+test('Find launch corrections request a new review without approving the app', async () => {
+  const ui = reviewUI()
+  const { $ } = ui
+  const sent = []
+  ui.send = (op, data) => sent.push([op, { ...data }])
+  ui.displayReview({ ...navigation, findLaunch: true })
+  const find = $('[data-action="redirect"]')
+  assert.equal($('[data-action="take-over"]').hidden, true)
+  $('[data-action="change-target"]').onclick(trusted)
+  assert.equal(find.textContent, 'Review change')
+  assert.equal($('[data-action="approve"]').hidden, true)
+  assert.match($('#reason').textContent, /same app/i)
+  const target = $('#navigation-target')
+  target.value = 'Downloads'
+  target.oninput(trusted)
+  await find.onclick(trusted)
+  assert.deepEqual(sent, [['redirect_navigation', { nonce: 'one', destination: 'Downloads' }]])
+  ui.displayReview({ ...navigation, nonce: 'other' })
+  assert.equal(find.textContent, 'Find instead')
+  assert.equal(target.value, '')
+})
