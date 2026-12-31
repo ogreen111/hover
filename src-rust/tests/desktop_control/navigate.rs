@@ -4232,3 +4232,102 @@ async fn phase120_region_disambiguates_without_clicking() {
         assert!(d.actions().is_empty() && d.launches().is_empty());
     }
 }
+
+const PHASE135_GOAL: &str = "Open Notes and watch this window until the Loading button disappears and the Preview button appears, then find the Downloads link in Safari.";
+
+#[tokio::test]
+async fn phase135_transition_requires_two_reviews_and_points_only_in_safari() {
+    for case in ["success", "deny second", "changed focus", "expiry", "changed window", "ambiguous preview"] {
+        let mut last = safari(&["Downloads"]);
+        last.targets[0].role = "AXLink".into();
+        last.targets[0].rect.x = 930.;
+        let destination = serde_json::to_value(last.targets[0].rect).unwrap();
+        let d = ControlledDriver::new("macos", last);
+        let loading = app_view("Notes", &["Help", "Loading"]);
+        let mut preview = app_view("Notes", &["Help", "Preview"]);
+        match case {
+            "changed window" => preview.window.id += 1,
+            "ambiguous preview" => preview = app_view("Notes", &["Help", "Preview", "Preview"]),
+            _ => {}
+        }
+        *d.front.lock().unwrap() = Some((loading.window.pid, loading.window.id));
+        queue_visit(&d, loading);
+        d.observe_queue.lock().unwrap().extend([Ok(preview.clone()), Ok(preview)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let review = async {
+            let first = pending_review(&rt).await;
+            assert!(first.label.contains("Notes") && first.details.contains("Safari"));
+            assert!(d.launches().is_empty());
+            assert_eq!(d.observe_queue.lock().unwrap().len(), 4);
+            rt.respond(&first.nonce, true).unwrap();
+            if matches!(case, "changed window" | "ambiguous preview") {
+                return;
+            }
+            while rt.card().is_none_or(|card| card.nonce == first.nonce) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let second = rt.card().unwrap();
+            assert_ne!(first.nonce, second.nonce);
+            assert!(second.label.contains("Safari") && second.label.to_lowercase().contains("downloads"));
+            assert_eq!(d.launches(), ["Notes"]);
+            assert!(d.observe_queue.lock().unwrap().is_empty());
+            assert!(rt.respond(&first.nonce, true).is_err());
+            if case == "expiry" {
+                return;
+            }
+            if case == "changed focus" {
+                d.launch_queue.lock().unwrap().front_mut().unwrap().window += 1;
+                *d.front.lock().unwrap() = Some((88, 888));
+            }
+            if case == "success" {
+                *d.front.lock().unwrap() = Some((60, 600));
+            }
+            rt.respond(&second.nonce, case != "deny second").unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(if case == "expiry" { 65 } else { 8 }), async {
+            tokio::join!(rt.run("phase135".into(), PHASE135_GOAL.into(), Origin::Local), review)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("stalled: {case}"));
+        assert!(rt.card().is_none() && d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        let log = events.lock().unwrap();
+        let mut points = log.iter().filter(|(_, v)| v["phase"] == "point");
+        if case == "success" {
+            let reply = result.unwrap();
+            assert_eq!(d.launches(), ["Notes", "Safari"]);
+            assert_eq!(reply["appsCompleted"], 2);
+            assert_eq!(reply["disappeared"], true);
+            assert_eq!(reply["located"], true);
+            assert_eq!(points.next().expect("missing Downloads point").1["rect"], destination);
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert_eq!(d.launches(), ["Notes"]);
+        }
+        assert!(points.next().is_none(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn phase135_voice_and_first_app_only_never_launch_or_read() {
+    for (origin, goal) in [
+        (Origin::Voice, PHASE135_GOAL),
+        (Origin::Local, PHASE135_GOAL.split_once(',').unwrap().0),
+    ] {
+        let d = ControlledDriver::new("macos", view(&[]));
+        queue_visit(&d, app_view("Notes", &["Help", "Loading"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("phase135".into(), goal.into(), origin),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{goal}");
+        assert!(rt.card().is_none() && d.launches().is_empty() && d.actions().is_empty());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
+        assert_eq!(brain.call_count(), 0);
+    }
+}

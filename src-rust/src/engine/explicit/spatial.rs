@@ -353,8 +353,8 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             } else {
                 rest
             };
-            if disappears && (visual || app.is_some() || alternative.is_some()
-                || text.contains(char::is_control) || rest.contains(',') || rest.starts_with(" in the "))
+            if disappears && (visual || alternative.is_some()
+                || text.contains(char::is_control) || rest.starts_with(" in the "))
             {
                 return Some(invalid);
             }
@@ -371,6 +371,9 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             } else {
                 rest.split_once(", then point to the ").map(|leg| (leg, None))
             };
+            if disappears && app.is_some() && (successor.is_none() || handoff.is_none()) {
+                return Some(invalid);
+            }
             if let Some(((duration, control), when)) = point {
                 let Some((control, area)) = scoped_control(control) else {
                     return Some(invalid);
@@ -928,7 +931,12 @@ impl Run<'_> {
             );
             self.engine.device.require_control()?;
             self.sequence_started = true;
-            let handoff = if let Watch::Until(minutes) = guide.watch {
+            let transition;
+            let handoff = if guide.successor.is_some() {
+                let destination = follow.context("Choose a second app.")?;
+                transition = format!("{second} Only after the change, review opening {destination} separately.");
+                Handoff::LayoutWatch(&transition)
+            } else if let Watch::Until(minutes) = guide.watch {
                 Handoff::AppWatch(minutes, follow, condition)
             } else if matches!(guide.watch, Watch::Changes { .. }) {
                 Handoff::LayoutWatch(second)
@@ -1245,6 +1253,7 @@ impl Run<'_> {
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                 switching_source = false;
                 if let Some(label) = label {
+                    let mut confirmed_area = None;
                     if guide.disappears {
                         let prior = locate(before, label, "")?;
                         let successor = |frame: &Frame| -> Result<Option<Rect>> {
@@ -1275,9 +1284,12 @@ impl Run<'_> {
                                 if guide.successor.is_some() {
                                     if let Some(rect) = now.filter(|_| now == was) {
                                         let area = super::position(f.window.bounds, rect);
-                                        self.report(2, 2, "running", "Control change verified");
-                                        return Ok(json!({"disappeared":true,"executed":false,"area":area,
-                                            "answer":format!("The first control disappeared. The second is in the {area}. Nothing clicked.")}));
+                                        if guide.then_find.is_none() {
+                                            self.report(2, 2, "running", "Control change verified");
+                                            return Ok(json!({"disappeared":true,"executed":false,"area":area,
+                                                "answer":format!("The first control disappeared. The second is in the {area}. Nothing clicked.")}));
+                                        }
+                                        confirmed_area = Some(area);
                                     }
                                 } else {
                                     self.report(2, 2, "running", "Control no longer visible");
@@ -1413,80 +1425,86 @@ impl Run<'_> {
                                     "outcome":outcome,"appsCompleted":1,
                                     "answer":format!("I found the {which} control in the {area}. I skipped the second app. Nothing clicked.")}));
                             }
-                            if let Some((route, _)) = guide.then_find.take() {
-                                let app = guide.app.context("No watch app.")?;
-                                let (pid, window) = expected.context("No watch window.")?;
-                                tokio::time::timeout_at(deadline.into(), self.ready())
-                                    .await
-                                    .context("Watch expired.")??;
-                                self.check_drive_mode()?;
-                                ensure!(self.engine.lock.live(self.ticket), "Stopped");
-                                ensure!(std::time::Instant::now() < deadline, "Watch expired.");
-                                self.report(
-                                    2,
-                                    total,
-                                    "running",
-                                    "Control verified. Review the next app",
-                                );
-                                let pin = Handoff::Next {
-                                    until: Some(deadline),
-                                    find: true,
-                                    editable: false,
-                                    app,
-                                    pid,
-                                    window,
-                                };
-                                // Bound every pause in the second leg. The blocking launch
-                                // checks this deadline independently after checking focus.
-                                let mut result = tokio::time::timeout_at(
-                                    deadline.into(),
-                                    self.navigate_window(c, vec![route], Some(pin)),
-                                )
+                            confirmed_area = Some(area);
+                        }
+                    }
+                    if let Some(area) = confirmed_area {
+                        if let Some((route, _)) = guide.then_find.take() {
+                            let app = guide.app.context("No watch app.")?;
+                            let (pid, window) = expected.context("No watch window.")?;
+                            tokio::time::timeout_at(deadline.into(), self.ready())
                                 .await
                                 .context("Watch expired.")??;
-                                let last = result["area"]
-                                    .as_str()
-                                    .context("Second control not verified.")?;
-                                if let Some(which) = condition {
-                                    result["answer"] = json!(format!("The {which}-named control appeared in the {area}. The next app’s control is in the {last}. Nothing clicked."));
-                                    result["outcome"] = json!(outcome);
-                                } else {
-                                    result["answer"] = json!(format!("First control verified in the {area}. Second control found in the {last}. Nothing clicked."));
-                                }
-                                result["appsCompleted"] = json!(2);
-                                result["executed"] = json!(false);
-                                self.report(total, total, "running", "Both controls verified");
-                                return Ok(result);
+                            self.check_drive_mode()?;
+                            ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                            ensure!(std::time::Instant::now() < deadline, "Watch expired.");
+                            self.report(
+                                2,
+                                total,
+                                "running",
+                                "Control verified. Review the next app",
+                            );
+                            let pin = Handoff::Next {
+                                until: Some(deadline),
+                                find: true,
+                                editable: false,
+                                app,
+                                pid,
+                                window,
+                            };
+                            // Bound every pause in the second leg. The blocking launch
+                            // checks this deadline independently after checking focus.
+                            let mut result = tokio::time::timeout_at(
+                                deadline.into(),
+                                self.navigate_window(c, vec![route], Some(pin)),
+                            )
+                            .await
+                            .context("Watch expired.")??;
+                            let last = result["area"]
+                                .as_str()
+                                .context("Second control not verified.")?;
+                            if guide.successor.is_some() {
+                                result["answer"] = json!(format!("The first control disappeared and the next appeared in the {area}. The second app’s control is in the {last}. Nothing clicked."));
+                                result["disappeared"] = json!(true);
+                            } else if let Some(which) = condition {
+                                result["answer"] = json!(format!("The {which}-named control appeared in the {area}. The next app’s control is in the {last}. Nothing clicked."));
+                                result["outcome"] = json!(outcome);
+                            } else {
+                                result["answer"] = json!(format!("First control verified in the {area}. Second control found in the {last}. Nothing clicked."));
                             }
-                            self.report(total, total, "running", "Control verified");
-                            if guide.alternative.is_some() {
-                                let which = if outcome == 1 { "first" } else { "second" };
-                                return Ok(json!({"verified":true,"located":true,"area":area,
-                                    "executed":false,"outcome":outcome,
-                                    "answer":format!("I found the {which} control in the {area}. Nothing clicked.")}));
-                            }
-                            if let Some(trigger) = guide.point_when {
-                                let which = if trigger == 1 { "first" } else { "second" };
-                                return Ok(json!({"located":true,"verified":true,"highlights":1,"executed":false,"area":area,"outcome":trigger,
-                                    "answer":format!("I saw the {which} phrase and verified the control in the {area}. Nothing clicked.")}));
-                            }
-                            if text_guide {
-                                return Ok(json!({"located":true,"verified":true,"highlights":1,"executed":false,"area":area,
-                                    "answer":format!("I saw the text and verified the control in the {area}. Nothing clicked.")}));
-                            }
-                            if follow.is_some() {
-                                return Ok(
-                                    json!({"verified":true,"located":true,"area":area,"executed":false,"answer":format!("Replacement found in the {area}. I skipped the second app. Nothing clicked.")}),
-                                );
-                            }
-                            if skipped > 0 {
-                                return Ok(json!({"located":true,"verified":true,"highlights":highlights,"skipped":skipped,
-                                    "executed":false,"area":area,"answer":format!("Skipped {skipped}. Look at the {area} of the window. Nothing clicked.")}));
-                            }
+                            result["appsCompleted"] = json!(2);
+                            result["executed"] = json!(false);
+                            self.report(total, total, "running", "Both controls verified");
+                            return Ok(result);
+                        }
+                        self.report(total, total, "running", "Control verified");
+                        if guide.alternative.is_some() {
+                            let which = if outcome == 1 { "first" } else { "second" };
+                            return Ok(json!({"verified":true,"located":true,"area":area,
+                                "executed":false,"outcome":outcome,
+                                "answer":format!("I found the {which} control in the {area}. Nothing clicked.")}));
+                        }
+                        if let Some(trigger) = guide.point_when {
+                            let which = if trigger == 1 { "first" } else { "second" };
+                            return Ok(json!({"located":true,"verified":true,"highlights":1,"executed":false,"area":area,"outcome":trigger,
+                                "answer":format!("I saw the {which} phrase and verified the control in the {area}. Nothing clicked.")}));
+                        }
+                        if text_guide {
+                            return Ok(json!({"located":true,"verified":true,"highlights":1,"executed":false,"area":area,
+                                "answer":format!("I saw the text and verified the control in the {area}. Nothing clicked.")}));
+                        }
+                        if follow.is_some() {
                             return Ok(
-                                json!({"located":true,"verified":true,"highlights":highlights,"executed":false,"area":area,"answer":format!("Look at the {area} of the window. Nothing clicked.")}),
+                                json!({"verified":true,"located":true,"area":area,"executed":false,"answer":format!("Replacement found in the {area}. I skipped the second app. Nothing clicked.")}),
                             );
                         }
+                        if skipped > 0 {
+                            return Ok(json!({"located":true,"verified":true,"highlights":highlights,"skipped":skipped,
+                                "executed":false,"area":area,"answer":format!("Skipped {skipped}. Look at the {area} of the window. Nothing clicked.")}));
+                        }
+                        return Ok(
+                            json!({"located":true,"verified":true,"highlights":highlights,"executed":false,"area":area,"answer":format!("Look at the {area} of the window. Nothing clicked.")}),
+                        );
                     }
                 } else {
                     let items = guide.query.read(&f)?;
