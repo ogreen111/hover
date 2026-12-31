@@ -4594,3 +4594,236 @@ async fn phase154_annotated_preview_uses_matching_scan_without_capture() -> Resu
     }
     Ok(())
 }
+
+const SETTINGS_GOAL: &str = "Help me get to Notifications";
+
+#[tokio::test]
+async fn phase155_one_review_then_two_read_only_destination_checks() -> Result<()> {
+    let (rt, d, brain, _dir) = preview_fixture();
+    *d.steady_frame.lock().unwrap() = view(&["Settings"]);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, frame| *frame = view(&["Notifications"])));
+    let mut approvals = 0;
+    let result = tokio::select! {
+        result = rt.run("settings".into(), SETTINGS_GOAL.into(), Origin::Local) => result,
+        _ = async {
+            for _ in 0..300 {
+                if let Some(card) = rt.card() {
+                    assert!(card.label.contains("Settings"));
+                    approvals += 1;
+                    rt.respond(&card.nonce, true).unwrap();
+                    assert!(rt.respond(&card.nonce, true).is_err());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        } => panic!("stalled"),
+    }?;
+    assert_eq!(result["located"], true);
+    assert_eq!(result["hops"], 1);
+    assert_eq!(approvals, 1);
+    assert_eq!(d.actions().len(), 1);
+    assert_eq!(d.actions()[0].target.label, "Settings");
+    assert_eq!(d.preview_reads.load(SeqCst), 5);
+    assert!(d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase155_ambiguous_unsafe_or_unknown_routes_never_offer_input() {
+    for case in [
+        "duplicate",
+        "either",
+        "switch",
+        "hidden",
+        "covered",
+        "dialog",
+        "system",
+        "browser",
+        "ocr",
+        "unsafe",
+        "unknown",
+        "destination duplicate",
+        "unsafe request",
+        "punctuation",
+        "delete",
+        "mixed",
+        "voice",
+        "stale",
+        "disabled",
+    ] {
+        let (rt, d, brain, _dir) = preview_fixture();
+        let mut f = view(&["Settings"]);
+        let mut goal = SETTINGS_GOAL;
+        match case {
+            "duplicate" => f = view(&["Settings", "Settings"]),
+            "either" => f = view(&["Settings", "Preferences"]),
+            "switch" => f.targets[0].role = "AXSwitch".into(),
+            "hidden" => f.targets[0].rect.x = 9000.,
+            "covered" => *d.covered.lock().unwrap() = Some("Settings".into()),
+            "dialog" => d.dialog.store(true, SeqCst),
+            "system" => f.window.app = "System Settings".into(),
+            "browser" => f.window.app = "Safari".into(),
+            "ocr" => f.source = "Accessibility + Vision".into(),
+            "unsafe" => f.targets[0].context = "Delete account".into(),
+            "unknown" => f = view(&["More"]),
+            "destination duplicate" => f = view(&["Notifications", "Notifications", "Settings"]),
+            "unsafe request" => goal = "Help me get to Delete Account in this window",
+            "punctuation" => goal = "Help me get to Notifications, then delete this",
+            "delete" => goal = "Help me get to delete this file",
+            "mixed" => goal = "Help me get to Notifications then click Save",
+            "voice" => (),
+            "disabled" => rt.prefs.write().unwrap().local_only = false,
+            "stale" => d
+                .observe_queue
+                .lock()
+                .unwrap()
+                .push_back(Ok(view(&["Preferences"]))),
+            _ => unreachable!(),
+        }
+        *d.steady_frame.lock().unwrap() = f;
+        let r = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            if case == "voice" {
+                rt.run_local_voice("no".into(), goal.into()).await
+            } else {
+                rt.run("no".into(), goal.into(), Origin::Local).await
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("unexpected review {case}"));
+        assert!(r.is_err(), "{case}: {r:?}");
+        assert!(
+            rt.card().is_none() && d.actions().is_empty() && d.launches().is_empty(),
+            "{case}"
+        );
+        assert_eq!(brain.call_count(), 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn phase155_no_retry_after_no_progress_or_stale_review() {
+    for case in [
+        "deny", "stale", "stop", "pause", "dialog", "same", "second", "changed", "ok",
+    ] {
+        let (rt, d, brain, _dir) = preview_fixture();
+        *d.steady_frame.lock().unwrap() = view(&["Preferences"]);
+        let driver = Arc::downgrade(&d);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |_, f| {
+            if case == "same" {
+                return;
+            }
+            *f = view(&["Appearance"]);
+            if case == "changed" {
+                f.window.id += 1;
+            }
+            if case == "second" {
+                driver
+                    .upgrade()
+                    .unwrap()
+                    .observe_queue
+                    .lock()
+                    .unwrap()
+                    .extend([Ok(f.clone()), Ok(view(&["Other"]))]);
+            }
+        }));
+        let mut reviews = 0;
+        let result = tokio::select! {
+            result=rt.run("prefs".into(),"Help me get to Appearance in this window".into(),Origin::Local)=>result,
+            _=async {
+                for _ in 0..300 {
+                    if let Some(card)=rt.card() {
+                        reviews+=1;
+                        assert_eq!(reviews,1);
+                        if case=="stop" {rt.stop();break;}
+                        if case=="dialog" {d.dialog.store(true,SeqCst);}
+                        if case=="stale" {*d.steady_frame.lock().unwrap()=view(&["Settings"]);}
+                        rt.respond(&card.nonce,case!="deny").unwrap();
+                        if case == "pause" {
+                            rt.lock.pause();
+                            assert!(rt.resume());
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                std::future::pending::<()>().await;
+            }=>unreachable!(),
+            _=tokio::time::sleep(std::time::Duration::from_secs(4))=>panic!("{case} stalled"),
+        };
+        assert_eq!(reviews, 1, "{case}: {result:?}");
+        if case == "changed" {
+            let message = result.as_ref().unwrap_err().to_string();
+            assert!(message.contains("Clicked once") && message.contains("original window"), "{message}");
+            assert!(!message.contains("Finish"));
+        }
+        assert_eq!(result.is_ok(), case == "ok", "{case}: {result:?}");
+        assert_eq!(
+            d.actions().len(),
+            usize::from(matches!(case, "same" | "second" | "changed" | "ok")),
+            "{case}"
+        );
+        assert!(d.launches().is_empty() && rt.card().is_none());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase155_visible_destination_is_point_only() -> Result<()> {
+    let (rt, d, brain, _dir) = preview_fixture();
+    *d.steady_frame.lock().unwrap() = view(&["Settings", "Notifications"]);
+    let result = rt
+        .run("visible".into(), SETTINGS_GOAL.into(), Origin::Local)
+        .await?;
+    assert_eq!(result["hops"], 0);
+    assert_eq!(d.preview_reads.load(SeqCst), 2);
+    assert!(d.actions().is_empty() && rt.card().is_none());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase155_dry_run_previews_without_observing_or_clicking() -> Result<()> {
+    let d = ControlledDriver::new("macos", view(&["Settings"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::DryRun, true);
+    let reply = rt.run("plan".into(), SETTINGS_GOAL.into(), Origin::Local).await?;
+    assert!(reply["proposed"].as_str().unwrap().contains("Settings or Preferences"));
+    assert_eq!(d.preview_reads.load(SeqCst), 0);
+    assert!(rt.card().is_none() && d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase155_window_change_before_input_reports_no_click() {
+    for after_approval in [true, false] {
+        let (rt, d, brain, _dir) = preview_fixture();
+        let mut changed = view(&["Settings"]);
+        changed.window.title = "Different window".into();
+        *d.steady_frame.lock().unwrap() = view(&["Settings"]);
+        if !after_approval {
+            d.observe_queue.lock().unwrap().extend([
+                Ok(view(&["Settings"])),
+                Ok(changed.clone()),
+            ]);
+        }
+        let mut approved = false;
+        let result = tokio::select! {
+            result = rt.run("changed".into(), SETTINGS_GOAL.into(), Origin::Local) => result,
+            _ = async {
+                for _ in 0..300 {
+                    if let Some(card) = rt.card() {
+                        assert!(after_approval && !approved);
+                        *d.steady_frame.lock().unwrap() = changed.clone();
+                        rt.respond(&card.nonce, true).unwrap();
+                        approved = true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => panic!("stalled"),
+        };
+        let message = result.unwrap_err().to_string();
+        assert_eq!(approved, after_approval);
+        assert!(message.contains("No click sent") && !message.contains("Finish"), "{message}");
+        assert!(d.actions().is_empty() && rt.card().is_none());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

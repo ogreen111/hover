@@ -3220,6 +3220,7 @@ impl Run<'_> {
         let export =
             self.prior_finish.is_some() && action.target.label.eq_ignore_ascii_case("Export");
         let area_sequence = self.reviewed_area.as_ref().map(|_| engine.lock.sequence());
+        let settings_route = self.settings_route;
         let (latest, refresh) = self
             .before_input(
                 &f.window,
@@ -3259,6 +3260,14 @@ impl Run<'_> {
                         ensure!(latest.source == f.source && latest.targets == f.targets
                             && latest.content_identity() == f.content_identity()
                             && engine.preferences() == *c.p, "Finish window or settings changed. No input sent.");
+                    }
+                    if settings_route {
+                        ensure!(
+                            tasks::navigate::settings_frame(latest)
+                                && latest.scene_signals == f.scene_signals
+                                && engine.preferences() == *c.p,
+                            "{MOVED}"
+                        );
                     }
                     let same = if direct_gesture {
                         latest.window == f.window
@@ -3444,6 +3453,7 @@ impl Run<'_> {
             self.finish_turn.dispatch.clone()
         });
         let expires = self.prior_finish.as_ref().map(|r| r.until);
+        let settings_sequence = self.settings_route.then_some(self.start_sequence.wrapping_add(2));
         tokio::task::spawn_blocking(move || {
             // Recheck selection and press only the reviewed tab's own AX button.
             if let Some(expected) = tabs {
@@ -3475,7 +3485,8 @@ impl Run<'_> {
                     dev.check_gesture_target(&latest.window, &a.target)?;
                 }
                 ensure!(
-                    lock.live(t) && lock.sequence() == sequence,
+                    lock.live(t) && lock.sequence() == sequence
+                        && settings_sequence.is_none_or(|expected| expected == sequence),
                     "Stopped before input."
                 );
                 ensure!(

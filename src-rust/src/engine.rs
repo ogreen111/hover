@@ -510,6 +510,7 @@ struct Run<'a> {
     typed_local: bool,
     typed_console: bool,
     start_sequence: u64,
+    settings_route: bool,
     offer_correction: bool,
     finder_pair: Option<agent::FinderCheckpoint>,
     correction_pin: Option<(u32, u64, String)>,
@@ -1312,6 +1313,15 @@ fn conversational(text: &str) -> bool {
         .any(|want| text.starts_with(want))
     {
         return false;
+    }
+    // A trip to the post office is not a request to work on a visible post.
+    if let Some(place) = text.strip_prefix("help me get to ") {
+        let place = place.strip_prefix("the ").unwrap_or(place);
+        if let Some(tail) = place.strip_prefix("post office") {
+            if tail.is_empty() || (tail.starts_with(" by ") && !mentions_view(tail) && !guard::danger(tail)) {
+                return true;
+            }
+        }
     }
     // Help with something in view is work. "Help me decide" is a chat.
     if text.starts_with("help ") {
@@ -3094,6 +3104,7 @@ impl Runtime {
             typed_local: false,
             typed_console: false,
             start_sequence: self.lock.sequence(),
+            settings_route: false,
             offer_correction: false,
             finder_pair: None,
             correction_pin: None,
@@ -4915,7 +4926,11 @@ impl Run<'_> {
                 self.focus_with_retry(window, approval_deadline.is_some())
                     .await?;
                 let visual = matches!(action.target.role.as_str(), "grid" | "ocr");
-                let latest = if let Some(condition) = self.finish {
+                let latest = if self.settings_route {
+                    self.checked_native_read(Some(window), true)
+                        .await
+                        .map_err(tasks::navigate::settings_before_click)?
+                } else if let Some(condition) = self.finish {
                     let latest = self.finish_read(Some(window)).await?;
                     ensure!(
                         !self.finish_seen(condition, &latest, false).await?,

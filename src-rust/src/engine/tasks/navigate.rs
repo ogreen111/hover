@@ -10,6 +10,7 @@ enum Verb {
     Take,
     Expect,
     Discover,
+    Settings,
 }
 
 pub(in crate::engine) struct Route {
@@ -323,6 +324,32 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
+        if let Some(rest) = normalized.strip_prefix("help me get to ") {
+            let label = rest.strip_suffix(" in this window").unwrap_or(rest);
+            let invalid = Task::Invalid("Ask for Notifications or Appearance in this window.");
+            if matches!(label, "notifications" | "appearance") {
+                if text.contains(char::is_control) || guard::danger(label) {
+                    return Some(invalid);
+                }
+                let Some(Task::Navigate(mut routes)) =
+                    single(&format!("Navigate in this window to {label}"))
+                else {
+                    return Some(invalid);
+                };
+                routes[0].verb = Verb::Settings;
+                return Some(Task::Navigate(routes));
+            }
+            // Reject compound navigation, including punctuation after a
+            // destination. A longer word such as "appearances" is unrelated.
+            let first = label.split(|c: char| !c.is_alphanumeric() && c != '_').next();
+            if matches!(first, Some("notifications" | "appearance"))
+                || rest.contains("in this window")
+                || (guard::danger(label)
+                    && (!conversational(&normalized) || explicit_desktop(label)))
+            {
+                return Some(invalid);
+            }
+        }
         if let Some(rest) = normalized
             .strip_prefix("help me find ")
             .filter(|s| s.contains("in this window"))
@@ -875,6 +902,35 @@ fn native_preview_frame(f: &Frame) -> bool {
         })
 }
 
+// Only translate the shared native reader's finish-specific diagnostics.
+// Leave Stop, dialog, privacy and other safety errors intact.
+pub(in crate::engine) fn settings_before_click(error: anyhow::Error) -> anyhow::Error {
+    match error.to_string().as_str() {
+        "Finish window changed." | "The settings view changed. Navigation stopped." => {
+            anyhow::anyhow!("The settings window changed. No click sent.")
+        }
+        "Finish check stopped." | "Finish check interrupted or stale." => {
+            anyhow::anyhow!("Settings navigation interrupted. No click sent.")
+        }
+        _ => error,
+    }
+}
+
+pub(in crate::engine) fn settings_frame(f: &Frame) -> bool {
+    native_preview_frame(f)
+        && f.window.bounds.valid()
+        && !loading(f)
+        && !f.window.app.trim().is_empty()
+        && !matches!(
+            f.window.app.trim().to_ascii_lowercase().as_str(),
+            "system settings" | "system preferences" | "settings" | "systempreferences"
+        )
+        && !f
+            .targets
+            .iter()
+            .any(|t| matches!(t.role.as_str(), "AXDialog" | "AXSheet" | "AXMenu"))
+}
+
 impl InterruptedRoute {
     fn current(&self, run: &Run<'_>) -> bool {
         let e = run.engine;
@@ -1149,6 +1205,134 @@ fn verification_reason(error: anyhow::Error) -> String {
 }
 
 impl Run<'_> {
+    async fn settings_hit(&self, frame: &Frame, target: &Target) -> Result<()> {
+        let device = self.engine.device.clone();
+        let window = frame.window.clone();
+        let control = target.clone();
+        tokio::task::spawn_blocking(move || {
+            // Hover can still own keyboard focus. Verify the actual AX hit
+            // under the button center in the pinned external window.
+            ensure!(
+                device.observe_front_window() == Some((window.pid, window.id)),
+                "The settings control is covered or the window changed."
+            );
+            device.check_dialog(&window)?;
+            device.check_gesture_target(&window, &control)?;
+            device.check_dialog(&window)
+        })
+        .await??;
+        ensure!(self.engine.lock.live(self.ticket), "Stopped");
+        Ok(())
+    }
+
+    async fn settings_pair(&mut self, pin: Option<&WindowInfo>, seq: u64) -> Result<Frame> {
+        ensure!(
+            self.engine.lock.sequence() == seq,
+            "Navigation interrupted."
+        );
+        let first = self.checked_native_read(pin, true).await?;
+        ensure!(
+            settings_frame(&first),
+            "Cannot verify a safe native settings route."
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let second = self.checked_native_read(Some(&first.window), true).await?;
+        ensure!(
+            self.engine.lock.sequence() == seq
+                && settings_frame(&second)
+                && first.identity() == second.identity()
+                && first.scene_signals == second.scene_signals,
+            "The settings view changed. Navigation stopped."
+        );
+        Ok(second)
+    }
+
+    async fn settings_destination(&mut self, c: &Session<'_>, destination: &str) -> Result<Value> {
+        ensure!(
+            self.typed_console && c.p.local_only && c.p.vessel == crate::settings::Vessel::Local,
+            "Type this request directly in device-only mode."
+        );
+        self.settings_route = true;
+        let mut frame = self
+            .settings_pair(None, self.start_sequence)
+            .await
+            .map_err(settings_before_click)?;
+        let mut hops = 0;
+        if !frame.targets.iter().any(|t| name(t) == destination) {
+            let mut choices = frame
+                .targets
+                .iter()
+                .filter(|t| matches!(name(t).as_str(), "settings" | "preferences"));
+            let button = choices
+                .next()
+                .context("No visible Settings or Preferences button.")?;
+            ensure!(
+                choices.next().is_none()
+                    && matches!(
+                        button.label.to_ascii_lowercase().as_str(),
+                        "settings" | "preferences"
+                    )
+                    && button.role == "AXButton"
+                    && visible(&frame, button)
+                    && !guard::danger(&button.context)
+                    && !guard::injected(&button.context),
+                "The settings button is ambiguous or unsafe."
+            );
+            self.settings_hit(&frame, button).await?;
+            let step = Step::new(format!("Click {}", button.label));
+            let pick = agent::window_pick(&button.id);
+            let action = Action::resolve(&frame, &step, &pick)?;
+            ensure!(
+                matches!(action.gesture, Gesture::Click) && action.target == *button,
+                "Settings control changed."
+            );
+            self.sequence_started = true;
+            self.report(
+                0,
+                1,
+                "running",
+                "Review one settings button. The destination will stay untouched.",
+            );
+            let mut checks = agent::ActionChecks::default();
+            checks.seek = true;
+            checks.direct_gesture = true;
+            if let Some(preview) = self
+                .execute_agent_action(c, &mut frame, &step, &pick, &action, checks)
+                .await?
+            {
+                return Ok(preview);
+            }
+            hops = 1;
+            frame = self
+                .settings_pair(Some(&frame.window), self.start_sequence.wrapping_add(2))
+                .await
+                .context("Clicked once. I couldn't verify the destination in the original window. No further clicks.")?;
+        }
+        let mut matches = frame.targets.iter().filter(|t| name(t) == destination);
+        let target = matches
+            .next()
+            .context("Destination not found. No further clicks.")?;
+        ensure!(
+            matches.next().is_none()
+                && matches!(target.role.as_str(), "AXButton" | "AXTab" | "AXTabButton")
+                && visible(&frame, target)
+                && !guard::danger(&target.context)
+                && !guard::injected(&target.context),
+            "The destination is ambiguous or unsafe."
+        );
+        self.settings_hit(&frame, target).await?;
+        ensure!(
+            self.engine.lock.sequence() == self.start_sequence.wrapping_add(2 * hops)
+                && self.engine.preferences() == *c.p,
+            "Navigation interrupted."
+        );
+        let area = explicit::position(frame.window.bounds, target.rect);
+        Ok(
+            json!({"located":true,"verified":true,"hops":hops,"clicked":hops==1,"area":area,
+            "answer":format!("Found {destination} in the {area}. I left it untouched.")}),
+        )
+    }
+
     pub(in crate::engine) async fn navigate_window(
         &mut self,
         c: &Session<'_>,
@@ -1177,7 +1361,10 @@ impl Run<'_> {
         let chained = routes[0].after_expect.is_some();
         let two_clicks = routes[0].click_expected;
         let discover = routes[0].verb == Verb::Discover;
-        let preview = if discover {
+        let settings = routes[0].verb == Verb::Settings;
+        let preview = if settings {
+            "Check this window twice. If needed, review one Settings or Preferences click, then verify the destination twice without activating it."
+        } else if discover {
             "Look for the destination in this window. Review up to two disclosure clicks separately. Point without clicking the destination."
         } else if chained {
             "Review at most one click. Verify the expected control twice, then find the final control twice in the same window without clicking it."
@@ -1224,6 +1411,10 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         self.via = "Direct · Reviewed navigation".into();
+        if settings {
+            ensure!(!across && previous.is_none(), "Use a single window.");
+            return Box::pin(self.settings_destination(c, &routes[0].destination)).await;
+        }
         let mut handoff = if let Some(pin) = previous {
             pin
         } else if routes[0].app.is_some()
@@ -2437,5 +2628,52 @@ fn phase125_only_two_named_app_role_lookups_are_voice_locators() {
         "Find the Preview button in Notes, then find the General link in Reminders, then find the Help link in Safari",
     ] {
         assert!(!is_voice_locator(invalid), "{invalid}");
+    }
+}
+
+#[test]
+fn phase155_ordinary_language_and_direct_requests_keep_their_meaning() {
+    for text in [
+        "Help me get to work",
+        "Explain how to get to Notifications",
+        "Write a note about Notifications",
+        "Click Settings",
+    ] {
+        assert!(parse(text).is_none(), "{text}");
+    }
+    let Some(Task::Navigate(routes)) = parse("Navigate in this window to Notifications via More")
+    else {
+        panic!()
+    };
+    assert!(routes[0].verb == Verb::Navigate);
+    assert_eq!(routes[0].via, ["more"]);
+}
+
+#[test]
+fn phase155_travel_chat_and_destination_boundaries() {
+    for text in [
+        "Help me get to the bank by 5pm",
+        "Help me get to appearances on time",
+        "Help me get to the post office",
+        "Help me get to post office by noon",
+        "Help me get to notificationstown",
+    ] {
+        assert!(parse(text).is_none(), "{text}");
+        assert!(conversational(text), "{text}");
+    }
+    for text in [
+        "Help me get to Notifications, then delete this",
+        "Help me get to Appearance: click Save",
+        "Help me get to Notifications/Privacy",
+        "Help me get to Appearance—then open Files",
+        "Help me get to delete this file",
+        "Help me get to the post office then delete this file",
+        "Help me get to Delete Account",
+        "Help me get to Payment in this window",
+    ] {
+        assert!(matches!(parse(text), Some(Task::Invalid(_))), "{text}");
+    }
+    for text in ["Help me get to Notifications!", "Help me get to Appearance?"] {
+        assert!(matches!(parse(text), Some(Task::Navigate(_))), "{text}");
     }
 }
