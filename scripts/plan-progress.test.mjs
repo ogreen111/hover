@@ -151,7 +151,7 @@ test('typed steering sends only the trimmed correction for each supported contro
 const textWatch = { ...watch, textWatch: true }
 
 test('OCR watches accept a single text target with an optional area', async () => {
-  for (const target of ['Ready', 'Orçamento', 'cafélink', 'Terms & Conditions', 'Test complete in the top right', 'Ready in the center', 'Ready in the whole window']) {
+  for (const target of ['Ready', 'Ready for step one', 'Orçamento', 'cafélink', 'Terms & Conditions', 'Test complete in the top right', 'Ready in the center', 'Ready in the whole window']) {
     const goal = 'Watch for the text ' + target + ' instead'
     const ui = watching('  ' + goal + ' ', textWatch)
     ui.updatePrompt()

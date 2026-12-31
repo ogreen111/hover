@@ -59,6 +59,9 @@ impl Runtime {
     }
 
     fn numbered_target(watch: &str) -> Option<(&str, usize)> {
+        if watch.starts_with("watch for the text ") {
+            return None;
+        }
         let (target, number) = watch.rsplit_once(" for step ")?;
         Some((target, Self::step_number(number)?))
     }

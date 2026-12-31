@@ -1497,11 +1497,11 @@ async function submitComposer() {
     notify('That watch is no longer available.')
     return
   }
-  const numbered = / for step ([1-5]|one|two|three|four|five) instead[?.!]*$/i.exec(goal)
+  const numbered = !plan.textWatch() && / for step ([1-5]|one|two|three|four|five) instead[?.!]*$/i.exec(goal)
   const targetGoal = numbered ? goal.slice(0, numbered.index) + ' instead' : goal
   if (numbered) {
     const step = Number(numbered[1]) || ['one', 'two', 'three', 'four', 'five'].indexOf(numbered[1].toLowerCase()) + 1
-    if (plan.textWatch() || plan.pairWatch() || step !== plan.guideStep()?.step) {
+    if (plan.pairWatch() || step !== plan.guideStep()?.step) {
       notify('Name one control for the active guide step.')
       return
     }

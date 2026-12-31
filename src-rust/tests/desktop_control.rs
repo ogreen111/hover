@@ -3149,6 +3149,7 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
             "bottom left",
             "Watch for the text Finished in the whole window instead",
         ),
+        ("top right", "Watch for the text Finished for step one instead"),
         ("top right", "Watch for the text Finished instead"),
         ("bottom left", "Watch the whole window instead"),
         ("bottom left", "Watch the whole-window instead"),
@@ -3166,7 +3167,8 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
         let d = phase89_driver();
         let mut f = d.steady_frame.lock().unwrap().clone();
         f.source = "Accessibility + Vision".into();
-        let mut word = button("el_002", "Finished", 960., 40.);
+        let phrase = if correction.contains(" for step ") { "Finished for step one" } else { "Finished" };
+        let mut word = button("el_002", phrase, 960., 40.);
         word.role = "ocr".into();
         f.targets.push(word);
         f.index().unwrap();
