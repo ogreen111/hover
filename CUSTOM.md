@@ -765,3 +765,9 @@ Hover does not switch windows for you. After resume, it rechecks the window and 
 In Safety mode on Mac, type **Open Notes, then watch this window until the Preview button appears in the top right for two minutes**. Substitute a supported app and a control you expect to appear. Review the app and time limit before allowing the launch. Denying the request leaves the app unopened.
 
 The timer starts after Hover verifies the opened window. Hover points without pressing the control. The same focus, web page and two-read checks as Phase 68 apply. App watches require local typed input with screen access and Device only turned off.
+
+### Phase 71 — Keep watch history on the same web page
+
+During a timed Mac watch for visual or layout changes, Hover checks the web address locally before comparing samples. If you switch to another page with the same window title, Hover stops. Start a new watch for the new page. A temporary read failure or a change of watch area does not reset this check.
+
+A browser or embedded web view must expose one visible web area with a readable address. Multiple visible web areas, including embedded frames, stop the watch. A change at the same address can still appear in the history. Following windows in one app starts a fresh comparison when the window changes.

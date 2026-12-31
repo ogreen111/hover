@@ -134,6 +134,15 @@ pub(in crate::engine) struct Guide {
     next: std::collections::VecDeque<String>,
 }
 
+fn verify_web_area(f: &Frame) -> Result<()> {
+    ensure!(
+        (f.document.is_none() && !navigation::is_browser(&f.window.app))
+            || (f.document.is_some() && !f.page_digest.is_empty()),
+        "Cannot verify a single web page. Watch stopped."
+    );
+    Ok(())
+}
+
 // A browser's web area moves and resizes with the window. Do not treat
 // a changed sidebar or a replacement web area as the same layout.
 fn same_document_geometry(before: &Frame, after: &Frame) -> bool {
@@ -676,11 +685,7 @@ impl Run<'_> {
                 "Cannot verify a complete, safe window."
             );
             if timed_watch {
-                ensure!(
-                    (f.document.is_none() && !navigation::is_browser(&f.window.app))
-                        || (f.document.is_some() && !f.page_digest.is_empty()),
-                    "Cannot verify a single web page. Watch stopped."
-                );
+                verify_web_area(&f)?;
                 ensure!(
                     !scene::Scene::read(&f, "").dialog(),
                     "Close the dialog or sheet and try again."

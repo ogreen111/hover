@@ -2820,3 +2820,84 @@ async fn phase70_preview_and_device_only_do_not_open_or_read() {
         assert_marker_privacy(&d, &brain, &events);
     }
 }
+
+#[tokio::test]
+async fn window_monitor_phase71_verifies_page_before_reusing_visual_samples() {
+    for case in [
+        "changed", "missing", "split", "retry", "stable", "layout", "area",
+    ] {
+        let mut first = scene("Safari", &[("AXButton", "Preview", 80., 40.)]);
+        first.document = Some(first.window.bounds);
+        first.page_digest = "first-page-marker".into();
+        let mut second = first.clone();
+        match case {
+            "missing" => first.document = None,
+            "split" => first.page_digest.clear(),
+            "stable" => (),
+            _ => second.page_digest = "other-page-marker".into(),
+        }
+        let d = marker_driver(first.clone());
+        let mut reads = vec![Ok(first.clone())];
+        if case == "area" {
+            reads.push(Ok(first));
+        }
+        if case == "retry" {
+            reads.push(Err(anyhow::anyhow!(
+                "Accessibility could not read this window. Nothing shared."
+            )));
+        }
+        reads.push(Ok(second));
+        d.observe_queue.lock().unwrap().extend(reads);
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .extend(vec![vec![0; 96 * 96 * 3]; 3]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let goal = if case == "layout" {
+            "Watch this window for changes"
+        } else {
+            VISUAL_WATCH
+        };
+        let run = rt.run("page".into(), goal.into(), Origin::Local);
+        let observation = async {
+            while d.visual_samples.lock().unwrap().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if case == "area" {
+                let revision = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(_, v)| v["areaRevision"].as_str().map(str::to_owned))
+                    .unwrap();
+                rt.steer_visual_area("page", &revision, "center").unwrap();
+                std::future::pending::<()>().await;
+            }
+            rt.stop();
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::select! { result = run => Some(result), _ = observation => None }
+        })
+        .await
+        .unwrap();
+        let expected = match case {
+            "stable" | "area" => 1,
+            "split" | "missing" | "layout" => 3,
+            _ => 2,
+        };
+        assert_eq!(d.visual_samples.lock().unwrap().len(), expected, "{case}");
+        if case != "stable" {
+            let reason = if matches!(case, "split" | "missing") {
+                "Cannot verify a single web page. Watch stopped."
+            } else {
+                "Window changed during inspection."
+            };
+            assert_eq!(result.unwrap().unwrap_err().to_string(), reason, "{case}");
+        }
+        assert!(!format!("{:?}", events.lock().unwrap()).contains("page-marker"));
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

@@ -282,6 +282,9 @@ impl Run<'_> {
                     "App changed. Watch stopped."
                 );
             }
+            if minutes.is_some() && self.engine.device.supports().platform == "macos" {
+                verify_web_area(&f)?;
+            }
             let key = (&f.window, &f.document, &f.x_page.url, &f.source);
             let first_window = context.is_none();
             let original = context.get_or_insert_with(|| {
@@ -290,6 +293,7 @@ impl Run<'_> {
                     f.document,
                     f.x_page.url.clone(),
                     f.source.clone(),
+                    f.page_digest.clone(),
                 )
             });
             // Rebuild the layout after a move or resize. Document, URL and
@@ -300,7 +304,8 @@ impl Run<'_> {
                 changes = Changes::default();
             }
             ensure!(
-                key == (&original.0, &original.1, &original.2, &original.3),
+                key == (&original.0, &original.1, &original.2, &original.3)
+                    && original.4 == f.page_digest,
                 "Window changed during inspection."
             );
             if visual {
