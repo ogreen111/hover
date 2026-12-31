@@ -745,3 +745,11 @@ In Safety mode, try **Show me the Preferences link in the middle right** or **Wh
 During a visual watch, open the conversation and type **Watch the top right instead**. To return to the full view, type **Watch the whole window instead**. Use the same nine areas as the Watch area picker. Each switch clears the old history and keeps the original window and deadline.
 
 These commands stay local. They cannot start a watch or change a different one. If the window is being checked, wait until the picker returns. If the area changed while you were typing, clear the draft and retype the request for the current area.
+
+### Phase 68 — Wait for a control in part of a window
+
+On Mac in Safety mode, enable **Read the active window** and type **Watch this window until the Preview button appears in the top right for two minutes**. Leave out the area to check the whole window. The default is one minute, with a maximum of five minutes. Hover checks immediately, so a control that’s already there can qualify.
+
+Hover reads native controls locally once a second. It points only after two consecutive matching reads and never clicks. Moving or resizing the window requires fresh matching reads. Hover stops if two controls match in the chosen area, a dialog appears, focus leaves the window, or the title or page changes. Use **Stop** to end the watch early.
+
+To change the target, type **Watch for the Export button instead**. The original window, area and deadline stay fixed. Longer watches are local typed requests. The existing short **Watch for** command is still available during voice calls.

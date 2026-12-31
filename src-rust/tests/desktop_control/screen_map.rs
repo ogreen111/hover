@@ -2383,3 +2383,205 @@ async fn window_monitor_phase60_recovery_invalidates_old_offers_and_keeps_new_sc
     assert_eq!(d.focus_calls.load(SeqCst), 1);
     assert_marker_privacy(&d, &brain, &events);
 }
+
+const UNTIL: &str = "Watch this window until the Preview button appears";
+const UNTIL_REGION: &str =
+    "Watch this window until the Preview button appears in the top right for two minutes";
+
+#[tokio::test]
+async fn phase68_until_requires_two_matching_native_reads_in_scope() {
+    let outside = ("AXButton", "Preview", 80., 620.);
+    let inside = ("AXButton", "Preview", 960., 40.);
+    for (goal, seconds, initial) in [(UNTIL, 60, vec![]), (UNTIL_REGION, 120, vec![outside])] {
+        let old = scene("Notes", &initial);
+        let mut controls = initial;
+        controls.push(inside);
+        let found = scene("Notes", &controls);
+        let d = marker_driver(found.clone());
+        d.observe_queue.lock().unwrap().extend(
+            [old.clone(), old.clone(), found.clone(), found, old]
+                .into_iter()
+                .map(Ok),
+        );
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            rt.run("until".into(), goal.into(), Origin::Local),
+        )
+        .await
+        .expect("watch did not finish")
+        .unwrap();
+        assert_eq!(reply["verified"], true);
+        assert_eq!(reply["executed"], false);
+        assert_eq!(reply["area"], "top right");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_marker_privacy(&d, &brain, &events);
+        assert!(
+            events.lock().unwrap().iter().any(|(kind, v)| {
+                kind == "plan_progress"
+                    && v["status"] == "watching"
+                    && v["detail"]
+                        .as_str()
+                        .and_then(|s| {
+                            s.split(" · ")
+                                .last()?
+                                .strip_suffix("s left")?
+                                .parse::<u64>()
+                                .ok()
+                        })
+                        .is_some_and(|n| (seconds - 5..=seconds).contains(&n))
+            }),
+            "{goal}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn phase68_until_stops_on_ambiguity_dialog_focus_loss_or_cancel() {
+    let target = ("AXButton", "Preview", 960., 40.);
+    for case in ["duplicate", "dialog", "focus", "cancel"] {
+        let old = scene("Notes", &[]);
+        let next = match case {
+            "duplicate" => scene("Notes", &[target, ("AXButton", "Preview", 960., 160.)]),
+            "dialog" => scene("Notes", &[target, ("AXDialog", "Dialog", 80., 620.)]),
+            _ => scene("Notes", &[target]),
+        };
+        let d = marker_driver(next.clone());
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(old), Ok(next.clone()), Ok(next)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let interrupt = matches!(case, "focus" | "cancel");
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(
+                rt.run("until".into(), UNTIL_REGION.into(), Origin::Local),
+                async {
+                    if interrupt {
+                        while d.observe_queue.lock().unwrap().len() == 3 {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        if case == "cancel" {
+                            rt.stop();
+                        } else {
+                            *d.front.lock().unwrap() = Some((99, 99));
+                        }
+                    }
+                }
+            )
+        })
+        .await
+        .expect("watch failed to stop");
+        assert!(result.is_err(), "{case}");
+        assert_eq!(
+            d.observe_queue.lock().unwrap().len(),
+            if interrupt { 2 } else { 1 },
+            "{case}"
+        );
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["phase"] == "point"));
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase68_until_rejects_invalid_or_voice_requests_before_reading() {
+    for (goal, origin) in [
+        (format!("{UNTIL} for 1.5 minutes"), Origin::Local),
+        (format!("{UNTIL} for 0 minutes"), Origin::Local),
+        (UNTIL.replace("Preview", "Delete"), Origin::Local),
+        (format!("{UNTIL_REGION} then click Save"), Origin::Local),
+        (UNTIL.to_owned(), Origin::Voice),
+    ] {
+        let f = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("until".into(), goal.clone(), origin),
+        )
+        .await
+        .expect("invalid watch did not return");
+        assert!(result.is_err(), "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.focus_calls.load(SeqCst), 0);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase68_until_rechecks_after_geometry_change_but_rejects_new_document() {
+    for different in [false, true] {
+        let f = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+        let mut moved = f.clone();
+        moved.window.bounds.w -= 25.;
+        if different {
+            moved.window.title = "Different document".into();
+        }
+        let d = marker_driver(f.clone());
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(f), Ok(moved.clone()), Ok(moved)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            rt.run("resize".into(), UNTIL_REGION.into(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_err(), different);
+        assert_eq!(
+            d.observe_queue.lock().unwrap().len(),
+            usize::from(different)
+        );
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase68_until_replacement_keeps_area_and_needs_fresh_evidence() {
+    let f = scene(
+        "Notes",
+        &[
+            ("AXButton", "Options", 80., 620.),
+            ("AXButton", "Options", 960., 40.),
+        ],
+    );
+    let d = marker_driver(f.clone());
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend((0..4).map(|_| Ok(f.clone())));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(
+            rt.run("replace".into(), UNTIL_REGION.into(), Origin::Local),
+            async {
+                loop {
+                    if rt
+                        .steer_watch("replace", "Watch for the Options button instead")
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap()["area"], "top right");
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert_marker_privacy(&d, &brain, &events);
+}

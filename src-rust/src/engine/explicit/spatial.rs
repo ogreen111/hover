@@ -88,6 +88,7 @@ enum Watch {
     Overview,
     Off,
     Control,
+    Until(u64),
     Changes { minutes: u64, mode: MonitorMode },
 }
 
@@ -132,6 +133,16 @@ pub(in crate::engine) struct Guide {
     next: std::collections::VecDeque<String>,
 }
 
+fn safe_control(label: &str) -> bool {
+    static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (?:button|link|tab|checkbox|switch|menu item)$",
+        )
+        .unwrap()
+    });
+    CONTROL.is_match(label) && !guard::danger(label) && !guard::injected(label)
+}
+
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let request = crate::utterance::core(text).to_lowercase();
     if request
@@ -158,8 +169,25 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             ("watch this window for changes", MonitorMode::Pinned)
         };
         let mut tail = request.strip_prefix(command);
+        let mut label = None;
+        if let Some(goal) = request.strip_prefix("watch this window until ") {
+            let invalid = Task::Invalid("Try “Watch this window until the Preview button appears in the top right for two minutes”.");
+            let Some((name, rest)) = goal.split_once(" appears") else {
+                return Some(invalid);
+            };
+            let name = name.strip_prefix("the ").unwrap_or(name);
+            if !safe_control(name)
+                || name
+                    .split_whitespace()
+                    .any(|w| matches!(w, "and" | "or" | "then" | "via"))
+            {
+                return Some(invalid);
+            }
+            label = Some(name.to_owned());
+            tail = Some(rest);
+        }
         let mut region = String::new();
-        if mode == MonitorMode::Visual {
+        if mode == MonitorMode::Visual || label.is_some() {
             if let Some(area) = tail.and_then(|s| s.strip_prefix(" in the ")) {
                 let (name, duration) = area
                     .split_once(" for ")
@@ -180,7 +208,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
             _ if overview => 0,
-            _ if mode == MonitorMode::Visual => return Some(Task::Invalid(
+            _ if mode == MonitorMode::Visual || label.is_some() => return Some(Task::Invalid(
                 "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
             )),
             _ if following => {
@@ -196,15 +224,17 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         };
         return Some(Task::Guide(Guide {
             app: None,
-            label: None,
             region,
             visual: false,
             query: Query::All,
-            watch: if overview {
+            watch: if label.is_some() {
+                Watch::Until(minutes)
+            } else if overview {
                 Watch::Overview
             } else {
                 Watch::Changes { minutes, mode }
             },
+            label,
             next: Default::default(),
         }));
     }
@@ -237,15 +267,11 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         if (single && labels.len() != 1) || (!single && !(2..=5).contains(&labels.len())) {
             return Some(invalid);
         }
-        static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (?:button|link|tab|checkbox|switch|menu item)$").unwrap()
-        });
-        if labels.iter().enumerate().any(|(i, s)| {
-            !CONTROL.is_match(s)
-                || labels.iter().take(i).any(|prev| prev == s)
-                || guard::danger(s)
-                || guard::injected(s)
-        }) {
+        if labels
+            .iter()
+            .enumerate()
+            .any(|(i, s)| !safe_control(s) || labels.iter().take(i).any(|prev| prev == s))
+        {
             return Some(invalid);
         }
         return Some(Task::Guide(Guide {
@@ -402,8 +428,21 @@ impl Run<'_> {
             || "Inspect the active window".to_owned(),
             |app| format!("Open and verify {app}"),
         );
-        let watching = matches!(guide.watch, Watch::Control);
-        if matches!(guide.watch, Watch::Overview | Watch::Changes { .. }) {
+        let watching = matches!(guide.watch, Watch::Control | Watch::Until(_));
+        let seconds = match guide.watch {
+            Watch::Until(minutes) => {
+                ensure!(
+                    self.engine.device.supports().platform == "macos",
+                    "Timed control watches require Mac."
+                );
+                minutes * 60
+            }
+            _ => 20,
+        };
+        if matches!(
+            guide.watch,
+            Watch::Overview | Watch::Changes { .. } | Watch::Until(_)
+        ) {
             ensure!(
                 self.origin == super::Origin::Local,
                 "Ask about this window locally."
@@ -434,6 +473,15 @@ impl Run<'_> {
             description.as_str()
         } else if matches!(guide.watch, Watch::Overview) {
             "Describe visible controls and status locally without sending input"
+        } else if let Watch::Until(minutes) = guide.watch {
+            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            let area = if guide.region.is_empty() {
+                "this window".to_owned()
+            } else {
+                format!("the {}", guide.region)
+            };
+            description = format!("Watch {area} locally for up to {minutes} {unit} and point to one verified control without clicking");
+            description.as_str()
         } else if watching {
             "Watch this window for up to 20 seconds and highlight matching controls without clicking"
         } else if matches!(
@@ -513,7 +561,9 @@ impl Run<'_> {
             }
             _ => {}
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let timed_watch = matches!(guide.watch, Watch::Until(_));
+        let interval_ms = if timed_watch { 1000 } else { 400 };
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
         // A watch only observes and points. The user must be able to reveal controls.
         if watching {
             self.engine.lock.hands_off(self.ticket);
@@ -521,14 +571,20 @@ impl Run<'_> {
         let mut highlights = 0;
         let mut match_after = 0;
         for attempt in 0.. {
-            if attempt == if watching { 50 } else { 3 } {
+            if attempt
+                == if watching {
+                    seconds * 1000 / interval_ms
+                } else {
+                    3
+                }
+            {
                 break;
             }
             if watching {
                 tokio::time::timeout_at(deadline.into(), self.ready())
                     .await
                     .context("Watch expired.")??;
-                if expected.is_some() {
+                if expected.is_some() || timed_watch {
                     let device = self.engine.device.clone();
                     let front = tokio::task::spawn_blocking(move || device.observe_front_window())
                         .await?
@@ -545,7 +601,23 @@ impl Run<'_> {
                 }
             }
             self.check_drive_mode()?;
-            let f = if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
+            let f = if timed_watch {
+                let front = expected.context("Cannot verify the active window.")?;
+                let device = self.engine.device.clone();
+                let frame = tokio::task::spawn_blocking(move || {
+                    let frame = device.observe_monitor(front);
+                    device.release_capture();
+                    let frame = frame?;
+                    ensure!(
+                        (frame.window.pid, frame.window.id) == front
+                            && device.observe_front_window() == Some(front),
+                        "Focus changed. Watch stopped."
+                    );
+                    Ok::<_, anyhow::Error>(frame)
+                })
+                .await??;
+                self.check_agent_frame(frame)?
+            } else if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
                 self.ready().await?;
                 let scan = self.point_scan(pin.window.clone()).await?;
                 self.check_agent_frame(scan)?
@@ -570,6 +642,12 @@ impl Run<'_> {
                     && !f.targets.iter().any(|t| t.protected),
                 "Cannot verify a complete, safe window."
             );
+            if timed_watch {
+                ensure!(
+                    !scene::Scene::read(&f, "").dialog(),
+                    "Close the dialog or sheet and try again."
+                );
+            }
             if watching {
                 let device = self.engine.device.clone();
                 let window = f.window.clone();
@@ -581,7 +659,7 @@ impl Run<'_> {
                 }
             }
             // Keep the window pin and deadline, discard the old route and its match evidence.
-            let replacement = if matches!(guide.watch, Watch::Control) {
+            let replacement = if watching {
                 self.engine.take_watch(self.ticket)
             } else {
                 None
@@ -620,7 +698,11 @@ impl Run<'_> {
                 .flatten();
             if let Some(before) = &previous {
                 ensure!(
-                    before.window == f.window
+                    before.window.pid == f.window.pid
+                        && before.window.id == f.window.id
+                        && before.window.app == f.window.app
+                        && before.window.title == f.window.title
+                        && (timed_watch || before.window.bounds == f.window.bounds)
                         && before.document == f.document
                         && before.x_page.url == f.x_page.url
                         && (guide.visual || before.source == f.source),
@@ -653,7 +735,9 @@ impl Run<'_> {
                             );
                         }
                     } else if let Some(b) = current {
+                        // A resize restarts the two-read proof in the new coordinate space.
                         if attempt >= match_after
+                            && before.window.bounds == f.window.bounds
                             && locate(before, label, &guide.region)? == Some(b)
                         {
                             let area = super::position(f.window.bounds, b.rect);
@@ -748,12 +832,24 @@ impl Run<'_> {
             }
             if watching {
                 self.offer_watch();
-                if redirected || attempt % 10 == 0 {
+                if redirected || attempt % (4000 / interval_ms) == 0 {
+                    let timed;
                     self.report(
                         highlights + 1,
                         total,
                         "watching",
-                        if redirected {
+                        if timed_watch {
+                            let left = deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .as_secs();
+                            let area = if guide.region.is_empty() {
+                                "this window"
+                            } else {
+                                &guide.region
+                            };
+                            timed = format!("Watching {area} · {left}s left");
+                            &timed
+                        } else if redirected {
                             "Checking the new control in this window"
                         } else if highlights > 0 {
                             "Waiting for the next control"
@@ -765,7 +861,7 @@ impl Run<'_> {
                 expected = Some((f.window.pid, f.window.id));
                 previous = Some(f);
                 tokio::time::sleep(
-                    Duration::from_millis(400)
+                    Duration::from_millis(interval_ms)
                         .min(deadline.saturating_duration_since(std::time::Instant::now())),
                 )
                 .await;
