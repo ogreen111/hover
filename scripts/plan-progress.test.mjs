@@ -1804,3 +1804,72 @@ test('reviewed quiet area edits stay on their captured watch and cannot start a 
   assert.equal(calls.length, 1)
   assert.match(field('local-status').textContent, /Watch changed/)
 })
+
+test('phase157 reviewed visual point uses Local Voice once and leaves no editable or learned label', async () => {
+  const { localVoice } = await import('../public/local-voice.js')
+  const fields = {}, calls = [], learned = []
+  const field = id => fields[id] ??= { value: '', showModal() { this.open = true }, close() { this.open = false } }
+  globalThis.document = { getElementById: field, addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  const ui = {
+    crypto: { randomUUID: () => 'hint' }, $: field, state: { state: 'idle', mode: 'drive' },
+    currentReq: '', submitted: null, learningSession: 0, preferenceChange: null, floating: false,
+    main: true, plan: { start() {} }, renderMonitor() {}, clearTimeout, noticeTimer: null,
+    seenResults: new Set(), seenPrompts: new Set(), seen: () => false, ui: { answer() {} },
+    failed: (_, err) => assert.fail(String(err)), protect() {}, refresh() {}, answer() {},
+    lessons: { observe: goal => learned.push(goal) },
+    send: async (op, data) => {
+      calls.push([op, { ...data }])
+      ui.started({ req_id: data.id, goal: 'Point to a visible button', desktop: true, pointOnly: true })
+      return { answer: 'Look in the center.', executed: false, located: true, pointOnly: true }
+    },
+  }
+  runInNewContext(app.slice(app.indexOf('function started('), app.indexOf('function failed(')) +
+    app.slice(app.indexOf('async function run('), app.indexOf('function renderClocks(')), ui)
+  let task
+  ui.dictation = localVoice({
+    ready: () => ({ settings: 'device', label: 'Local answers only' }),
+    run: (goal, aloud, options) => { task = ui.run('', '', { goal, aloud, ...options }) },
+    send: () => assert.fail('unexpected tool call'),
+    notify: message => assert.fail(message),
+  })
+  field('local-open').onclick()
+  const goal = 'Point to Refresh visually'
+  field('local-transcript').value = goal
+  field('local-transcript').oninput()
+  assert.equal(calls.length, 0)
+  field('local-submit').onclick()
+  await task
+  assert.deepEqual(calls, [['local_voice_run', { id: 'hint', goal }]])
+  assert.equal(field('local-transcript').value, '')
+  assert.deepEqual({ ...ui.lastRequest }, { id: 'hint', pointOnly: true })
+  assert.equal(ui.pendingPreview, null)
+  assert.equal(ui.submitted, null)
+  assert.deepEqual(learned, [])
+  field('local-open').onclick()
+  assert.equal(field('local-context').hidden, true)
+  field('local-cancel').onclick()
+})
+
+test('phase157 halting a visual point shows Stopped once without Edit or replay', () => {
+  const answers = []
+  const ui = {
+    $: () => ({}), main: true, floating: false, seenPrompts: new Set(), seenResults: new Set(),
+    submitted: { id: 'hint', goal: 'Point to Refresh visually' }, currentReq: 'hint',
+    plan: { start() {}, finish() {} }, renderMonitor() {}, clearTimeout, noticeTimer: null,
+    ui: { answer: (...args) => answers.push(args), halt() {}, config: { stopPreview() {} } },
+    dictation: null, state: null, payload: { end_voice: false },
+  }
+  runInNewContext(app.slice(app.indexOf('const plain ='), app.indexOf('// Size to the actual')) +
+    app.slice(app.indexOf('function editButton('), app.indexOf('// A sign-in')) +
+    app.slice(app.indexOf('function started('), app.indexOf('const productPage')) +
+    "function halt() { switch ('halt') {" + app.slice(app.indexOf("case 'halt':"), app.indexOf("case 'widget_blur':")) + '}}', ui)
+  ui.started({ req_id: 'hint', goal: 'Point to a visible button', desktop: true, pointOnly: true })
+  ui.halt()
+  ui.failed('hint', 'Stopped')
+  assert.deepEqual(answers.map(([text]) => text), ['', 'Stopped'])
+  assert.equal(ui.editButton('hint'), '')
+  assert.equal(ui.pendingPreview, null)
+  assert.equal(ui.lastRequest?.goal, undefined)
+  assert.equal(ui.submitted, null)
+})

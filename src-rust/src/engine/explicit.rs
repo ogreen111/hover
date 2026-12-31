@@ -92,18 +92,23 @@ pub(super) fn recovery_status(store: &Store, text: &str) -> Result<Value> {
 const POINT_BLOCK: &str = "Could not verify one safe, visible button. No input sent.";
 
 pub(super) fn visual_request(goal: &str) -> Result<Option<&str>> {
-    // Reserve whole pointing clauses, including attempts inside an action chain.
+    // Reserve the attempt before parsing the label. Any suffix can be a second command.
     static CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?is)(?:^|[,;:.!?\r\n]\s*|\b(?:and|then|also)\s+)point\s+(?:to|at)\b",
-            r".*?\bvisually\b\s*(?:$|[,;:.!?\r\n]|\b(?:and|then|also)\b)"
+            r"(?is)(?:^|[^\w\s]\s*|[\r\n]\s*|\b(?:and|then|also|plus)\s+)point\s+(?:to|at)\b",
+            r".*?\bvisually\b"
         ))
         .unwrap()
+    });
+    // In "resources for visually impaired users", visually modifies impaired.
+    static MODIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bfor\s+(?:the\s+)?visually\s+impaired\b").unwrap()
     });
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^point to (?:the )?([a-z0-9][a-z0-9 _'-]{0,47}?) visually$").unwrap()
     });
-    if !CLAUSE.is_match(crate::utterance::lead(goal)) {
+    let lead = crate::utterance::lead(goal);
+    if !CLAUSE.is_match(&MODIFIER.replace_all(lead, "for users")) {
         return Ok(None);
     }
     let label = LABEL
@@ -315,7 +320,7 @@ impl Run<'_> {
         check()?;
         let keys = engine.secrets();
         ensure!(!keys.redactor.secret(label), POINT_BLOCK);
-        engine.event("request", json!({"req_id":self.id,"goal":"Point to a visible button","desktop":true,"widget":false}));
+        engine.event("request", json!({"req_id":self.id,"goal":"Point to a visible button","pointOnly":true,"desktop":true,"widget":false}));
         engine.event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         // Pin before the cold start. Return command-bar activation once and
         // revalidate the window after warming Vision on synthetic pixels.
@@ -387,7 +392,7 @@ impl Run<'_> {
                     json!({"req_id":self.id,"phase":"point","rect":rect}),
                 );
                 return Ok(
-                    json!({"located":true,"executed":false,"visual":evidence.2.is_none(),
+                    json!({"located":true,"executed":false,"pointOnly":true,"visual":evidence.2.is_none(),
                     "area":area,"answer":format!("Look in the {area} of the window. No input sent.")}),
                 );
             }

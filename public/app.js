@@ -345,7 +345,7 @@ function renderFeedDeferred() {
 }
 // Only a request that is still known in full can go back into the field.
 function editButton(id) {
-  return id && id === lastRequest?.id && !/\[(?:private|address)\]/.test(lastRequest.goal)
+  return id && id === lastRequest?.id && !lastRequest.pointOnly && !/\[(?:private|address)\]/.test(lastRequest.goal)
     ? `<button type="button" class="soft" data-action="edit-request" data-request="${safe(id)}">Edit request</button>`
     : ''
 }
@@ -1307,7 +1307,7 @@ async function toggleVoice(want) {
     await voice.start(p, navigator.platform.includes('Mac'))
   }
 }
-function started({ req_id: id, goal, desktop, widget }) {
+function started({ req_id: id, goal, desktop, widget, pointOnly }) {
   if (!id || seenResults.has(id) || seen(seenPrompts, id)) return
   plan.start(id)
   renderMonitor()
@@ -1330,7 +1330,8 @@ function started({ req_id: id, goal, desktop, widget }) {
     $('.segments').hidden = true
     $('.latency span').textContent = state?.prefs.reflex && state.keys.google ? 'Decision 2' : 'Model'
   }
-  lastRequest = submitted?.id === id ? submitted : { id, goal }
+  if (pointOnly && submitted?.id === id) submitted = null
+  lastRequest = pointOnly ? { id, pointOnly } : submitted?.id === id ? submitted : { id, goal }
   pendingPreview = null
   statusStep = 'Working'
   if (main) ui.answer('')
@@ -1341,6 +1342,7 @@ function failed(id, message) {
   if (plan.finish(id)) renderStatus()
   if (plain(message) === 'Stopped') {
     if (floating) pushFeed({ kind: 'step', phase: 'stopped', text: 'Stopped', id })
+    else if (lastRequest?.id === id && lastRequest.pointOnly) ui.answer('Stopped')
     else if (editButton(id)) ui.answer('Stopped', { errorId: id, fixes: editButton(id) })
     return
   }
@@ -1369,7 +1371,7 @@ function answer(payload) {
   const id = payload?.req_id
   if (seen(seenResults, id)) return
   if (plan.finish(id)) renderStatus()
-  if (lastRequest?.id === id) {
+  if (lastRequest?.id === id && !lastRequest.pointOnly) {
     pendingPreview =
       payload.needs_drive && state.mode === 'dry_run' && !/\[(?:private|address)\]/.test(lastRequest.goal)
         ? lastRequest
@@ -1749,7 +1751,7 @@ async function run(previewId = '', listing = '', spoken = null) {
     if (generation !== learningSession) return
     if (spoken && typeof result.answer === 'string' && result.answer_only === true)
       dictation.remember(goal, result.answer, spoken.settings)
-    if (!result.receipt_only && !fromLibrary && !previewId && !listing && !retry && !spoken?.automatic && !spoken?.previous &&
+    if (!result.pointOnly && !result.receipt_only && !fromLibrary && !previewId && !listing && !retry && !spoken?.automatic && !spoken?.previous &&
         !result.proposed && !result.needs_drive && result.verified !== false &&
         (result.verified === true || result.answer || result.saved)) lessons?.observe(goal)
     if (spoken?.aloud && !connected) dictation.speak(result.answer || result.message)
@@ -2550,7 +2552,7 @@ async function init() {
       return
     }
     if (action === 'edit-request') {
-      if (!lastRequest || b.dataset.request !== lastRequest.id) return
+      if (!lastRequest || lastRequest.pointOnly || b.dataset.request !== lastRequest.id) return
       const input = $('#goal')
       if (input.value && input.value !== lastRequest.goal) {
         notify('Finish your draft before editing this request.')

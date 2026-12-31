@@ -6339,11 +6339,11 @@ async fn phase153_rejects_nonliteral_or_unconsented_requests_before_capture() {
         .run("pixels".into(), POINT_VISUALLY.into(), Origin::Local)
         .await
         .is_err());
-    rt.prefs.write().unwrap().pixels = true;
     assert!(rt
         .run_local_voice("speech".into(), POINT_VISUALLY.into())
         .await
         .is_err());
+    rt.prefs.write().unwrap().pixels = true;
     assert!(rt
         .run("voice".into(), POINT_VISUALLY.into(), Origin::Voice)
         .await
@@ -6625,4 +6625,180 @@ async fn window_monitor_phase156_plain_layout_stays_typed_only() {
     );
     assert!(result.is_err());
     assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase157_reviewed_local_voice_points_once_without_replay() -> Result<()> {
+    for label in ["Refresh", "Help"] {
+        let d = marker_driver(scene("Fixture", &[]));
+        let mut target = visual_button(200.);
+        target.0.label = label.into();
+        d.button_reads
+            .lock()
+            .unwrap()
+            .extend([vec![target.clone()], vec![target]]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = true;
+        let goal = format!("Point to {label} visually");
+        let reply = rt.run_local_voice("hint".into(), goal.clone()).await?;
+        assert_eq!(reply["executed"], false);
+        assert_eq!(reply["located"], true);
+        assert_eq!(reply["pointOnly"], true);
+        assert!(rt.snapshot()["finish"].is_null());
+        assert!(rt
+            .run_local_voice("hint".into(), goal)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Duplicate"));
+        assert_eq!(d.focus_calls.load(SeqCst), 1);
+        assert!(d.button_reads.lock().unwrap().is_empty());
+        assert_marker_privacy(&d, &brain, &events);
+        let log = events.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|(kind, _)| kind == "icon_point").count(),
+            1
+        );
+        assert!(!format!("{log:?} {reply}").contains(label));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase157_rejects_unreviewed_or_unconsented_requests_before_reads() {
+    let d = marker_driver(scene("Fixture", &[]));
+    d.button_reads
+        .lock()
+        .unwrap()
+        .push_back(vec![visual_button(200.)]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+        count.fetch_add(1, SeqCst);
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    watch_voice_settings(&rt);
+    assert!(rt
+        .run_local_voice("disabled".into(), POINT_VISUALLY.into())
+        .await
+        .is_err());
+    rt.prefs.write().unwrap().pixels = true;
+    let settings = signature(rt.preferences());
+    assert!(rt
+        .local_question("auto".into(), POINT_VISUALLY, "", &settings)
+        .await
+        .is_err());
+    assert!(rt
+        .reviewed_finish(
+            "receipt".into(),
+            POINT_VISUALLY.into(),
+            "00000000-0000-0000-0000-000000000001"
+        )
+        .await
+        .is_err());
+    for (i, goal) in [
+        "Point to Refresh visually then click it",
+        "Click Refresh and point to Help visually",
+        "Point to Refresh visually select Save",
+        "Point at Refresh visually hit Enter",
+        "Point to Refresh visually now close it",
+        "Point to Refresh visually / select Save",
+        "Point to Refresh visually… hit Enter",
+        "Point to Refresh visually & click it",
+        "Point to Refresh visually plus click Save",
+        "Point to Refresh visually click it",
+        "Point to Refresh visually; open Notes",
+        "Point to Delete visually",
+        "Point to password visually",
+        "Point to Refresh\nvisually",
+        "Point to Refresh and click visually",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            rt.run_local_voice(i.to_string(), (*goal).into())
+                .await
+                .is_err(),
+            "{goal}"
+        );
+        assert_eq!(reads.load(SeqCst), 0, "{goal}");
+        assert!(rt
+            .run(format!("typed{i}"), (*goal).into(), Origin::Local)
+            .await
+            .is_err());
+        assert!(rt
+            .local_question(format!("auto{i}"), goal, "", &settings)
+            .await
+            .is_err());
+        assert_eq!(reads.load(SeqCst), 0, "{goal}");
+    }
+    d.capture_revoked.store(true, SeqCst);
+    assert!(rt
+        .run_local_voice("denied".into(), POINT_VISUALLY.into())
+        .await
+        .is_err());
+    d.capture_revoked.store(false, SeqCst);
+    d.ax_revoked.store(true, SeqCst);
+    assert!(rt
+        .run_local_voice("ax".into(), POINT_VISUALLY.into())
+        .await
+        .is_err());
+    d.ax_revoked.store(false, SeqCst);
+    rt.prefs.write().unwrap().answer_route = reflexdesk::settings::AnswerRoute::Retry;
+    assert!(rt
+        .run_local_voice("routing".into(), POINT_VISUALLY.into())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("answer routing"));
+    assert_eq!(d.button_reads.lock().unwrap().len(), 1);
+    assert_eq!(d.focus_calls.load(SeqCst), 0);
+    assert_eq!(d.pixel_reads.load(SeqCst), 0);
+    assert_eq!(reads.load(SeqCst), 0);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase157_local_voice_stops_between_visual_reads() {
+    for case in ["stop", "focus", "capture", "pixels"] {
+        let d = marker_driver(scene("Fixture", &[]));
+        d.button_reads
+            .lock()
+            .unwrap()
+            .extend([vec![visual_button(200.)], vec![visual_button(200.)]]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = true;
+        let (result, ()) = tokio::join!(
+            rt.run_local_voice("interrupt".into(), POINT_VISUALLY.into()),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while d.button_reads.lock().unwrap().len() == 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                match case {
+                    "stop" => rt.stop(),
+                    "focus" => *d.front.lock().unwrap() = Some((50, 501)),
+                    "capture" => d.capture_revoked.store(true, SeqCst),
+                    _ => rt.prefs.write().unwrap().pixels = false,
+                }
+            }
+        );
+        assert!(result.is_err(), "{case}");
+        assert_eq!(d.button_reads.lock().unwrap().len(), 1);
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == "icon_point"));
+        assert_marker_privacy(&d, &brain, &events);
+    }
 }

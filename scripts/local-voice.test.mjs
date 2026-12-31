@@ -87,6 +87,8 @@ test('pause detection waits for speech and only simple questions qualify', async
   for (let i = 0; i < 64; i++) assert.equal(paused(turn, frame.fill(0)), false)
   assert.equal(paused(turn, frame), true)
   assert(simpleQuestion('Why is the sky blue at noon?'))
+  assert.equal(simpleQuestion('What is red and point at Help visually hit Enter?'), false)
+  assert(simpleQuestion('What is helpful for visually impaired users?'))
   for (const text of ['Open Safari', 'Why is my password wrong?', 'What is the weather?', 'What is red and then click Send?', 'What is 123456?', 'How do you open Notes?'])
     assert.equal(simpleQuestion(text), false)
 })
@@ -147,6 +149,12 @@ test('auto-send is opt-in, cancellable and isolated from commands and stale cont
     document.hidden = false
     field('cancel').onclick()
   }
+  transcript = 'Point to Refresh visually'
+  await record(true)
+  t.mock.timers.tick(3000)
+  assert.equal(calls.length, 0)
+  field('cancel').onclick()
+  transcript = 'Why is the sky blue?'
   await record(true)
   t.mock.timers.tick(2999)
   assert.equal(calls.length, 0)

@@ -3136,6 +3136,10 @@ impl Runtime {
                 && previous.len() <= 8192,
             "Review a shorter question"
         );
+        ensure!(
+            explicit::visual_request(question)?.is_none(),
+            "Review visual pointing as a standalone command."
+        );
         let _session = self.session()?;
         let mut keys = self.secrets();
         keys.disable_google_ai();
@@ -3232,9 +3236,14 @@ impl Runtime {
         // Direct tools carry data, even when a prompt looks exactly like a command.
         let visual = if direct.is_none() { explicit::visual_request(&goal)? } else { None };
         if let Some(label) = visual {
-            ensure!(console && !reviewed, "Type this request directly in Hover.");
+            ensure!(
+                origin == Origin::Local && call_chat.is_none()
+                    && matches!(entry, Entry::Standard | Entry::LocalVoice),
+                "Type or review this pointing request in the Mac console."
+            );
             let _session = self.session()?;
-            let (mut job, prefs) = self.begin_run(id, origin, chat, false, false, true, &stops, emergency)?;
+            let (mut job, prefs) =
+                self.begin_run(id, origin, chat, local_voice, false, true, &stops, emergency)?;
             self.finish_receipt.lock().unwrap().take();
             job.bind_confirmed_window();
             return tokio::select! { biased;

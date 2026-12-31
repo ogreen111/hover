@@ -23,6 +23,8 @@ export function paused(turn, frame) {
 }
 
 export function simpleQuestion(text) {
+  const command = text.replace(/\bfor\s+(?:the\s+)?visually\s+impaired\b/gi, 'for users')
+  if (/(?:^|[^\w\s]\s*|[\r\n]\s*|\b(?:and|then|also|plus)\s+)point\s+(?:to|at)\b.*?\bvisually\b/is.test(command)) return false
   return /^(why|what|when|where|who|how) (is|are|was|were|do|does|did|can|many|much|long|far|old|often) [a-z][a-z ,'’-]{1,180}[?.]?$/i.test(text)
     && !/\b(i|you|me|my|we|our|us|your|password|code|secret|account|key|address|phone|email|pin|token|click|open|search|save|send|post|delete|run|write|copy|paste|close|install|buy|pay|call|screen|notes|files?|calendar|weather|news|and then)\b/i.test(text)
 }
