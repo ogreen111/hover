@@ -42,10 +42,17 @@ pub(super) enum Handoff {
     Single,
     First,
     Next {
+        find: bool,
         app: &'static str,
         pid: u32,
         window: u64,
     },
+}
+
+impl Handoff {
+    pub(super) fn app_find(self) -> bool {
+        matches!(self, Self::AppFind | Self::Next { find: true, .. })
+    }
 }
 
 #[derive(Debug)]
@@ -202,6 +209,7 @@ impl Run<'_> {
                 .with_context(|| format!("I couldn’t verify the {app} window. Stopped."))?;
             self.report(index + 1, apps.len(), "running", "App window verified");
             previous = Handoff::Next {
+                find: false,
                 app,
                 pid,
                 window: receipt.window,
@@ -310,7 +318,8 @@ impl Run<'_> {
         {
             verdict = Verdict::Confirm("Review the proposed destination".into());
         }
-        if matches!(handoff, Handoff::AppFind | Handoff::AppWatch(_)) && verdict == Verdict::Allow {
+        let review_app = handoff.app_find() || matches!(handoff, Handoff::AppWatch(_));
+        if review_app && verdict == Verdict::Allow {
             verdict = Verdict::Confirm(
                 "Open the app and inspect its window to point at a control without clicking".into(),
             );
@@ -359,7 +368,7 @@ impl Run<'_> {
                     details: if let Handoff::AppWatch(minutes) = handoff {
                         let unit = if minutes == 1 { "minute" } else { "minutes" };
                         format!("Open {}{on_display} and watch its window locally for up to {minutes} {unit}. Point only, without clicking.", nav.target())
-                    } else if matches!(handoff, Handoff::AppFind) {
+                    } else if handoff.app_find() {
                         format!("Open {}{on_display} and inspect its window. Point only, without clicking.", nav.target())
                     } else {
                         format!("Open {}{in_app}{on_display}", nav.target())
@@ -486,7 +495,7 @@ impl Run<'_> {
         let search = nav.google_terms.as_deref().filter(|_| {
             explicit && self.origin != Origin::Mcp && display.is_none() && browser.is_some()
         });
-        if matches!(handoff, Handoff::AppFind | Handoff::AppWatch(_)) {
+        if review_app {
             self.check_drive_mode()?;
             let prefs = engine.prefs.read().unwrap();
             ensure!(
@@ -504,6 +513,7 @@ impl Run<'_> {
                 app: name,
                 pid,
                 window,
+                ..
             } = handoff
             {
                 let front = dev.launch_info(None)?;

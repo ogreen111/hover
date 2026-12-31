@@ -2803,3 +2803,98 @@ async fn phase66_where_is_keeps_phase13_spatial_pointing() {
     assert!(reply.get("hops").is_none());
     assert!(d.actions().is_empty());
 }
+
+const PHASE76_FIND: &str =
+    "Find the Search button in Notes, then find the Downloads link in Safari.";
+
+#[tokio::test]
+async fn phase76_finds_both_roles_in_order_without_clicks() {
+    for (allow, interruption) in [(0, ""), (1, ""), (2, ""), (2, "focus"), (2, "device")] {
+        let mut last = safari(&["Downloads", "Downloads"]);
+        last.targets[1].role = "AXLink".into();
+        last.targets[1].rect.x = 930.;
+        let d = ControlledDriver::new("macos", last);
+        queue_notes(&d);
+        if interruption == "focus" {
+            d.launch_queue.lock().unwrap().back_mut().unwrap().window += 1;
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let run = rt.run("route".into(), PHASE76_FIND.into(), Origin::Local);
+        let review = async {
+            for (index, app) in ["Notes", "Safari"].iter().enumerate() {
+                loop {
+                    if let Some(card) = rt.card() {
+                        assert!(
+                            card.label.contains(app) && card.details.contains("without clicking")
+                        );
+                        if index == 1 && interruption == "device" {
+                            rt.prefs.write().unwrap().local_only = true;
+                        }
+                        rt.respond(&card.nonce, index < allow).unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                if index == allow {
+                    break;
+                }
+            }
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::pin!(run);
+            tokio::select! {
+                r = &mut run => r,
+                _ = review => run.await,
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty());
+        let visits = if interruption.is_empty() { allow } else { 1 };
+        assert_eq!(
+            d.launches(),
+            &["Notes", "Safari"][..visits],
+            "{interruption}"
+        );
+        if visits == 2 {
+            let r = result.unwrap();
+            assert_eq!(r["located"], true);
+            assert_eq!(r["appsCompleted"], 2);
+            assert_eq!(r["hops"], 0);
+            assert_eq!(r["area"], "top right");
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase76_rejects_entire_request_before_launch_read_or_planning() {
+    for (goal, origin) in [
+        (
+            PHASE76_FIND.replace("Downloads link", "Delete button"),
+            Origin::Local,
+        ),
+        (PHASE76_FIND.replace("Safari", "Notes"), Origin::Local),
+        (
+            PHASE76_FIND.replace("Safari", "Safari via Tools"),
+            Origin::Local,
+        ),
+        (PHASE76_FIND.replace("Safari", "Unknown"), Origin::Local),
+        (PHASE76_FIND.to_owned(), Origin::Voice),
+        (PHASE76_FIND.to_owned(), Origin::Mcp),
+    ] {
+        let f = app_view("Notes", &["Search"]);
+        let d = ControlledDriver::new("macos", f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt.run("reject".into(), goal.clone(), origin).await;
+        assert!(result.is_err(), "{goal}: {result:?}");
+        assert!(d.launches().is_empty() && d.actions().is_empty(), "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(brain.call_count(), 0, "{goal}");
+    }
+}

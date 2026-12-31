@@ -794,3 +794,10 @@ A scoped Mac watch requires native controls. In a browser it also requires one v
 During a watch that started with a named area, say **Actually, the Details button in the bottom right instead** on the same call or type **Watch for the Details button in the bottom right instead** in the active conversation. If you leave out the area, Hover keeps the current one.
 
 The correction replaces any remaining guidance steps. Hover keeps the same window and time limit and waits for two new matching reads before pointing. It does not click or launch another app.
+
+### Phase 76 — Find buttons and links across apps
+
+Type **Find the Search button in Notes, then find the Downloads link in Safari.** Substitute visible control names from two to four distinct supported apps. Use Guide or Dry Run to preview the order.
+
+In Safety mode on Mac, enable screen access and turn off Device only. Hover checks the full request before opening any app. Review each launch separately. Hover points to the specified type of control without clicking. A missing control, denied launch or change of focus at handoff stops the route. Apps already opened stay open. This shortcut accepts local typed requests only.
+Use separate requests for a web search and an app visit. Mixing them in a control route stops the whole request.

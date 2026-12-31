@@ -186,6 +186,47 @@ fn control_question(text: &str, core: &str) -> Option<Task> {
 
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
+    if core
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("find"))
+    {
+        let normalized = core
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if normalized.contains(" then find ")
+            && (normalized.contains(" button in ") || normalized.contains(" link in "))
+        {
+            let invalid = Task::Invalid("Name a button or link in each app, like “Find the Search button in Notes, then find the Downloads link in Safari”.");
+            if text.contains(char::is_control) {
+                return Some(invalid);
+            }
+            let mut routes: Vec<Route> = Vec::new();
+            for leg in normalized
+                .strip_prefix("find ")?
+                .replace(", then ", " then ")
+                .split(" then find ")
+            {
+                let Some(Task::Navigate(mut parsed)) =
+                    control_question(text, &format!("show me {leg}"))
+                else {
+                    return Some(invalid);
+                };
+                let route = parsed.pop()?;
+                if routes.len() == 4
+                    || route.app.is_none()
+                    || guard::danger(&route.destination)
+                    || routes.iter().any(|r| r.app == route.app)
+                {
+                    return Some(invalid);
+                }
+                routes.push(route);
+            }
+            return Some(Task::Navigate(routes));
+        }
+    }
     if core.split_whitespace().next().is_some_and(|word| {
         matches!(
             word.to_ascii_lowercase().as_str(),
@@ -694,7 +735,10 @@ impl Run<'_> {
         {
             ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
         }
-        let preview = if routes[0].role.is_some() {
+        let reviewed_apps = across && routes[0].role.is_some();
+        let preview = if reviewed_apps {
+            "Review each app before opening it, then point at the requested control without clicking."
+        } else if routes[0].role.is_some() {
             "Look for the requested control type in this window and point without clicking."
         } else {
             "Locate the destination, review each intermediate click and stop before activating the destination."
@@ -764,7 +808,10 @@ impl Run<'_> {
                 self.engine.device.require_control()?;
                 self.sequence_started = true;
                 let mut nav = navigation::Navigation::app(app);
-                if matches!(handoff, Handoff::AppFind) {
+                if reviewed_apps {
+                    let kind = route.role.as_deref().context("Name a button or link.")?;
+                    nav.label = format!("{app} and find the “{}” {kind}", route.destination);
+                } else if handoff.app_find() {
                     nav.label = format!("{app} and find “{}”", route.destination);
                 }
                 let launch = self.launch_from(c, nav, None, 0., true, handoff).await?;
@@ -781,6 +828,7 @@ impl Run<'_> {
                     "The launched app changed."
                 );
                 handoff = Handoff::Next {
+                    find: reviewed_apps,
                     app,
                     pid,
                     window: launch.window,
