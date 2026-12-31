@@ -1705,3 +1705,43 @@ test('phase147 Resume waits for Change acknowledgement and never runs automatica
   assert.doesNotMatch(input.placeholder, /Resume/)
   assert.equal(input.disabled, true)
 })
+
+test('phase148 Finder Back hint needs an eligible checkpoint and explicit typed input', async () => {
+  const nodes = {}, sent = []
+  const ui = {
+    $: key => nodes[key] ??= {},
+    state: { state: 'paused' }, lastRequest: { id: 'task' }, fitPill() {}, TextEncoder,
+    send: (op, data) => sent.push([op, { ...data }]),
+  }
+  runInNewContext(composer, ui)
+  const timers = []
+  ui.Date = { now: () => 100 }
+  ui.setTimeout = (fn, delay) => timers.push({ fn, delay })
+  const point = { req_id: 'task', nonce: 'a', finderBack: true, finderBackExpires: 150 }
+  ui.agentCheckpoint(point)
+  const edit = nodes['#agent-edit']
+  assert.match(edit.placeholder, /Go back/)
+  assert.equal(timers[0].delay, 50)
+  ui.agentCheckpoint({ ...point, nonce: 'later', finderBackExpires: 200 })
+  ui.Date.now = () => 150
+  timers[0].fn()
+  assert.match(edit.placeholder, /Go back/)
+  ui.Date.now = () => 200
+  timers[1].fn()
+  assert.doesNotMatch(edit.placeholder, /Go back/)
+  assert.deepEqual(sent, [])
+  ui.agentCheckpoint(point)
+  assert.doesNotMatch(edit.placeholder, /Go back/)
+  assert.equal(edit.value, '')
+  const enter = { isTrusted: true, key: 'Enter', preventDefault() {} }
+  edit.value = 'Undo that step'
+  edit.oninput({ isTrusted: false })
+  await edit.onkeydown(enter)
+  assert.deepEqual(sent, [])
+  edit.oninput(enter)
+  await edit.onkeydown(enter)
+  assert.deepEqual(sent, [['correct_agent', { req_id: 'task', nonce: 'a', text: 'Undo that step' }]])
+  ui.agentCheckpoint({ ...point, nonce: 'b', finderBack: false })
+  assert.doesNotMatch(edit.placeholder, /Go back/)
+  assert.equal(edit.value, '')
+})

@@ -2792,10 +2792,22 @@ static bool systemCursor(NSDictionary *info) {
     return ok;
 }
 
+// Require the other, disabled half of Finder's navigation group. A lone
+// custom toolbar item with a matching name cannot establish navigation.
+static bool finderHistoryPair(NSString *name, NSArray *peer) {
+    if (peer.count < 11 || ![peer[0] isEqual:@"AXButton"] || ![peer[7] isEqual:@NO]) return false;
+    NSString *other = validText(peer[2]);
+    if (!other.length) other = validText(peer[3]);
+    if (!other.length) other = validText(peer[9]);
+    NSArray *back = @[@"back", @"go back"], *forward = @[@"forward", @"go forward"];
+    return ([back containsObject:name.lowercaseString] && [forward containsObject:other.lowercaseString]) ||
+           ([forward containsObject:name.lowercaseString] && [back containsObject:other.lowercaseString]);
+}
+
 // Quartz uses top-left coordinates. AppKit uses the lower-left corner of
 // the primary screen, including for points on a secondary display.
 // A window-level hit alone cannot distinguish a row from an overlapping toolbar.
-bool rd_gesture_target(int pid, const char *role, const char *label, double x, double y, double w, double h) {
+bool rd_gesture_target(int pid, const char *role, const char *label, double x, double y, double w, double h, bool finderHistory) {
     @autoreleasepool {
         AXUIElementRef system = AXUIElementCreateSystemWide();
         if (!system) return false;
@@ -2835,13 +2847,32 @@ bool rd_gesture_target(int pid, const char *role, const char *label, double x, d
         if (!name.length) name = validText(v[4]);
         if (!name.length) name = validText(v[9]);
         if (![name isEqual:[NSString stringWithUTF8String:label]]) return false;
+        bool toolbar = false;
+        if (finderHistory) {
+            char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+            if (proc_pidpath(pid, path, sizeof(path)) <= 0 ||
+                strcmp(path, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder") ||
+                ![wanted isEqual:@"AXButton"] || ![v[7] isEqual:@YES]) return false;
+            id group = attribute((__bridge AXUIElementRef)node, @"AXParent");
+            if (!group || CFGetTypeID((__bridge CFTypeRef)group) != AXUIElementGetTypeID()) return false;
+            NSArray *pair = attribute((__bridge AXUIElementRef)group, @"AXChildren");
+            if (![pair isKindOfClass:NSArray.class] || pair.count != 2 || ![pair containsObject:node]) return false;
+            id peer = [pair[0] isEqual:node] ? pair[1] : pair[0];
+            if (CFGetTypeID((__bridge CFTypeRef)peer) != AXUIElementGetTypeID() ||
+                !finderHistoryPair(name, readAttributes((__bridge AXUIElementRef)peer))) return false;
+        }
         for (int depth = 0; depth < 48; depth++) {
             node = attribute((__bridge AXUIElementRef)node, @"AXParent");
             if (!node || CFGetTypeID((__bridge CFTypeRef)node) != AXUIElementGetTypeID()) return false;
             AXUIElementRef parent = (__bridge AXUIElementRef)node;
             NSString *parentRole = validText(attribute(parent, @"AXRole"));
             if (!parentRole.length) return false;
-            if ([parentRole isEqual:@"AXWindow"]) return true;
+            if ([parentRole isEqual:@"AXWindow"]) return !finderHistory || toolbar;
+            if (finderHistory) {
+                if ([parentRole isEqual:@"AXToolbar"]) toolbar = true;
+                else if (![parentRole isEqual:@"AXGroup"] && ![parentRole isEqual:@"AXSplitGroup"])
+                    return false;
+            }
             if (([parentRole isEqual:@"AXScrollArea"] || [parentRole isEqual:@"AXWebArea"]) &&
                 !CGRectContainsRect(axBounds(parent), expected)) return false;
         }

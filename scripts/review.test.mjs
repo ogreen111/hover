@@ -481,3 +481,28 @@ test('phase147 change step submits a correction without approval or navigation',
   await ui.$('[data-action="redirect"]').onclick(trusted)
   assert.deepEqual(sent, [['correct_agent', { req_id: 'task', nonce: 'one', text: 'Sort by price' }]])
 })
+
+test('phase148 Finder hints expire without resuming or altering a newer review', () => {
+  const ui = reviewUI(), timers = []
+  ui.Date = { now: () => ui.now }
+  ui.setTimeout = (fn, delay) => timers.push({ fn, delay })
+  const card = { ...navigation, correctable: true, finderBack: true, finderBackExpires: 100 }
+  ui.displayReview(card)
+  assert.equal(timers[0].delay, 100)
+  ui.displayReview({ ...card, nonce: 'new', finderBackExpires: 200 })
+  ui.$('[data-action="change-target"]').onclick(trusted)
+  const target = ui.$('#navigation-target'), reason = ui.$('#reason')
+  ui.now = 100
+  timers[0].fn()
+  assert.match(reason.textContent, /Go back/)
+  assert.match(target.placeholder, /Go back/)
+  ui.now = 200
+  timers[1].fn()
+  assert.doesNotMatch(reason.textContent, /Go back/)
+  assert.doesNotMatch(target.placeholder, /Go back/)
+  assert.equal(ui.editingTarget, true)
+  ui.displayReview({ ...card, nonce: 'delayed' })
+  ui.$('[data-action="change-target"]').onclick(trusted)
+  assert.doesNotMatch(reason.textContent, /Go back/)
+  assert.doesNotMatch(target.placeholder, /Go back/)
+})

@@ -53,8 +53,21 @@ pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition)>> {
     Ok(Some((step, condition)))
 }
 
+pub(super) struct FinderCheckpoint {
+    before: String,
+    after: String,
+    expires: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum FinderMove {
+    Forward,
+    Back(Instant),
+}
+
 #[derive(Default)]
 pub(super) struct ActionChecks {
+    finder: Option<FinderMove>,
     pub(super) seek: bool,
     pub(super) steerable: bool,
     pub(super) replan: bool,
@@ -869,13 +882,154 @@ fn targets_window(gesture: &Gesture) -> bool {
     }
 }
 
+// Only Finder's two ends of a single Forward/Back history transition.
+// Native hit testing separately checks the app executable and toolbar ancestry.
+fn finder_button<'a>(c: &Session<'_>, f: &'a Frame, back: bool) -> Option<&'a Target> {
+    if f.window.app != "Finder"
+        || f.window.title.trim().is_empty()
+        || guard::danger(&f.window.title)
+        || f.source != "Accessibility"
+        || !complete_scan(f)
+        || !feedback_safe(c, f)
+        || f.document.is_some()
+        || !f.page_digest.is_empty()
+        || f.x_page.draft
+        || !f.field_digest.is_empty()
+        || !f.field_values.is_empty()
+        || f.targets.iter().any(|t| t.editable || t.protected)
+        || f.scene_signals.iter().any(|t| t.role != "AXStaticText")
+    {
+        return None;
+    }
+    let mut buttons = f.targets.iter().filter(|t| {
+        matches!(
+            t.label.to_ascii_lowercase().as_str(),
+            "back" | "go back" | "forward" | "go forward"
+        )
+    });
+    let t = buttons.next()?;
+    (buttons.next().is_none()
+        && t.role == "AXButton"
+        && t.label
+            .to_ascii_lowercase()
+            .ends_with(if back { "back" } else { "forward" })
+        && !guard::danger(&t.context)
+        && t.rect.y >= f.window.bounds.y
+        && t.rect.y + t.rect.h <= f.window.bounds.y + 76.)
+        .then_some(t)
+}
+
+fn finder_state(f: &Frame) -> String {
+    signature((f.identity(), &f.scene_signals))
+}
+
 impl Run<'_> {
+    async fn check_history_button(&self, frame: &Frame, target: &Target) -> Result<()> {
+        let dev = self.engine.device.clone();
+        let window = frame.window.clone();
+        let target = target.clone();
+        tokio::task::spawn_blocking(move || {
+            dev.check_dialog(&window)?;
+            dev.check_finder_history(&window, &target)
+        })
+        .await?
+    }
+
+    async fn finder_return(
+        &mut self,
+        c: &Session<'_>,
+        mut frame: Frame,
+        checkpoint: FinderCheckpoint,
+    ) -> Result<Value> {
+        let engine = self.engine;
+        self.check_drive_mode()?;
+        ensure!(
+            Instant::now() < checkpoint.expires,
+            "Finder checkpoint expired. No Back sent."
+        );
+        ensure!(
+            engine.preferences() == *c.p && finder_state(&frame) == checkpoint.after,
+            "Finder changed. No Back sent."
+        );
+        let target = finder_button(c, &frame, true).context("No unique Finder Back button.")?;
+        self.check_history_button(&frame, target).await?;
+        let step = Step::new(&format!("Click {}", target.label));
+        let pick = window_pick(&target.id);
+        let action = Action::resolve(&frame, &step, &pick)?;
+        ensure!(
+            action.target == *target
+                && matches!(action.gesture, Gesture::Click)
+                && !guard::commits(&action),
+            "Not a safe Back action."
+        );
+        self.workflow_uncertain = true;
+        self.execute_agent_action(
+            c,
+            &mut frame,
+            &step,
+            &pick,
+            &action,
+            ActionChecks {
+                finder: Some(FinderMove::Back(checkpoint.expires)),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let pin = (frame.window.pid, frame.window.id);
+        let sequence = engine.lock.sequence();
+        let mut verified = true;
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let observed = self
+                .agent_observation(false, Some(pin))
+                .await
+                .context("Back sent once. Could not verify the original window.")?;
+            self.check_drive_mode()?;
+            ensure!(
+                engine.lock.live(self.ticket)
+                    && engine.lock.sequence() == sequence
+                    && engine.preferences() == *c.p,
+                "Back sent once. Verification interrupted."
+            );
+            if let Some(target) = finder_button(c, &observed, false) {
+                verified &= finder_state(&observed) == checkpoint.before
+                    && self.check_history_button(&observed, target).await.is_ok();
+            } else {
+                verified = false;
+            }
+            ensure!(
+                engine.lock.live(self.ticket)
+                    && engine.lock.sequence() == sequence
+                    && engine.preferences() == *c.p,
+                "Back sent once. Verification interrupted."
+            );
+        }
+        let answer = if verified {
+            "Finder Back sent once. The original visible Accessibility state matched twice. Files and hidden state were not checked."
+        } else {
+            "Finder Back sent once. I could not confirm the original visible state twice. Check the window."
+        };
+        self.log(
+            if verified { "verified" } else { "unconfirmed" },
+            "Finder Back",
+            answer,
+            None,
+            None,
+            None,
+        )?;
+        Ok(json!({"answer":answer,"steps":2,"verified":verified,"executed":true}))
+    }
+
     fn apply_correction(
         &mut self,
         window: &WindowInfo,
         correction: Correction,
         history: &mut Vec<String>,
     ) -> (u32, u64) {
+        self.offer_correction = false;
+        if !correction.back() {
+            self.finder_pair = None;
+        }
         self.correction_pin = Some((window.pid, window.id, window.app.clone()));
         history.push(format!(
             "User constraint (no input sent, no approval): {}",
@@ -1463,6 +1617,12 @@ impl Run<'_> {
         for turn in 1..=12 {
             self.ready().await?;
             self.step = count + 1;
+            if self.correction_pin.is_some() {
+                if let Some(checkpoint) = self.finder_pair.take() {
+                    let frame = self.agent_observation(false, expected).await?;
+                    return self.finder_return(c, frame, checkpoint).await;
+                }
+            }
             let observed = if turn == 1 && navigation_first {
                 None
             } else if let Some(prev) = cached_after.take() {
@@ -1603,6 +1763,16 @@ impl Run<'_> {
                         && !f.window.app.is_empty()
                         && feedback_safe(c, f)
                 });
+            if let Some(checkpoint) = &self.finder_pair {
+                if !self.offer_correction
+                    || Instant::now() >= checkpoint.expires
+                    || !observed
+                        .as_ref()
+                        .is_some_and(|f| finder_state(f) == checkpoint.after)
+                {
+                    self.finder_pair = None;
+                }
+            }
             let (mv, suggestion) = if turn == 1 && new_document.is_some() {
                 (
                     AgentMove::OpenApp {
@@ -1682,13 +1852,18 @@ impl Run<'_> {
                     // Only the local execution model is enabled for this checkpoint.
                     drop(next);
                     let nonce = Uuid::new_v4().to_string();
+                    let back_until = self.finder_pair.as_ref().map(|p| p.expires);
                     *engine.checkpoint.lock().unwrap() = Some(PlannerCheckpoint {
                         ticket: self.ticket,
                         id: self.id.clone(),
                         nonce: nonce.clone(),
+                        finder: observed.as_ref().is_some_and(|f| f.window.app == "Finder"),
+                        back_until,
                         queued: None,
                     });
-                    engine.event("agent_checkpoint", json!({"req_id":self.id,"nonce":nonce}));
+                    let mut payload = json!({"req_id":self.id,"nonce":nonce});
+                    finder_hint(&mut payload, back_until);
+                    engine.event("agent_checkpoint", payload);
                     let planned = planner.await;
                     // Typing pauses the ticket. Keep the draft open until explicit
                     // Resume, even on planner failure. Run::drop closes it on Stop.
@@ -2221,6 +2396,12 @@ impl Run<'_> {
                 "Already sent this action once. I stopped before repeating it."
             );
             *sent += 1;
+            let forward = count == 0
+                && mac
+                && self.offer_correction
+                && matches!(action.gesture, Gesture::Click)
+                && finder_button(c, &f, false) == Some(&action.target)
+                && self.check_history_button(&f, &action.target).await.is_ok();
             let result = match self
                 .execute_agent_action(
                     c,
@@ -2229,6 +2410,7 @@ impl Run<'_> {
                     &pick,
                     &action,
                     ActionChecks {
+                        finder: forward.then_some(FinderMove::Forward),
                         joined,
                         tabs: before_tabs.clone(),
                         seek: false,
@@ -2337,6 +2519,27 @@ impl Run<'_> {
             // Landing on another page is also an answer.
             if commits && !last_verified && guard::same_page(&f, &after_frame) {
                 unresolved = Some(here);
+            }
+            self.finder_pair = None;
+            // The risk guard treats “Forward” as a possible send. Preserve its
+            // review and unresolved checks. Only the native Finder toolbar pair
+            // verified at dispatch can establish this navigation transition.
+            if forward
+                && last_verified
+                && unresolved.is_none()
+                && here == (after_frame.window.pid, after_frame.window.id)
+                && after_frame.window.bounds == f.window.bounds
+                && after_frame.window.title != f.window.title
+            {
+                if let Some(back) = finder_button(c, &after_frame, true) {
+                    if self.check_history_button(&after_frame, back).await.is_ok() {
+                        self.finder_pair = Some(FinderCheckpoint {
+                            before: finder_state(&f),
+                            after: finder_state(&after_frame),
+                            expires: Instant::now() + Duration::from_secs(REVIEW_TTL),
+                        });
+                    }
+                }
             }
             let next_window = (after_frame.window.pid, after_frame.window.id);
             let unchanged = after_frame.content_identity() == f.content_identity();
@@ -2474,6 +2677,7 @@ impl Run<'_> {
         pick: &Pick,
         action: &Action,
         ActionChecks {
+            finder,
             joined,
             tabs,
             seek,
@@ -2580,12 +2784,23 @@ impl Run<'_> {
             expires: review_expiry(),
         };
         let deadline = if let Verdict::Confirm(reason) = &verdict {
-            let card = make_card(&self.id, reason);
+            let mut card = make_card(&self.id, reason);
+            if matches!(finder, Some(FinderMove::Back(_))) {
+                card.reason =
+                    "Click Finder Back once and stop. Only visible controls can be compared."
+                        .into();
+            }
             self.log("review", &title, reason, Some(f), Some(pick), Some(rect))?;
             let waiting = Instant::now();
-            let deadline = if self.offer_correction {
-                self.wait_for_review(card, None, ReviewKind::Agent, None)
+            let deadline = if let Some(FinderMove::Back(expires)) = finder {
+                self.wait_for_review(card, None, ReviewKind::Standard, Some(expires))
                     .await?
+            } else if self.offer_correction {
+                let kind = ReviewKind::Agent {
+                    finder: f.window.app == "Finder",
+                    back_until: self.finder_pair.as_ref().map(|p| p.expires),
+                };
+                self.wait_for_review(card, None, kind, None).await?
             } else {
                 self.review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)))
                     .await?
@@ -2636,6 +2851,10 @@ impl Run<'_> {
             && self.mode == Mode::Drive
             && self.confirmed_window.is_some()
             && matches!(&verdict, Verdict::Confirm(reason) if reason == guard::INSERT_TEXT);
+        ensure!(
+            finder.is_none() || deadline.is_some(),
+            "Finder history requires review."
+        );
         let finish_bound = self.finish.is_some();
         let area_sequence = self.reviewed_area.as_ref().map(|_| engine.lock.sequence());
         let (latest, refresh) = self
@@ -2657,6 +2876,15 @@ impl Run<'_> {
                     if let Some(sequence) = area_sequence {
                         ensure!(engine.lock.sequence() == sequence && engine.preferences() == *c.p
                             && latest.window == f.window, "Review interrupted. No click sent.");
+                    }
+                    if let Some(direction) = finder {
+                        let back = matches!(direction, FinderMove::Back(_));
+                        ensure!(
+                            finder_button(c, latest, back) == Some(&action.target)
+                                && finder_state(latest) == finder_state(f)
+                                && engine.preferences() == *c.p,
+                            "Finder changed. No click sent."
+                        );
                     }
                     if finish_bound {
                         ensure!(latest.source == f.source && latest.targets == f.targets
@@ -2848,9 +3076,18 @@ impl Run<'_> {
                 return dev.press_chrome_close(&latest.window, None, &expected, &lock, t);
             }
             let mut endpoint = None;
-            if seek || direct_gesture {
+            if seek || direct_gesture || finder.is_some() {
                 let sequence = lock.sequence();
                 dev.check_dialog(&latest.window)?;
+                if let Some(direction) = finder {
+                    dev.check_finder_history(&latest.window, &a.target)?;
+                    if let FinderMove::Back(expires) = direction {
+                        ensure!(
+                            Instant::now() < expires,
+                            "Finder checkpoint expired. No Back sent."
+                        );
+                    }
+                }
                 if direct_gesture && !matches!(a.gesture, Gesture::Shortcut { .. }) {
                     if let Gesture::Drag { to } = a.gesture {
                         let mut hits = latest.targets.iter().filter(|target| target.rect == to);

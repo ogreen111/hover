@@ -751,6 +751,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_front_window(&self) -> Option<(u32, u64)> {
         None
     }
+    fn check_finder_history(&self, _window: &WindowInfo, _target: &Target) -> Result<()> {
+        anyhow::bail!("Cannot verify the Finder toolbar.")
+    }
     /// Require a native hit on the reviewed control, not just its window.
     fn check_gesture_target(&self, _window: &WindowInfo, _target: &Target) -> Result<()> {
         anyhow::bail!("Cannot confirm the control under the pointer.")

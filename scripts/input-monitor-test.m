@@ -77,6 +77,26 @@ static AXError fixtureTimeout(AXUIElementRef el, float seconds) {
     if (((__bridge NSDictionary *)el)[@"system"]) defaultTimeout = seconds;
     return kAXErrorSuccess;
 }
+#import <libproc.h>
+static NSDictionary *fixtureHit;
+static AXError fixturePosition(AXUIElementRef system, float x, float y, AXUIElementRef *hit) {
+    (void)system; (void)x; (void)y;
+    if (!fixtureHit) return kAXErrorNoValue;
+    *hit = (AXUIElementRef)CFBridgingRetain(fixtureHit);
+    return kAXErrorSuccess;
+}
+static AXError fixturePid(AXUIElementRef element, pid_t *pid) {
+    (void)element;
+    *pid = 42;
+    return kAXErrorSuccess;
+}
+static int fixturePath(int pid, void *path, uint32_t size) {
+    return pid == 42 ? (int)strlcpy(path, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", size) : 0;
+}
+#define AXUIElementGetTypeID CFDictionaryGetTypeID
+#define AXUIElementCopyElementAtPosition fixturePosition
+#define AXUIElementGetPid fixturePid
+#define proc_pidpath fixturePath
 #define AXUIElementCopyAttributeValue fixtureAttribute
 #define AXUIElementCopyMultipleAttributeValues fixtureAttributes
 #define AXUIElementSetAttributeValue fixtureSet
@@ -480,8 +500,43 @@ static void checkTypingField(void) {
     assert(fieldAccepts(old, CGRectMake(0, 0, 1, 1), outside)); // Hidden editor field.
 }
 
+// Synthetic toolbar with a separate Search field. The runtime separately
+// refuses a checkpoint whenever the scan exposes an editable field.
+static void checkFinderToolbar(void) {
+    CGPoint pos = CGPointMake(20, 12);
+    CGSize size = CGSizeMake(30, 24);
+    NSMutableDictionary *toolbar = [@{@"AXRole": @"AXToolbar", @"AXParent": @{@"AXRole": @"AXWindow"}} mutableCopy];
+    NSMutableDictionary *group = [@{@"AXRole": @"AXGroup", @"AXParent": toolbar} mutableCopy];
+    NSDictionary *search = @{@"AXRole": @"AXTextField", @"AXSubrole": @"AXSearchField"};
+    NSDictionary *peer = @{@"AXRole": @"AXButton", @"AXDescription": @"Go Forward", @"AXEnabled": @NO};
+    fixtureHit = @{@"AXRole": @"AXButton", @"AXDescription": @"Go Back", @"AXEnabled": @YES,
+                   @"AXParent": group, @"AXPosition": CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &pos)),
+                   @"AXSize": CFBridgingRelease(AXValueCreate(kAXValueCGSizeType, &size))};
+    toolbar[@"AXChildren"] = @[group, search];
+    group[@"AXChildren"] = @[fixtureHit, peer];
+    assert(rd_gesture_target(42, "AXButton", "Go Back", 20, 12, 30, 24, true));
+    toolbar[@"AXRole"] = @"AXGroup";
+    assert(!rd_gesture_target(42, "AXButton", "Go Back", 20, 12, 30, 24, true));
+    toolbar[@"AXRole"] = @"AXToolbar";
+    group[@"AXChildren"] = @[fixtureHit, peer, search];
+    assert(!rd_gesture_target(42, "AXButton", "Go Back", 20, 12, 30, 24, true));
+    [group removeAllObjects];
+    [toolbar removeAllObjects];
+    fixtureHit = nil;
+}
+
 int main(void) {
     @autoreleasepool {
+        NSArray *peer = readAttributes((__bridge AXUIElementRef)@{
+            @"AXRole": @"AXButton", @"AXDescription": @"Go Back", @"AXEnabled": @NO
+        });
+        assert(finderHistoryPair(@"Forward", peer));
+        assert(!finderHistoryPair(@"Back", peer));
+        assert(!finderHistoryPair(@"Forward", nil));
+        NSMutableArray *enabled = [peer mutableCopy];
+        enabled[7] = @YES;
+        assert(!finderHistoryPair(@"Forward", enabled));
+        checkFinderToolbar();
         checkMovement();
         alarm(20);
         checkWindows();

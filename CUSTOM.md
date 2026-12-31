@@ -1107,4 +1107,12 @@ During a typed Safety task with Device only and the Local model, use **Change** 
 
 Typing in the floating bar pauses the task. Press Enter or select **Change**. While Hover checks the change, **Resume** is disabled and **Stop** remains available. Once you see **Queued**, select **Resume** to continue. If the change is declined, edit it and try again. Resume without submitting to discard the draft and continue the original task. Stop cancels the task.
 
-The general planner accepts one change per run, before the first input or after a verified step. It keeps the original goal, prior actions and repeat limits. A change cannot launch an app or URL, approve input, undo a step, or replace a finish condition. Voice, connected clients and unconfirmed steps cannot use this control. If the field closes before you submit, the draft is discarded.
+The general planner accepts one change per run, before the first input or after a verified step. It keeps the original goal, prior actions and repeat limits. A change cannot launch an app or URL, approve input, perform general undo, or replace a finish condition. Voice, connected clients and unconfirmed steps cannot use this control. If the field closes before you submit, the draft is discarded.
+
+### Phase 148 — Return to the previous Finder view
+
+When **Change or Go back** appears, type “Go back” or “Undo that step” using the correction controls above. This replaces the pending action. Review **Back** separately. Hover clicks it once and ends the run.
+
+This option lasts up to 45 seconds after the first action in a typed local Safety run. It requires one reviewed Finder toolbar Forward click between two distinct folder titles in the same window. The English Back and Forward buttons must form a pair with only Forward enabled before the click and only Back enabled afterward. Missing native evidence, ambiguous controls, editable fields (including a visible editable Search field) or a changed window prevent the return. Use one request by itself. “Go back, please.” is accepted. “Go back and click Share” is refused.
+
+Hover keeps only in-memory fingerprints for this comparison. Two fresh Accessibility reads must match the original visible state. A match cannot establish file contents, hidden state or changes on disk. Hover never retries Back, sends Command-Z, presses Escape or dismisses a sheet for this request.

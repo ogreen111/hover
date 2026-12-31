@@ -69,6 +69,7 @@ extern "C" {
         y: f64,
         w: f64,
         h: f64,
+        finder_history: bool,
     ) -> bool;
     fn rd_check_dialog(pid: i32, wid: u32, app: *const c_char) -> bool;
     fn rd_selected_text(pid: i32, wid: u32, app: *const c_char) -> *mut c_char;
@@ -423,6 +424,28 @@ fn same_destination(win: &WindowInfo, current: &WindowInfo) -> bool {
                 && (current.title.is_empty()
                     || steady_title(&current.title) == steady_title(&win.title))))
 }
+fn check_control_hit(window: &WindowInfo, target: &Target, finder_history: bool) -> Result<()> {
+    let r = target.rect;
+    let role = CString::new(target.role.as_str())?;
+    let label = CString::new(target.label.as_str())?;
+    ensure!(
+        unsafe {
+            rd_gesture_target(
+                i32::try_from(window.pid)?,
+                role.as_ptr(),
+                label.as_ptr(),
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                finder_history,
+            )
+        },
+        "The control is covered, clipped or changed. No gesture sent."
+    );
+    Ok(())
+}
+
 fn needs_pointer(gesture: &Gesture) -> bool {
     !matches!(gesture, Gesture::Enter | Gesture::Shortcut { .. })
 }
@@ -1519,25 +1542,11 @@ impl DesktopDriver for Native {
         );
         Ok(rgb)
     }
+    fn check_finder_history(&self, window: &WindowInfo, target: &Target) -> Result<()> {
+        check_control_hit(window, target, true)
+    }
     fn check_gesture_target(&self, window: &WindowInfo, target: &Target) -> Result<()> {
-        let r = target.rect;
-        let role = CString::new(target.role.as_str())?;
-        let label = CString::new(target.label.as_str())?;
-        ensure!(
-            unsafe {
-                rd_gesture_target(
-                    i32::try_from(window.pid)?,
-                    role.as_ptr(),
-                    label.as_ptr(),
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                )
-            },
-            "The control is covered, clipped or changed. No gesture sent."
-        );
-        Ok(())
+        check_control_hit(window, target, false)
     }
     fn check_dialog(&self, window: &WindowInfo) -> Result<()> {
         const BLOCKED: &str = "Close any dialog or sheet and focus the original window.";

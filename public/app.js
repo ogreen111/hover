@@ -757,7 +757,11 @@ function agentCheckpoint(payload) {
   button.nonceId = payload.closed ? null : payload.nonce
   if (!payload.closed) button.taskId = payload.req_id
   button.textContent = 'Change'
-  input.placeholder = 'Change next step'
+  const delay = payload.finderBack === true && !payload.closed ? payload.finderBackExpires - Date.now() : 0
+  input.placeholder = delay > 0 ? 'Change or Go back' : 'Change next step'
+  if (delay > 0) setTimeout(() => {
+    if (active() && !button.queued) input.placeholder = 'Change next step'
+  }, delay)
   input.title = 'Type one constraint, press Enter, then select Resume.'
   input.hidden = button.hidden = !!payload.closed
   fitPill()
@@ -790,11 +794,12 @@ function agentCheckpoint(payload) {
       input.title = 'Change queued for the next planner turn.'
       input.placeholder = state.state === 'paused' ? 'Select Resume' : 'Waiting for planner'
       button.textContent = 'Queued'
-    } catch {
+    } catch (error) {
       if (!active()) return
       input.disabled = button.disabled = false
       button.textContent = 'Retry'
-      input.title = 'Change declined. Use one non-sensitive constraint within 128 UTF-8 bytes.'
+      input.title = typeof error === 'string' && error.includes('Finder') ? error
+        : 'Change declined. Use one non-sensitive constraint within 128 UTF-8 bytes.'
       input.focus()
     } finally {
       if (button.nonceId === payload.nonce) resume.disabled = false
@@ -1823,7 +1828,18 @@ function displayReview(card) {
   const correcting = card.correctable === true
   change.textContent = correcting ? 'Change step' : 'Change target'
   find.textContent = correcting ? 'Apply change' : findLaunch ? 'Review change' : 'Find instead'
-  target.placeholder = correcting ? 'Sort by lowest price' : findLaunch ? 'Control name only' : 'Settings or Export in the top right'
+  const canGoBack = () => correcting && card.finderBack === true && Date.now() < card.finderBackExpires
+  const backHint = 'Enter a constraint or type “Go back” to review Finder Back once.'
+  const constraintHint = 'Skip this action and give the local model one constraint. Review the next action separately.'
+  function expireBack() {
+    if (reviewId !== card.nonce || canGoBack()) return
+    target.placeholder = 'Sort by lowest price'
+    if (editingTarget && $('#reason').textContent === backHint) $('#reason').textContent = constraintHint
+  }
+  if (canGoBack()) setTimeout(expireBack, card.finderBackExpires - Date.now())
+  target.placeholder = correcting
+    ? canGoBack() ? 'Change or Go back' : 'Sort by lowest price'
+    : findLaunch ? 'Control name only' : 'Settings or Export in the top right'
   change.hidden = manual || picking || (!correcting && card.steerable !== true)
   takeover.hidden = manual || picking || card.takeover !== true
   resume.hidden = !manual
@@ -1903,7 +1919,7 @@ function displayReview(card) {
     target.hidden = find.hidden = false
     $('#action-title').textContent = $('#action-title').title = change.textContent
     $('#reason').textContent = correcting
-      ? 'Skip this action and give the local model one constraint. Review the next action separately.'
+      ? canGoBack() ? backHint : constraintHint
       : findLaunch
         ? 'Enter a new name for the same app, control type and area. Review the change before opening the app.'
         : 'Find instead skips the pending click. Enter one destination without a “via” path.'
@@ -1935,11 +1951,11 @@ function displayReview(card) {
     try {
       if (correcting) await send('correct_agent', { req_id: card.req_id, nonce: card.nonce, text: destination })
       else await send('redirect_navigation', { nonce: card.nonce, destination })
-    } catch {
+    } catch (error) {
       if (reviewId !== card.nonce) return
       confirmed = false
       $('#reason').textContent = correcting
-        ? 'Change declined. Use one non-sensitive constraint within 128 UTF-8 bytes or cancel.'
+        ? typeof error === 'string' && error.includes('Finder') ? error : 'Change declined. Use one non-sensitive constraint within 128 UTF-8 bytes or cancel.'
         : findLaunch
           ? 'Enter just the control name. Leave out the app, type and area.'
           : 'Could not change the target. Check the destination or cancel.'
@@ -1966,6 +1982,7 @@ function displayReview(card) {
   clearInterval(reviewTimer)
   function tick() {
     if (card.nonce !== reviewId) return
+    if (correcting && card.finderBack === true) expireBack()
     const milliseconds = reviewExpires - Date.now()
     const remaining = Math.ceil(milliseconds / 1000)
     $('.confirm-card').style.setProperty(

@@ -305,7 +305,7 @@ pub fn understand(intent: &str, confidence: f64, plan: bool, said: &str) -> Unde
 fn review_deadline(now: Instant, until: Option<Instant>) -> Result<Instant> {
     let normal = now + Duration::from_secs(REVIEW_TTL);
     let deadline = until.map_or(normal, |end| end.min(normal));
-    ensure!(now < deadline, "Watch expired before approval.");
+    ensure!(now < deadline, "Review expired before approval.");
     Ok(deadline)
 }
 
@@ -317,6 +317,30 @@ fn review_expiry() -> i64 {
 pub type Sink = Arc<dyn Fn(&str, Value) + Sync + Send>;
 pub const REVIEW_TTL: u64 = 45;
 struct Correction(String);
+impl Correction {
+    fn back(&self) -> bool {
+        static BACK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)^(?:actually(?:\s*,\s*|\s+))?(?:(?:can|could|would)\s+you\s+)?(?:please(?:\s*,\s*|\s+))?(?:go\s+back|undo\s+that\s+step)(?:(?:\s*,\s*|\s+)please)?\s*[.!?]*$").unwrap()
+        });
+        BACK.is_match(&self.0)
+    }
+
+    fn validate_back(&self, finder: bool, until: Option<Instant>, now: Instant) -> Result<()> {
+        if self.back() {
+            let end = until.context("No verified Finder step to go back to.")?;
+            ensure!(now < end, "Finder checkpoint expired. No Back sent.");
+        } else if finder {
+            static AMBIGUOUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:go\s*)?(?:back(?:wards?)?|un[\s-]*do|revert|reverse|previous|return|roll\s*back)(?:$|[^a-z0-9])").unwrap()
+            });
+            ensure!(
+                !AMBIGUOUS.is_match(&self.0),
+                "Use Go back alone for a verified Finder step. No Back sent."
+            );
+        }
+        Ok(())
+    }
+}
 
 impl std::fmt::Debug for Correction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -330,11 +354,38 @@ impl std::fmt::Display for Correction {
 }
 impl std::error::Error for Correction {}
 
+fn finder_hint(payload: &mut Value, until: Option<Instant>) {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let remaining = until.map_or(0, |end| {
+        end.saturating_duration_since(Instant::now()).as_millis()
+    });
+    payload["finderBack"] = json!(remaining > 0);
+    payload["finderBackExpires"] = json!(now as i64 + remaining as i64);
+}
+
 struct PlannerCheckpoint {
     ticket: u64,
     id: String,
     nonce: String,
+    finder: bool,
+    back_until: Option<Instant>,
     queued: Option<Correction>,
+}
+
+impl PlannerCheckpoint {
+    fn queue(&mut self, correction: Correction, now: Instant) -> Result<()> {
+        correction.validate_back(self.finder, self.back_until, now)?;
+        self.queued = Some(correction);
+        Ok(())
+    }
+}
+
+fn validate_review(nonce: &str, expected: &str, deadline: Instant, now: Instant) -> Result<()> {
+    ensure!(
+        nonce == expected && now < deadline,
+        "Approval expired or incorrect"
+    );
+    Ok(())
 }
 
 enum ReviewReply {
@@ -348,7 +399,10 @@ enum ReviewReply {
 
 #[derive(PartialEq)]
 enum ReviewKind {
-    Agent,
+    Agent {
+        finder: bool,
+        back_until: Option<Instant>,
+    },
     Standard,
     VoiceNavigation,
     FindLaunch,
@@ -378,7 +432,8 @@ impl Pending {
         ) {
             payload["steerable"] = Value::Bool(true);
             payload["takeover"] = Value::Bool(true);
-        } else if self.kind == ReviewKind::Agent {
+        } else if let ReviewKind::Agent { back_until, .. } = self.kind {
+            finder_hint(&mut payload, back_until);
             payload["correctable"] = Value::Bool(true);
         } else if self.kind == ReviewKind::FindLaunch {
             payload["steerable"] = Value::Bool(true);
@@ -451,6 +506,7 @@ struct Run<'a> {
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
     offer_correction: bool,
+    finder_pair: Option<agent::FinderCheckpoint>,
     correction_pin: Option<(u32, u64, String)>,
     // Local samples never enter a Frame, planner request or receipt.
     reviewed_area: Option<agent::ReviewedArea>,
@@ -2136,16 +2192,18 @@ impl Runtime {
             Some((prefix, rest)) if prefix.eq_ignore_ascii_case("actually") => rest.trim(),
             _ => text,
         };
-        ensure!(
-            !constraint.is_empty()
-                && !constraint
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|word| word.eq_ignore_ascii_case("undo"))
-                && !constraint.contains("[private]"),
-            "Enter one constraint. Undo is unavailable."
-        );
-        tasks::navigate::Redirect::parse(constraint, redactor)?;
         let correction = Correction(constraint.to_owned());
+        if !correction.back() {
+            ensure!(
+                !constraint.is_empty()
+                    && !constraint
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| word.eq_ignore_ascii_case("undo"))
+                    && !constraint.contains("[private]"),
+                "Enter one constraint or use Undo that step alone at a verified Finder checkpoint."
+            );
+            tasks::navigate::Redirect::parse(constraint, redactor)?;
+        }
         if let Some(slot) = self.checkpoint.lock().unwrap().as_mut() {
             ensure!(
                 slot.id == id
@@ -2154,8 +2212,7 @@ impl Runtime {
                     && self.lock.running_or_paused(slot.ticket),
                 "Checkpoint expired."
             );
-            slot.queued = Some(correction);
-            return Ok(());
+            return slot.queue(correction, Instant::now());
         }
         self.reply_to_review(nonce, ReviewReply::Correct(id.into(), correction))
     }
@@ -2204,10 +2261,13 @@ impl Runtime {
         let mut pending = self.pending.lock().unwrap();
         let item = pending.as_ref().context("No pending action")?;
         match &reply {
-            ReviewReply::Correct(id, _) => ensure!(
-                item.kind == ReviewKind::Agent && item.card.req_id == *id,
-                "This review cannot be changed."
-            ),
+            ReviewReply::Correct(id, edit) => {
+                let ReviewKind::Agent { finder, back_until } = item.kind else {
+                    bail!("This review cannot be changed.");
+                };
+                ensure!(item.card.req_id == *id, "This review cannot be changed.");
+                edit.validate_back(finder, back_until, Instant::now())?;
+            }
             ReviewReply::Cancel => {}
             ReviewReply::Window(index) => ensure!(
                 item.kind == ReviewKind::Standard && *index < item.windows.len(),
@@ -2233,10 +2293,7 @@ impl Runtime {
                 "This action cannot be redirected."
             ),
         }
-        ensure!(
-            item.card.nonce == nonce && Instant::now() < item.deadline,
-            "Approval expired or incorrect"
-        );
+        validate_review(nonce, &item.card.nonce, item.deadline, Instant::now())?;
         let item = pending.take().unwrap();
         drop(pending);
         // Take the card down before waking the step. The step may already be
@@ -2943,6 +3000,7 @@ impl Runtime {
             finish: None,
             typed_local: false,
             offer_correction: false,
+            finder_pair: None,
             correction_pin: None,
             reviewed_area: None,
         };
@@ -6090,6 +6148,44 @@ impl Run<'_> {
 #[cfg(test)]
 mod asset_tests {
     use super::*;
+    #[test]
+    fn phase148_queue_and_approval_expire_at_boundary() {
+        let end = Instant::now();
+        let before = end - Duration::from_millis(1);
+        let mut slot = PlannerCheckpoint {
+            ticket: 1,
+            id: "test".into(),
+            nonce: "point".into(),
+            finder: true,
+            back_until: Some(end),
+            queued: None,
+        };
+        assert!(slot
+            .queue(Correction("Actually go back.".into()), end)
+            .is_err());
+        assert!(slot.queued.is_none());
+        slot.queue(Correction("Go back please".into()), before)
+            .unwrap();
+        assert!(slot.queued.unwrap().back());
+        let deadline = review_deadline(before, Some(end)).unwrap();
+        assert!(validate_review("back", "back", deadline, before).is_ok());
+        assert!(validate_review("back", "back", deadline, end).is_err());
+        assert!(Correction("Sort by backup date".into())
+            .validate_back(true, Some(end), end)
+            .is_ok());
+        assert!(Correction("go back then click".into())
+            .validate_back(true, Some(end), end)
+            .is_err());
+        assert!(Correction("go back to settings".into())
+            .validate_back(false, None, end)
+            .is_ok());
+        assert_eq!(review_deadline(before, Some(end)).unwrap(), end);
+        assert!(review_deadline(end, Some(end))
+            .unwrap_err()
+            .to_string()
+            .contains("Review expired"));
+    }
+
     #[test]
     fn phase88_second_review_cannot_outlast_watch_or_normal_approval() {
         let now = Instant::now();
