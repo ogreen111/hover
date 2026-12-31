@@ -485,7 +485,7 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             }
             let label = label.strip_prefix("the ").unwrap_or(label);
             if text.contains(char::is_control) || invalid_route_label(label)
-                || guard::danger(label) || label.starts_with("text ")
+                || guard::danger(label)
                 || label.rsplit_once(" in ").is_some_and(|(_, app)| navigation::application(app).is_some())
                 || label.split_whitespace().any(|w| w == "or")
             {
@@ -2178,7 +2178,7 @@ fn phase118_window_questions_do_not_allow_a_path_or_action() {
     }
     assert!(parse("Where is New Hartford?").is_none());
     assert!(matches!(parse("Where is Sign In in this window?"), Some(Task::Invalid(_))));
-    for label in ["Zoom In", "Save As", "Save As PDF", "Log In with Google", "Save As a Copy"] {
+    for label in ["Zoom In", "Save As", "Save As PDF", "Log In with Google", "Save As a Copy", "Text Size", "Text Color"] {
         let goal = format!("Where is {label} in this window?");
         let Some(Task::Navigate(routes)) = parse(&goal) else { panic!("{goal}") };
         assert_eq!(routes[0].destination, label.to_lowercase());
