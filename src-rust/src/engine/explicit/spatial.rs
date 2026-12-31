@@ -575,8 +575,24 @@ impl Run<'_> {
             guide.watch,
             Watch::Overview | Watch::Changes { .. } | Watch::Until(_)
         ) {
+            let spoken_control = self.origin == super::Origin::Voice
+                && self.chat.is_some()
+                && matches!(guide.watch, Watch::Until(_))
+                && guide.app.is_none()
+                && guide.then_find.is_none()
+                && !guide.visual
+                && guide.alternative.is_none();
+            if spoken_control {
+                ensure!(self.mode == Mode::Drive, "Use Safety mode for a timed watch during a call.");
+                let limit = crate::voice::tool_limit(c.p.voice).as_secs() / 60;
+                let unit = if limit == 1 { "minute" } else { "minutes" };
+                ensure!(
+                    seconds <= limit * 60,
+                    "I can watch for up to {limit} {unit} during this call. Type longer requests in Hover."
+                );
+            }
             ensure!(
-                self.origin == super::Origin::Local,
+                self.origin == super::Origin::Local || spoken_control,
                 "Ask about this window locally."
             );
         }

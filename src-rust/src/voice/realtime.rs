@@ -2596,6 +2596,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phase97_timed_control_watch_is_scoped_to_the_call() {
+        use crate::model::Mode;
+        let lab = phase57_lab();
+        let chat = phase57_chat(&lab);
+        let goal = "Watch this window until the Preview button appears in the top left";
+        for mode in [Mode::Guide, Mode::DryRun, Mode::Yolo, Mode::Background] {
+            *lab.rt.mode.lock().unwrap() = mode;
+            assert!(lab.rt.voice_desktop(goal, &chat).await.is_err());
+        }
+        *lab.rt.mode.lock().unwrap() = Mode::Drive;
+        for rejected in [
+            "Watch this window until the Preview button or the Preview link appears",
+            "Watch this window until the Preview button appears for six minutes",
+            "Open Notes and watch this window until the Preview button appears",
+        ] {
+            assert!(lab.rt.voice_desktop(rejected, &chat).await.is_err());
+            assert!(lab.rt.card().is_none());
+        }
+        lab.rt.prefs.write().unwrap().screen = false;
+        assert!(lab.rt.voice_desktop(goal, &chat).await.is_err());
+        lab.rt.prefs.write().unwrap().screen = true;
+        for (service, minutes) in [
+            (crate::settings::Speech::Fish, 2),
+            (crate::settings::Speech::FishRealtime, 5),
+        ] {
+            lab.rt.prefs.write().unwrap().voice = service;
+            let long = format!("{goal} for {minutes} minutes");
+            let error = lab.rt.voice_desktop(&long, &chat).await.unwrap_err();
+            assert!(error.to_string().contains("during this call"), "{error}");
+        }
+        let answer = phase61_find(lab, goal).await;
+        assert_eq!(answer["area"], "top left", "{answer}");
+        assert_eq!(answer["verified"], true);
+        assert_eq!(answer["executed"], false);
+    }
+
+    #[tokio::test]
     async fn phase57_voice_rejects_mismatches_and_other_routes() {
         let lab = navigation_lab();
         let chat = phase57_chat(&lab);

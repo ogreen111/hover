@@ -915,3 +915,9 @@ Review each proposed button separately. Hover stops after two steps or sooner if
 Select one short line in a standard TextEdit document. In Safety mode on Mac, type **Copy the selected text from TextEdit to a new Apple note** or **Copy selected text from TextEdit to a new reminder**. The selection must be accessible and pass the same checks as a Preview selection.
 
 Review the text before approving. Notes and Reminders may sync with other devices. Hover checks the window and selection again before writing once. It leaves the document and clipboard alone. Decline to cancel. Guide and Dry Run show the route without reading the selection.
+
+### Phase 97 — Start a timed control watch during a call
+
+During a Hover call on Mac, say **Watch this window until the Preview button appears in the bottom left for one minute**. Use Safety mode with **Read the active window** enabled. Keep the window in front. Hover uses local accessibility data and points after two matching reads. It never clicks. Say **Watch for the Details button instead** to change targets between reads. The original timer keeps running.
+
+The default is one minute. Fish Live 3 allows one minute and the other call modes allow up to four. Type a request for up to five minutes. Only one named control in the current window is supported during a call. Type requests for text, image changes, pairs of controls or opening another app.
