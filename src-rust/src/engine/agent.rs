@@ -1072,6 +1072,7 @@ impl Run<'_> {
                     spans: f.spans.clone(),
                     document: f.document,
                     x_page: f.x_page.clone(),
+                    page_digest: String::new(),
                     field_values: f.field_values.clone(),
                     field_digest: f.field_digest.clone(),
                     blank_textedit: f.blank_textedit,

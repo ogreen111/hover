@@ -142,6 +142,9 @@ pub struct Frame {
     pub document: Option<Rect>,
     #[serde(skip)]
     pub x_page: XPage,
+    /// Local-only identity of a single visible web area.
+    #[serde(skip)]
+    pub page_digest: String,
     #[serde(skip)]
     pub observation_ms: f64,
     #[serde(skip)]

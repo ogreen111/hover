@@ -670,6 +670,11 @@ impl Run<'_> {
             );
             if timed_watch {
                 ensure!(
+                    (f.document.is_none() && !navigation::is_browser(&f.window.app))
+                        || (f.document.is_some() && !f.page_digest.is_empty()),
+                    "Cannot verify a single web page. Watch stopped."
+                );
+                ensure!(
                     !scene::Scene::read(&f, "").dialog(),
                     "Close the dialog or sheet and try again."
                 );
@@ -733,6 +738,7 @@ impl Run<'_> {
                         } else {
                             before.window.bounds == f.window.bounds && before.document == f.document
                         })
+                        && (!timed_watch || before.page_digest == f.page_digest)
                         && before.x_page.url == f.x_page.url
                         && (guide.visual || before.source == f.source),
                     "Window changed during inspection."

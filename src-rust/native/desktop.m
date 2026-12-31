@@ -1912,6 +1912,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         NSMutableArray *values = [NSMutableArray new];
         NSDictionary *document = nil;
         NSString *xURL = @"";
+        NSString *pageDigest = @"";
         NSUInteger documentDepth = 0;
         NSMutableArray *links = [NSMutableArray new], *pageText = [NSMutableArray new];
         NSMutableArray *postEngagement = [NSMutableArray new];
@@ -1966,6 +1967,20 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             NSString *href = v.count > 11 && [v[11] isKindOfClass:NSURL.class]
                                  ? [v[11] absoluteString]
                                  : (v.count > 11 ? validText(v[11]) : @"");
+            // Pin a single web area without exporting its address. Use the full
+            // AXURL here because validText shortens long strings for display.
+            if ([role isEqualToString:@"AXWebArea"] && visible) {
+                id url = v.count > 11 ? v[11] : nil;
+                NSString *address = [url isKindOfClass:NSURL.class] ? [url absoluteString] :
+                                    ([url isKindOfClass:NSString.class] ? url : nil);
+                NSData *bytes = [address dataUsingEncoding:NSUTF8StringEncoding];
+                pageDigest = @"";
+                if (!document && bytes.length && bytes.length <= UINT32_MAX) {
+                    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+                    CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, hash);
+                    pageDigest = [[NSData dataWithBytes:hash length:sizeof hash] base64EncodedStringWithOptions:0];
+                }
+            }
             if (!document && [role isEqualToString:@"AXWebArea"] && visible) {
                 document = box(r);
                 documentDepth = stack.count;
@@ -2046,6 +2061,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"targets" : targets,
             @"scene_signals" : signals,
             @"document" : document ?: NSNull.null,
+            @"page_digest" : pageDigest,
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
                         @"post_engagement":postEngagement},
             @"spans" : spans,
