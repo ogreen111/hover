@@ -850,6 +850,17 @@ enum Outcome {
 }
 
 // Only return fixed messages. Device errors may contain private window data.
+// Frame::index assigns IDs by list position. Compare only unique matches in
+// pinned observations, never use this to authorize a click.
+fn same_observation(a: &Target, b: &Target) -> bool {
+    a.role == b.role
+        && a.label == b.label
+        && a.context == b.context
+        && a.rect == b.rect
+        && a.editable == b.editable
+        && a.protected == b.protected
+}
+
 fn verification_reason(error: anyhow::Error) -> String {
     let cause = error.to_string();
     let reason = match cause.as_str() {
@@ -1137,7 +1148,8 @@ impl Run<'_> {
             let destination = if let Some(expected) = &anchor {
                 let mut controls = f.targets.iter().filter(|t| name(t) == route.destination);
                 ensure!(
-                    controls.next() == Some(expected) && controls.next().is_none(),
+                    controls.next().is_some_and(|t| same_observation(t, expected))
+                        && controls.next().is_none(),
                     "The expected control did not stay visible."
                 );
                 route
@@ -1172,7 +1184,7 @@ impl Run<'_> {
                         "Expected control is unclear."
                     }
                 );
-                if previous.as_ref() == Some(t) {
+                if previous.as_ref().is_some_and(|old| same_observation(old, t)) {
                     if route.after_expect.is_some() && anchor.is_none() {
                         anchor = Some(t.clone());
                         previous = None;

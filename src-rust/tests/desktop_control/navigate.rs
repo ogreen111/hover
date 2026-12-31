@@ -3472,6 +3472,34 @@ async fn phase93_verifies_preferences_then_finds_general_on_two_fresh_reads() {
 }
 
 #[tokio::test]
+async fn phase93_reindexing_is_harmless_but_a_moved_anchor_stops_navigation() {
+    for moved in [false, true] {
+        let first = view(&["Preferences"]);
+        let mut last = view(&["Preferences", "General"]);
+        if moved {
+            last.targets[0].rect.x += 10.;
+        }
+        last.targets.swap(0, 1);
+        last.index().unwrap();
+        let d = ControlledDriver::new("macos", last.clone());
+        d.observe_queue.lock().unwrap().extend([
+            Ok(first.clone()),
+            Ok(first),
+            Ok(last),
+            Ok(view(&["Preferences", "General"])),
+        ]);
+        let result = navigate(d.clone(), PHASE93_GOAL, false).await;
+        if moved {
+            assert!(result.unwrap_err().to_string().contains("did not stay visible"));
+        } else {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert!(d.observe_queue.lock().unwrap().is_empty());
+        }
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn phase93_rejects_duplicate_general_or_vanished_preferences_on_recheck() {
     for last in [
         view(&["Preferences", "General", "General"]),
