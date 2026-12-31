@@ -22,7 +22,7 @@ struct Device {
 
     selection: Option<&'static str>,
     selection_reads: AtomicUsize,
-    preview_selection: bool,
+    selection_app: Option<&'static str>,
     changed_after_review: bool,
     change_selection: bool,
     scroll_sources: Vec<&'static str>,
@@ -208,8 +208,15 @@ impl DesktopDriver for Device {
         let read = self.observations.fetch_add(1, SeqCst) + 1;
         if self.selection.is_some() && self.destinations.lock().unwrap().is_empty() {
             let mut frame = self.window.observe(pixels)?;
-            if self.preview_selection {
-                frame.window.app = "Preview".into();
+            if let Some(app) = self.selection_app {
+                frame.window.app = app.into();
+                if app == "TextEdit" {
+                    frame.window.title = if self.sensitive_title {
+                        "Password Manager".into()
+                    } else {
+                        "Fixture.txt".into()
+                    };
+                }
             }
             if self.replaced_from.is_some_and(|from| read >= from) {
                 frame.window.id += 1;
@@ -5114,6 +5121,9 @@ async fn phase7_requires_desktop_access_before_starting() {
 #[tokio::test]
 async fn phase31_transfer_reviews_and_saves_once() {
     for (source, target, kind, route) in [
+        ("TextEdit", "Apple note", "Note", "transfer.note"),
+        ("TextEdit", "note", "Note", "transfer.note"),
+        ("TextEdit", "reminder", "Reminder", "transfer.reminder"),
         ("Preview", "Apple note", "Note", "transfer.note"),
         ("Notes", "reminder", "Reminder", "transfer.reminder"),
         ("Preview", "reminder", "Reminder", "transfer.reminder"),
@@ -5124,7 +5134,7 @@ async fn phase31_transfer_reviews_and_saves_once() {
         assert!(preview.reads_screen);
         let lab = launch_edit(Device {
             selection: Some("Check the forecast"),
-            preview_selection: source == "Preview",
+            selection_app: Some(source),
             existing_editor: true,
             ..Default::default()
         });
@@ -5152,21 +5162,37 @@ async fn phase31_transfer_reviews_and_saves_once() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn phase31_transfer_rechecks_before_writing_and_never_retries() {
-    for case in ["decline", "window", "selection", "uncertain"] {
+    for (source, target, case) in [
+        ("Notes", "reminder", "decline"),
+        ("Notes", "reminder", "window"),
+        ("Notes", "reminder", "selection"),
+        ("Notes", "reminder", "uncertain"),
+        ("TextEdit", "Apple note", "decline"),
+        ("TextEdit", "Apple note", "window"),
+        ("TextEdit", "reminder", "uncertain"),
+        ("TextEdit", "Apple note", "selection"),
+        ("TextEdit", "reminder", "selection"),
+    ] {
         let lab = launch_edit(Device {
             selection: Some("Check the forecast"),
+            selection_app: Some(source),
+            existing_editor: source == "TextEdit",
             replaced_from: (case == "window").then_some(2),
             changed_after_review: case == "selection",
             uncertain_item: case == "uncertain",
             ..Default::default()
         });
         let job = lab.start(
-            "Copy selected text from Notes to a new reminder",
+            &format!("Copy selected text from {source} to a new {target}"),
             Origin::Local,
         );
         let card = lab.review().await;
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 2);
         lab.rt.respond(&card.nonce, case != "decline").unwrap();
         assert!(job.await.unwrap().is_err());
+        if case == "selection" {
+            assert_eq!(lab.d.selection_reads.load(SeqCst), 4);
+        }
         assert_eq!(
             lab.d.items.lock().unwrap().len(),
             usize::from(case == "uncertain")
@@ -5178,6 +5204,23 @@ async fn phase31_transfer_rechecks_before_writing_and_never_retries() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn phase31_transfer_restricts_origin_mode_and_selection() {
+    for (target, sensitive_title) in [("TextEdit document", false), ("Apple note", true)] {
+        let lab = launch_edit(Device {
+            selection: Some("Check the forecast"),
+            selection_app: Some("TextEdit"),
+            existing_editor: true,
+            sensitive_title,
+            ..Default::default()
+        });
+        let goal = format!("Copy selected text from TextEdit to a new {target}");
+        if !sensitive_title {
+            assert_eq!(preview::preview(&goal, Default::default()).route, "transfer.unsupported");
+        }
+        assert!(lab.run(&goal).await.is_err());
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
+        assert!(lab.d.items.lock().unwrap().is_empty());
+    }
+
     let lab = launch_edit(Device {
         selection: Some("hello"),
         ..Default::default()

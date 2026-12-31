@@ -909,3 +909,9 @@ Try **In Notes, show me the Search button**, **Where’s Safari’s Downloads li
 In Safety mode on Mac, type **Help me find Advanced Settings in this window**. Hover points if the destination is visible. Otherwise it looks for **Show Advanced** or **Expand Advanced** before trying a generic button such as **More**. For multiword names, Hover checks for Show or Expand followed by the first word if that word has at least four characters.
 
 Review each proposed button separately. Hover stops after two steps or sooner if the choice is unclear, the view repeats or the window changes. It never clicks the destination. Guide and Dry Run preview this behavior.
+
+### Phase 96 — Use selected text from TextEdit
+
+Select one short line in a standard TextEdit document. In Safety mode on Mac, type **Copy the selected text from TextEdit to a new Apple note** or **Copy selected text from TextEdit to a new reminder**. The selection must be accessible and pass the same checks as a Preview selection.
+
+Review the text before approving. Notes and Reminders may sync with other devices. Hover checks the window and selection again before writing once. It leaves the document and clipboard alone. Decline to cancel. Guide and Dry Run show the route without reading the selection.

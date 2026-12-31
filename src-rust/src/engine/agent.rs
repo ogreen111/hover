@@ -149,6 +149,8 @@ pub(super) fn transfer_source(goal: &str) -> Option<(&'static str, Destination)>
         "notes to a new textedit document" => ("Notes", Destination::TextEdit),
         "preview to a new textedit document" => ("Preview", Destination::TextEdit),
         "preview to a new apple note" | "preview to a new note" => ("Preview", Destination::Note),
+        "textedit to a new apple note" | "textedit to a new note" => ("TextEdit", Destination::Note),
+        "textedit to a new reminder" => ("TextEdit", Destination::Reminder),
         "notes to a new reminder" => ("Notes", Destination::Reminder),
         "preview to a new reminder" => ("Preview", Destination::Reminder),
         _ => ("", Destination::Unsupported),
@@ -774,7 +776,7 @@ impl Run<'_> {
             Destination::TextEdit => "TextEdit document",
             Destination::Note => "Apple note",
             Destination::Reminder => "reminder",
-            Destination::Unsupported => bail!("Copy one selection from Preview to a new Apple note, or from Notes or Preview to a new reminder or TextEdit document."),
+            Destination::Unsupported => bail!("Copy a selection from Preview or TextEdit to a new Apple note, from Notes, Preview or TextEdit to a new reminder, or from Notes or Preview to a new TextEdit document."),
         };
         if matches!(self.mode, Mode::DryRun | Mode::Guide) {
             return Ok(
