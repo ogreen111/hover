@@ -4809,3 +4809,40 @@ async fn phase134_rejects_ambiguous_buttons_voice_and_actions() {
     let action = format!("{PHASE134_GOAL}, then click the Preview button");
     phase132_run(&action, Origin::Local, &[&l], 0..=0, false).await;
 }
+
+#[tokio::test]
+async fn phase138_typed_transition_notices_verify_both_controls() {
+    let help = ("AXButton", "Help", 80., 40.);
+    let l = scene("Notes", &[help, ("AXButton", "Loading", 960., 40.)]);
+    let p = scene("Notes", &[help, ("AXButton", "Preview", 960., 40.)]);
+    for goal in [
+        "Let me know when the Loading button changes to the Preview button.",
+        "Tell me when the Loading button is replaced by the Preview button for two minutes",
+    ] {
+        phase132_run(goal, Origin::Local, &[&l, &l, &p, &p], 4..=4, true).await;
+    }
+}
+
+#[tokio::test]
+async fn phase138_transition_notices_reject_actions_and_uncertain_targets() {
+    let help = ("AXButton", "Help", 80., 40.);
+    let l = scene("Notes", &[help, ("AXButton", "Loading", 960., 40.)]);
+    let duplicate = scene("Notes", &[help, ("AXButton", "Preview", 960., 40.),
+        ("AXButton", "Preview", 960., 240.)]);
+    let goal = "Tell me when the Loading button changes to the Preview button";
+    phase132_run(goal, Origin::Local, &[&l, &l, &duplicate], 3..=3, false).await;
+    for origin in [Origin::Voice, Origin::Mcp] {
+        phase132_run(goal, origin, &[&l], 0..=0, false).await;
+    }
+    for invalid in [
+        goal.replace("Preview", "Loading"),
+        goal.replace("Loading", "Loading or More"),
+        goal.replace("changes to", "changes\nto"),
+        format!("{goal}, then click the Help button"),
+        format!("{goal} for six minutes"),
+        format!("{goal} is replaced by the More button"),
+        format!("{goal} and the Help button appears"),
+    ] {
+        phase132_run(&invalid, Origin::Local, &[&l], 0..=0, false).await;
+    }
+}

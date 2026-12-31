@@ -1024,6 +1024,8 @@ The area can also come before the event, as in **Tell me when the Text Size butt
 
 Try **Tell me when the Preview button shows up in the top left** by voice or keyboard. For disappearance alerts, type **Let me know when the Loading button goes away**. These requests watch one named control in the active Mac window for one minute by default. They never click.
 
+On Mac, type **Let me know when the Loading button changes to the Preview button** or **Tell me when the Loading button is replaced by the Preview button for two minutes**. Hover checks that Loading disappears and Preview newly appears in the same window. This describes what is visible and does not prove the controls are the same object. Hover never clicks or switches apps.
+
 On Mac, type **Watch this window until the Loading button disappears for one minute**. Hover needs two matching views of the control, then two without it, with another labeled control steady throughout. It reports visibility only. This does not prove that a task succeeded. No clicks, text recognition, or app switches.
 
 During a timed control guide, type or say **Pause the guide**. An in-flight check may finish. Once paused, Hover starts no new screen reads for the guide. The original timer continues. **Resume the guide** rechecks the same window and requires two fresh matches. A changed window, title or page can end the guide on resume. You cannot pause the text recognition step. Saying **pause** alone stops the task.

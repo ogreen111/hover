@@ -214,9 +214,31 @@ fn watch_minutes(duration: &str) -> Option<u64> {
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let mut request = crate::utterance::core(text).to_lowercase();
     let mut notice = false;
-    if let Some(goal) = request.strip_prefix("tell me when the ")
+    let alert = request.strip_prefix("tell me when the ")
         .or_else(|| request.strip_prefix("let me know when the "))
-    {
+        .map(|goal| goal.replace(char::is_control, " "));
+    fn names_control(name: &str) -> bool {
+        [" button", " link", " tab", " checkbox", " switch", " menu item"]
+            .iter().any(|role| name.ends_with(role))
+    }
+    fn transition(goal: &str) -> Option<(&str, &str)> {
+        [" changes to the ", " is replaced by the "].into_iter()
+            .flat_map(|verb| goal.match_indices(verb))
+            .find(|(i, _)| names_control(&goal[..*i]))
+            .map(|(i, verb)| (&goal[..i], &goal[i + verb.len()..]))
+    }
+    if let Some((from, rest)) = alert.as_deref().and_then(transition) {
+        let (to, duration) = rest.rsplit_once(" for ")
+            .filter(|(name, _)| watch_minutes(&rest[name.len()..]).is_some())
+            .map_or((rest, ""), |(name, _)| (name, &rest[name.len()..]));
+        if !safe_control(from) || !safe_control(to) || text.contains(char::is_control)
+            || transition(from).is_some() || transition(to).is_some()
+        {
+            return Some(Task::Invalid("Name two controls and an optional duration of one to five minutes."));
+        }
+        notice = true;
+        request = format!("watch this window until the {from} disappears and the {to} appears{duration}");
+    } else if let Some(goal) = alert.as_deref() {
         for (verb, canonical) in [
             (" appears", "appears"), (" shows up", "appears"),
             (" disappears", "disappears"), (" goes away", "disappears"),
@@ -229,9 +251,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 } else {
                     (target, "")
                 };
-                if ![" button", " link", " tab", " checkbox", " switch", " menu item"]
-                    .iter().any(|role| name.ends_with(role))
-                {
+                if !names_control(name) {
                     return name.starts_with("text ").then_some(Task::Invalid(
                         "For visible text, type “Watch this window until the text Ready appears”.",
                     ));
@@ -1679,6 +1699,21 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use crate::model::Rect;
+
+    #[test]
+    fn phase138_alert_preserves_label_words_and_unrelated_requests() {
+        assert!(matches!(plan("Tell me when the Search for Help button changes to the Preview button"),
+            Some(Task::Guide(g)) if g.label.as_deref() == Some("search for help button")));
+        assert!(plan("Let me know when the meeting starts\nthanks").is_none());
+        assert!(plan("Let me know when the download finishes\nI have another tab open").is_none());
+        assert!(plan("Tell me when the meeting starts\nthe Zoom link is in the invite").is_none());
+        assert!(matches!(plan("Tell me when the Save changes to the Cloud button is replaced by the Preview button"),
+            Some(Task::Guide(g)) if g.successor.as_deref() == Some("preview button")));
+        assert!(matches!(plan("Tell me when the Save changes to the Cloud button appears"),
+            Some(Task::Guide(g)) if g.label.as_deref() == Some("save changes to the cloud button")));
+        assert!(matches!(plan("Tell me when the Loading button changes to the Search for Help button"),
+            Some(Task::Guide(g)) if g.successor.as_deref() == Some("search for help button")));
+    }
 
     #[test]
     fn phase137_area_before_event_preserves_duration_and_rejects_ambiguous_scope() {
