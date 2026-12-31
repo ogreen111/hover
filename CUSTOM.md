@@ -1009,3 +1009,5 @@ During a timed guide, ask **What are you watching?** in the same call or type it
 Ask **Where is Preferences in this window?** or **Where can I find Preferences in this window?** to locate a visible control without naming its type. Hover does not open hidden controls or click the destination. If there is more than one match, specify a button or link, or ask **Where’s Preferences in this window in the top right?** You can also put the area before “in this window”.
 
 A first visual change watch waits for three consistent samples of a pixel change before stopping. Short blinks can pass without ending the watch. Slower animations can still look stable. A change near the deadline may arrive too late to verify. Continuous monitoring and control layout checks keep their original timing.
+
+For a timed guide, type or say **Guide me to the More button in the top left then the Preview button in the top right for one minute**. Each step checks its own area. Without an area that step checks the whole window. A later control must first appear in its requested area after the previous step. The timer covers the whole guide. Hover points and you operate the controls.

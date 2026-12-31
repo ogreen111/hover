@@ -140,7 +140,7 @@ pub(in crate::engine) struct Guide {
     pub(in crate::engine) visual: bool,
     query: Query,
     watch: Watch,
-    next: std::collections::VecDeque<String>,
+    next: std::collections::VecDeque<(String, String)>,
     pub(in crate::engine) alternative: Option<String>,
     then_find: Option<(Route, u8)>,
 }
@@ -406,25 +406,32 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 }
             }
         }
-        let mut labels = names
-            .split(" then ")
-            .take(6)
-            .map(|s| s.strip_prefix("the ").unwrap_or(s).to_owned())
-            .collect::<std::collections::VecDeque<_>>();
+        let mut labels = std::collections::VecDeque::new();
+        for part in names.split(" then ").take(6) {
+            let mut label = part.strip_prefix("the ").unwrap_or(part);
+            let mut area = String::new();
+            if matches!(watch, Watch::Until(_)) && !safe_control(label) {
+                if let Some((name, scope)) = label.rsplit_once(" in the ") {
+                    area = scope.replace('-', " ");
+                    if !super::REGIONS.iter().flatten().any(|&r| r == area) {
+                        return Some(Task::Invalid("Choose a guide area like top left, center or bottom right."));
+                    }
+                    label = name;
+                }
+            }
+            if !safe_control(label) || labels.iter().any(|(prev, _)| prev == label) {
+                return Some(invalid);
+            }
+            labels.push_back((label.to_owned(), area));
+        }
         if (single && labels.len() != 1) || (!single && !(2..=5).contains(&labels.len())) {
             return Some(invalid);
         }
-        if labels
-            .iter()
-            .enumerate()
-            .any(|(i, s)| !safe_control(s) || labels.iter().take(i).any(|prev| prev == s))
-        {
-            return Some(invalid);
-        }
+        let (first, first_area) = labels.pop_front()?;
         return Some(Task::Guide(Guide {
             app,
-            label: labels.pop_front(),
-            region,
+            label: Some(first),
+            region: if single { region } else { first_area },
             visual: false,
             query: Query::All,
             watch,
@@ -580,7 +587,7 @@ impl Run<'_> {
         mut guide: Guide,
     ) -> Result<Value> {
         guide.query.validate(&c.k.redactor)?;
-        for label in guide.label.iter().chain(&guide.next).chain(&guide.alternative) {
+        for label in guide.label.iter().chain(guide.next.iter().map(|(label, _)| label)).chain(&guide.alternative) {
             ensure!(
                 !c.k.redactor.secret(label) && !guard::injected(label),
                 "Use a plain control label."
@@ -1055,9 +1062,9 @@ impl Run<'_> {
                     .event("plan", json!({"req_id":self.id,"steps":steps}));
             }
             if watching {
-                for next in &guide.next {
+                for (next, area) in &guide.next {
                     ensure!(
-                        locate(&f, next, "")?.is_none(),
+                        locate(&f, next, area)?.is_none(),
                         "A later control is already visible. Point to it directly."
                     );
                 }
@@ -1176,7 +1183,8 @@ impl Run<'_> {
                                 Some(b.rect),
                             )?;
                             highlights += 1;
-                            if let Some(next) = guide.next.pop_front() {
+                            if let Some((next, region)) = guide.next.pop_front() {
+                                guide.region = region;
                                 guide.label = Some(next);
                                 self.offer_watch(accepts_area, &guide.region, false, false, deadline,
                                     timed_steps.then_some((highlights + 1, total - 1)));

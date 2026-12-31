@@ -4290,3 +4290,96 @@ async fn window_monitor_phase119_two_sample_blink_does_not_end_a_first_change_wa
     assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
     assert_marker_privacy(&d, &brain, &events);
 }
+
+const PHASE121_TOUR: &str =
+    "Guide me to the More button in the top left then the Preview button in the top-right for one minute";
+
+#[tokio::test]
+async fn phase121_timed_guide_ignores_out_of_region_duplicates_at_each_step() {
+    let more = scene(
+        "Notes",
+        &[
+            ("AXButton", "More", 960., 40.),
+            ("AXButton", "More", 80., 40.),
+            ("AXButton", "Preview", 80., 110.),
+        ],
+    );
+    let preview = scene(
+        "Notes",
+        &[
+            ("AXButton", "Preview", 80., 110.),
+            ("AXButton", "Preview", 960., 40.),
+        ],
+    );
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        inspect(vec![more.clone(), more, preview.clone(), preview], PHASE121_TOUR),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply["highlights"], 2);
+    assert_eq!(reply["area"], "top right");
+    assert_eq!(reply["executed"], false);
+}
+
+#[tokio::test]
+async fn phase121_timed_guide_rejects_preview_already_visible_in_its_region() {
+    let both = scene(
+        "Notes",
+        &[
+            ("AXButton", "More", 80., 40.),
+            ("AXButton", "Preview", 80., 110.),
+            ("AXButton", "Preview", 960., 40.),
+        ],
+    );
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        inspect(vec![both], PHASE121_TOUR),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.to_string().contains("already visible"), "{err}");
+}
+
+#[tokio::test]
+async fn phase121_timed_guide_does_not_inherit_the_first_region() {
+    let more = scene(
+        "Notes",
+        &[("AXButton", "More", 960., 40.), ("AXButton", "More", 80., 40.)],
+    );
+    let preview = scene("Notes", &[("AXButton", "Preview", 960., 620.)]);
+    let goal = PHASE121_TOUR.replace(" in the top-right", "");
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        inspect(vec![more.clone(), more, preview.clone(), preview], &goal),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply["highlights"], 2);
+    assert_eq!(reply["area"], "bottom right");
+}
+
+#[tokio::test]
+async fn phase121_timed_guide_rejects_invalid_regions_before_observing() {
+    for area in ["top left", "top-right"] {
+        let goal = PHASE121_TOUR.replace(area, "upper elsewhere");
+        let f = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("tour".into(), goal.clone(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.focus_calls.load(SeqCst), 0, "{goal}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}

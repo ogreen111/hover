@@ -2449,6 +2449,7 @@ mod tests {
             visible: bool,
             fail_after_click: bool,
             switch_after_click: bool,
+            regional_tour: bool,
             tour_reads: Option<AtomicUsize>,
             clicks: AtomicUsize,
         }
@@ -2526,6 +2527,11 @@ mod tests {
                     last.rect.x = 960.;
                     frame.targets.push(last);
                 }
+                if self.regional_tour {
+                    let mut duplicate = frame.targets.last().unwrap().clone();
+                    duplicate.rect.y = 600.;
+                    frame.targets.push(duplicate);
+                }
                 frame.index()?;
                 Ok(frame)
             }
@@ -2539,13 +2545,22 @@ mod tests {
 
         #[tokio::test]
         async fn phase115_call_guides_without_dispatch_or_review() {
+            verify_tour("Guide me to the Tools button then the General button for one minute").await;
+        }
+
+        #[tokio::test]
+        async fn phase121_spoken_regional_guide() {
+            verify_tour("Guide me to the Tools button in the top left then the General button in the top right for one minute").await;
+        }
+
+        async fn verify_tour(goal: &str) {
             let menu = Arc::new(Menu {
+                regional_tour: goal.contains("in the top left"),
                 tour_reads: Some(AtomicUsize::new(0)),
                 ..Default::default()
             });
             let mut lab = lab_with(menu.clone(), true);
             let chat = phase57_chat(&lab);
-            let goal = "Guide me to the Tools button then the General button for one minute";
             *lab.rt.mode.lock().unwrap() = Mode::Guide;
             let error = lab.rt.voice_desktop(goal, &chat).await.unwrap_err();
             assert!(error.to_string().contains("Use Safety mode"), "{error}");
