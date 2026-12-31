@@ -1355,7 +1355,10 @@ async function submitComposer() {
     const match = /^watch the ([a-z -]+) instead[?.!]*$/i.exec(goal.replace(/\s+/g, ' '))
     const area = match?.[1].toLowerCase().replaceAll('-', ' ')
     if (!area || ![...all('#monitor-area button')].some(b => b.dataset.area === area)) {
-      if (!draftArea && !draftMonitor && !plan.monitorId()) return run()
+      if (!plan.monitorId()) {
+        draftArea = draftMonitor = draftWatch = null
+        return run()
+      }
       notify('Choose one area, like “Watch the top right instead”.')
       return
     }

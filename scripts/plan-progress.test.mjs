@@ -816,3 +816,17 @@ test('ordinary watch requests outside a monitor retain their route', async t => 
   }
   assert.deepEqual(ui.calls, goals)
 })
+
+test('an unrelated draft can run after the monitor ends', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', verified)
+  const goal = 'Watch the build log instead of the terminal'
+  ui.type(goal)
+  ui.plan.finish('a')
+  ui.currentReq = ''
+  ui.state.state = 'idle'
+  ui.renderMonitor()
+  ui.run = () => ui.calls.push(ui.input.value)
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [goal])
+})
