@@ -799,7 +799,7 @@ The correction replaces any remaining guidance steps. Hover keeps the same windo
 
 Type **Find the Search button in Notes, then find the Downloads link in Safari.** Substitute visible control names from two to four distinct supported apps. Use Guide or Dry Run to preview the order.
 
-In Safety mode on Mac, enable screen access and turn off Device only. Hover checks the full request before opening any app. Review each launch separately. Hover points to the specified type of control without clicking. A missing control, denied launch or change of focus at handoff stops the route. Apps already opened stay open. This shortcut accepts local typed requests only.
+In Safety mode on Mac, enable screen access and turn off Device only. Hover checks the full request before opening any app. Review each launch separately. Hover points to the specified type of control without clicking. A missing control, denied launch or change of focus at handoff stops the route. Apps already opened stay open. For voice, use a Safety call and exactly two different apps. Say both lookups in one request. Each launch still needs separate on-screen approval. Use typed requests for three or four apps.
 Use separate requests for a web search and an app visit. Mixing them in a control route stops the whole request.
 
 ### Phase 77 — Stop at the first layout change without images

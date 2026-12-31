@@ -164,10 +164,21 @@ impl Route {
     }
 }
 
+fn voice_app_pair(routes: &[Route]) -> bool {
+    matches!(routes, [first, second] if first.app != second.app)
+        && routes.iter().all(|route| {
+            route.app.is_some()
+                && route.verb == Verb::Find
+                && route.voice_locator()
+                && matches!(route.role.as_deref(), Some("button" | "link"))
+                && !guard::danger(&route.destination)
+        })
+}
+
 pub(crate) fn is_voice_locator(goal: &str) -> bool {
     choice(goal).is_some()
         || matches!(parse(goal), Some(Task::Navigate(routes))
-        if matches!(routes.as_slice(), [route] if route.voice_locator()))
+        if matches!(routes.as_slice(), [route] if route.voice_locator()) || voice_app_pair(&routes))
 }
 
 // Reserve scoped control questions before a browser can interpret them as searches.
@@ -1037,7 +1048,8 @@ impl Run<'_> {
             self.origin == Origin::Local
                 || (self.origin == Origin::Voice
                     && self.chat.is_some()
-                    && matches!(routes.as_slice(), [route] if route.allows_voice(self.mode))),
+                    && (matches!(routes.as_slice(), [route] if route.allows_voice(self.mode))
+                        || (self.mode == Mode::Drive && voice_app_pair(&routes)))),
             "Type navigation requests directly in Hover."
         );
         for label in routes
@@ -2228,5 +2240,20 @@ fn phase120_region_before_or_after_window_is_point_only() {
         "Where is More in this window in Notes?",
     ] {
         assert!(matches!(parse(goal), Some(Task::Invalid(_))), "{goal}");
+    }
+}
+
+#[test]
+fn phase125_only_two_named_app_role_lookups_are_voice_locators() {
+    let goal = "Find the Preview button in Notes, then find the General link in Reminders";
+    assert!(is_voice_locator(goal));
+    for invalid in [
+        "Find the Preview button in Notes, then find the General link in Notes",
+        "Find the Preview button in Notes, then find the General link in this window",
+        "Find the Preview button in Notes, then find the General link in Reminders via More",
+        "Navigate across apps: find Preview in Notes then find General in Reminders",
+        "Find the Preview button in Notes, then find the General link in Reminders, then find the Help link in Safari",
+    ] {
+        assert!(!is_voice_locator(invalid), "{invalid}");
     }
 }

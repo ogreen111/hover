@@ -2206,6 +2206,164 @@ mod tests {
             }
         }
 
+        mod phase125 {
+            use super::*;
+
+            const PAIR: &str = "Find the Preview button in Notes, then find the General link in Reminders";
+            const APPS: [&str; 2] = ["Notes", "Reminders"];
+
+            #[derive(Default)]
+            struct Apps {
+                launches: Mutex<Vec<String>>,
+                observed: Mutex<Vec<String>>,
+                dispatches: Mutex<usize>,
+            }
+
+            impl DesktopDriver for Apps {
+                fn supports(&self) -> Capabilities {
+                    Capabilities { platform: "macos", ..Capabilities::everything() }
+                }
+                fn permissions(&self) -> Permissions {
+                    Permissions { accessibility: true, monitor: true, ..Default::default() }
+                }
+                fn permissions_page(&self, _: &str) -> Result<()> { unreachable!() }
+                fn monitor(&self, _: Arc<Interlock>) -> Result<()> { Ok(()) }
+                fn open_app(&self, app: &str) -> Result<()> {
+                    self.launches.lock().unwrap().push(app.into());
+                    Ok(())
+                }
+                fn launch_info(&self, _: Option<u32>) -> Result<LaunchInfo> {
+                    let apps = self.launches.lock().unwrap();
+                    let n = apps.len();
+                    Ok(LaunchInfo {
+                        app: apps.last().expect("launch before reading").clone(),
+                        pid: 50 + n as u32,
+                        window: 500 + n as u32,
+                        ..Default::default()
+                    })
+                }
+                fn observe_front_window(&self) -> Option<(u32, u64)> {
+                    let front = self.launch_info(None).unwrap();
+                    Some((front.pid, u64::from(front.window)))
+                }
+                fn observe(&self, pixels: bool) -> Result<Frame> {
+                    assert!(!pixels);
+                    let front = self.launch_info(None)?;
+                    let mut seen = self.observed.lock().unwrap();
+                    if seen.last() != Some(&front.app) {
+                        seen.push(front.app.clone());
+                    }
+                    let (label, role, x) = match front.app.as_str() {
+                        "Notes" => ("Preview", "AXButton", 60.),
+                        "Reminders" => ("General", "AXLink", 960.),
+                        _ => unreachable!(),
+                    };
+                    let mut frame = Frame {
+                        window: WindowInfo {
+                            app: front.app, pid: front.pid, id: u64::from(front.window),
+                            bounds: Rect { x: 0., y: 0., w: 1200., h: 800. },
+                            ..Default::default()
+                        },
+                        source: "Accessibility".into(),
+                        targets: vec![Target {
+                            label: label.into(), role: role.into(),
+                            rect: Rect { x, y: 50., w: 90., h: 36. },
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    frame.index()?;
+                    Ok(frame)
+                }
+                fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+                    *self.dispatches.lock().unwrap() += 1;
+                    anyhow::bail!("Unexpected input")
+                }
+            }
+
+            async fn run(goals: &[&str], decisions: &[bool]) {
+                exercise(goals, decisions, Mode::Drive, false).await;
+            }
+
+            async fn exercise(goals: &[&str], decisions: &[bool], mode: Mode, switch: bool) {
+                let apps = Arc::new(Apps::default());
+                let mut lab = lab_with(apps.clone(), true);
+                *lab.rt.mode.lock().unwrap() = mode;
+                let calls: Vec<_> = goals.iter().enumerate().map(|(i, goal)| {
+                    json!({"id":i.to_string(),"name":"run_desktop_task","args":{"goal":goal}})
+                }).collect();
+                lab.owner.schedule(lab.rt.clone(), &lab.id, &calls).unwrap();
+                let mut reviews = 0;
+                let batch = timeout(Duration::from_secs(8), async {
+                    loop {
+                        tokio::select! {
+                            reply = lab.replies.recv() => break reply.unwrap(),
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                                if let Some(card) = lab.rt.card() {
+                                    let allow = *decisions.get(reviews).expect("Unexpected review");
+                                    assert_eq!(*apps.launches.lock().unwrap(), APPS[..reviews]);
+                                    assert_eq!(*apps.observed.lock().unwrap(), APPS[..reviews]);
+                                    assert!(card.label.contains(APPS[reviews]), "{}", card.label);
+                                    assert!(card.label.to_lowercase().contains(["preview", "general"][reviews]));
+                                    assert!(card.details.contains("without clicking"));
+                                    if switch && reviews == 1 {
+                                        *lab.rt.mode.lock().unwrap() = Mode::Guide;
+                                    }
+                                    lab.rt.respond(&card.nonce, allow).unwrap();
+                                    reviews += 1;
+                                }
+                            }
+                        }
+                    }
+                }).await.unwrap();
+                assert_eq!(reviews, decisions.len(), "{batch}");
+                assert!(lab.rt.card().is_none());
+                let approved = if switch { 1 } else { decisions.iter().filter(|&&allow| allow).count() };
+                assert_eq!(*apps.launches.lock().unwrap(), APPS[..approved]);
+                assert_eq!(*apps.observed.lock().unwrap(), APPS[..approved]);
+                assert_eq!(*apps.dispatches.lock().unwrap(), 0);
+                let replies = batch["toolResponse"]["functionResponses"].as_array().unwrap();
+                assert_eq!(replies.len(), goals.len());
+                for reply in replies {
+                    let result = &reply["response"];
+                    if approved == 2 {
+                        assert_eq!(result["verified"], true, "{result}");
+                        assert_eq!(result["located"], true);
+                        assert_eq!(result["area"], "top right");
+                        assert_eq!(result["hops"], 0);
+                    } else {
+                        refused(result);
+                    }
+                }
+            }
+
+            #[tokio::test]
+            async fn phase125_reviews_each_app_before_launch_and_stops_on_denial() {
+                run(&[PAIR], &[true, true]).await;
+                run(&[PAIR], &[false]).await;
+                run(&[PAIR], &[true, false]).await;
+            }
+
+            #[tokio::test]
+            async fn phase125_requires_safety_before_both_launches() {
+                for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Yolo] {
+                    exercise(&[PAIR], &[], mode, false).await;
+                }
+                exercise(&[PAIR], &[true, true], Mode::Drive, true).await;
+            }
+
+            #[tokio::test]
+            async fn phase125_rejects_repeated_apps_three_apps_and_batches() {
+                run(&["Find the Preview button in Notes, then find the General link in Notes"], &[]).await;
+                run(&[&format!("{PAIR}, then find the Preview button in Notes")], &[]).await;
+                run(&[&format!("{PAIR}, then find the Downloads button in Safari")], &[]).await;
+                for invalid in ["Delete button", "Preview checkbox", "Password field"] {
+                    run(&[&PAIR.replace("Preview button", invalid)], &[]).await;
+                }
+                run(&["Open Notes", PAIR], &[]).await;
+            }
+        }
+
         #[tokio::test]
         async fn phase64_provider_points_to_requested_role_after_only_required_approval() {
             for (goal, approval, area) in [
