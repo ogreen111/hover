@@ -244,7 +244,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             tail = Some(rest);
         }
         let mut region = String::new();
-        let allows_area = mode.visual() || mode == MonitorMode::FirstLayout || label.is_some();
+        let allows_area = !following && !overview;
         if allows_area {
             if let Some(area) = tail.and_then(|s| s.strip_prefix(" in the ")) {
                 let (name, duration) = area
@@ -266,7 +266,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
             _ if overview => 0,
-            _ if allows_area => return Some(Task::Invalid(
+            _ if allows_area && (mode != MonitorMode::Pinned || label.is_some() || !region.is_empty()) => return Some(Task::Invalid(
                 "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
             )),
             _ if following => {
@@ -547,7 +547,16 @@ impl Run<'_> {
                 );
                 format!("Follow windows locally in the same app for {minutes} {unit}. Stop when the app changes. No input sent.")
             } else {
-                format!("Watch this window locally for layout changes for {minutes} {unit} or until stopped, without sending input")
+                let scope = if guide.region.is_empty() {
+                    "this window".to_owned()
+                } else {
+                    format!("the {}", guide.region)
+                };
+                ensure!(
+                    guide.region.is_empty() || self.engine.device.supports().platform == "macos",
+                    "Regional layout monitoring requires Mac."
+                );
+                format!("Watch {scope} locally for layout changes for {minutes} {unit} or until stopped, without sending input")
             };
             description.as_str()
         } else if matches!(guide.watch, Watch::Overview) {

@@ -807,3 +807,11 @@ Use separate requests for a web search and an app visit. Mixing them in a contro
 On Mac, type **Watch this window for the first layout change in the top right for two minutes** in Safety mode. Omit the area to watch the whole window. The default is one minute, with a five-minute maximum.
 
 Hover uses Accessibility with screen access enabled. It checks the entire window for safety and compares the selected area's controls and status changes locally, including menus, loading indicators and errors. Two matching reads establish a baseline and two matching reads confirm a change. Hover reports the first verified change and stops without clicking. Color-only changes require the visual watch.
+
+### Phase 78 — Review recent layout changes
+
+Type **Watch this window for changes in the top right for two minutes** on Mac. Hover checks the whole window for safety and reports changes in the selected area. Leave out the area to follow the whole window.
+
+The countdown shows how long the watch has left. Choose **Recent changes** or type **What changed recently?** for up to three verified summaries, newest first. Hover clears the display when the watch ends or updates stop arriving. To change the area of a layout watch, start a new one.
+
+First layout change watches also show the countdown while waiting. They end as soon as the first change is verified, so the result appears directly in the final answer.

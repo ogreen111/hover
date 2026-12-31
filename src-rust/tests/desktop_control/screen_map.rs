@@ -1039,6 +1039,18 @@ async fn window_monitor_verifies_changes_once_until_stopped() {
             v["detail"].as_str().unwrap()
         })
         .collect::<Vec<_>>();
+    let ticks = events
+        .iter()
+        .filter(|(_, v)| v["layout"] == true)
+        .map(|(_, v)| v["remainingSeconds"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(ticks.first().unwrap() > ticks.last().unwrap());
+    assert!(ticks.windows(2).all(|pair| pair[0] >= pair[1]));
+    let mut seen = std::collections::HashSet::new();
+    let updates = updates
+        .into_iter()
+        .filter(|detail| seen.insert(*detail))
+        .collect::<Vec<_>>();
     assert_eq!(updates.len(), 3, "{updates:?}");
     assert!(
         updates[1].contains("link (top right) added")
@@ -3375,6 +3387,16 @@ async fn window_monitor_phase77_stops_at_first_stable_layout_change_without_pixe
         rt.prefs.write().unwrap().pixels = scope.is_empty();
         let goal = format!("{FIRST_LAYOUT_CHANGE}{scope} for two minutes");
         let reply = rt.run("layout".into(), goal, Origin::Local).await.unwrap();
+        {
+            let events = events.lock().unwrap();
+            let (_, update) = events.iter().find(|(_, v)| v["layout"] == true).unwrap();
+            assert!(update["remainingSeconds"].as_u64().unwrap() <= 120);
+            if scope.is_empty() {
+                assert!(update.get("layoutRegion").is_none());
+            } else {
+                assert_eq!(update["layoutRegion"], "top right");
+            }
+        }
         assert_eq!(reply["verified"], true);
         assert_eq!(reply["executed"], false);
         assert_eq!(reply["changes"], 1);
@@ -3437,6 +3459,74 @@ async fn window_monitor_phase77_non_mac_rejected_before_reading() {
     let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
     let err = rt
         .run("layout".into(), FIRST_LAYOUT_CHANGE.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("requires Mac"), "{err}");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase78_keeps_three_local_layout_changes_in_scope() {
+    let base = ("AXButton", "PrivateDraft", 960., 40.);
+    let old = scene("Notes", &[base]);
+    let outside = scene("Notes", &[base, ("AXTab", "Other", 80., 620.)]);
+    let new = scene("Notes", &[base, ("AXLink", "New", 960., 160.)]);
+    let d = marker_driver(old.clone());
+    for f in [&old, &outside, &new, &old, &new, &old] {
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(f.clone()), Ok(f.clone())]);
+    }
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow::anyhow!("End fixture")));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = false;
+    let result = rt
+        .run(
+            "history".into(),
+            "Watch this window for changes in the top right".into(),
+            Origin::Local,
+        )
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "End fixture");
+    assert_marker_privacy(&d, &brain, &events);
+    let events = events.lock().unwrap();
+    let updates = events
+        .iter()
+        .filter(|(_, v)| v["layout"] == true)
+        .map(|(_, v)| v)
+        .collect::<Vec<_>>();
+    assert!(updates.iter().all(|v| v["layoutRegion"] == "top right"
+        && v["visual"].is_null()
+        && v["areaRevision"].is_null()));
+    let first = updates.first().unwrap();
+    let last = updates.last().unwrap();
+    assert!(
+        first["remainingSeconds"].as_u64().unwrap() > last["remainingSeconds"].as_u64().unwrap()
+    );
+    let history = last["recentChanges"].as_str().unwrap();
+    assert_eq!(history.lines().count(), 3);
+    assert!(history.starts_with("Change 4.") && history.contains("Change 2."));
+    assert!(!history.contains("bottom left"));
+}
+#[tokio::test]
+async fn window_monitor_phase78_non_mac_rejected_before_reading() {
+    let f = scene("Notes", &[]);
+    let d = ControlledDriver::new("windows", f.clone());
+    d.observe_queue.lock().unwrap().push_back(Ok(f));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let err = rt
+        .run(
+            "layout".into(),
+            "Watch this window for changes in the bottom left".into(),
+            Origin::Local,
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("requires Mac"), "{err}");

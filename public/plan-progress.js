@@ -32,10 +32,13 @@ export function planProgress(box, onExpiry) {
 
   function timedMonitor() {
     const current = monitor()
-    return current?.following === true || current?.visual === true
+    return current?.following === true || current?.visual === true || current?.layout === true
   }
 
   function summary() {
+    if (monitor()?.layout === true) {
+      return progress.layoutRegion ? `Local layout watch · ${progress.layoutRegion}` : 'Local layout watch'
+    }
     if (monitor()?.visual === true) {
       return progress.visualRegion ? `Local visual watch · ${progress.visualRegion}` : 'Local visual watch'
     }
@@ -54,7 +57,8 @@ export function planProgress(box, onExpiry) {
 
   function monitor() {
     if (!watchingId() || progress.monitor !== true || progress.steerable === true) return null
-    if (progress.visual === true && (progress.following === true ||
+    if (progress.layout === true && progress.visual === true) return null
+    if ((progress.visual === true || progress.layout === true) && (progress.following === true ||
         !Number.isSafeInteger(progress.remainingSeconds) || progress.remainingSeconds < 1)) return null
     if (progress.following === true) {
       const { windowNumber, remainingSeconds } = progress
@@ -65,7 +69,7 @@ export function planProgress(box, onExpiry) {
   }
 
   function watchDetail() {
-    if (monitor()?.visual === true) {
+    if (monitor()?.visual === true || monitor()?.layout === true) {
       const { remainingSeconds, lastChange, detail } = progress
       return `${summary()} · ${remainingSeconds}s · ${lastChange || detail}`
     }

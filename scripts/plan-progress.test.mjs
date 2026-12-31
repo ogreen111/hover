@@ -842,3 +842,54 @@ test('an active watch accepts a replacement control with one window area', async
   await ui.submitComposer()
   assert.deepEqual(ui.calls, [])
 })
+
+const layout = { ...monitor, layout: true, remainingSeconds: 60, recentChanges: 'One added. Two moved.' }
+
+test('regional layout watch answers recent changes locally without visual area controls', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring('What changed recently?')
+  ui.run = () => assert.fail('started a request')
+  ui.updatePlan('plan_progress', { ...layout, layoutRegion: 'top right' })
+  assert.equal(ui.timer.textContent, 'Local layout watch · top right · 60s left')
+  assert.equal(ui.picker.hidden, true)
+  assert.equal(ui.answer.textContent, layout.lastChange)
+  assert.equal(ui.recent.hidden, false)
+  await ui.submitComposer()
+  assert.equal(ui.input.value, '')
+  assert.equal(ui.answer.textContent, layout.recentChanges)
+  assert.deepEqual(ui.calls, [])
+})
+
+test('whole-window layout watch expires three seconds after its last update', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  ui.updatePlan('plan_progress', layout)
+  t.mock.timers.tick(2999)
+  assert.equal(ui.panel.hidden, false)
+  assert.equal(ui.timer.textContent, 'Local layout watch · 60s left')
+  t.mock.timers.tick(1)
+  assert.equal(ui.panel.hidden, true)
+  assert.equal(ui.timer.hidden, true)
+  assert.equal(ui.answer.textContent, '')
+})
+
+test('layout watch rejects mixed modes and invalid countdowns', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  const invalid = [undefined, 0, -1, 1.5, '60'].map(remainingSeconds => ({ remainingSeconds }))
+  for (const change of [{ visual: true }, { following: true, windowNumber: 1 }, ...invalid]) {
+    ui.updatePlan('plan_progress', { ...layout, ...change })
+    assert.equal(ui.plan.monitor(), null)
+    assert.equal(ui.timer.hidden, true)
+  }
+})
+
+test('a complete regional layout request retains its normal route during a watch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const goal = 'Watch this window for changes in the bottom left'
+  const ui = monitoring(goal)
+  ui.run = () => ui.calls.push(ui.input.value)
+  ui.updatePlan('plan_progress', layout)
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [goal])
+})

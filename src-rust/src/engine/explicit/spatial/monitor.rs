@@ -11,7 +11,7 @@ struct Changes {
 }
 
 impl Changes {
-    fn verify(&mut self, next: Scene, regions: &[&str], visual: bool) {
+    fn verify(&mut self, next: Scene, regions: &[&str], history: bool) {
         let Some(previous) = self.baseline.replace(next) else {
             return;
         };
@@ -54,7 +54,7 @@ impl Changes {
             description.push('.');
         }
         // Retain only the redacted summaries, never the sampled frames.
-        self.recent.truncate(if visual { 2 } else { 0 });
+        self.recent.truncate(if history { 2 } else { 0 });
         self.recent.insert(
             0,
             format!(
@@ -83,7 +83,7 @@ impl Run<'_> {
         &mut self,
         verified: Option<&Changes>,
         follow: Option<(usize, u64)>,
-        visual_time: Option<(u64, &str)>,
+        watch_time: Option<(u64, &str, bool)>,
         revision: Option<String>,
     ) {
         self.progress = Some((1, 2));
@@ -94,14 +94,18 @@ impl Run<'_> {
             event["windowNumber"] = json!(number);
             event["remainingSeconds"] = json!(remaining);
         }
-        if let Some((remaining, region)) = visual_time {
+        if let Some((remaining, region, visual)) = watch_time {
             if !region.is_empty() {
-                event["visualRegion"] = json!(region);
+                event[if visual {
+                    "visualRegion"
+                } else {
+                    "layoutRegion"
+                }] = json!(region);
             }
             if let Some(revision) = revision {
                 event["areaRevision"] = json!(revision);
             }
-            event["visual"] = json!(true);
+            event[if visual { "visual" } else { "layout" }] = json!(true);
             event["remainingSeconds"] = json!(remaining);
         }
         if let Some(changes) = verified {
@@ -110,7 +114,7 @@ impl Run<'_> {
                 let latest = changes.recent.first().map(String::as_str);
                 event["lastChange"] = json!(latest.unwrap_or("No verified changes yet."));
                 event["detail"] = json!(latest.unwrap_or("Watching this window locally"));
-                if visual_time.is_some() {
+                if watch_time.is_some() {
                     event["recentChanges"] = if latest.is_some() {
                         json!(changes.recent.join("\n"))
                     } else {
@@ -237,8 +241,8 @@ impl Run<'_> {
                 continue;
             };
             let follow = following.then_some((window_number, remaining));
-            let visual_time = visual.then_some((remaining, region));
-            let tick = (following || visual) && last_tick != Some(remaining);
+            let watch_time = (!following).then_some((remaining, region, visual));
+            let tick = last_tick != Some(remaining);
             let mut frame = match read {
                 Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
                     if let Some(area) = session.as_mut() {
@@ -345,7 +349,7 @@ impl Run<'_> {
                 }
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
-                    changes.verify(scene.clone(), &regions, visual);
+                    changes.verify(scene.clone(), &regions, !following);
                     if matches!(mode, MonitorMode::FirstChange | MonitorMode::FirstLayout)
                         && changes.updates > 0
                     {
@@ -362,7 +366,7 @@ impl Run<'_> {
                 if !published || tick || updated {
                     let revision = session.as_ref().and_then(|s| s.offer(&self.id, region));
                     if !visual || revision.is_some() {
-                        self.publish_scene(Some(&changes), follow, visual_time, revision);
+                        self.publish_scene(Some(&changes), follow, watch_time, revision);
                     }
                     last_tick = Some(remaining);
                     published = true;
@@ -376,7 +380,7 @@ impl Run<'_> {
                     detector = visual::Visual::default();
                 }
                 if minutes.is_some() && (published || previous.is_none() || tick) {
-                    self.publish_scene(None, follow, visual_time, None);
+                    self.publish_scene(None, follow, watch_time, None);
                     last_tick = Some(remaining);
                     published = false;
                 }
