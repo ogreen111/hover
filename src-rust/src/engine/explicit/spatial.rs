@@ -148,7 +148,23 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         } else {
             ("watch this window for changes", MonitorMode::Pinned)
         };
-        let minutes = match request.strip_prefix(command) {
+        let mut tail = request.strip_prefix(command);
+        let mut region = String::new();
+        if mode == MonitorMode::Visual {
+            if let Some(area) = tail.and_then(|s| s.strip_prefix(" in the ")) {
+                let (name, duration) = area
+                    .split_once(" for ")
+                    .map_or((area, ""), |(name, _)| (name, &area[name.len()..]));
+                region = name.replace('-', " ");
+                if !super::REGIONS.iter().flatten().any(|&r| r == region) {
+                    return Some(Task::Invalid(
+                        "Use one area without other actions, like “in the top right for two minutes”.",
+                    ));
+                }
+                tail = Some(duration);
+            }
+        }
+        let minutes = match tail {
             Some("" | " for 1 minute" | " for one minute") => 1,
             Some(" for 2 minutes" | " for two minutes") => 2,
             Some(" for 3 minutes" | " for three minutes") => 3,
@@ -157,7 +173,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             _ if overview => 0,
             _ if mode == MonitorMode::Visual => {
                 return Some(Task::Invalid(
-                    "Watch this window for visual changes for 1 to 5 whole minutes.",
+                    "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
                 ))
             }
             _ if following => {
@@ -174,7 +190,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         return Some(Task::Guide(Guide {
             app: None,
             label: None,
-            region: String::new(),
+            region,
             visual: false,
             query: Query::All,
             watch: if overview {
@@ -394,7 +410,11 @@ impl Run<'_> {
                     self.engine.device.supports().platform == "macos",
                     "Visual monitoring requires Mac."
                 );
-                format!("Watch this window for visual changes for {minutes} {unit} using local image samples. Stop on focus change. No images saved or shared.")
+                if guide.region.is_empty() {
+                    format!("Watch this window for visual changes for {minutes} {unit} using local image samples. Stop on focus change. No images saved or shared.")
+                } else {
+                    format!("Sample the whole window locally for {minutes} {unit}. Report changes only in the {}. Stop on focus change. No images saved or shared.", guide.region)
+                }
             } else if mode == MonitorMode::Follow {
                 ensure!(
                     self.engine.device.supports().platform == "macos",
@@ -478,9 +498,11 @@ impl Run<'_> {
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         let mut previous: Option<Frame> = None;
         match guide.watch {
-            Watch::Overview => return self.monitor_window(None, MonitorMode::Pinned).await,
+            Watch::Overview => return self.monitor_window(None, MonitorMode::Pinned, "").await,
             Watch::Changes { minutes, mode } => {
-                return self.monitor_window(Some(minutes), mode).await
+                return self
+                    .monitor_window(Some(minutes), mode, &guide.region)
+                    .await
             }
             _ => {}
         }

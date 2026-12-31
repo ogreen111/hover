@@ -23,7 +23,7 @@ export function planProgress(box, onExpiry) {
     if (progress && !timedMonitor()) {
       const { completed, total, detail } = progress
       rows.unshift(
-        `<section role="status">${summary()} verified${detail ? ' · ' + safe(detail) : ''}<progress aria-label="Verified steps" value="${completed}" max="${total}"></progress></section>`,
+        `<section role="status">${safe(summary())} verified${detail ? ' · ' + safe(detail) : ''}<progress aria-label="Verified steps" value="${completed}" max="${total}"></progress></section>`,
       )
     }
     box.innerHTML = rows.join('')
@@ -36,7 +36,9 @@ export function planProgress(box, onExpiry) {
   }
 
   function summary() {
-    if (monitor()?.visual === true) return 'Local visual watch'
+    if (monitor()?.visual === true) {
+      return progress.visualRegion ? `Local visual watch · ${progress.visualRegion}` : 'Local visual watch'
+    }
     if (monitor()?.following === true) return `Following · Window ${progress.windowNumber}`
     return progress && `${labels[progress.status]} · ${progress.completed}/${progress.total}`
   }
@@ -65,7 +67,7 @@ export function planProgress(box, onExpiry) {
   function watchDetail() {
     if (monitor()?.visual === true) {
       const { remainingSeconds, lastChange, detail } = progress
-      return `Local visual watch · ${remainingSeconds}s · ${lastChange || detail}`
+      return `${summary()} · ${remainingSeconds}s · ${lastChange || detail}`
     }
     if (monitor()?.following === true) {
       const { windowNumber, remainingSeconds, overview } = progress

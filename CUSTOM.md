@@ -693,3 +693,9 @@ Hover checks the native control in the current window and points without clickin
 Start **Watch this window for visual changes** on Mac. During the watch, choose **Recent changes** in the expanded controls or type **What changed recently?** to see up to three verified changes, newest first. **What changed?** still shows just the latest change.
 
 Hover keeps these summaries in memory for that watch. They describe areas, control types and status changes without saving screenshots or repeating control labels. The history hides while the window is being checked and clears when the watch ends. The question does not start a watch or call a provider.
+
+### Phase 59 — Watch one part of a window
+
+Try **Watch this window for visual changes in the top right for two minutes**. Pick one of nine areas. Use top, middle or bottom with left, center or right. Say **center** for the middle square. The usual one-to-five-minute limit applies. The timer shows the selected area.
+
+Hover samples the whole window locally and reports only changes in that area. A control belongs to the area containing its center. Safety checks still cover the entire window. A dialog anywhere stops the watch. From the compact bar, open the conversation to see **Recent changes**. Expanding the panel no longer asks macOS to focus the command box.

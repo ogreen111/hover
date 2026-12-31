@@ -10,7 +10,7 @@ pub(super) struct Scene {
 }
 
 impl Scene {
-    pub(super) fn read(frame: &Frame) -> Self {
+    pub(super) fn read(frame: &Frame, region: &str) -> Self {
         let mut scene = Self {
             controls: layout(frame),
             dialog: false,
@@ -18,6 +18,9 @@ impl Scene {
             loading: false,
             error: false,
         };
+        if !region.is_empty() {
+            scene.controls.retain(|&(_, area), _| area == region);
+        }
         let bounds = frame.window.bounds;
         // Untyped spans can also come from disabled controls or document prose.
         for t in frame.targets.iter().chain(&frame.scene_signals) {
@@ -28,6 +31,7 @@ impl Scene {
             let role = t.role.to_ascii_lowercase();
             match role.strip_prefix("ax").unwrap_or(&role) {
                 "dialog" | "systemdialog" | "sheet" => scene.dialog = true,
+                _ if !region.is_empty() && super::super::position(bounds, r) != region => continue,
                 "menu" | "menuitem" => scene.menu = true,
                 "progressindicator" | "busyindicator" | "progressbar" => scene.loading = true,
                 "statictext" | "status" | "alert" if t.label.len() <= 48 => {
@@ -147,16 +151,29 @@ mod tests {
     }
 
     #[test]
+    fn region_ignores_unrelated_layout_and_status_but_never_dialogs() {
+        let mut f = frame();
+        let idle = Scene::read(&f, "top right");
+        f.targets.push(target("AXButton", "Preview"));
+        f.scene_signals.push(target("AXProgressIndicator", ""));
+        assert_eq!(Scene::read(&f, "top right"), idle);
+        let left = Scene::read(&f, "top left");
+        assert!(left.loading && !left.controls.is_empty());
+        f.scene_signals.push(target("AXSheet", ""));
+        assert!(Scene::read(&f, "top right").dialog());
+    }
+
+    #[test]
     fn reports_state_changes_in_both_directions() {
         let mut f = frame();
-        let idle = Scene::read(&f);
+        let idle = Scene::read(&f, "");
         f.scene_signals = vec![
             target("AXSheet", ""),
             target("AXMenu", ""),
             target("AXProgressIndicator", ""),
             target("AXStaticText", "An error occurred."),
         ];
-        let active = Scene::read(&f);
+        let active = Scene::read(&f, "");
         assert!(active.dialog());
         assert_eq!(active.delta(&active), None);
         assert_eq!(
@@ -176,7 +193,7 @@ mod tests {
     #[test]
     fn requires_visible_role_specific_evidence() {
         let mut f = frame();
-        let idle = Scene::read(&f);
+        let idle = Scene::read(&f, "");
         f.targets = vec![
             target("AXMenuButton", "Loading"),
             target("AXPopUpButton", "Error"),
@@ -192,11 +209,11 @@ mod tests {
         f.scene_signals[2].rect.x = -100.;
         f.scene_signals[3].protected = true;
         f.scene_signals[4].editable = true;
-        assert_eq!(Scene::read(&f).delta(&idle), None);
+        assert_eq!(Scene::read(&f, "").delta(&idle), None);
         f.targets.push(target("AXMenuItem", "private item"));
         f.scene_signals.push(target("AXStaticText", " Loading… "));
         assert_eq!(
-            Scene::read(&f).delta(&idle).unwrap(),
+            Scene::read(&f, "").delta(&idle).unwrap(),
             "Menu opened. Loading or progress started."
         );
     }
@@ -213,13 +230,13 @@ mod tests {
             }
         }
         f.targets.push(target("AXButton", "Search"));
-        let scene = Scene::read(&f);
+        let scene = Scene::read(&f, "");
         let summary = scene.overview();
         assert!(summary.starts_with("46 visible controls. button ×2 (top left)."));
         assert!(summary.chars().count() <= 300);
         assert!(!summary.contains("private"));
         f.targets.reverse();
         f.targets[0].label = "Close".into();
-        assert_eq!(scene, Scene::read(&f));
+        assert_eq!(scene, Scene::read(&f, ""));
     }
 }

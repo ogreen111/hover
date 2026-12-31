@@ -566,3 +566,27 @@ test('recent changes without a watch stays local and starts no task', async () =
   await ui.submitComposer()
   assert.deepEqual(ui.calls, [])
 })
+
+test('regional watches identify the reporting area without refocusing the command box', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  ui.plan.update('plan_progress', { ...visual, visualRegion: 'top right' })
+  ui.renderMonitor()
+  assert.match(ui.timer.textContent, /top right.*60s left/)
+  assert.match(ui.plan.watchDetail(), /top right.*60s/)
+  const focus = app.slice(app.indexOf('function focusCommand()'), app.indexOf('function idleWidget()'))
+  const compose = app.slice(app.indexOf('function compose('), app.indexOf('async function dismissIntro'))
+  let focused = 0
+  const context = {
+    plan: ui.plan, widgetView: 'expanded', floating: true, state: { prefs: {}, native_glass: true },
+    $: () => ({ focus() { focused++ } }), document: { hasFocus: () => false },
+    send: async () => { focused++ }, requestAnimationFrame() {}, setWidgetView() {},
+  }
+  runInNewContext(focus + compose, context)
+  context.focusCommand()
+  context.compose()
+  assert.equal(focused, 0)
+  ui.stopTask()
+  context.compose()
+  assert.equal(focused, 2)
+})

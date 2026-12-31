@@ -2081,3 +2081,117 @@ async fn window_monitor_phase58_recent_changes_are_bounded_verified_and_local() 
     assert_eq!(brain.call_count(), 0);
     assert!(d.actions().is_empty() && d.launches().is_empty());
 }
+
+const REGION_WATCH: &str = "Watch this window for visual changes in the top right for two minutes";
+
+#[tokio::test]
+async fn window_monitor_phase59_previews_scope_and_rejects_invalid_goals_before_read() {
+    for (goal, preview) in [
+        (REGION_WATCH.to_owned(), true),
+        (REGION_WATCH.replace("top right", "top-right"), true),
+        (REGION_WATCH.replace("top right", "far right"), false),
+        (
+            REGION_WATCH.replace("top right", "top right and bottom left"),
+            false,
+        ),
+        (format!("{REGION_WATCH} then click Save"), false),
+    ] {
+        let f = scene("Notes", &[]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let mode = if preview { Mode::DryRun } else { Mode::Drive };
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = rt.run("scope".into(), goal.clone(), Origin::Local).await;
+        assert_eq!(result.is_ok(), preview, "{goal}: {result:?}");
+        if let Ok(reply) = result {
+            let plan = reply["proposed"].as_str().unwrap().to_lowercase();
+            for phrase in ["whole window", "sampl", "report", "top right"] {
+                assert!(plan.contains(phrase), "{goal}: {plan}");
+            }
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.focus_calls.load(SeqCst), 0);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase59_recent_changes_only_include_verified_top_right_updates() {
+    let base = ("AXButton", "PrivateDraft", 960., 40.);
+    let outside = ("AXButton", "Other", 80., 620.);
+    let old = scene("Notes", &[base]);
+    let both = scene("Notes", &[base, outside]);
+    let d = marker_driver(scene(
+        "Notes",
+        &[base, outside, ("AXLink", "New", 960., 160.)],
+    ));
+    // The seventh read confirms the sixth sample before the AX layout changes.
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend(vec![old; 7].into_iter().chain([both.clone(), both]).map(Ok));
+    let mut sample = vec![17; 96 * 96 * 3];
+    for offset in [None, Some(64 * 96 * 3), Some(64 * 3)] {
+        if let Some(start) = offset {
+            sample[start..start + 96].fill(205);
+        }
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .extend([sample.clone(), sample.clone()]);
+    }
+    d.visual_samples.lock().unwrap().extend(vec![sample; 4]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run("scope".into(), REGION_WATCH.into(), Origin::Local)
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    assert_marker_privacy(&d, &brain, &events);
+    let events = events.lock().unwrap();
+    assert!(events.iter().any(|(_, v)| v["visual"] == true
+        && v["remainingSeconds"]
+            .as_u64()
+            .is_some_and(|n| (61..=120).contains(&n))));
+    let mut histories = events
+        .iter()
+        .filter_map(|(_, v)| v["recentChanges"].as_str())
+        .collect::<Vec<_>>();
+    histories.dedup();
+    let pixel = "Change 1. Visual change in top right. Total added 0, removed 0.";
+    let control = "Change 2. link (top right) added ×1. Total added 1, removed 0.";
+    assert_eq!(histories.len(), 3, "{histories:?}");
+    assert_eq!(histories[0], "No verified changes yet.");
+    assert_eq!(histories[1], pixel);
+    assert_eq!(histories[2], format!("{control}\n{pixel}"));
+}
+
+#[tokio::test]
+async fn window_monitor_phase59_dialog_outside_region_stops_before_next_sample() {
+    let d = marker_driver(scene("Notes", &[("AXDialog", "Dialog", 80., 620.)]));
+    d.observe_queue.lock().unwrap().push_back(Ok(scene(
+        "Notes",
+        &[("AXButton", "PrivateDraft", 960., 40.)],
+    )));
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend(vec![vec![0; 96 * 96 * 3]; 2]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run(
+            "scope".into(),
+            REGION_WATCH.replace("top right", "top-right"),
+            Origin::Local,
+        )
+        .await;
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("dialog"), "{err}");
+    assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+    assert_marker_privacy(&d, &brain, &events);
+}

@@ -79,7 +79,7 @@ impl Run<'_> {
         &mut self,
         verified: Option<&Changes>,
         follow: Option<(usize, u64)>,
-        visual_time: Option<u64>,
+        visual_time: Option<(u64, &str)>,
     ) {
         self.progress = Some((1, 2));
         let mut event = json!({"req_id":self.id,"completed":1,"total":2,
@@ -89,7 +89,10 @@ impl Run<'_> {
             event["windowNumber"] = json!(number);
             event["remainingSeconds"] = json!(remaining);
         }
-        if let Some(remaining) = visual_time {
+        if let Some((remaining, region)) = visual_time {
+            if !region.is_empty() {
+                event["visualRegion"] = json!(region);
+            }
             event["visual"] = json!(true);
             event["remainingSeconds"] = json!(remaining);
         }
@@ -115,6 +118,7 @@ impl Run<'_> {
         &mut self,
         minutes: Option<u64>,
         mode: MonitorMode,
+        region: &str,
     ) -> Result<Value> {
         let following = mode == MonitorMode::Follow;
         let visual = mode == MonitorMode::Visual;
@@ -214,7 +218,7 @@ impl Run<'_> {
                 continue;
             };
             let follow = following.then_some((window_number, remaining));
-            let visual_time = visual.then_some(remaining);
+            let visual_time = visual.then_some((remaining, region));
             let tick = (following || visual) && last_tick != Some(remaining);
             let mut frame = match read {
                 Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
@@ -287,7 +291,9 @@ impl Run<'_> {
                     "Window images disabled."
                 );
             }
-            let scene = Scene::read(&f);
+            // Verify safety across the whole window above. Compare only the
+            // selected layout so unrelated activity cannot reset its baseline.
+            let scene = Scene::read(&f, region);
             drop(f);
             ensure!(!scene.dialog(), "Close the dialog or sheet and try again.");
             self.check_drive_mode()?;
@@ -302,11 +308,14 @@ impl Run<'_> {
                 }
                 // Consume pixels only after the next safe read confirms the same
                 // window, document and layout. No pixels enter a frame or event.
-                let regions = pending
+                let mut regions = pending
                     .take()
                     .map(|sample| detector.observe(sample))
                     .transpose()?
                     .unwrap_or_default();
+                if !region.is_empty() {
+                    regions.retain(|&area| area == region);
+                }
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
                     changes.verify(scene.clone(), &regions, visual);

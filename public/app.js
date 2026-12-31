@@ -240,6 +240,8 @@ function scrollToReply() {
   el.scrollTop = el.scrollHeight
 }
 function focusCommand() {
+  // Opening or closing history must not steal focus from the watched window.
+  if (plan.monitorId()) return
   const field = $('#goal')
   const view = widgetView
   field.focus({ preventScroll: true })
@@ -248,7 +250,7 @@ function focusCommand() {
   }
   // WebKit can complete a native resize after the click that opened history.
   requestAnimationFrame(() => {
-    if (widgetView === view && (document.activeElement === document.body || document.activeElement === field))
+    if (!plan.monitorId() && widgetView === view && (document.activeElement === document.body || document.activeElement === field))
       field.focus({ preventScroll: true })
   })
 }
@@ -714,7 +716,7 @@ function renderMonitor() {
   const timer = $('#follow-time')
   timer.hidden = !following && !visual
   timer.textContent = visual
-    ? `Local visual watch · ${monitor.remainingSeconds}s left`
+    ? `${plan.summary()} · ${monitor.remainingSeconds}s left`
     : following ? `Following · Window ${windowNumber} · ${monitor.remainingSeconds}s left · Local only` : ''
   $('#monitor').hidden = !monitor
   for (const button of all('.monitor-action')) button.hidden = !monitor

@@ -44,7 +44,7 @@ def main():
                 print(f"{name} {status}", file=sys.stderr)
                 return 1
             counts[phase] += 1
-    for phase in (*range(28, 41), 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, *GUIDANCE):
+    for phase in (*range(28, 41), 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, *GUIDANCE):
         label = f"Phase {phase}" if isinstance(phase, int) else phase.rstrip("_").replace("_", " ")
         print(f"{label}  {counts[phase]} passed")
         if not counts[phase]:
