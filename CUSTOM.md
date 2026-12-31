@@ -1005,3 +1005,5 @@ During a Safety call, say **Guide me to the Tools button then the General button
 Visual watches can detect a stable change beside a small animation in the same area. Hover checks four parts of each area independently and reports only the area name. Heavy motion in the same part as the update can still hide it.
 
 During a timed guide, ask **What are you watching?** in the same call or type it during a local guide. The answer includes the current step and count. A target or area correction replaces the rest of the guide under the original deadline.
+
+Ask **Where is Preferences in this window?** or **Where can I find Preferences in this window?** to locate a visible control without naming its type. Hover does not open hidden controls or click the destination. If there is more than one match, specify a button or link.

@@ -4191,3 +4191,23 @@ async fn phase95_final_location_identifies_the_final_control() {
     }));
     assert!(d.actions().is_empty());
 }
+
+#[tokio::test]
+async fn phase118_window_questions_point_without_discovery_or_launch() {
+    for goal in [
+        "Where’s Preferences in this window?",
+        "Where is the Preferences in this window?",
+        "Where can I find Preferences in this window?",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Preferences"]));
+        let result = navigate(d.clone(), goal, false).await.unwrap();
+        assert_eq!(result["located"], true, "{goal}");
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+    }
+    for names in [&["More", "Tools"][..], &["Preferences", "Preferences"][..]] {
+        let d = ControlledDriver::new("macos", view(names));
+        let result = navigate(d.clone(), "Where is Preferences in this window?", false).await;
+        assert!(!result.is_ok_and(|v| v["located"] == true));
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+    }
+}

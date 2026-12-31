@@ -468,6 +468,31 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         if let Some(question) = control_question(text, core) {
             return Some(question);
         }
+        let request = core.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if let Some(rest) = ["where is ", "where's ", "where’s ", "where can i find "]
+            .iter()
+            .find_map(|prefix| request.strip_prefix(prefix))
+            .filter(|rest| rest.contains("in this window"))
+        {
+            let invalid = Task::Invalid("Ask about one control, like “Where is Preferences in this window?”");
+            let Some(label) = rest.strip_suffix(" in this window") else {
+                return Some(invalid);
+            };
+            if request.starts_with("where can i find ") {
+                if let Some(question) = control_question(text, &format!("where’s {rest}")) {
+                    return Some(question);
+                }
+            }
+            let label = label.strip_prefix("the ").unwrap_or(label);
+            if text.contains(char::is_control) || invalid_route_label(label)
+                || guard::danger(label) || label.starts_with("text ")
+                || label.contains(" in ") || label.contains(" as ")
+                || label.split_whitespace().any(|w| w == "or")
+            {
+                return Some(invalid);
+            }
+            return single(&format!("Find {label} in this window")).or(Some(invalid));
+        }
     }
     if core
         .split_whitespace()
@@ -2136,5 +2161,27 @@ fn phase94_scope_first_and_possessive_preserve_the_same_find_route() {
         "Where is New York's train station?",
     ] {
         assert!(parse(other).is_none(), "{other}");
+    }
+}
+
+#[test]
+fn phase118_window_questions_do_not_allow_a_path_or_action() {
+    for goal in [
+        "Where is Preferences via More in this window?",
+        "Where’s Preferences or Tools in this window?",
+        "Where can I find Preferences in this window then click it?",
+        "Where is the Delete button in this window and send?",
+        "Where is Open Notes in this window?",
+        "Where can I find Preferences in Safari in this window?",
+    ] {
+        assert!(matches!(parse(goal), Some(Task::Invalid(_))), "{goal}");
+    }
+    assert!(parse("Where is New Hartford?").is_none());
+    assert!(matches!(parse("Where is Sign In in this window?"), Some(Task::Invalid(_))));
+    for label in ["Zoom In", "Save As"] {
+        let goal = format!("Where is {label} in this window?");
+        let Some(Task::Navigate(routes)) = parse(&goal) else { panic!("{goal}") };
+        assert_eq!(routes[0].destination, label.to_lowercase());
+        assert!(routes[0].voice_locator() && routes[0].app.is_none());
     }
 }

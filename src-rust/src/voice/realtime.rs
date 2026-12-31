@@ -78,7 +78,7 @@ async fn receipt_audio(
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
     "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
-    "For 'Show me the Downloads button in Safari', 'Where is the Preview link in this window?' or 'Show me the Preview link in the middle right', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
+    "For 'Where can I find Preferences in this window?', 'Show me the Downloads button in Safari', 'Where is the Preview link in this window?' or 'Show me the Preview link in the middle right', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
     "For 'Watch this window until the Ready button or the Retry link appears', send both options in one run_desktop_task call, alone. Preserve the order, area and duration. Report which appeared without clicking. To redirect, pass 'Watch for the Done button or the Help link instead' unchanged. ",
     "For 'Click [button] in this window and expect [control]', forward the exact single request once as the only run_desktop_task call. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
@@ -3085,6 +3085,14 @@ mod tests {
             assert!(!error.contains("Invoice") && !error.contains("Preview"));
             assert!(lab.rt.card().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn phase118_role_free_question_stays_in_the_current_window() {
+        let lab = navigation_targets([("Preferences", "AXButton")]);
+        let reply = phase61_find(lab, "Where can I find Preferences in this window?").await;
+        assert_eq!(reply["located"], true, "{reply}");
+        assert_eq!(reply["area"], "top left");
     }
 
     #[tokio::test]
