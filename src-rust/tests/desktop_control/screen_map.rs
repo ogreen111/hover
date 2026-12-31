@@ -2518,13 +2518,36 @@ async fn phase68_until_rejects_invalid_or_voice_requests_before_reading() {
 
 #[tokio::test]
 async fn phase68_until_rechecks_after_geometry_change_but_rejects_new_document() {
-    for different in [false, true] {
-        let f = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
-        let mut moved = f.clone();
-        moved.window.bounds.w -= 25.;
-        if different {
-            moved.window.title = "Different document".into();
+    for case in [
+        "resize",
+        "web resize",
+        "web move",
+        "new page",
+        "document only",
+        "new title",
+    ] {
+        let mut f = scene("Safari", &[("AXButton", "Preview", 960., 40.)]);
+        if case != "resize" {
+            f.document = Some(f.window.bounds);
+            f.x_page.url = "https://example.org/start".into();
         }
+        let mut moved = f.clone();
+        if case == "web move" {
+            moved.window.bounds.x += 22.;
+            moved.targets[0].rect.x += 22.;
+        } else {
+            moved.window.bounds.w -= 25.;
+        }
+        if moved.document.is_some() {
+            moved.document = Some(moved.window.bounds);
+        }
+        match case {
+            "new title" => moved.window.title = "Different document".into(),
+            "new page" => moved.x_page.url = "https://example.org/other".into(),
+            "document only" => moved.window.bounds = f.window.bounds,
+            _ => {}
+        }
+        let different = matches!(case, "new title" | "new page" | "document only");
         let d = marker_driver(f.clone());
         d.observe_queue
             .lock()
@@ -2538,7 +2561,7 @@ async fn phase68_until_rechecks_after_geometry_change_but_rejects_new_document()
         )
         .await
         .unwrap();
-        assert_eq!(result.is_err(), different);
+        assert_eq!(result.is_err(), different, "{case}: {result:?}");
         assert_eq!(
             d.observe_queue.lock().unwrap().len(),
             usize::from(different)

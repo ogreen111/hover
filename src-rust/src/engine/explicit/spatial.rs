@@ -133,6 +133,20 @@ pub(in crate::engine) struct Guide {
     next: std::collections::VecDeque<String>,
 }
 
+// A browser's web area moves and resizes with the window. Do not treat
+// a changed sidebar or a replacement web area as the same layout.
+fn same_document_geometry(before: &Frame, after: &Frame) -> bool {
+    let margins =
+        |doc: Rect, win: Rect| (doc.x - win.x, doc.y - win.y, win.w - doc.w, win.h - doc.h);
+    match (before.document, after.document) {
+        (Some(a), Some(b)) if a.valid() && b.valid() => {
+            margins(a, before.window.bounds) == margins(b, after.window.bounds)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn safe_control(label: &str) -> bool {
     static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -702,8 +716,11 @@ impl Run<'_> {
                         && before.window.id == f.window.id
                         && before.window.app == f.window.app
                         && before.window.title == f.window.title
-                        && (timed_watch || before.window.bounds == f.window.bounds)
-                        && before.document == f.document
+                        && (if timed_watch && before.window.bounds != f.window.bounds {
+                            same_document_geometry(before, &f)
+                        } else {
+                            before.window.bounds == f.window.bounds && before.document == f.document
+                        })
                         && before.x_page.url == f.x_page.url
                         && (guide.visual || before.source == f.source),
                     "Window changed during inspection."
