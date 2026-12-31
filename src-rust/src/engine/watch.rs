@@ -6,6 +6,8 @@ pub(super) struct PendingWatch {
     ticket: u64,
     id: String,
     accepts_area: bool,
+    text: bool,
+    deadline: Instant,
     replacement: Option<(String, Option<String>)>,
 }
 
@@ -27,8 +29,31 @@ impl Runtime {
             .strip_prefix("watch for ")
             .context("Name one replacement control.")?;
         let whole = watch.strip_suffix(" in the whole window");
-        let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(whole.unwrap_or(watch)) else {
-            anyhow::bail!("Use one safe control name.");
+        let core = whole.unwrap_or(watch);
+        let (guide, text) = match explicit::spatial::plan(core) {
+            Some(tasks::Task::Guide(guide)) => (guide, false),
+            _ => {
+                let raw = core
+                    .strip_prefix("watch for the text ")
+                    .context("Use one safe control or text target.")?;
+                let (label, scope) = raw
+                    .split_once(" in the ")
+                    .map_or((raw, ""), |(name, _)| (name, &raw[name.len()..]));
+                ensure!(
+                    !label
+                        .split_whitespace()
+                        .any(|w| matches!(w, "instead" | "appears"))
+                        && !scope.contains(" for ")
+                        && !goal.contains(char::is_control),
+                    "Use one text target and optional area."
+                );
+                let request = format!("watch this window until the text {label} appears{scope}");
+                let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(&request) else {
+                    anyhow::bail!("Use one text target and optional area.");
+                };
+                ensure!(guide.visual, "Name text without a control type.");
+                (guide, true)
+            }
         };
         ensure!(
             whole.is_none() || guide.region.is_empty(),
@@ -44,9 +69,10 @@ impl Runtime {
             .as_mut()
             .context("No watch is waiting for a control.")?;
         ensure!(
-            matches(pending) && self.lock.live(pending.ticket),
+            matches(pending) && self.lock.live(pending.ticket) && Instant::now() < pending.deadline,
             "This watch ended."
         );
+        ensure!(pending.text == text, "Keep the same kind of watch.");
         ensure!(
             pending.accepts_area || whole.is_none(),
             "Already watching the whole window. Leave out the area to change controls."
@@ -94,7 +120,7 @@ impl Runtime {
 }
 
 impl Run<'_> {
-    pub(super) fn offer_watch(&self, accepts_area: bool) {
+    pub(super) fn offer_watch(&self, accepts_area: bool, text: bool, deadline: Instant) {
         if self.origin == Origin::Voice {
             if let Some(chat) = self.chat {
                 chat.lock().unwrap().watch_ticket = Some(self.ticket);
@@ -104,17 +130,20 @@ impl Run<'_> {
             ticket: self.ticket,
             id: self.id.clone(),
             accepts_area,
+            text,
+            deadline,
             replacement: None,
         });
     }
 
-    pub(super) fn watch_steerable(&self) -> bool {
+    pub(super) fn active_text_watch(&self) -> Option<bool> {
         self.engine
             .pending_watch
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|w| w.ticket == self.ticket)
+            .filter(|w| w.ticket == self.ticket)
+            .map(|w| w.text)
     }
 }
 

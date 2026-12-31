@@ -879,3 +879,9 @@ Review each app separately. Hover waits for two matching checks in the first win
 With **Include window images** and Screen Recording enabled, type **Watch this window until the text Ready appears in the top right** in Safety mode on Mac. Keep the same window in front. Hover reads the whole window locally, even when you name an area. The default is one minute. Add **for two minutes** or choose up to five minutes. Use Stop to end early.
 
 Hover points only after two consecutive matching text reads. This is a visual hint. It does not verify a clickable control or click it. Multiple matching OCR results in the selected area, a protected window or a change of focus stop the watch. Hover skips text covered by accessible controls, including editable fields. A match elsewhere can still be reported. No app launch, remote model or image sharing is involved. On X pages where local text recognition is disabled, Hover stops and suggests a named control. Choose either “the text Ready” or “the Ready button”. For a button whose name begins with Text, use the short watch “Watch for the Text Size button”. For accessible controls, use **Watch this window until the Ready button appears**.
+
+### Phase 90 — Change what a text watch looks for
+
+During a text watch, type **Watch for the text Finished instead**. Add an area before “instead” to move the search, for example **Watch for the text Finished in the middle right instead**. Use **in the whole window** to remove the area restriction.
+
+Hover keeps the window, deadline and image permissions. It discards any earlier match and requires two new reads. To switch between a text hint and an accessible control, stop and start a new watch.

@@ -120,10 +120,10 @@ const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
 const composer = app.slice(app.indexOf('function activeWatch()'), app.indexOf('function renderStatus()')) +
   app.slice(app.indexOf('let draftWatch'), app.indexOf('function renderClocks('))
 
-function watching(goal = 'Watch for the Preview button instead') {
+function watching(goal = 'Watch for the Preview button instead', progress = watch) {
   const plan = planProgress(null, () => ui.renderStatus())
   plan.start('a')
-  plan.update('plan_progress', watch)
+  plan.update('plan_progress', progress)
   const input = { value: goal }
   const calls = []
   const ui = {
@@ -145,6 +145,41 @@ test('typed steering sends only the trimmed correction for each supported contro
     await ui.submitComposer()
     assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
     assert.equal(ui.input.value, '')
+  }
+})
+
+const textWatch = { ...watch, textWatch: true }
+
+test('OCR watches accept a single text target with an optional area', async () => {
+  for (const target of ['Ready', 'Terms & Conditions', 'Test complete in the top right', 'Ready in the center', 'Ready in the whole window']) {
+    const goal = 'Watch for the text ' + target + ' instead'
+    const ui = watching('  ' + goal + ' ', textWatch)
+    ui.updatePrompt()
+    assert.equal(ui.input.placeholder, 'Watch for the text Ready instead')
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+    assert.equal(ui.input.value, '')
+  }
+})
+
+test('wrong watch types, compound text and stale OCR drafts stay unsent', async () => {
+  const goal = 'Watch for the text Ready instead'
+  const stale = watching(goal, textWatch)
+  stale.currentReq = 'b'
+  stale.plan.start('b')
+  stale.plan.update('plan_progress', { ...textWatch, req_id: 'b' })
+  for (const ui of [
+    stale, watching(goal),
+    watching('Watch for the Preview button instead', textWatch),
+    ...['Ready button', 'Ready in the corner', 'Ready in the top right in the whole window',
+      'Ready via Mail', 'Ready then Save', 'Ready or Busy', 'Ready and Busy'].map(target =>
+      watching('Watch for the text ' + target + ' instead', textWatch)),
+  ]) {
+    const draft = ui.input.value
+    ui.run = () => assert.fail('correction started another request')
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [])
+    assert.equal(ui.input.value, draft)
   }
 })
 

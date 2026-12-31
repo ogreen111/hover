@@ -55,6 +55,10 @@ export function planProgress(box, onExpiry) {
     return progress?.steerable === true && progress.monitor !== true ? watchingId() : null
   }
 
+  function textWatch() {
+    return !!watchId() && progress.textWatch === true
+  }
+
   function monitor() {
     if (!watchingId() || progress.monitor !== true || progress.steerable === true) return null
     if (progress.layout === true && progress.visual === true) return null
@@ -136,5 +140,5 @@ export function planProgress(box, onExpiry) {
     return true
   }
 
-  return { start, update, finish, summary, watchId, watchDetail, monitor, monitorId: () => monitorId }
+  return { start, update, finish, summary, watchId, textWatch, watchDetail, monitor, monitorId: () => monitorId }
 }

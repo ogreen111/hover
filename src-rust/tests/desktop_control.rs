@@ -2902,6 +2902,7 @@ async fn steer_watch_requires_active_id_and_two_new_matching_reads() {
                     for bad in [
                         "Open Notes and watch for the Preview button instead",
                         "Watch for the Delete button instead",
+                        "Watch for the text Ready instead",
                         "Click Preview",
                         "Watch for the Preview button",
                         "Watch for the Preview button then Continue button instead",
@@ -3131,6 +3132,77 @@ async fn phase89_text_watch_previews_or_rejects_before_opening_or_reading() {
         }
         assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
         assert_eq!(d.point_scans.load(SeqCst), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
+    for (initial, correction) in [
+        (
+            "bottom left",
+            "Watch for the text Finished in the top right instead",
+        ),
+        (
+            "bottom left",
+            "Watch for the text Finished in the whole window instead",
+        ),
+        ("top right", "Watch for the text Finished instead"),
+    ] {
+        let d = phase89_driver();
+        let mut f = d.steady_frame.lock().unwrap().clone();
+        f.source = "Accessibility + Vision".into();
+        let mut word = button("el_002", "Finished", 960., 40.);
+        word.role = "ocr".into();
+        f.targets.push(word);
+        f.index().unwrap();
+        *d.steady_frame.lock().unwrap() = f;
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+
+        let change = async {
+            for _ in 0..150 {
+                if events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, v)| v["textWatch"] == true && v["steerable"] == true)
+                {
+                    assert!(rt.steer_watch("expired", correction).is_err());
+                    for invalid in [
+                        "Watch for the Finished button instead",
+                        "Watch for the text Delete instead",
+                        "Watch for the text Finished and click Save instead",
+                        "Watch for the text Finished in the top right in the whole window instead",
+                    ] {
+                        assert!(rt.steer_watch("text", invalid).is_err(), "{invalid}");
+                    }
+                    rt.steer_watch("text", correction).unwrap();
+                    assert!(rt.steer_watch("text", correction).is_err());
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("No text correction offered");
+        };
+        let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(
+                rt.run(
+                    "text".into(),
+                    format!("Watch this window until the text Loading appears in the {initial}"),
+                    Origin::Local
+                ),
+                change
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply.unwrap()["area"], "top right");
+        // One read was in progress when redirected, then two fresh matches.
+        assert_eq!(d.point_scans.load(SeqCst), 3);
+        assert!(rt.steer_watch("text", correction).is_err());
         assert!(d.actions().is_empty() && d.launches().is_empty());
         assert_eq!(brain.call_count(), 0);
     }

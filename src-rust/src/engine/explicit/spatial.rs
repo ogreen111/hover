@@ -137,7 +137,7 @@ pub(in crate::engine) struct Guide {
     app: Option<&'static str>,
     pub(in crate::engine) label: Option<String>,
     pub(in crate::engine) region: String,
-    visual: bool,
+    pub(in crate::engine) visual: bool,
     query: Query,
     watch: Watch,
     next: std::collections::VecDeque<String>,
@@ -940,7 +940,11 @@ impl Run<'_> {
                 guide.then_find = None;
                 total = highlights + 2;
                 steps.truncate(total);
-                steps[total - 1] = "Verify and highlight the replacement control";
+                steps[total - 1] = if text_watch {
+                    "Check for the replacement text twice"
+                } else {
+                    "Verify and highlight the replacement control"
+                };
                 self.engine
                     .event("plan", json!({"req_id":self.id,"steps":steps}));
             }
@@ -986,7 +990,7 @@ impl Run<'_> {
                         let confirmed = if text_watch {
                             match visual_candidate(&f, label, &guide.region)? {
                                 Some((parts, rect))
-                                    if attempt >= 2
+                                    if attempt >= match_after.max(2)
                                         && before.source == f.source
                                         && before.window.bounds == f.window.bounds
                                         && visual_candidate(before, label, &guide.region)?
@@ -1045,7 +1049,7 @@ impl Run<'_> {
                             highlights += 1;
                             if let Some(next) = guide.next.pop_front() {
                                 guide.label = Some(next);
-                                self.offer_watch(accepts_area);
+                                self.offer_watch(accepts_area, false, deadline);
                                 self.report(
                                     highlights + 1,
                                     total,
@@ -1168,9 +1172,7 @@ impl Run<'_> {
                 }
             }
             if watching {
-                if !text_watch {
-                    self.offer_watch(accepts_area);
-                }
+                self.offer_watch(accepts_area, text_watch, deadline);
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0
@@ -1189,10 +1191,10 @@ impl Run<'_> {
                             } else {
                                 format!("the {}", guide.region)
                             };
-                            timed = if redirected {
-                                format!("Checking the new control in {area} · {left}s left")
-                            } else if text_watch {
+                            timed = if text_watch {
                                 format!("Local text watch · {area} · {left}s left")
+                            } else if redirected {
+                                format!("Checking the new control in {area} · {left}s left")
                             } else {
                                 format!("Watching {area} · {left}s left")
                             };

@@ -544,8 +544,13 @@ impl Run<'_> {
     pub(super) fn update_progress(&self, status: &str, detail: &str) {
         if let Some((completed, total)) = self.progress {
             let mut progress = json!({"req_id":self.id,"completed":completed,"total":total,"status":status,"detail":detail});
-            if status == "watching" && self.watch_steerable() {
-                progress["steerable"] = json!(true);
+            if status == "watching" {
+                if let Some(text) = self.active_text_watch() {
+                    progress["steerable"] = json!(true);
+                    if text {
+                        progress["textWatch"] = json!(true);
+                    }
+                }
             }
             self.engine.event("plan_progress", progress);
         }

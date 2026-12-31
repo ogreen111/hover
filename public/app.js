@@ -816,7 +816,7 @@ function updateWatchButton(button, live) {
 }
 function updatePrompt() {
   const field = $('#goal')
-  if (activeWatch()) field.placeholder = 'Watch for the Preview button instead'
+  if (activeWatch()) field.placeholder = plan.textWatch() ? 'Watch for the text Ready instead' : 'Watch for the Preview button instead'
   else if (activeMonitor()) field.placeholder = 'Ask about this window locally'
   else if (main) field.placeholder = 'What would you like to do?'
   else field.placeholder = widgetView === 'expanded' && feedItems.length ? 'Follow up' : 'Ask anything'
@@ -1337,6 +1337,13 @@ function monitorQuestion(goal) {
   if (/^what\s+changed\s+recently[?.!]*$/i.test(goal)) return 'recentChanges'
   return null
 }
+function textCorrection(goal) {
+  const target = goal.match(/^watch for the text (.+) instead$/i)?.[1]
+    ?.replace(/ in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right))$/i, '')
+  return !!target && target === target.trim() && /^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}$/u.test(target) &&
+    !/\b(?:via|then|or|and|appears|instead)\b/i.test(target) &&
+    !/ in the |\b(?:button|link|checkbox|switch|tab|menu item)$/i.test(target)
+}
 function trackWatchDraft() {
   const goal = $('#goal').value.trim()
   if (monitorSelection && floating && widgetView !== 'expanded') {
@@ -1421,7 +1428,12 @@ async function submitComposer() {
     notify('That watch is no longer available.')
     return
   }
-  if (
+  if (plan.textWatch()) {
+    if (!textCorrection(goal)) {
+      notify('Name one text target, like “Watch for the text Ready instead”.')
+      return
+    }
+  } else if (
     !/^watch for the [\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)(?: in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)))? instead$/iu.test(goal) ||
     / then /i.test(goal)
   ) {
