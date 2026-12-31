@@ -1599,6 +1599,7 @@ pub(crate) struct Chat {
     call_search: Option<String>,
     forecast: Option<(Instant, crate::weather::Plan)>,
     pending_research: Option<tasks::PendingResearch>,
+    find_choice: Option<tasks::navigate::FindChoice>,
     comparison_places: Option<(Instant, String, tokio::sync::watch::Receiver<()>)>,
     paused_apps: Option<launch::AppPlan>,
     paused_site: Option<post_tabs::site::Checkpoint>,
@@ -1612,6 +1613,20 @@ struct Resumed {
     answer: Option<(String, String)>,
 }
 impl Chat {
+    fn take_find_reply(&mut self, goal: &str) -> Result<Option<tasks::Task>> {
+        // A new locator supersedes a previous question. Otherwise let a
+        // short answer to a regular question reach Chat::resume.
+        if self.find_choice.is_none() && self.asked.is_some() {
+            if !matches!(tasks::parse(goal), Some(tasks::Task::Navigate(_))) {
+                return Ok(None);
+            }
+            self.asked = None;
+        }
+        tasks::navigate::resolve_find(goal, self.find_choice.take())
+    }
+    pub(crate) fn clear_find_choice(&mut self) {
+        self.find_choice = None;
+    }
     pub(crate) fn take_comparison_reply(&mut self, reply: &str) -> Option<String> {
         let (at, places, stops) = self.comparison_places.take()?;
         if stops.has_changed().unwrap_or(true) || at.elapsed() >= Duration::from_secs(300) {
@@ -2797,8 +2812,19 @@ impl Runtime {
         // exists. Observe both stop paths across that gap.
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
+        let find_reply = match call_chat {
+            Some(state) if origin == Origin::Voice && direct.is_none() => {
+                state.lock().unwrap().take_find_reply(&goal)?
+            }
+            Some(state) => {
+                state.lock().unwrap().clear_find_choice();
+                None
+            }
+            None => None,
+        };
         let goal = chat
             .and_then(|state| state.lock().unwrap().take_comparison_reply(&goal))
+            .filter(|_| find_reply.is_none())
             .filter(|_| direct.is_none() && origin != Origin::Mcp)
             .unwrap_or(goal);
         let typed = goal.trim();
@@ -2933,8 +2959,8 @@ impl Runtime {
                 let mode = *self.mode.lock().unwrap();
                 pending.resolve(typed, mode, state)
             });
-        let research_reply = reply_task.is_some();
-        let task = reply_task.or_else(|| tasks::parse(typed));
+        let resolved_reply = find_reply.is_some() || reply_task.is_some();
+        let task = find_reply.or(reply_task).or_else(|| tasks::parse(typed));
         let filling_fields = matches!(&task, Some(tasks::Task::Fill(_)));
         let direct = if task.is_some() {
             ensure!(
@@ -2992,8 +3018,8 @@ impl Runtime {
         // classifier what the request is. A confident answer is restated in
         // the spelling a local procedure accepts and handled exactly as if
         // the user had typed that. Nothing new can be done this way.
-        let first_look = if research_reply {
-            preview::task_preview(task.as_ref().context("Missing research plan")?)
+        let first_look = if resolved_reply {
+            preview::task_preview(task.as_ref().context("Missing follow-up task")?)
         } else {
             preview::preview(
                 said,
@@ -5834,6 +5860,22 @@ mod asset_tests {
             ask(&mut chat);
             assert!(chat.resume(command).is_none(), "{command}");
         }
+    }
+
+    #[test]
+    fn phase62_voice_choices_respect_an_unrelated_question() {
+        let mut chat = Chat::default();
+        for answer in ["the second one", "the link", "the left one"] {
+            chat.asked = Some(("Show a report".into(), "Which one?".into()));
+            assert!(chat.take_find_reply(answer).unwrap().is_none());
+            assert_eq!(chat.resume(answer).unwrap().goal, "Show a report");
+        }
+        chat.asked = Some(("Show a report".into(), "Which one?".into()));
+        assert!(chat
+            .take_find_reply("Find Preview in this window")
+            .unwrap()
+            .is_none());
+        assert!(chat.take_find_reply("the link").is_err());
     }
 
     #[test]

@@ -711,3 +711,9 @@ Changing the reporting area never selects another window, extends the watch or s
 During a provider voice call in Safety mode on Mac, enable **Read the active window** and say **Find Preview in this window**. If several controls match, try **Find Preview as a link in this window** or **Find Preview in the top right in this window**. Hover points to a single verified match. If it cannot see the control, bring it into view and repeat the request.
 
 This spoken shortcut cannot launch another app, use a **via** path or click a disclosure to search for a missing control. The provider must pass the request as a single desktop call. Local dictation is unchanged.
+
+### Phase 62 — Clarify a spoken Find
+
+When Hover asks which of two visible controls you mean, say **the link**, **the button**, **the one on the right**, **the left one**, **the top one** or **the bottom one**. Hover checks the window, control types and positions again before pointing. It never clicks either match.
+
+Reply on the same provider call within a minute. Stop, a different task or a changed window can invalidate the choice. If the controls move or the choice is unclear, repeat the full Find request.

@@ -40,6 +40,7 @@ pub(crate) fn instructions(native: bool) -> String {
     };
     format!(concat!(
         "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
         "Act on requests using the available tools as needed. Use run_desktop_task for desktop actions and follow-ups, including opening apps, browsing and shopping. ",
         "Pass start a briefing, briefing status and cancel my briefing verbatim to run_desktop_task. ",
@@ -325,6 +326,21 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
             return reason;
         }
         // Only return fixed guidance. Keep labels and screen details local.
+        if message == "The two controls cannot be distinguished safely." {
+            return Some((
+                "desktop_ambiguous",
+                "Bring just one matching control into view and repeat Find.",
+            ));
+        }
+        if message == "Two controls match. Specify a type or position." {
+            return Some(("desktop_ambiguous", "Two controls match. Ask for a type or position, such as the link or the right one. No input was sent."));
+        }
+        if message == "Repeat Find in this window with a control type or position." {
+            return Some((
+                "desktop_target",
+                "Repeat Find in this window with a control type or position.",
+            ));
+        }
         if message == "Only the window title matched. Bring the control into view." {
             return Some((
                 "desktop_target",
@@ -1033,6 +1049,13 @@ impl Voice {
         args: Value,
         steering: &Steering,
     ) -> Result<Value> {
+        if name != "run_desktop_task"
+            || !args["goal"]
+                .as_str()
+                .is_some_and(crate::engine::is_voice_locator)
+        {
+            permit.chat.lock().unwrap().clear_find_choice();
+        }
         let native_tools = permit.native;
         if name == STOP {
             ensure!(self.current(id), "Inactive session");
@@ -2781,6 +2804,8 @@ mod tests {
             ),
             ("Please navigate in this window to Preview as a link.", true),
             ("Find Preview in this window.", false),
+            ("The link.", false),
+            ("The one on the right.", true),
             ("Find Preview as a button in this window.", true),
         ] {
             let lab = AudioLab::new();

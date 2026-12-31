@@ -77,6 +77,7 @@ async fn receipt_audio(
 // with its own function declaration, not in a spoken checklist.
 const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
+    "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
     "Use the available tools to carry out requests. For a desktop task or follow-up, call run_desktop_task with the speaker's goal, constraints and references in their own words. Pass references to earlier actions verbatim. ",
     "If speech sounds like 'read screen' (for example 'greet screen', 'reed screen', or 'read the screen'), call inspect_screen rather than run_desktop_task. ",
@@ -1653,7 +1654,7 @@ mod tests {
         navigation_targets([("More", "AXButton"), ("Preview", "AXButton")])
     }
 
-    fn navigation_targets(targets: [(&str, &str); 2]) -> Lab {
+    fn navigation_targets<const N: usize>(targets: [(&str, &str); N]) -> Lab {
         use crate::model::{Frame, Mode, Rect, Target, WindowInfo};
         use crate::voice::tests::desktop_fixture::Tabs;
         let mut frame = Frame {
@@ -1728,6 +1729,175 @@ mod tests {
         let reply = &batch["toolResponse"]["functionResponses"][0];
         assert_eq!(reply["id"], "find", "{reply}");
         reply["response"].clone()
+    }
+
+    mod phase62 {
+        use super::*;
+        use crate::model::Mode;
+        async fn reply(lab: &Lab, id: &str, name: &str, args: Value) -> Value {
+            let result = timeout(
+                Duration::from_secs(3),
+                lab.owner.tool_reply(&lab.rt, &lab.id, id, name, args),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{id} timed out, review pending: {}",
+                    lab.rt.card().is_some()
+                )
+            });
+            assert!(lab.rt.card().is_none(), "{id}: {result}");
+            result
+        }
+
+        async fn desktop(lab: &Lab, id: &str, goal: &str) -> Value {
+            reply(lab, id, "run_desktop_task", json!({"goal":goal})).await
+        }
+
+        async fn pending() -> Lab {
+            let lab = phase57_lab();
+            let result = desktop(&lab, "find", "Find Preview in this window").await;
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("position") && !s.contains("Preview")),
+                "{result}"
+            );
+            lab
+        }
+
+        async fn refused(lab: &Lab, goal: &str) {
+            let result = desktop(lab, "retry", goal).await;
+            assert!(result["error"].is_string(), "{goal}: {result}");
+            assert_ne!(result["located"], true, "{goal}: {result}");
+            assert_ne!(result["verified"], true, "{goal}: {result}");
+        }
+
+        #[tokio::test]
+        async fn phase62_same_call_resolves_once_by_role_or_position() {
+            for (goal, area) in [
+                ("the link", "top right"),
+                ("the right one", "top right"),
+                ("The one on the right, please.", "top right"),
+                ("the button", "top left"),
+                ("the left one", "top left"),
+                ("the left", "top left"),
+                ("on the right", "top right"),
+            ] {
+                let lab = pending().await;
+                let result = desktop(&lab, "clarify", goal).await;
+                assert_eq!(result["verified"], true, "{goal}: {result}");
+                assert_eq!(result["located"], true, "{goal}: {result}");
+                assert_eq!(result["area"], area, "{goal}: {result}");
+                assert_eq!(result["hops"], 0, "{goal}: {result}");
+                refused(&lab, goal).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase62_unclear_choices_do_not_fall_back() {
+            for goal in ["the second one", "the first link"] {
+                let lab = pending().await;
+                let result = desktop(&lab, "choice", goal).await;
+                assert!(
+                    result["error"]
+                        .as_str()
+                        .is_some_and(|e| e.starts_with("Repeat Find")),
+                    "{result}"
+                );
+                refused(&lab, "the link").await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase62_batch_clarification_and_ui_stop() {
+            let lab = pending().await;
+            lab.rt.stop();
+            refused(&lab, "the link").await;
+
+            let mut lab = pending().await;
+            let call =
+                json!({"id":"choice","name":"run_desktop_task","args":{"goal":"the button"}});
+            lab.owner
+                .schedule(lab.rt.clone(), &lab.id, &[call])
+                .unwrap();
+            let batch = timeout(Duration::from_secs(3), lab.replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let reply = &batch["toolResponse"]["functionResponses"][0]["response"];
+            assert_eq!(reply["area"], "top left", "{batch}");
+            assert_eq!(reply["hops"], 0);
+        }
+
+        #[tokio::test]
+        async fn phase62_requires_pending_find_in_this_call() {
+            refused(&phase57_lab(), "the link").await;
+            let mut lab = pending().await;
+            assert!(lab.owner.close_id(&lab.id));
+            let mut opening = lab
+                .owner
+                .reserve(&lab.rt, Speech::FishRealtime, Uuid::new_v4())
+                .unwrap();
+            lab.id = opening.id.clone();
+            let (send, replies) = mpsc::channel(8);
+            lab.replies = replies;
+            {
+                let mut active = lab.owner.call.lock().unwrap();
+                let call = active.as_mut().unwrap();
+                call.send = Some(send);
+                call.ready = true;
+            }
+            opening.connected = true;
+            drop(opening);
+            refused(&lab, "the right one").await;
+        }
+
+        #[tokio::test]
+        async fn phase62_stop_or_intervening_tool_clears_find() {
+            let lab = pending().await;
+            assert_eq!(reply(&lab, "stop", STOP, json!({})).await["stopped"], true);
+            refused(&lab, "the link").await;
+
+            let lab = pending().await;
+            let other = desktop(&lab, "other", "Find Preview as a button in this window").await;
+            assert_eq!(other["area"], "top left", "{other}");
+            refused(&lab, "the right one").await;
+
+            let lab = pending().await;
+            let recall = reply(&lab, "recall", "recall_memory", json!({"query":"codename"})).await;
+            assert!(recall["matches"].is_array(), "{recall}");
+            refused(&lab, "the button").await;
+        }
+
+        #[tokio::test]
+        async fn phase62_never_reuses_a_changed_pair() {
+            for changed in [
+                navigation_targets([("Preview", "AXLink")]),
+                navigation_targets([("Preview", "AXLink"), ("Preview", "AXButton")]),
+                navigation_targets([
+                    ("Preview", "AXButton"),
+                    ("Preview", "AXLink"),
+                    ("Preview", "AXButton"),
+                ]),
+            ] {
+                let mut lab = pending().await;
+                lab.rt = changed.rt;
+                refused(&lab, "the link").await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase62_rejects_wrong_axis_and_non_safety() {
+            for goal in ["the top one", "the bottom one"] {
+                refused(&pending().await, goal).await;
+            }
+            for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Yolo] {
+                let lab = pending().await;
+                *lab.rt.mode.lock().unwrap() = mode;
+                refused(&lab, "the left one").await;
+            }
+        }
     }
 
     #[tokio::test]

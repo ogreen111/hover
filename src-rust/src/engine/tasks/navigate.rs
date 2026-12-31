@@ -18,6 +18,7 @@ pub(in crate::engine) struct Route {
     via: Vec<String>,
     region: Option<String>,
     role: Option<String>,
+    follow_up: Option<(Box<FindProof>, Choice)>,
 }
 
 const LIMIT: usize = 5;
@@ -111,7 +112,8 @@ impl Route {
 }
 
 pub(crate) fn is_voice_locator(goal: &str) -> bool {
-    matches!(parse(goal), Some(Task::Navigate(routes))
+    choice(goal).is_some()
+        || matches!(parse(goal), Some(Task::Navigate(routes))
         if matches!(routes.as_slice(), [route] if route.voice_locator()))
 }
 
@@ -324,7 +326,90 @@ fn single(text: &str) -> Option<Task> {
         via,
         region,
         role,
+        follow_up: None,
     }]))
+}
+
+// One spoken follow-up can refine a point, never authorize an action.
+pub(in crate::engine) struct FindChoice {
+    route: Route,
+    proof: Box<FindProof>,
+}
+
+struct FindProof {
+    at: Instant,
+    stops: tokio::sync::watch::Receiver<()>,
+    pin: Pin,
+    pair: [(Rect, String); 2],
+}
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Unclear,
+    Type(&'static str),
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+fn choice(goal: &str) -> Option<Choice> {
+    Some(match crate::utterance::core(goal).to_lowercase().as_str() {
+        "the link" => Choice::Type("link"),
+        "the button" => Choice::Type("button"),
+        "the left" | "left one" | "the left one" | "on the left" | "the one on the left" => {
+            Choice::Left
+        }
+        "the right" | "right one" | "the right one" | "on the right" | "the one on the right" => {
+            Choice::Right
+        }
+        "the top" | "top one" | "the top one" | "the one on top" => Choice::Top,
+        "the bottom" | "bottom one" | "the bottom one" | "the one on the bottom" => Choice::Bottom,
+        // Never interpret an ordinal as screen order or a new instruction.
+        text if matches!(
+            text.strip_prefix("the ").unwrap_or(text).split_once(' '),
+            Some(("first" | "second", "one" | "link" | "button"))
+        ) =>
+        {
+            Choice::Unclear
+        }
+        _ => return None,
+    })
+}
+
+const EXPIRED: &str = "Repeat Find in this window with a control type or position.";
+
+pub(in crate::engine) fn resolve_find(
+    goal: &str,
+    pending: Option<FindChoice>,
+) -> Result<Option<Task>> {
+    let Some(pick) = choice(goal) else {
+        return Ok(None);
+    };
+    let FindChoice { mut route, proof } = pending.context(EXPIRED)?;
+    ensure!(!matches!(pick, Choice::Unclear) && proof.live(), EXPIRED);
+    route.follow_up = Some((proof, pick));
+    Ok(Some(Task::Navigate(vec![route])))
+}
+
+impl FindProof {
+    fn live(&self) -> bool {
+        self.at.elapsed() < Duration::from_secs(60) && !self.stops.has_changed().unwrap_or(true)
+    }
+}
+
+impl Choice {
+    fn selects(self, target: &Target, other: &Target) -> bool {
+        let (a, b) = (target.rect, other.rect);
+        match self {
+            Self::Unclear => false,
+            Self::Type(role) => has_role(target, role) && !has_role(other, role),
+            Self::Left => a.x + a.w <= b.x,
+            Self::Right => b.x + b.w <= a.x,
+            Self::Top => a.y + a.h <= b.y,
+            Self::Bottom => b.y + b.h <= a.y,
+        }
+    }
 }
 
 struct Pin {
@@ -825,7 +910,7 @@ impl Run<'_> {
                 .iter()
                 .filter(|t| is_destination(t) && !(t.label == f.window.title && in_title(&f, t)))
                 .collect();
-            let matches: Vec<_> = candidates
+            let mut matches: Vec<_> = candidates
                 .iter()
                 .copied()
                 .filter(|t| {
@@ -835,6 +920,52 @@ impl Run<'_> {
                         .is_none_or(|area| area == explicit::position(pin.window.bounds, t.rect))
                 })
                 .collect();
+            let pair = match matches.as_slice() {
+                &[a, b] if visible(&f, a) && visible(&f, b) => Some([a, b]),
+                _ => None,
+            };
+            if let Some((proof, pick)) = &route.follow_up {
+                let [a, b] = pair.context(EXPIRED)?;
+                check(&f, &proof.pin)?;
+                ensure!(
+                    proof.live() && proof.pair == [a, b].map(|t| (t.rect, t.role.clone())),
+                    EXPIRED
+                );
+                matches = if pick.selects(a, b) {
+                    vec![a]
+                } else if pick.selects(b, a) {
+                    vec![b]
+                } else {
+                    bail!(EXPIRED)
+                };
+            } else if self.origin == Origin::Voice
+                && route.verb == Verb::Find
+                && !redirected
+                && used.is_empty()
+            {
+                if let (Some(chat), Some([a, b])) = (self.chat, pair) {
+                    ensure!(
+                        [
+                            Choice::Left,
+                            Choice::Top,
+                            Choice::Type("link"),
+                            Choice::Type("button")
+                        ]
+                        .iter()
+                        .any(|pick| pick.selects(a, b) || pick.selects(b, a)),
+                        "The two controls cannot be distinguished safely."
+                    );
+                    let proof = Box::new(FindProof {
+                        at: Instant::now(),
+                        stops: self.engine.stop_events.subscribe(),
+                        pin,
+                        pair: [a, b].map(|t| (t.rect, t.role.clone())),
+                    });
+                    ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                    chat.lock().unwrap().find_choice = Some(FindChoice { route, proof });
+                    bail!("Two controls match. Specify a type or position.");
+                }
+            }
             if let Some(&target) = matches.first() {
                 ensure!(
                     matches.len() == 1 && visible(&f, target),
@@ -1060,4 +1191,28 @@ impl Run<'_> {
             f = after;
         }
     }
+}
+
+#[test]
+fn phase62_expired_choice_is_rejected_before_observation() {
+    let (_stop, stops) = tokio::sync::watch::channel(());
+    let Some(Task::Navigate(mut routes)) = parse("Find Preview in this window") else {
+        panic!("missing Find route");
+    };
+    let pending = FindChoice {
+        route: routes.pop().unwrap(),
+        proof: Box::new(FindProof {
+            at: Instant::now() - Duration::from_secs(60),
+            stops,
+            pin: Pin {
+                window: WindowInfo::default(),
+                document: None,
+                source: String::new(),
+                url: String::new(),
+            },
+            pair: Default::default(),
+        }),
+    };
+    assert!(resolve_find("the button", Some(pending)).is_err());
+    assert!(!is_voice_locator("the link instead"));
 }
