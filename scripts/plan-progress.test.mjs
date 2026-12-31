@@ -1065,3 +1065,19 @@ test('pair watches only accept a complete replacement pair and one optional area
     assert.ok(bad.input.value)
   }
 })
+
+test('text pairs can only switch to two different phrases', async () => {
+  const pair = { ...textWatch, pairWatch: true }
+  const goal = 'Watch for the text Ready or the text Failed in the top left instead'
+  const ui = watching(goal, pair)
+  ui.updatePrompt()
+  assert.match(ui.input.placeholder, /or the text/)
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+  for (const bad of [watching(goal, textWatch), watching(goal.replace(' or the text Failed', ''), pair),
+    watching(goal.replace('Failed', 'ready'), pair), watching(goal.replace('text Failed', 'Retry link'), pair)]) {
+    await bad.submitComposer()
+    assert.deepEqual(bad.calls, [])
+    assert.ok(bad.input.value)
+  }
+})

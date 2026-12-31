@@ -85,11 +85,11 @@ impl Runtime {
                 );
                 let request = format!("watch this window until the {names} appears{scope}");
                 let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(&request) else {
-                    anyhow::bail!("Name one text target or two different controls.");
+                    anyhow::bail!("Name a phrase or a matching pair of phrases or controls.");
                 };
                 ensure!(
-                    guide.alternative.is_some() == pair && guide.visual != pair,
-                    "Name one text target or two different controls."
+                    guide.alternative.is_some() == pair && (guide.visual || pair),
+                    "Name a phrase or a matching pair of phrases or controls."
                 );
                 guide
             }

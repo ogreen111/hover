@@ -3149,7 +3149,10 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
             "Watch for the text Finished in the whole window instead",
         ),
         ("top right", "Watch for the text Finished instead"),
+        ("bottom left", "Watch for the text Error or the text Finished in the top right instead"),
     ] {
+        let pair = correction.contains(" or the ");
+        let labels = if pair { "Loading or the text Starting" } else { "Loading" };
         let d = phase89_driver();
         let mut f = d.steady_frame.lock().unwrap().clone();
         f.source = "Accessibility + Vision".into();
@@ -3189,6 +3192,11 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
                     ] {
                         assert!(rt.steer_watch("text", invalid).is_err(), "{invalid}");
                     }
+                    if pair {
+                        assert!(rt.steer_watch("text", "Watch for the text Finished instead").is_err());
+                        assert!(rt.steer_watch("text", "Watch for the text Done or the text Done instead").is_err());
+                        assert!(rt.steer_watch("text", "Watch for the Ready button or the Retry link instead").is_err());
+                    }
                     rt.steer_watch("text", correction).unwrap();
                     assert!(rt.steer_watch("text", correction).is_err());
                     return;
@@ -3201,7 +3209,7 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
             tokio::join!(
                 rt.run(
                     "text".into(),
-                    format!("Watch this window until the text Loading appears in the {initial}"),
+                    format!("Watch this window until the text {labels} appears in the {initial}"),
                     Origin::Local
                 ),
                 change
@@ -3209,7 +3217,11 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
         })
         .await
         .unwrap();
-        assert_eq!(reply.unwrap()["area"], "top right");
+        let reply = reply.unwrap();
+        assert_eq!(reply["area"], "top right");
+        if pair {
+            assert_eq!(reply["outcome"], 2);
+        }
         // One read was in progress when redirected, then two fresh matches.
         assert_eq!(d.point_scans.load(SeqCst), 3);
         assert!(rt.steer_watch("text", correction).is_err());
@@ -3444,4 +3456,102 @@ async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
     assert!(d.actions().is_empty() && d.launches().is_empty());
     assert_eq!(d.point_scans.load(SeqCst), 0);
     assert_eq!(brain.call_count(), 0);
+}
+
+const PHASE102_WATCH: &str =
+    "Watch this window until the text Ready or the text Failed appears in the middle right";
+
+#[tokio::test]
+async fn phase102_text_pair_requires_consecutive_matches_at_the_same_bounds() {
+    for (case, reads, outcome) in [
+        ("first", &["Ready", "Ready"][..], Some(1)),
+        ("switch", &["Ready", "Failed", "Failed"], Some(2)),
+        ("move", &["Ready", "moved", "moved"], Some(1)),
+        ("gap", &["Failed", "Loading", "Failed", "Failed"], Some(2)),
+        ("both", &["Ready", "both"], None),
+    ] {
+        let d = phase89_driver();
+        let base = d.steady_frame.lock().unwrap().clone();
+        for &read in reads {
+            let mut frame = base.clone();
+            frame.source = "Accessibility + OCR".into();
+            let (label, x) = match read {
+                "moved" => ("Ready", 800.),
+                "both" => ("Ready", 960.),
+                _ => (read, 960.),
+            };
+            let mut word = button("el_002", label, x, 380.);
+            word.role = "ocr".into();
+            frame.targets.push(word);
+            if read == "both" {
+                let mut other = button("el_003", "Failed", 960., 460.);
+                other.role = "ocr".into();
+                frame.targets.push(other);
+            }
+            frame.index().unwrap();
+            d.observe_queue.lock().unwrap().push_back(Ok(frame));
+        }
+        d.observe_queue.lock().unwrap().push_back(Err(anyhow::anyhow!(
+            "unexpected extra watch read"
+        )));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(9),
+            rt.run(case.into(), PHASE102_WATCH.into(), Origin::Local),
+        )
+        .await
+        .expect("watch did not stop");
+        assert_eq!(d.point_scans.load(SeqCst), reads.len(), "{case}: {result:?}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{case}");
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        let events = events.lock().unwrap();
+        let output = format!("{result:?} {events:?}");
+        for label in ["Ready", "Failed", "Loading"] {
+            assert!(!output.contains(label), "{case}: leaked {label}");
+        }
+        let pointed = events.iter().any(|(_, v)| v["phase"] == "point");
+        assert_eq!(pointed, outcome.is_some(), "{case}");
+        if let Some(position) = outcome {
+            let reply = result.unwrap();
+            assert_eq!(reply["outcome"], position);
+            assert_eq!(reply["area"], "middle right");
+            assert_eq!(reply["visual"], true);
+            assert_eq!(reply["verified"], false);
+            assert_eq!(reply["executed"], false);
+        } else {
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase102_rejects_invalid_or_untrusted_text_pairs_before_reading() {
+    for (origin, pixels, goal) in [
+        (Origin::Voice, true, PHASE102_WATCH.to_owned()),
+        (Origin::Mcp, true, PHASE102_WATCH.to_owned()),
+        (Origin::Local, false, PHASE102_WATCH.to_owned()),
+        (Origin::Local, true, PHASE102_WATCH.replace("Failed", "rEaDy")),
+        (Origin::Local, true, PHASE102_WATCH.replace("the text Failed", "Failed")),
+        (Origin::Local, true, PHASE102_WATCH.replace("text Failed", "Failed link")),
+        (Origin::Local, true, PHASE102_WATCH.replace("text Ready", "Ready button")),
+    ] {
+        let d = phase89_driver();
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = pixels;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rt.run("reject".into(), goal.clone(), origin),
+        )
+        .await
+        .expect("unexpected watch");
+        assert!(result.is_err(), "{goal}: {result:?}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.point_scans.load(SeqCst), 0, "{goal}");
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
 }

@@ -244,10 +244,26 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 return Some(invalid);
             };
             let name = name.strip_prefix("the ").unwrap_or(name);
-            let name = if let Some((first, other)) = name.split_once(" or the ") {
+            let name = if name.starts_with("text ") {
+                let (first, other) = name.split_once(" or the ").map_or((name, None), |(a, b)| (a, Some(b)));
+                let phrase = |part: &str| {
+                    part.strip_prefix("text ").is_some_and(|label| {
+                        !safe_control(part)
+                            && safe_control(&format!("{label} button"))
+                            && !label.split_whitespace().any(|w| matches!(w, "and" | "or" | "then" | "via"))
+                    })
+                };
+                if app.is_some() || text.contains(char::is_control) || !phrase(first)
+                    || other.is_some_and(|b| !phrase(b) || super::visual_phrase::normalized(b) == super::visual_phrase::normalized(first))
+                {
+                    return Some(invalid);
+                }
+                visual = true;
+                alternative = other.map(|b| b[5..].to_owned());
+                &first[5..]
+            } else if let Some((first, other)) = name.split_once(" or the ") {
                 if app.is_some()
                     || text.contains(char::is_control)
-                    || first.starts_with("text ")
                     || other.starts_with("text ")
                     || first == other
                     || !safe_control(first)
@@ -258,17 +274,6 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 }
                 alternative = Some(other.to_owned());
                 first
-            } else if name.starts_with("text ") {
-                let target = &name[5..];
-                if app.is_some()
-                    || safe_control(name)
-                    || !safe_control(&format!("{target} button"))
-                    || text.contains(char::is_control)
-                {
-                    return Some(invalid);
-                }
-                visual = true;
-                target
             } else if safe_control(name) {
                 name
             } else {
@@ -674,7 +679,9 @@ impl Run<'_> {
             } else {
                 format!("the {}", guide.region)
             };
-            description = if guide.alternative.is_some() {
+            description = if guide.visual && guide.alternative.is_some() {
+                format!("Read the whole window locally for up to {minutes} {unit}. Point to either phrase seen alone twice in {area}. Stop if both appear. No clicks or image sharing.")
+            } else if guide.alternative.is_some() {
                 format!("Watch {area} locally for up to {minutes} {unit}. Point to the first control seen alone twice. Stop if both appear. No clicks.")
             } else if guide.visual {
                 format!("Read the whole window locally for up to {minutes} {unit} and point to matching text in {area}. No clicks or image sharing.")
@@ -1007,7 +1014,7 @@ impl Run<'_> {
                 .transpose()?
                 .flatten();
             let mut outcome = 1;
-            if let Some(other) = guide.alternative.as_deref().filter(|_| !redirected) {
+            if let Some(other) = guide.alternative.as_deref().filter(|_| !redirected && !guide.visual) {
                 if let Some(target) = locate(&f, other, &guide.region)? {
                     ensure!(current.is_none(), "Both controls appeared. Watch stopped.");
                     label = Some(other);
@@ -1035,12 +1042,22 @@ impl Run<'_> {
                 if let Some(label) = label {
                     if guide.visual {
                         let confirmed = if text_watch {
-                            match visual_candidate(&f, label, &guide.region)? {
+                            let mut candidate = visual_candidate(&f, label, &guide.region)?;
+                            let mut phrase = label;
+                            if let Some(other) = guide.alternative.as_deref() {
+                                if let Some(found) = visual_candidate(&f, other, &guide.region)? {
+                                    ensure!(candidate.is_none(), "Both phrases appeared. Watch stopped.");
+                                    phrase = other;
+                                    outcome = 2;
+                                    candidate = Some(found);
+                                }
+                            }
+                            match candidate {
                                 Some((parts, rect))
                                     if attempt >= match_after.max(2)
                                         && before.source == f.source
                                         && before.window.bounds == f.window.bounds
-                                        && visual_candidate(before, label, &guide.region)?
+                                        && visual_candidate(before, phrase, &guide.region)?
                                             .is_some_and(|(prior, _)| prior == parts) =>
                                 {
                                     Some(rect)
@@ -1072,6 +1089,11 @@ impl Run<'_> {
                                 Some(rect),
                             )?;
                             self.report(2, 2, "running", "Text located");
+                            if guide.alternative.is_some() {
+                                let which = if outcome == 1 { "first" } else { "second" };
+                                return Ok(json!({"located":true,"visual":true,"verified":false,"executed":false,"area":area,"outcome":outcome,
+                                    "answer":format!("I found the {which} phrase in the {area}. I can’t confirm it’s a control. Nothing clicked.")}));
+                            }
                             return Ok(
                                 json!({"located":true,"visual":true,"verified":false,"executed":false,"area":area,
                                 "answer":format!("I found matching text in the {area}. I can’t confirm it’s a control. Nothing clicked.")}),
@@ -1244,7 +1266,9 @@ impl Run<'_> {
                             } else {
                                 format!("the {}", guide.region)
                             };
-                            timed = if guide.alternative.is_some() {
+                            timed = if text_watch && guide.alternative.is_some() {
+                                format!("Watching locally for either phrase in {area} · {left}s left")
+                            } else if guide.alternative.is_some() {
                                 format!("Watching locally for either control in {area} · {left}s left")
                             } else if text_watch {
                                 format!("Local text watch · {area} · {left}s left")

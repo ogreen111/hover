@@ -945,3 +945,9 @@ Hover verifies Preferences twice in the same window and points to it. If verific
 Say **Watch this window until the Ready button or the Retry link appears**. Hover reports which control stayed visible for two checks and where it appeared. If both appear together, the watch stops without choosing. Nothing is clicked.
 
 Name both controls when changing a pair. To replace both choices, say **Watch for the Done button or the Help link instead**. The original time limit still applies. Use Safety mode with the same window in front. This works with accessible controls only. No app launch or image reading is included.
+
+### Phase 102 — Watch locally for either of two phrases
+
+In Safety mode on Mac with **Include window images** and Screen Recording enabled, type **Watch this window until the text Ready or the text Failed appears in the middle right**. Hover reads the whole window locally. It points only after the same phrase appears alone in the same place twice. Use distinct phrases. If both appear together, including when one phrase also matches inside the other, Hover stops. A text match does not establish that a control works. Nothing is clicked or shared with a model.
+
+Change both choices with **Watch for the text Completed or the text Cancelled instead**. The original deadline remains in effect. Keep the same window in front. Use a separate control watch for buttons and links.

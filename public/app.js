@@ -816,7 +816,8 @@ function updateWatchButton(button, live) {
 }
 function updatePrompt() {
   const field = $('#goal')
-  if (activeWatch() && plan.pairWatch()) field.placeholder = 'Watch for the Ready button or the Retry link instead'
+  if (activeWatch() && plan.pairWatch()) field.placeholder = plan.textWatch()
+    ? 'Watch for the text Ready or the text Failed instead' : 'Watch for the Ready button or the Retry link instead'
   else if (activeWatch()) field.placeholder = plan.textWatch() ? 'Watch for the text Ready instead' : 'Watch for the Preview button instead'
   else if (activeMonitor()) field.placeholder = 'Ask about this window locally'
   else if (main) field.placeholder = 'What would you like to do?'
@@ -1339,12 +1340,15 @@ function monitorQuestion(goal) {
   if (/^what\s+changed\s+recently[?.!]*$/i.test(goal)) return 'recentChanges'
   return null
 }
-function textCorrection(goal) {
+function textCorrection(goal, pair) {
   const target = goal.match(/^watch for the text (.+) instead$/i)?.[1]
     ?.replace(/ in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right))$/i, '')
-  return !!target && target === target.trim() && /^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}$/u.test(target) &&
+  if (!target) return false
+  const names = target.split(/ or the text /i)
+  if (names.length !== (pair ? 2 : 1) || (pair && names[0].toLowerCase().replace(/ +/g, ' ') === names[1].toLowerCase().replace(/ +/g, ' '))) return false
+  return names.every(target => target === target.trim() && /^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}$/u.test(target) &&
     !/(?:^|[^\p{L}\p{N}_])(?:via|then|or|and|appears|instead)(?:$|[^\p{L}\p{N}_])/iu.test(target) &&
-    !/ in the |(?:^|[^\p{L}\p{N}_])(?:button|link|checkbox|switch|tab|menu item)$/iu.test(target)
+    !/ in the |(?:^|[^\p{L}\p{N}_])(?:button|link|checkbox|switch|tab|menu item)$/iu.test(target))
 }
 function trackWatchDraft() {
   const goal = $('#goal').value.trim()
@@ -1451,8 +1455,8 @@ async function submitComposer() {
     return
   }
   if (plan.textWatch()) {
-    if (!textCorrection(goal)) {
-      notify('Name one text target, like “Watch for the text Ready instead”.')
+    if (!textCorrection(goal, plan.pairWatch())) {
+      notify(plan.pairWatch() ? 'Name two phrases, like “Watch for the text Ready or the text Failed instead”.' : 'Name one text target, like “Watch for the text Ready instead”.')
       return
     }
   } else if (plan.pairWatch()) {
