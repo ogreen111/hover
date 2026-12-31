@@ -64,7 +64,11 @@ impl Changes {
         );
     }
 
-    fn finish(&self) -> Result<Value> {
+    fn finish(&self, ever_verified: bool) -> Result<Value> {
+        if ever_verified && self.baseline.is_none() {
+            return Ok(json!({"verified":false,"executed":false,
+                "answer":"Watch ended before the new area could be verified. No input sent."}));
+        }
         ensure!(self.baseline.is_some(), "Could not verify a stable layout.");
         Ok(
             json!({"verified":true,"executed":false,"changes":self.updates,
@@ -80,6 +84,7 @@ impl Run<'_> {
         verified: Option<&Changes>,
         follow: Option<(usize, u64)>,
         visual_time: Option<(u64, &str)>,
+        revision: Option<String>,
     ) {
         self.progress = Some((1, 2));
         let mut event = json!({"req_id":self.id,"completed":1,"total":2,
@@ -92,6 +97,9 @@ impl Run<'_> {
         if let Some((remaining, region)) = visual_time {
             if !region.is_empty() {
                 event["visualRegion"] = json!(region);
+            }
+            if let Some(revision) = revision {
+                event["areaRevision"] = json!(revision);
             }
             event["visual"] = json!(true);
             event["remainingSeconds"] = json!(remaining);
@@ -118,7 +126,7 @@ impl Run<'_> {
         &mut self,
         minutes: Option<u64>,
         mode: MonitorMode,
-        region: &str,
+        mut region: &str,
     ) -> Result<Value> {
         let following = mode == MonitorMode::Follow;
         let visual = mode == MonitorMode::Visual;
@@ -146,6 +154,7 @@ impl Run<'_> {
                 "Visual monitoring requires Screen Recording access."
             );
         }
+        let mut session = visual.then(|| self.visual_session(deadline));
         while Instant::now() < deadline {
             tokio::time::timeout_at(deadline.into(), self.ready())
                 .await
@@ -155,6 +164,16 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            if let Some(next) = session.as_mut().and_then(|s| s.take()) {
+                // Keep the original deadline, window pin and failure budget.
+                // Never compare an in-flight sample across two areas.
+                region = next;
+                pending = None;
+                detector = visual::Visual::default();
+                previous = None;
+                changes = Changes::default();
+                published = false;
+            }
             let start = Instant::now();
             let device = self.engine.device.clone();
             // Check the pin before every read, including retries. Never use a screenshot
@@ -213,7 +232,7 @@ impl Run<'_> {
                 context = None;
                 changes = Changes::default();
                 published = false;
-                self.publish_scene(None, Some((window_number, remaining)), None);
+                self.publish_scene(None, Some((window_number, remaining)), None, None);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             };
@@ -222,6 +241,9 @@ impl Run<'_> {
             let tick = (following || visual) && last_tick != Some(remaining);
             let mut frame = match read {
                 Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
+                    if let Some(area) = session.as_mut() {
+                        area.suspend();
+                    }
                     failures += 1;
                     pending = None;
                     detector = visual::Visual::default();
@@ -321,7 +343,10 @@ impl Run<'_> {
                     changes.verify(scene.clone(), &regions, visual);
                 }
                 if !published || tick || updated {
-                    self.publish_scene(Some(&changes), follow, visual_time);
+                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region));
+                    if !visual || revision.is_some() {
+                        self.publish_scene(Some(&changes), follow, visual_time, revision);
+                    }
                     last_tick = Some(remaining);
                     published = true;
                     ever_verified = true;
@@ -329,11 +354,12 @@ impl Run<'_> {
             } else {
                 // A changed layout gets its own AX report. Start visual comparison
                 // from that layout so the same change is not counted twice.
-                if visual {
+                if let Some(area) = session.as_mut() {
+                    area.suspend();
                     detector = visual::Visual::default();
                 }
                 if minutes.is_some() && (published || previous.is_none() || tick) {
-                    self.publish_scene(None, follow, visual_time);
+                    self.publish_scene(None, follow, visual_time, None);
                     last_tick = Some(remaining);
                     published = false;
                 }
@@ -387,9 +413,24 @@ impl Run<'_> {
             ensure!(ever_verified, "Could not verify a stable layout.");
             json!({"verified":true,"executed":false,"answer":"Finished following windows in this app. No input sent."})
         } else {
-            changes.finish()?
+            changes.finish(ever_verified)?
         };
         self.report(2, 2, "running", "Watch ended");
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase60_timeout_after_area_switch_never_claims_a_verified_result() {
+        let changes = Changes::default();
+        assert!(changes.finish(false).is_err());
+        let ended = changes.finish(true).unwrap();
+        assert_eq!(ended["verified"], false);
+        assert!(ended["changes"].is_null());
+        assert!(ended["answer"].as_str().unwrap().contains("new area"));
     }
 }

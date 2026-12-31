@@ -94,6 +94,14 @@ const monitorPanel = `<section id="monitor" aria-label="Local window watch" hidd
     <button type="button" class="soft" data-monitor="lastChange">What changed?</button>
     <button type="button" class="soft" data-monitor="recentChanges" hidden>Recent changes</button>
   </div>
+  <details id="monitor-area" hidden>
+    <summary>Watch area</summary>
+    <div role="group" aria-label="Watch area">
+      ${['top left', 'top center', 'top right', 'middle left', 'center', 'middle right',
+        'bottom left', 'bottom center', 'bottom right', 'whole window']
+        .map(area => `<button type="button" class="soft" data-area="${area}">${area}</button>`).join('')}
+    </div>
+  </details>
   <div id="follow-time" role="timer" hidden></div>
   <div id="monitor-answer" role="status" aria-atomic="true"></div>
 </section>`

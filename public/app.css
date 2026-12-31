@@ -3211,6 +3211,10 @@ button:hover > .iris { transform: scale(1.06); }
 }
 #monitor .button-row { flex-wrap: wrap; gap: 5px; }
 #monitor button { height: 29px; padding: 0 8px; }
+#monitor-area summary { cursor: pointer; padding: 4px 0; }
+#monitor-area > div { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+#monitor-area button { padding: 0 2px; font-size: 12px; text-transform: capitalize; }
+#monitor-area button:last-child { grid-column: 1 / -1; }
 #monitor-answer:not(:empty) {
   margin-top: 5px;
   white-space: pre-wrap;

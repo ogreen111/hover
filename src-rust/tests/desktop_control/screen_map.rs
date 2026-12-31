@@ -2195,3 +2195,191 @@ async fn window_monitor_phase59_dialog_outside_region_stops_before_next_sample()
     assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
     assert_marker_privacy(&d, &brain, &events);
 }
+
+#[tokio::test]
+async fn window_monitor_phase60_changes_area_without_refocusing_or_replaying_history() {
+    let d = marker_driver(scene("Notes", &[("AXButton", "PrivateDraft", 960., 40.)]));
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend((0..40).map(|n| vec![if n < 2 { 0 } else { 205 }; 96 * 96 * 3]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let (result, ()) = tokio::join!(
+        rt.run("area".into(), REGION_WATCH.into(), Origin::Local),
+        async {
+            let mut prior = String::new();
+            let mut remaining = 121;
+            for (current, next) in [
+                ("top right", "bottom left"),
+                ("bottom left", "whole window"),
+                ("whole window", ""),
+            ] {
+                let mut verified = None;
+                for _ in 0..600 {
+                    verified = events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .rev()
+                        .find(|(_, v)| {
+                            v["areaRevision"].is_string()
+                                && v["visualRegion"].as_str().unwrap_or("whole window") == current
+                                && (current != "top right"
+                                    || v["lastChange"]
+                                        .as_str()
+                                        .is_some_and(|s| s.starts_with("Change 1.")))
+                        })
+                        .map(|(_, v)| v.clone());
+                    if verified.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let v = verified.expect("area did not verify");
+                let revision = v["areaRevision"].as_str().unwrap();
+                assert_ne!(revision, prior);
+                assert!(v["remainingSeconds"].as_u64().unwrap() <= remaining);
+                remaining = v["remainingSeconds"].as_u64().unwrap();
+                if !prior.is_empty() {
+                    assert_eq!(v["recentChanges"], "No verified changes yet.");
+                    assert!(rt.steer_visual_area("area", &prior, "center").is_err());
+                }
+                assert!(rt.steer_visual_area("old", revision, "center").is_err());
+                assert!(rt
+                    .steer_visual_area("area", revision, "center then click")
+                    .is_err());
+                assert!(rt.steer_visual_area("area", revision, current).is_err());
+                if next.is_empty() {
+                    rt.stop();
+                    assert!(rt.steer_visual_area("area", revision, "center").is_err());
+                    return;
+                }
+                rt.steer_visual_area("area", revision, next).unwrap();
+                assert!(rt.steer_visual_area("area", revision, "center").is_err());
+                prior = revision.to_owned();
+            }
+        }
+    );
+    assert!(result.is_err());
+    assert_eq!(d.focus_calls.load(SeqCst), 1);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase60_area_switch_keeps_the_original_window_pin() {
+    let f = scene("Notes", &[("AXButton", "PrivateDraft", 960., 40.)]);
+    let d = marker_driver(f.clone());
+    let mut changed = f.clone();
+    changed.window.title = "Other document".into();
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(f.clone()), Ok(f), Ok(changed)]);
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend(vec![vec![0; 96 * 96 * 3]; 3]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let (result, revision) = tokio::join!(
+        rt.run("area".into(), VISUAL_WATCH.into(), Origin::Local),
+        async {
+            for _ in 0..300 {
+                let offer = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(_, v)| v["areaRevision"].as_str().map(str::to_owned));
+                if let Some(revision) = offer {
+                    rt.steer_visual_area("area", &revision, "center").unwrap();
+                    return revision;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("missing area offer");
+        }
+    );
+    assert!(result.unwrap_err().to_string().contains("Window changed"));
+    assert_eq!(d.focus_calls.load(SeqCst), 1);
+    assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+    assert!(rt
+        .steer_visual_area("area", &revision, "bottom left")
+        .is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase60_recovery_invalidates_old_offers_and_keeps_new_scope() {
+    let f = scene("Notes", &[("AXButton", "PrivateDraft", 960., 40.)]);
+    let d = marker_driver(f.clone());
+    let unavailable = || {
+        Err(anyhow::anyhow!(
+            "Accessibility could not read this window. Nothing shared."
+        ))
+    };
+    d.observe_queue.lock().unwrap().extend([
+        Ok(f.clone()),
+        Ok(f.clone()),
+        unavailable(),
+        Ok(f.clone()),
+        Ok(f.clone()),
+        unavailable(),
+        Ok(f.clone()),
+        Ok(f),
+    ]);
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend(vec![vec![0; 96 * 96 * 3]; 12]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let (result, ()) = tokio::join!(
+        rt.run("area".into(), VISUAL_WATCH.into(), Origin::Local),
+        async {
+            let mut revisions = Vec::new();
+            let mut rejected = false;
+            for _ in 0..700 {
+                let progress = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "plan_progress")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                if let Some(revision) = progress["areaRevision"].as_str() {
+                    if revisions.last().map(String::as_str) != Some(revision) {
+                        revisions.push(revision.to_string());
+                        if revisions.len() == 2 {
+                            assert!(rejected);
+                            assert!(rt
+                                .steer_visual_area("area", &revisions[0], "center")
+                                .is_err());
+                            rt.steer_visual_area("area", revision, "bottom left")
+                                .unwrap();
+                        } else if revisions.len() == 3 {
+                            assert_eq!(progress["visualRegion"], "bottom left");
+                            assert_eq!(progress["overview"], "0 visible controls.");
+                            rt.stop();
+                            return;
+                        }
+                    }
+                } else if progress["status"] == "recovering" && revisions.len() == 1 {
+                    assert!(rt
+                        .steer_visual_area("area", &revisions[0], "center")
+                        .is_err());
+                    rejected = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("watch did not resume");
+        }
+    );
+    assert!(result.is_err());
+    assert_eq!(d.focus_calls.load(SeqCst), 1);
+    assert_marker_privacy(&d, &brain, &events);
+}

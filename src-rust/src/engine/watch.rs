@@ -97,3 +97,120 @@ impl Run<'_> {
             .is_some_and(|w| w.ticket == self.ticket)
     }
 }
+
+// Only verified visual reports offer area changes. The revision binds a click
+// to one watch and one area, even if the client reuses a request ID.
+pub(super) struct AreaOffer {
+    ticket: u64,
+    id: String,
+    revision: String,
+    current: String,
+    deadline: Instant,
+    replacement: Option<&'static str>,
+}
+
+impl Runtime {
+    pub fn steer_visual_area(&self, id: &str, revision: &str, area: &str) -> Result<()> {
+        let region = if area == "whole window" {
+            ""
+        } else {
+            explicit::REGIONS
+                .iter()
+                .flatten()
+                .copied()
+                .find(|&r| r == area)
+                .context("Choose one window area.")?
+        };
+        let mut slot = self.pending_area.lock().unwrap();
+        let offer = slot.as_mut().context("Wait for a verified visual watch.")?;
+        ensure!(
+            offer.id == id
+                && offer.revision == revision
+                && self.lock.live(offer.ticket)
+                && Instant::now() < offer.deadline,
+            "This watch changed or ended."
+        );
+        ensure!(
+            offer.current != region && offer.replacement.is_none(),
+            "Choose a different area after the watch updates."
+        );
+        offer.replacement = Some(region);
+        Ok(())
+    }
+}
+
+pub(super) struct AreaSession<'a> {
+    engine: &'a Runtime,
+    ticket: u64,
+    generation: u64,
+    deadline: Instant,
+}
+
+impl Drop for AreaSession<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.engine.pending_area.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|offer| offer.ticket == self.ticket)
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl<'a> Run<'a> {
+    pub(super) fn visual_session(&self, deadline: Instant) -> AreaSession<'a> {
+        AreaSession {
+            engine: self.engine,
+            ticket: self.ticket,
+            generation: 0,
+            deadline,
+        }
+    }
+}
+
+impl AreaSession<'_> {
+    pub(super) fn suspend(&mut self) {
+        let mut slot = self.engine.pending_area.lock().unwrap();
+        // An accepted change is still consumed at the next loop boundary.
+        if slot
+            .as_ref()
+            .is_some_and(|o| o.ticket == self.ticket && o.replacement.is_none())
+        {
+            *slot = None;
+            self.generation += 1;
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Option<&'static str> {
+        let mut slot = self.engine.pending_area.lock().unwrap();
+        let offer = slot.as_ref().filter(|o| o.ticket == self.ticket)?;
+        let next = offer.replacement?;
+        *slot = None;
+        self.generation += 1;
+        Some(next)
+    }
+
+    pub(super) fn offer(&self, id: &str, region: &str) -> Option<String> {
+        let mut slot = self.engine.pending_area.lock().unwrap();
+        if !self.engine.lock.live(self.ticket) || Instant::now() >= self.deadline {
+            return None;
+        }
+        if let Some(current) = slot.as_ref().filter(|o| o.ticket == self.ticket) {
+            return current
+                .replacement
+                .is_none()
+                .then(|| current.revision.clone());
+        }
+        let revision = format!("{}-{}", self.ticket, self.generation);
+        *slot = Some(AreaOffer {
+            ticket: self.ticket,
+            id: id.to_owned(),
+            revision: revision.clone(),
+            current: region.to_owned(),
+            deadline: self.deadline,
+            replacement: None,
+        });
+        Some(revision)
+    }
+}

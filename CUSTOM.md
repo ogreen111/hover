@@ -699,3 +699,9 @@ Hover keeps these summaries in memory for that watch. They describe areas, contr
 Try **Watch this window for visual changes in the top right for two minutes**. Pick one of nine areas. Use top, middle or bottom with left, center or right. Say **center** for the middle square. The usual one-to-five-minute limit applies. The timer shows the selected area.
 
 Hover samples the whole window locally and reports only changes in that area. A control belongs to the area containing its center. Safety checks still cover the entire window. A dialog anywhere stops the watch. From the compact bar, open the conversation to see **Recent changes**. Expanding the panel no longer asks macOS to focus the command box.
+
+### Phase 60 — Change the watch area while it runs
+
+During a verified visual watch, open the conversation and choose **Watch area**. Pick a square on the grid or return to **Whole window**. The timer keeps counting down. Hover clears the previous area’s history and counts, then verifies a new baseline before reporting changes. The final counts cover only the last area. If time runs out before it settles, Hover tells you it could not verify that area. The picker is unavailable while Hover rechecks the window.
+
+Changing the reporting area never selects another window, extends the watch or sends keyboard or mouse input. The original window, image permissions and Safety mode are still required. This control is local to Hover. It does not enable spoken or remote changes.

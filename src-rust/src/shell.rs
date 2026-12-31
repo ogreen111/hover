@@ -1409,6 +1409,11 @@ impl Desktop {
             "hide" => {
                 hide(app, label);
             }
+            "steer_visual_area" => rt.steer_visual_area(
+                arg(&data, "id")?,
+                arg(&data, "revision")?,
+                arg(&data, "area")?,
+            )?,
             "steer_watch" => rt.steer_watch(arg(&data, "id")?, arg(&data, "goal")?)?,
             "stop" => rt.stop_task(),
             "resume" => {

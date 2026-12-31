@@ -210,15 +210,20 @@ const monitor = { ...event, status: 'watching', monitor: true, overview: 'Two bu
 function monitoring(goal = 'What changed?') {
   const ui = watching(goal)
   const recent = { dataset: { monitor: 'recentChanges' }, setAttribute(_, value) { this.pressed = value } }
-  const panel = {}, answer = {}, timer = {}, compact = [{}, {}]
+  const panel = {}, answer = {}, timer = {}, compact = [{}, {}], picker = {}
+  const areas = [...widget().matchAll(/data-area="([^"]+)"/g)].map(([, area]) => ({
+    dataset: { area }, setAttribute(_, value) { this.pressed = value },
+  }))
   ui.plan.update('plan_progress', monitor)
-  ui.$ = selector => ({ '#goal': ui.input, '#monitor': panel, '#monitor-answer': answer, '#follow-time': timer })[selector]
-  ui.all = selector => selector === '.monitor-action' ? compact : selector === '#monitor button' ? [recent] : []
+  ui.$ = selector => ({ '#goal': ui.input, '#monitor': panel, '#monitor-area': picker, '#monitor-answer': answer, '#follow-time': timer })[selector]
+  ui.all = selector => ({
+    '.monitor-action': compact, '#monitor [data-monitor]': [recent], '#monitor-area button': areas,
+  })[selector] || []
   ui.renderStatus = ui.renderMonitor
   ui.floating = false
   ui.trackWatchDraft()
   ui.renderMonitor()
-  return Object.assign(ui, { panel, answer, timer, compact, recent })
+  return Object.assign(ui, { panel, answer, timer, compact, recent, picker, areas })
 }
 
 test('window questions use only local progress, never steering, requests or chat', async () => {
@@ -589,4 +594,98 @@ test('regional watches identify the reporting area without refocusing the comman
   ui.stopTask()
   context.compose()
   assert.equal(focused, 2)
+})
+
+const verified = { ...visual, areaRevision: 'rev/9' }
+
+test('watch area disclosure requires a verified visual watch in the expanded panel', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  const names = ['top left', 'top center', 'top right', 'middle left', 'center', 'middle right',
+    'bottom left', 'bottom center', 'bottom right', 'whole window']
+  for (const html of [consoleView(), widget()]) {
+    assert.match(html, /<details id="monitor-area" hidden>\s*<summary>Watch area<\/summary>/)
+    assert.deepEqual([...html.matchAll(/data-area="([^"]+)"/g)].map(m => m[1]), names)
+  }
+  for (const data of [monitor, follow, visual, { ...visual, areaRevision: '' }, { ...visual, areaRevision: 1 }]) {
+    ui.updatePlan('plan_progress', data)
+    assert.equal(ui.picker.hidden, true)
+  }
+  ui.floating = true
+  ui.widgetView = 'compact'
+  ui.updatePlan('plan_progress', verified)
+  assert.equal(ui.picker.hidden, true)
+  ui.widgetView = 'expanded'
+  ui.renderMonitor()
+  assert.equal(ui.picker.hidden, false)
+  assert.equal(ui.areas.at(-1).pressed, 'true')
+})
+
+test('area steering waits for a fresh revision through heartbeats, expiry and recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  ui.send = (op, data) => ui.calls.push([op, { ...data }])
+  ui.updatePlan('plan_progress', { ...verified, recentChanges: 'Old' })
+  ui.showMonitor('recentChanges')
+  await ui.steerVisualArea('top right')
+  ui.updatePlan('plan_progress', verified)
+  assert.match(ui.answer.textContent, /Updating/)
+  assert.ok(ui.areas.every(b => b.disabled))
+  t.mock.timers.tick(3000)
+  assert.equal(ui.picker.hidden, true)
+  assert.equal(ui.answer.textContent, '')
+  ui.updatePlan('plan_progress', verified)
+  await ui.steerVisualArea('center')
+  assert.equal(ui.showMonitor('overview'), false)
+  assert.deepEqual(ui.calls, [['steer_visual_area', { id: 'a', revision: 'rev/9', area: 'top right' }]])
+  ui.updatePlan('plan_progress', { ...verified, areaRevision: 'rev/1', visualRegion: 'top right', lastChange: 'Fresh' })
+  ui.updatePlan('plan_progress', verified)
+  assert.equal(ui.answer.textContent, 'Fresh')
+  assert.equal(ui.areas[2].pressed, 'true')
+  await ui.steerVisualArea('whole window')
+  assert.deepEqual(ui.calls[1], ['steer_visual_area', { id: 'a', revision: 'rev/1', area: 'whole window' }])
+  ui.stopTask()
+  ui.updatePlan('plan_progress', verified)
+  assert.equal(ui.picker.hidden, true)
+  assert.equal(ui.answer.textContent, '')
+})
+
+test('only a current rejection restores the picker and reports an error', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  const notices = []
+  ui.notify = error => notices.push(error)
+  ui.updatePlan('plan_progress', verified)
+  ui.send = async () => { throw 'Rejected' }
+  await ui.steerVisualArea('center')
+  assert.equal(ui.areas[4].disabled, false)
+  assert.equal(ui.answer.textContent, visual.lastChange)
+  let reject
+  ui.send = () => new Promise((_, fail) => { reject = fail })
+  const first = ui.steerVisualArea('center')
+  ui.updatePlan('plan_progress', { ...verified, status: 'recovering' })
+  assert.equal(ui.picker.hidden, true)
+  ui.currentReq = 'b'
+  ui.plan.start('b')
+  ui.updatePlan('plan_progress', { ...verified, req_id: 'b' })
+  ui.send = async () => {}
+  await ui.steerVisualArea('bottom left')
+  reject('Late')
+  await first
+  assert.deepEqual(notices, ['Rejected'])
+  assert.ok(ui.areas.every(b => b.disabled))
+})
+
+test('same-area rechecks keep recent history selected without showing stale answers', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  ui.updatePlan('plan_progress', { ...verified, recentChanges: 'Old' })
+  ui.showMonitor('recentChanges')
+  ui.picker.open = true
+  ui.updatePlan('plan_progress', { ...visual, recentChanges: undefined, detail: 'Checking' })
+  assert.equal(ui.answer.textContent, 'Checking')
+  ui.updatePlan('plan_progress', { ...verified, areaRevision: 'new', recentChanges: 'New history' })
+  assert.equal(ui.answer.textContent, 'New history')
+  assert.equal(ui.picker.open, true)
+  assert.equal(ui.areas.at(-1).disabled, false)
 })

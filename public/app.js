@@ -701,10 +701,62 @@ function activeMonitor() {
   return state?.state === 'running' && (!currentReq || currentReq === monitor?.req_id) ? monitor : null
 }
 let monitorSelection = null
+let areaWatch = null
+function updatePlan(kind, payload) {
+  if (kind === 'plan_progress' && areaWatch && payload.req_id === areaWatch.id &&
+      areaWatch.retired.has(payload.areaRevision)) return
+  if (plan.update(kind, payload)) renderStatus()
+}
+function renderArea(monitor) {
+  const picker = $('#monitor-area')
+  if (areaWatch && areaWatch.id !== plan.monitorId()) areaWatch = null
+  const revision = monitor?.visual === true && monitor.areaRevision
+  const verified = typeof revision === 'string' && revision.length > 0
+  if (verified && areaWatch?.revision !== revision) {
+    const retired = areaWatch?.retired || new Set()
+    if (areaWatch) retired.add(areaWatch.revision)
+    if (!areaWatch || areaWatch.region !== monitor.visualRegion) {
+      monitorSelection = null
+      picker.open = false
+    }
+    areaWatch = { id: monitor.req_id, revision, retired, region: monitor.visualRegion, pending: false }
+  }
+  picker.hidden = !verified || (floating && widgetView !== 'expanded')
+  if (!areaWatch) picker.open = false
+  for (const button of all('#monitor-area button')) {
+    const selected = verified && button.dataset.area === (monitor.visualRegion ?? 'whole window')
+    button.setAttribute('aria-pressed', String(selected))
+    button.disabled = picker.hidden || areaWatch.pending
+  }
+}
+async function steerVisualArea(area) {
+  const monitor = activeMonitor()
+  const watch = areaWatch
+  if (!watch || watch.pending || monitor?.visual !== true || monitor.req_id !== watch.id ||
+      monitor.areaRevision !== watch.revision || $('#monitor-area').hidden ||
+      area === (monitor.visualRegion ?? 'whole window')) return
+  const picker = $('#monitor-area')
+  if (picker.open) {
+    picker.querySelector('summary').focus({ preventScroll: true })
+    picker.open = false
+  }
+  watch.pending = true
+  monitorSelection = null
+  renderStatus()
+  try {
+    await send('steer_visual_area', { id: watch.id, revision: watch.revision, area })
+  } catch (error) {
+    if (areaWatch !== watch) return
+    watch.pending = false
+    renderStatus()
+    if (activeMonitor()?.areaRevision === watch.revision) notify(error, true)
+  }
+}
 function renderMonitor() {
   const id = plan.monitorId()
   if (id && (state?.state === 'idle' || (currentReq && currentReq !== id))) plan.finish(id)
   const monitor = activeMonitor()
+  renderArea(monitor)
   const following = monitor?.following === true
   const visual = monitor?.visual === true
   if (monitorSelection?.field === 'recentChanges') {
@@ -726,9 +778,9 @@ function renderMonitor() {
   const fallback = visual ? monitor.detail : 'Waiting for a verified window layout.'
   const answer = typeof value === 'string' && value.trim() ? value : fallback
   const output = $('#monitor-answer')
-  const text = field ? answer : ''
+  const text = visual && areaWatch?.pending ? 'Updating watch area…' : field ? answer : ''
   if (output.textContent !== text) output.textContent = text
-  for (const button of all('#monitor button')) {
+  for (const button of all('#monitor [data-monitor]')) {
     if (button.dataset.monitor === 'recentChanges') button.hidden = !visual
     button.setAttribute('aria-pressed', String(button.dataset.monitor === field))
   }
@@ -736,6 +788,7 @@ function renderMonitor() {
 function showMonitor(field) {
   const monitor = activeMonitor()
   if (!monitor || !['overview', 'lastChange', 'recentChanges'].includes(field)) return
+  if (monitor.visual === true && areaWatch?.pending) return false
   if (field === 'recentChanges' && monitor.visual !== true) {
     notify('Recent changes are available during a local visual watch.')
     return false
@@ -788,7 +841,7 @@ function renderStatus() {
             : setupStatus || (state?.needs ? 'Set up a model' : 'Ready'),
       review: 'Review action',
       paused: 'Paused by input',
-      running: (floating && widgetView === 'compact' && plan.watchDetail()) || plan.summary() || statusStep || 'Working',
+      running: (floating && widgetView === 'compact' && !areaWatch?.pending && plan.watchDetail()) || plan.summary() || statusStep || 'Working',
     }[status] || 'Ready'
   const compact = floating && widgetView === 'compact'
   const showResult = compact && status === 'idle' && !live && !!compactResult
@@ -1732,7 +1785,7 @@ function event(kind, payload) {
       break
     case 'plan':
     case 'plan_progress':
-      if (plan.update(kind, payload)) renderStatus()
+      updatePlan(kind, payload)
       break
     case 'settled':
       ui?.settle(payload.req_id)
@@ -2098,6 +2151,10 @@ async function init() {
     const b = e.target.closest('button')
     if (!b || b.closest('#dialog,#connections,#studio')) return
     const { action, mode, perm, openTab } = b.dataset
+    if (b.dataset.area && b.closest('#monitor-area')) {
+      void steerVisualArea(b.dataset.area)
+      return
+    }
     if (b.dataset.monitor && activeMonitor()) {
       if (floating && widgetView === 'compact') setWidgetView('expanded')
       showMonitor(b.dataset.monitor)
