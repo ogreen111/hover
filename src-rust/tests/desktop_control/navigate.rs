@@ -3148,7 +3148,7 @@ async fn phase86_only_typed_local_safety_mode_can_request_a_click() {
 async fn phase87_each_find_leg_requires_fresh_launch_review_after_redirect() {
     let goal = "Find the Filter button in Notes, then find the History link in Safari in the top right.";
     for deny_second in [false, true] {
-        let mut last = safari(&["Downloads", "Downloads"]);
+        let mut last = safari(&["Copy Link", "Copy Link"]);
         last.targets[0].role = "AXLink".into();
         last.targets[1].role = "AXLink".into();
         last.targets[1].rect.x = 930.;
@@ -3161,7 +3161,7 @@ async fn phase87_each_find_leg_requires_fresh_launch_review_after_redirect() {
         let review = async {
             let legs = [
                 ("Notes", "filter", "button", "Search"),
-                ("Safari", "history", "link", "Downloads"),
+                ("Safari", "history", "link", "Copy Link"),
             ];
             for (i, (app, wrong, role, target)) in legs.into_iter().enumerate() {
                 let old = pending_review(&rt).await;
@@ -3216,10 +3216,10 @@ async fn phase87_invalid_changes_leave_the_same_approval_pending() {
             "Search in Safari",
             "Search as a link",
             "Search in the top right",
-            "Search button",
+            "Sign In",
             "Open Notes",
             "Search Or Downloads",
-            "Search Button",
+            "Search As A Button",
             "Search Instead",
         ] {
             assert!(
@@ -3228,10 +3228,10 @@ async fn phase87_invalid_changes_leave_the_same_approval_pending() {
             );
             assert_eq!(rt.card().unwrap().nonce, card.nonce);
         }
-        rt.redirect_navigation(&card.nonce, "Settings").unwrap();
+        rt.redirect_navigation(&card.nonce, "Zoom In").unwrap();
         let fresh = pending_review(&rt).await;
         assert_ne!(fresh.nonce, card.nonce);
-        assert!(fresh.label.contains("settings"));
+        assert!(fresh.label.contains("zoom in"));
         rt.respond(&fresh.nonce, false).unwrap();
     };
     let (result, ()) = tokio::join!(

@@ -58,9 +58,12 @@ impl Redirect {
             && self.0.role.is_none()
             && !invalid_route_label(name)
             && !guard::danger(name)
+            && !name.contains(" or ")
+            && !name.contains(" as a ")
+            && !name.ends_with(" instead")
             && !name
-                .split_whitespace()
-                .any(|w| matches!(w, "in" | "as" | "or" | "button" | "link" | "instead"))
+                .rsplit_once(" in ")
+                .is_some_and(|(_, app)| navigation::application(app).is_some())
     }
 
     pub(in crate::engine) fn parse(text: &str, redactor: &guard::Redactor) -> Result<Self> {
