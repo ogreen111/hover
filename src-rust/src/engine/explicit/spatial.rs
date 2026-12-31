@@ -178,6 +178,16 @@ fn safe_control(label: &str) -> bool {
     CONTROL.is_match(label) && !guard::danger(label) && !guard::injected(label)
 }
 
+fn scoped_control(label: &str) -> Option<(&str, String)> {
+    if !label.contains(" in the ") || safe_control(label) {
+        return Some((label, String::new()));
+    }
+    let (name, scope) = label.rsplit_once(" in the ")?;
+    let area = scope.replace('-', " ");
+    super::REGIONS.iter().flatten().any(|&r| r == area)
+        .then_some((name, area))
+}
+
 fn watch_minutes(duration: &str) -> Option<u64> {
     match duration {
         " for 1 minute" | " for one minute" => Some(1),
@@ -306,12 +316,15 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 rest.split_once(", then find the ").map(|leg| (leg, 1))
             };
             if let Some((duration, control)) = rest.split_once(", then point to the ") {
+                let Some((control, area)) = scoped_control(control) else {
+                    return Some(invalid);
+                };
                 if !visual || alternative.is_some() || !safe_control(control)
                     || control.split_whitespace().any(|w| matches!(w, "and" | "or" | "then" | "via"))
                 {
                     return Some(invalid);
                 }
-                next.push_back((control.to_owned(), String::new()));
+                next.push_back((control.to_owned(), area));
                 tail = Some(duration);
             } else if let Some(((duration, leg), trigger)) = handoff {
                 let Some(route) = app.and_then(|first| Route::after_watch(text, leg, first)) else {
@@ -417,17 +430,15 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         }
         let mut labels = std::collections::VecDeque::new();
         for part in names.split(" then ").take(6) {
-            let mut label = part.strip_prefix("the ").unwrap_or(part);
-            let mut area = String::new();
-            if matches!(watch, Watch::Until(_)) && !safe_control(label) {
-                if let Some((name, scope)) = label.rsplit_once(" in the ") {
-                    area = scope.replace('-', " ");
-                    if !super::REGIONS.iter().flatten().any(|&r| r == area) {
-                        return Some(Task::Invalid("Choose a guide area like top left, center or bottom right."));
-                    }
-                    label = name;
-                }
-            }
+            let raw = part.strip_prefix("the ").unwrap_or(part);
+            let (label, area) = if matches!(watch, Watch::Until(_)) {
+                let Some(target) = scoped_control(raw) else {
+                    return Some(Task::Invalid("Choose a guide area like top left, center or bottom right."));
+                };
+                target
+            } else {
+                (raw, String::new())
+            };
             if !safe_control(label) || labels.iter().any(|(prev, _)| prev == label) {
                 return Some(invalid);
             }
@@ -743,7 +754,11 @@ impl Run<'_> {
                 format!("the {}", guide.region)
             };
             description = if guide.visual && !guide.next.is_empty() {
-                format!("Read the whole window locally for up to {minutes} {unit}. Check the text twice in {area}, then verify and point to the control in this window. No clicks or image sharing.")
+                let destination = guide.next.front()
+                    .filter(|(_, region)| !region.is_empty())
+                    .map(|(_, region)| format!("the {region}"))
+                    .unwrap_or_else(|| "this window".to_owned());
+                format!("Read the whole window locally for up to {minutes} {unit}. Check the text twice in {area}, then verify and point to the control in {destination}. No clicks or image sharing.")
             } else if !guide.next.is_empty() {
                 format!("Point to each control in order in this window. Wait up to {minutes} {unit} total. No clicks.")
             } else if guide.visual && guide.alternative.is_some() {
@@ -1171,7 +1186,12 @@ impl Run<'_> {
                                 match_after = attempt + 2;
                                 highlights = 1;
                                 self.offer_watch(true, &guide.region, false, false, deadline, Some((2, 2)));
-                                self.report(2, total, "watching", "Text confirmed. Checking the control in this window");
+                                let scope = if guide.region.is_empty() {
+                                    "this window".to_owned()
+                                } else {
+                                    format!("the {}", guide.region)
+                                };
+                                self.report(2, total, "watching", &format!("Text confirmed. Checking the control in {scope}"));
                                 previous = Some(f);
                                 tokio::time::sleep(Duration::from_millis(interval_ms)
                                     .min(deadline.saturating_duration_since(std::time::Instant::now()))).await;

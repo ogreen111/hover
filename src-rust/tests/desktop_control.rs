@@ -3582,7 +3582,7 @@ const PHASE124_WATCH: &str = "Watch this window until the text Ready appears in 
 
 #[tokio::test]
 async fn phase124_text_then_point_requires_two_fresh_native_reads() {
-    for case in ["stable", "window", "title", "ambiguous"] {
+    for case in ["stable", "window", "title", "ambiguous", "regional", "wrong region"] {
         let d = phase89_driver();
         let native = d.steady_frame.lock().unwrap().clone();
         let mut found = native.clone();
@@ -3595,7 +3595,12 @@ async fn phase124_text_then_point_requires_two_fresh_native_reads() {
         let mut native = native;
         let mut last = native.clone();
         match case {
-            "stable" => {}
+            "stable" | "wrong region" => {}
+            "regional" => {
+                native.targets.push(button("el_003", "Help", 960., 620.));
+                native.index().unwrap();
+                last = native.clone();
+            }
             "title" => native.window.title = "Another document".into(),
             "window" => last.window.id += 1,
             "ambiguous" => last.targets.push(button("el_003", "Help", 320., 620.)),
@@ -3620,7 +3625,11 @@ async fn phase124_text_then_point_requires_two_fresh_native_reads() {
         rt.prefs.write().unwrap().pixels = true;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            rt.run(case.into(), PHASE124_WATCH.into(), Origin::Local),
+            rt.run(case.into(), match case {
+                "regional" => format!("{PHASE124_WATCH} in the bottom-right"),
+                "wrong region" => format!("{PHASE124_WATCH} in the bottom right"),
+                _ => PHASE124_WATCH.into(),
+            }, Origin::Local),
         )
         .await
         .expect("text then point did not stop");
@@ -3633,11 +3642,12 @@ async fn phase124_text_then_point_requires_two_fresh_native_reads() {
         assert!(d.actions().is_empty() && d.launches().is_empty());
         assert_eq!(brain.call_count(), 0);
         let pointed = events.lock().unwrap().iter().any(|(_, v)| v["phase"] == "point");
-        assert_eq!(pointed, case == "stable", "{case}: {result:?}");
-        if case == "stable" {
+        let success = matches!(case, "stable" | "regional");
+        assert_eq!(pointed, success, "{case}: {result:?}");
+        if success {
             let reply = result.unwrap();
             assert_eq!(reply["verified"], true);
-            assert_eq!(reply["area"], "bottom left");
+            assert_eq!(reply["area"], if case == "regional" { "bottom right" } else { "bottom left" });
             assert_eq!(reply["executed"], false);
         } else {
             assert!(result.is_err(), "{case}: {result:?}");
@@ -3650,6 +3660,8 @@ async fn phase124_rejects_invalid_control_compound_action_and_voice_before_readi
     for (origin, goal) in [
         (Origin::Local, PHASE124_WATCH.replace("Help button", "Help widget")),
         (Origin::Local, format!("{PHASE124_WATCH}, then click Save")),
+        (Origin::Local, format!("{PHASE124_WATCH} in the uppermost")),
+        (Origin::Local, format!("{PHASE124_WATCH} in the top left then click Save")),
         (Origin::Voice, PHASE124_WATCH.to_owned()),
     ] {
         let d = phase89_driver();
