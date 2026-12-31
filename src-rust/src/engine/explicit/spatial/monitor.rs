@@ -64,8 +64,8 @@ impl Changes {
         );
     }
 
-    fn finish(&self, ever_verified: bool) -> Result<Value> {
-        if ever_verified && self.baseline.is_none() {
+    fn finish(&self, ever_verified: bool, pending_switch: bool) -> Result<Value> {
+        if pending_switch || (ever_verified && self.baseline.is_none()) {
             return Ok(json!({"verified":false,"executed":false,
                 "answer":"Watch ended before the new area could be verified. No input sent."}));
         }
@@ -413,7 +413,10 @@ impl Run<'_> {
             ensure!(ever_verified, "Could not verify a stable layout.");
             json!({"verified":true,"executed":false,"answer":"Finished following windows in this app. No input sent."})
         } else {
-            changes.finish(ever_verified)?
+            // A switch can arrive during the last sample or sleep. The deadline
+            // has passed, so the queue cannot accept another change after this.
+            let pending_switch = session.as_mut().and_then(|s| s.take()).is_some();
+            changes.finish(ever_verified, pending_switch)?
         };
         self.report(2, 2, "running", "Watch ended");
         Ok(result)
@@ -427,10 +430,18 @@ mod tests {
     #[test]
     fn phase60_timeout_after_area_switch_never_claims_a_verified_result() {
         let changes = Changes::default();
-        assert!(changes.finish(false).is_err());
-        let ended = changes.finish(true).unwrap();
+        assert!(changes.finish(false, false).is_err());
+        let ended = changes.finish(true, false).unwrap();
         assert_eq!(ended["verified"], false);
         assert!(ended["changes"].is_null());
         assert!(ended["answer"].as_str().unwrap().contains("new area"));
+
+        let old = Changes {
+            baseline: Some(Scene::read(&Frame::default(), "")),
+            updates: 4,
+            ..Default::default()
+        };
+        assert_eq!(old.finish(true, false).unwrap()["changes"], 4);
+        assert_eq!(old.finish(true, true).unwrap(), ended);
     }
 }
