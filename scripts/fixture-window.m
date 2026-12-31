@@ -57,6 +57,7 @@ static void addIcons(NSView *view) {
 @property(assign) BOOL icons;
 @property(copy) NSString *signalPath;
 @property(assign) BOOL peer;
+@property(assign) BOOL chain;
 @property(strong) NSTextField *status;
 
 @property(copy) NSString *overlayMode;
@@ -84,7 +85,22 @@ static void addIcons(NSView *view) {
         [root addSubview:refresh];
     }
 }
+// --chain changes only an in-memory status label. Export never touches disk.
+- (void)addChainControls:(NSView *)root {
+    self.status = [NSTextField labelWithString:@"Waiting"];
+    self.status.frame = NSMakeRect(430, 90, 180, 36);
+    [root addSubview:self.status];
+    for (NSString *title in @[@"Refresh", @"Export"]) {
+        NSButton *button = [NSButton buttonWithTitle:title target:self action:@selector(press:)];
+        button.frame = NSMakeRect([title isEqual:@"Refresh"] ? 40 : 240, 90, 150, 36);
+        [root addSubview:button];
+    }
+}
 - (void)press:(NSButton *)sender {
+    if (self.chain) {
+        self.status.stringValue = [sender.title isEqual:@"Refresh"] ? @"Synced" : @"Saved";
+        return;
+    }
     if (self.signalPath) {
         int fd = open(self.signalPath.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
         if (fd < 0) return;
@@ -125,9 +141,10 @@ static void addIcons(NSView *view) {
         self.window.title = self.peer ? @"Hover Peer" : @"Hover Source";
         [self addSyncControls:self.window.contentView];
     }
+    if (self.chain) [self addChainControls:self.window.contentView];
     if (self.icons) addIcons(self.window.contentView);
     NSArray<NSString *> *titles = @[ @"Refresh", @"Export", @"Archive", @"Preview" ];
-    for (NSUInteger i = 0; !self.signalPath && !self.icons && i < titles.count; i++) {
+    for (NSUInteger i = 0; !self.chain && !self.signalPath && !self.icons && i < titles.count; i++) {
         NSButton *button = [NSButton buttonWithTitle:titles[i] target:self action:@selector(press:)];
         button.frame = NSMakeRect(40 + i * 170, 90, 140, 36);
         [self.window.contentView addSubview:button];
@@ -154,6 +171,7 @@ int main(int argc, const char *argv[]) {
                 access(board.signalPath.fileSystemRepresentation, F_OK) == 0) return 2;
             board.peer = !strcmp(argv[1], "--peer");
         }
+        board.chain = argc == 2 && strcmp(argv[1], "--chain") == 0;
         board.icons = argc == 2 && strcmp(argv[1], "--icons") == 0;
         if (argc >= 6 && (strcmp(argv[1], "--overlay=passthrough") == 0 ||
                           strcmp(argv[1], "--overlay=opaque") == 0)) {

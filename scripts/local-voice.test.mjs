@@ -257,3 +257,50 @@ test('reviewed Local Voice transcripts stay linked to the watch captured before 
   assert.equal(field('transcript').value, '')
   assert.deepEqual(calls, [])
 })
+
+test('Phase 151 binds a manually reviewed transcript to one current receipt', async () => {
+  const { finishDestination } = await import('../public/local-voice.js')
+  const fields = {}, runs = []
+  const field = id => fields[id] ??= { value: '', showModal() { this.open = true }, close() { this.open = false } }
+  globalThis.document = { getElementById: id => field(id.slice(6)), addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  const state = { mode: 'drive', prefs: { local_only: true, screen: true, vessel: 'local' },
+    finish: { id: 'a', label: 'Synced', expires: Date.now() + 120000 } }
+  const ready = () => ({ settings: 'device', ordinary: 'Local', ...finishDestination(state) })
+  localVoice({ ready, run: (...args) => runs.push(args), notify: assert.fail })
+  field('auto').checked = true
+  field('open').onclick()
+  assert.equal(field('destination').textContent, 'This window only · last: Synced')
+  assert.equal(field('auto').disabled, true)
+  assert.equal(field('auto').checked, false)
+  assert.equal(field('context').hidden, true)
+  field('transcript').value = 'Did that work?'
+  state.finish.id = 'b'
+  field('submit').onclick()
+  assert.equal(runs.length, 0)
+  field('cancel').onclick()
+  field('open').onclick()
+  field('transcript').value = 'What changed?'
+  field('submit').onclick()
+  assert.equal(runs[0][2].finish, 'b')
+  assert.equal(runs[0][2].automatic, false)
+  field('open').onclick()
+  field('transcript').value = 'Now click Export'
+  field('transcript').oninput()
+  assert.equal(field('destination').textContent, 'Local')
+  field('submit').onclick()
+  assert.equal(runs[1][2].finish, undefined)
+  field('open').onclick()
+  field('transcript').value = 'Now click Export, done when it says saved'
+  field('transcript').oninput()
+  field('submit').onclick()
+  assert.equal(runs[2][2].finish, 'b')
+  state.prefs.vessel = 'codex'
+  assert.equal(ready().finish, undefined)
+  state.prefs.vessel = 'local'
+  state.mode = 'yolo'
+  assert.equal(ready().finish, undefined)
+  state.mode = 'drive'
+  state.finish.expires = Date.now() - 1
+  assert.equal(ready().finish, undefined)
+})

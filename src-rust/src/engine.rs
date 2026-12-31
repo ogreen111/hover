@@ -503,6 +503,8 @@ struct Run<'a> {
     confirmed_window: Option<ConfirmedWindow>,
     /// Windows that existed just before the last input.
     known_windows: Vec<u64>,
+    prior_finish: Option<FinishReceipt>,
+    finish_turn: FinishTurn,
     peer: Option<agent::Peer>,
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
@@ -1840,6 +1842,64 @@ enum Entry {
     Standard,
     Widget,
     LocalVoice,
+    ReviewedFinish(Uuid),
+}
+
+const FRESH_FINISH:&str="The window or receipt changed or expired. Start fresh with a typed click and finish condition.";
+
+struct FinishReceipt {
+    id: Uuid,
+    until: Instant,
+    settings: String,
+    source: WindowInfo,
+    peer: Option<WindowInfo>,
+    areas: Vec<Rect>,
+    label: &'static str,
+    answer: String,
+    verified: bool,
+}
+
+impl FinishReceipt {
+    fn current(&self, settings: &str) -> bool {
+        Instant::now() < self.until && self.settings == settings
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum FinishDispatch {
+    #[default]
+    NotStarted,
+    Uncertain,
+    Sent,
+}
+
+#[derive(Default)]
+struct FinishTurn {
+    source: Option<WindowInfo>,
+    areas: Vec<Rect>,
+    // The worker may outlive the cancelled future. Record dispatch at the driver boundary.
+    dispatch: Arc<Mutex<FinishDispatch>>,
+}
+
+fn finish_continuation(goal: &str) -> bool {
+    let mut words = goal.split_whitespace();
+    agent::FINISH_MARKER.is_match(goal)
+        && words
+            .next()
+            .is_some_and(|word| word.trim_end_matches(',').eq_ignore_ascii_case("now"))
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("click"))
+}
+
+fn receipt_question(goal: &str) -> bool {
+    matches!(
+        goal.trim()
+            .trim_end_matches(['?', '.', '!'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "did that work" | "what changed"
+    )
 }
 
 pub struct Runtime {
@@ -1869,6 +1929,7 @@ pub struct Runtime {
     pending_area: Mutex<Option<watch::AreaOffer>>,
     recent: Mutex<VecDeque<String>>,
     pub(crate) answer_health: answers::Health,
+    finish_receipt: Mutex<Option<FinishReceipt>>,
     chat: Mutex<Chat>,
     pub changed: Notify,
     active: Mutex<Option<u64>>,
@@ -1914,6 +1975,7 @@ impl Runtime {
             pending_area: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             answer_health: Default::default(),
+            finish_receipt: Mutex::default(),
             chat: Mutex::default(),
             changed: Notify::new(),
             active: Mutex::new(None),
@@ -2016,11 +2078,13 @@ impl Runtime {
             }
             *active_mode = mode;
         }
+        self.finish_receipt.lock().unwrap().take();
         self.clear_markers();
         self.event("settings", self.snapshot());
         Ok(())
     }
     pub fn clear_chat(&self) {
+        self.finish_receipt.lock().unwrap().take();
         *self.chat.lock().unwrap() = Chat::default();
     }
     pub fn preferences(&self) -> Prefs {
@@ -2043,7 +2107,10 @@ impl Runtime {
         } else {
             crate::connections::needs(&p, &k)
         };
-        json!({"answer_health":self.answer_health.snapshot(),"prefs":p,"settings_recovery":p.recovery,"keychain_wait":keychain_wait,"executor":p.executor(),"settings_id":signature(&p),"keys":k.status(),"sources":k.sources(),"router_key":k.present("openrouter"),"trustedrouter_key":k.present("trustedrouter"),"local_key_tested":k.tested_local_key(&p).is_some(),"mode":*self.mode.lock().unwrap(),"state":self.lock.state(),
+        let settings = signature(&p);
+        let finish=self.finish_receipt.lock().unwrap().as_ref().filter(|r|r.current(&settings)).map(|r|
+            json!({"id":r.id.to_string(),"label":r.label,"expires":time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64/1_000_000+r.until.saturating_duration_since(Instant::now()).as_millis() as i64}));
+        json!({"finish":finish,"answer_health":self.answer_health.snapshot(),"prefs":p,"settings_recovery":p.recovery,"keychain_wait":keychain_wait,"executor":p.executor(),"settings_id":signature(&p),"keys":k.status(),"sources":k.sources(),"router_key":k.present("openrouter"),"trustedrouter_key":k.present("trustedrouter"),"local_key_tested":k.tested_local_key(&p).is_some(),"mode":*self.mode.lock().unwrap(),"state":self.lock.state(),
                "permissions":self.device.permissions(),"cost":self.store.today().unwrap_or_default(),"claude_token":k.present("claude"),"needs":needs,"appearance":crate::theme::appearance(&p)})
     }
     pub async fn interruptible<T>(
@@ -2828,6 +2895,17 @@ impl Runtime {
         )
         .await
     }
+    pub async fn reviewed_finish(&self, id: String, goal: String, receipt: &str) -> Result<Value> {
+        self.run_inner(
+            id,
+            goal,
+            Origin::Local,
+            None,
+            Entry::ReviewedFinish(Uuid::parse_str(receipt).context(FRESH_FINISH)?),
+            None,
+        )
+        .await
+    }
     pub async fn run_local_voice(&self, id: String, goal: String) -> Result<Value> {
         self.run_inner(id, goal, Origin::Local, None, Entry::LocalVoice, None)
             .await
@@ -3002,6 +3080,8 @@ impl Runtime {
             literal_shortcut: false,
             confirmed_window: None,
             known_windows: Vec::new(),
+            prior_finish: None,
+            finish_turn: FinishTurn::default(),
             peer: None,
             finish: None,
             typed_local: false,
@@ -3021,6 +3101,11 @@ impl Runtime {
         previous: &str,
         settings: &str,
     ) -> Result<Value> {
+        ensure!(
+            !(receipt_question(question) || finish_continuation(question))
+                || self.finish_receipt.lock().unwrap().is_none(),
+            "Review this follow-up in the console."
+        );
         let stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
         ensure!(
@@ -3082,7 +3167,7 @@ impl Runtime {
         call_chat: Option<&Mutex<Chat>>,
     ) -> Result<Value> {
         let widget = entry == Entry::Widget;
-        let local_voice = entry == Entry::LocalVoice;
+        let local_voice = matches!(entry, Entry::LocalVoice | Entry::ReviewedFinish(_));
         let chat = if local_voice {
             None
         } else if origin == Origin::Local {
@@ -3100,16 +3185,30 @@ impl Runtime {
         let emergency = self.lock.emergencies();
         // Only the original command can set a finish condition. Direct tool
         // payloads are data, even if they contain an entire click request.
+        let reviewed = matches!(entry, Entry::ReviewedFinish(_));
+        // Expiry is checked after taking the receipt. Never downgrade a stale
+        // continuation into an independent action or a remote question.
+        let console = direct.is_none()
+            && origin == Origin::Local
+            && call_chat.is_none()
+            && (entry == Entry::Standard || reviewed);
+        let bound = console && self.finish_receipt.lock().unwrap().is_some();
+        let question = (reviewed || bound) && receipt_question(&goal);
+        let next = bound && finish_continuation(&goal);
+        ensure!(
+            !reviewed || question || next,
+            "Only ask about the last observation or review a Now click finish command."
+        );
         let finish = if direct.is_none() {
-            agent::finish_request(&goal)
+            agent::finish_request(&goal, next)
         } else {
             Ok(None)
         };
-        if !matches!(finish, Ok(None)) {
+        if question || next || !matches!(finish, Ok(None)) {
             let _session = self.session()?;
             let keys = self.secrets();
             let (mut job, prefs) =
-                self.begin_run(id, origin, chat, false, false, false, &stops, emergency)?;
+                self.begin_run(id, origin, chat, local_voice, false, question, &stops, emergency)?;
             if let Some(chat) = chat {
                 let mut chat = chat.lock().unwrap();
                 chat.asked = None;
@@ -3118,13 +3217,46 @@ impl Runtime {
                 // Even a verified finish must not be replayed by the normal planner.
                 chat.incomplete_sequence = true;
             }
+            ensure!(console, "Type a finish condition in the Mac console.");
+            if question || next {
+                let mut slot = self.finish_receipt.lock().unwrap();
+                if let Entry::ReviewedFinish(id) = entry {
+                    ensure!(slot.as_ref().is_some_and(|r| r.id == id), FRESH_FINISH);
+                }
+                job.prior_finish = slot.take();
+                drop(slot);
+                let prior = job.prior_finish.as_ref().context(FRESH_FINISH)?;
+                ensure!(
+                    prior.current(&signature(&prefs)) && job.mode == Mode::Drive,
+                    FRESH_FINISH
+                );
+                ensure!(
+                    !reviewed || prefs.vessel == crate::settings::Vessel::Local,
+                    FRESH_FINISH
+                );
+                if question {
+                    self.event(
+                        "request",
+                        json!({"req_id":job.id,"goal":goal,"desktop":false,"widget":false}),
+                    );
+                    let answer =
+                        json!({"answer":prior.answer,"receipt_only":true,"executed":false});
+                    *self.finish_receipt.lock().unwrap() = job.prior_finish.take();
+                    return Ok(answer);
+                }
+                ensure!(
+                    prior.verified && prefs.vessel == crate::settings::Vessel::Local,
+                    FRESH_FINISH
+                );
+                job.finish_turn.areas = prior.areas.clone();
+            } else {
+                self.finish_receipt.lock().unwrap().take();
+            }
             let trace = Arc::new(crate::trace::Trace::default());
             let output = crate::trace::scope(trace.clone(), Box::pin(async {
-                ensure!(
-                    origin == Origin::Local && entry == Entry::Standard && call_chat.is_none(),
-                    "Type a finish condition in the Mac console."
-                );
-                let (step, condition, peer) = finish?.context("Missing finish condition")?;
+                ensure!(!next || goal.trim().to_ascii_lowercase().starts_with("now click "), FRESH_FINISH);
+                let (step, condition, peer) = finish?.context("Use Now click followed by one named button and a finish condition.")?;
+                ensure!(!next || peer.is_none(),"Use a source-window condition or start fresh.");
                 ensure!(self.device.supports().platform == "macos",
                     "Type a finish condition in the Mac console.");
                 ensure!(!keys.redactor.secret(&goal), "Remove sensitive values from the task");
@@ -3148,6 +3280,7 @@ impl Runtime {
                     }) => result,
                 }
             })).await;
+            let output=job.record_finish(output,&prefs);
             let record = trace.summary();
             let via = if record["executor_calls"].as_u64().unwrap_or(0) > 0 {
                 keys.redactor.display(&job.via)
@@ -3159,6 +3292,9 @@ impl Runtime {
                 job.log("stopped", &keys.redactor.display(&e.to_string()), "", None, None, None)?;
             }
             return output;
+        }
+        if origin == Origin::Local {
+            self.finish_receipt.lock().unwrap().take();
         }
         let find_reply = match call_chat {
             Some(state) if origin == Origin::Voice && direct.is_none() => {
@@ -4376,6 +4512,62 @@ impl Run<'_> {
         self.engine.event("step", json!(entry));
         Ok(())
     }
+    fn record_finish(&mut self, output: Result<Value>, prefs: &Prefs) -> Result<Value> {
+        let (Some(source), Some(condition)) = (self.finish_turn.source.take(), self.finish) else {
+            return output;
+        };
+        let status = *self.finish_turn.dispatch.lock().unwrap();
+        let verified = output.as_ref().is_ok_and(|v| v["verified"] == true);
+        if !verified && status == FinishDispatch::NotStarted {
+            return output;
+        }
+        let outcome = match status {
+            FinishDispatch::Sent => "Clicked once.",
+            FinishDispatch::Uncertain => {
+                "Click dispatch is uncertain. Check the window before any further input."
+            }
+            FinishDispatch::NotStarted => "No input sent.",
+        };
+        let observed = if self.peer.is_some() {
+            "second app"
+        } else {
+            "source window"
+        };
+        let label = if verified {
+            condition.description()
+        } else {
+            "Unverified"
+        };
+        let answer = if verified {
+            format!("{outcome} The {observed} showed {label} twice. That observation alone cannot confirm the outcome.")
+        } else {
+            format!("{outcome} Finish condition not verified.")
+        };
+        *self.engine.finish_receipt.lock().unwrap() = Some(FinishReceipt {
+            id: Uuid::new_v4(),
+            until: Instant::now() + Duration::from_secs(120),
+            settings: signature(prefs),
+            source,
+            peer: self
+                .peer
+                .as_ref()
+                .map(|p| p.other.clone())
+                .or_else(|| self.prior_finish.as_ref()?.peer.clone()),
+            areas: std::mem::take(&mut self.finish_turn.areas),
+            label,
+            answer: answer.clone(),
+            verified,
+        });
+        if output.is_err() && status != FinishDispatch::NotStarted {
+            self.engine.event(
+                "finish_interrupted",
+                json!({"req_id":self.id,"answer":answer}),
+            );
+            bail!("{answer}");
+        }
+        output
+    }
+
     async fn ready(&self) -> Result<()> {
         while self.engine.lock.state() == "paused" && self.engine.lock.belongs(self.ticket) {
             let lock_wait = self.engine.lock.notified();
@@ -6626,5 +6818,112 @@ mod understanding_tests {
         assert_eq!((weak.canonical, weak.lane), (None, None));
         let unsure = understand("mute_sound", 0.3, false, "hmm");
         assert_eq!((unsure.canonical, unsure.lane), (None, None));
+    }
+}
+
+#[test]
+fn phase151_expired_receipt_is_not_current() {
+    let receipt = FinishReceipt {
+        id: Uuid::new_v4(),
+        until: Instant::now() - Duration::from_secs(1),
+        settings: "same".into(),
+        source: WindowInfo::default(),
+        peer: None,
+        areas: vec![],
+        label: "Saved",
+        answer: String::new(),
+        verified: true,
+    };
+    assert!(!receipt.current("same"));
+}
+
+#[tokio::test]
+async fn phase151_expired_slot_consumed_before_observation() {
+    struct NoScreen;
+    impl DesktopDriver for NoScreen {
+        fn permissions(&self) -> Permissions {
+            Permissions::default()
+        }
+        fn permissions_page(&self, _: &str) -> Result<()> {
+            panic!("unexpected grant")
+        }
+        fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+            Ok(())
+        }
+        fn observe(&self, _: bool) -> Result<Frame> {
+            panic!("unexpected read")
+        }
+        fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+            panic!("unexpected input")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = Prefs {
+        vessel: crate::settings::Vessel::Local,
+        voice: crate::settings::Speech::Text,
+        local_only: true,
+        screen: true,
+        reflex: false,
+        ..Default::default()
+    };
+    let settings = signature(&prefs);
+    let rt = Runtime::new(
+        dir.path().into(),
+        Arc::new(NoScreen),
+        Keys::default(),
+        prefs,
+        Arc::new(Network),
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    *rt.mode.lock().unwrap() = Mode::Drive;
+    for (id, goal) in [
+        ("next", "Now click Export, done when it says saved"),
+        ("ask", "Did that work?"),
+    ] {
+        *rt.finish_receipt.lock().unwrap() = Some(FinishReceipt {
+            id: Uuid::new_v4(),
+            until: Instant::now() - Duration::from_secs(1),
+            settings: settings.clone(),
+            source: WindowInfo::default(),
+            peer: None,
+            areas: vec![],
+            label: "Saved",
+            answer: String::new(),
+            verified: true,
+        });
+        let err = rt
+            .run(id.into(), goal.into(), Origin::Local)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), FRESH_FINISH);
+        assert!(rt.finish_receipt.lock().unwrap().is_none());
+    }
+    for (id, question) in [("local1", "Did that work?"), ("local2", "What changed?")] {
+        let err = rt
+            .local_question(id.into(), question, "", "stale")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Settings changed"), "{err}");
+    }
+    for (id, entry, origin) in [
+        ("widget", Entry::Widget, Origin::Local),
+        ("voice", Entry::Standard, Origin::Voice),
+    ] {
+        let chat = Mutex::new(Chat::default());
+        let result = rt
+            .run_inner(
+                id.into(),
+                "What changed?".into(),
+                origin,
+                None,
+                entry,
+                (origin == Origin::Voice).then_some(&chat),
+            )
+            .await;
+        assert!(
+            format!("{result:?}").contains("Watch this window for changes"),
+            "{result:?}"
+        );
     }
 }

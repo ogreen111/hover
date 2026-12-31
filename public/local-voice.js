@@ -63,13 +63,29 @@ export function release(turn) {
   turn.context?.close().catch(() => {})
 }
 
+export function finishDestination(state) {
+  const token = state.finish
+  if (!token || !(Date.now() < token.expires)) return
+  if (state.mode !== 'drive' || !state.prefs.local_only || !state.prefs.screen || state.prefs.vessel !== 'local')
+    return
+  return { finish: token.id, label: 'This window only · last: ' + token.label }
+}
+
 export function localVoice({ send, ready, run, notify, queued }) {
   const get = id => document.getElementById('local-' + id)
   const dialog = get('voice'), record = get('record'), text = get('transcript')
   const status = get('status'), submit = get('submit'), stop = get('silence')
   const synth = window.speechSynthesis
   const auto = get('auto'), follow = get('follow'), hold = get('hold')
-  let active, speaking, pending, previous, destination, watch
+  let active, speaking, pending, previous, destination, watch, finish
+  function usesReceipt() {
+    const goal = text.value.trim()
+    return finish && (!goal || /^(did that work|what changed)[?.!]*$/i.test(goal) ||
+      (/^now,?\s+click\b/i.test(goal) && /\bdone\s+when\b/i.test(goal)))
+  }
+  function destinationLabel(check) {
+    return finish && !usesReceipt() ? check.ordinary : check.label
+  }
   function review() {
     clearTimeout(pending)
     pending = null
@@ -101,7 +117,7 @@ export function localVoice({ send, ready, run, notify, queued }) {
     if (active?.id) send('local_transcribe_cancel', { id: active.id }).catch(() => {})
     if (active) release(active)
     active = null
-    watch = undefined
+    watch = finish = undefined
     if (dialog.open) dialog.close()
     text.value = ''
     auto.checked = false
@@ -120,8 +136,10 @@ export function localVoice({ send, ready, run, notify, queued }) {
     silence()
     destination = check.settings
     watch = check.watch
-    auto.disabled = !!watch
-    if (watch) auto.checked = false
+    finish = check.finish
+    auto.disabled = !!watch || !!finish
+    if (watch || finish) auto.checked = false
+    if (finish) previous = null
     if (!valid(check)) previous = null
     get('context').hidden = !!watch || !previous
     get('topic').textContent = previous ? 'Include the previous exchange for an answer only: ' + previous.question.slice(0, 100) : ''
@@ -141,13 +159,18 @@ export function localVoice({ send, ready, run, notify, queued }) {
   window.addEventListener('blur', () => { if (pending) review() })
   hold.onclick = review
   auto.onchange = follow.onchange = review
-  text.oninput = () => { review(); submit.disabled = !text.value.trim() }
+  text.oninput = () => {
+    review()
+    if (finish) get('destination').textContent = destinationLabel(ready())
+    submit.disabled = !text.value.trim()
+  }
   record.onclick = async () => {
     if (active) return active.finish()
     review()
-    const automatic = !watch && auto.checked, include = !watch && follow.checked
+    const automatic = !watch && !finish && auto.checked, include = !watch && !finish && follow.checked
     const check = ready()
     if (check.error) return reset(check.error)
+    if (check.finish !== finish) return reset('Window receipt changed. Close and reopen Local Voice.')
     if (check.watch !== watch) return reset('Watch changed. Close and reopen Local Voice.')
     if (check.settings !== destination) return reset('Settings changed. Close and reopen Local Voice.')
     const turn = active = { samples: new Int16Array(16000 * 30), length: 0 }
@@ -170,6 +193,7 @@ export function localVoice({ send, ready, run, notify, queued }) {
         if (active !== turn) return
         if (!transcript.trim() || transcript.length > 4000) return reset('Try a shorter, clearer recording.')
         text.value = transcript.trim()
+        if (finish) get('destination').textContent = destinationLabel(check)
         reset('Review and edit the transcript before sending.')
         text.focus()
         if (afterPause && automatic && auto.checked && include === follow.checked &&
@@ -205,11 +229,12 @@ export function localVoice({ send, ready, run, notify, queued }) {
     if (active || !text.value.trim()) return
     const check = ready()
     if (check.error) return reset(check.error)
+    if (check.finish !== finish) return reset('Window receipt changed. Close and reopen Local Voice.')
     if (check.watch !== watch) return reset('Watch changed. Close and reopen Local Voice.')
     if (check.settings !== destination) return reset('Settings changed. Close and reopen Local Voice.')
     if (follow.checked && !valid(check)) return reset('Follow-up expired. Close and reopen Local Voice.')
-    if (check.label !== get('destination').textContent) {
-      get('destination').textContent = check.label
+    if (destinationLabel(check) !== get('destination').textContent) {
+      get('destination').textContent = destinationLabel(check)
       return reset('Settings changed. Check where your request will go.')
     }
     const goal = text.value.trim()
@@ -230,7 +255,9 @@ export function localVoice({ send, ready, run, notify, queued }) {
         if (aloud) speak(result.answer)
       }, error => { if (current()) notify(String(error), true) })
     }
+    if (finish && (automatic || follow.checked || auto.checked)) return reset('Review this window command manually.')
     const options = {
+      ...(usesReceipt() ? { finish } : {}),
       automatic, settings: destination, question: automatic || follow.checked,
       previous: follow.checked ? JSON.stringify([previous.question, previous.answer]) : '',
     }

@@ -1130,3 +1130,13 @@ In the Mac console, choose Device only, the local planner and Safety. Keep the s
 Review both app names before Hover reads their Accessibility content. If the state already appears twice, Hover skips the click. Otherwise, review the single click separately. Hover restores focus to the approved source window and checks both windows again. Hover leaves the second app in the background and checks its state locally for up to five seconds. A verified state means Hover observed it twice. It cannot prove what caused the change. If verification fails, check both windows before trying again.
 
 For the synthetic fixture, compile the same fixture as “Hover Source” and “Hover Peer”. Start the peer with `--peer UUID` and the source with `--source UUID`, using the same fresh UUID. The click creates an empty temporary file named `hover-fixture-UUID`. The peer displays Synced about a second later. Remove that test file after the run.
+
+### Phase 151 — Follow up in the same window
+
+In Safety mode with Device only and the local planner, type “Click Refresh, done when it says synced”. Review the click. Within two minutes, ask “Did that work?” or “What changed?” to repeat the observation without another screen read or model request. Two matching observations cannot establish what caused the change.
+
+For a different button, try “Now click Export, done when it says saved”. Hover checks the original source window again and requires a new review. Export can write or share data, so check the destination before approving. After a two-app check, the receipt identifies the second app as the source of the observation. The next click and its new condition both apply to the original foreground window.
+
+Local Voice shows “This window only · last: Synced” for a current receipt. Review and submit the transcript manually. Start the first command by typing. Plain “Now click Export” without a finish condition is an independent request. It clears the receipt and uses the ordinary review rules. A changed window, expired receipt or repeated click location ends the chain. If stopped during a click, check the dispatch message. An uncertain or unverified receipt can answer questions but cannot authorize another click.
+
+The synthetic Mac fixture supports `--chain`. Its Refresh and Export buttons change an in-memory label to Synced and Saved respectively.

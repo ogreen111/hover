@@ -6,10 +6,14 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 use explicit::spatial::{visual, Condition};
 
-pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition, Option<String>)>> {
-    static MARKER: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bdone\s+when\b").unwrap());
-    let Some(marker) = MARKER.find(text) else {
+pub(super) static FINISH_MARKER: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bdone\s+when\b").unwrap());
+
+pub(super) fn finish_request(
+    text: &str,
+    continuation: bool,
+) -> Result<Option<(Step, Condition, Option<String>)>> {
+    let Some(marker) = FINISH_MARKER.find(text) else {
         return Ok(None);
     };
     let prefix = text[..marker.start()].trim_end();
@@ -80,17 +84,38 @@ pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition, Opti
         "Use one line for a finish condition."
     );
     let step = button
-        .filter(|s| !guard::danger(&s.goal) && !guard::injected(&s.goal))
+        // Only the pinned continuation can request Export. The normal risk
+        // verdict and a fresh review still apply to the actual button.
+        .filter(|s| {
+            (!guard::danger(&s.goal) || (continuation && request == "click export"))
+                && !guard::injected(&s.goal)
+        })
         .context("Use one safe, named button in the active window.")?;
     let (_, condition) = condition
         .context("Use one supported positive screen state after done when.")?;
     Ok(Some((step, condition, peer)))
 }
 
+// The one reviewed label is the only risk exception in a continuation.
+fn safe_export(frame: &Frame) -> bool {
+    let safe = |s: &str| !guard::danger(s) && !guard::injected(s);
+    safe(&frame.window.title)
+        && safe(&frame.window.app)
+        && frame.targets.iter().chain(&frame.scene_signals).all(|t| {
+            safe(&t.context)
+                && (safe(&t.label)
+                    || (t.role == "AXButton" && t.label.eq_ignore_ascii_case("Export")))
+        })
+        && frame
+            .spans
+            .iter()
+            .all(|s| s.text.eq_ignore_ascii_case("Export") || safe(&s.text))
+}
+
 #[derive(PartialEq)]
 pub(super) struct Peer {
     source: WindowInfo,
-    other: WindowInfo,
+    pub(super) other: WindowInfo,
     prefs: Prefs,
     sequence: u64,
 }
@@ -1486,6 +1511,10 @@ impl Run<'_> {
         window: &WindowInfo,
         approved: bool,
     ) -> Result<Option<u64>> {
+        if self.prior_finish.is_some() {
+            ensure!(approved, "Review the next click first.");
+            self.check_continuation()?;
+        }
         if let Some(pin) = &self.peer {
             ensure!(
                 approved && *window == pin.source,
@@ -1568,6 +1597,35 @@ impl Run<'_> {
         condition.peer_seen(&frame, settling)
     }
 
+    fn check_continuation(&self) -> Result<()> {
+        let Some(last) = &self.prior_finish else {
+            return Ok(());
+        };
+        ensure!(
+            last.current(&signature(self.engine.preferences())),
+            FRESH_FINISH
+        );
+        let dev = &self.engine.device;
+        ensure!(
+            dev.observe_front_window() == Some((last.source.pid, last.source.id)),
+            FRESH_FINISH
+        );
+        let displays = dev.accessibility_windows()?;
+        let windows = || displays.iter().flat_map(|d| &d.windows);
+        let source = windows()
+            .find(|w| platform::same_window(w, &last.source))
+            .context(FRESH_FINISH)?;
+        ensure!(*source == last.source, FRESH_FINISH);
+        if let Some(peer) = &last.peer {
+            let mut peers = windows().filter(|w| w.app == peer.app);
+            ensure!(
+                peers.next() == Some(peer) && peers.next().is_none(),
+                FRESH_FINISH
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn finish_read(&mut self, pin: Option<&WindowInfo>) -> Result<Frame> {
         let engine = self.engine;
         let check = || -> Result<()> {
@@ -1586,7 +1644,10 @@ impl Run<'_> {
         if let Some(peer) = &self.peer {
             self.check_peer(peer)?;
         }
-        let pin = pin.or_else(|| self.peer.as_ref().map(|p| &p.source));
+        self.check_continuation()?;
+        let pin = pin
+            .or_else(|| self.peer.as_ref().map(|p| &p.source))
+            .or_else(|| self.prior_finish.as_ref().map(|p| &p.source));
         let expected = pin
             .map(|w| (w.pid, w.id))
             .or_else(|| self.confirmed_window.as_ref().map(|w| (w.pid, w.id)));
@@ -1618,6 +1679,7 @@ impl Run<'_> {
         })
         .await??;
         check()?;
+        self.check_continuation()?;
         ensure!(
             sequence == engine.lock.sequence() && start.elapsed() < Duration::from_secs(5),
             "Finish check interrupted or stale."
@@ -1743,7 +1805,7 @@ impl Run<'_> {
         } else {
             "Finish condition not verified"
         };
-        let sent = if self.peer.is_some() && steps != 0 {
+        let sent = if steps != 0 {
             "Clicked once. "
         } else {
             ""
@@ -1785,6 +1847,13 @@ impl Run<'_> {
         let mut last_verified = false;
         let mut area_pending = false;
         let mut reviewed_clicks = Vec::<(u32, u64, Rect)>::new();
+        if let Some(last) = &self.prior_finish {
+            reviewed_clicks.extend(
+                last.areas
+                    .iter()
+                    .map(|r| (last.source.pid, last.source.id, *r)),
+            );
+        }
         let mut launched_app = false;
         let mut moved = 0;
         // A window where a committing action was sent and the result is still unknown.
@@ -1818,6 +1887,22 @@ impl Run<'_> {
         });
         if let (Some(condition), Some(step)) = (self.finish, &finish_step) {
             let (frame, met) = self.finish_pair(condition, None).await?;
+            self.finish_turn.source = Some(frame.window.clone());
+            if let Some(last) = &self.prior_finish {
+                let targets = step.click_candidates(&frame)?;
+                if step.goal.eq_ignore_ascii_case("Click Export") {
+                    ensure!(
+                        safe_export(&frame),
+                        "Check the surrounding controls before exporting."
+                    );
+                }
+                ensure!(
+                    matches!(targets.as_slice(),[t] if t.role=="AXButton" && !t.editable && !guard::danger(&t.context)
+                    && step.goal.strip_prefix("Click ").is_some_and(|s|t.label.eq_ignore_ascii_case(s))
+                    && !last.areas.iter().any(|rect|rect.contains(t.rect.center())||t.rect.contains(rect.center()))),
+                    "Use a different safe button in the same window. Start fresh."
+                );
+            }
             if met {
                 self.log(
                     "verified",
@@ -2568,6 +2653,13 @@ impl Run<'_> {
             let commits =
                 guard::commits(&action) && !(looked_up && matches!(action.gesture, Gesture::Enter));
             let here = (f.window.pid, f.window.id);
+            if self.prior_finish.is_some() {
+                ensure!(
+                    matches!(action.gesture, Gesture::Click)
+                        && (!commits || action.target.label.eq_ignore_ascii_case("Export")),
+                    "Only the reviewed button is supported."
+                );
+            }
             if self.peer.is_some() {
                 ensure!(
                     !commits && matches!(action.gesture, Gesture::Click),
@@ -2973,7 +3065,7 @@ impl Run<'_> {
         }
         engine.device.require_control()?;
         let verdict = match verdict {
-            Verdict::Allow if self.peer.is_some() => {
+            Verdict::Allow if self.finish.is_some() => {
                 Verdict::Confirm(format!("Review the single {} click.", action.target.label))
             }
             Verdict::Allow if self.correction_pin.is_some() => {
@@ -3099,6 +3191,8 @@ impl Run<'_> {
             "Finder history requires review."
         );
         let finish_bound = self.finish.is_some();
+        let export =
+            self.prior_finish.is_some() && action.target.label.eq_ignore_ascii_case("Export");
         let area_sequence = self.reviewed_area.as_ref().map(|_| engine.lock.sequence());
         let (latest, refresh) = self
             .before_input(
@@ -3127,6 +3221,12 @@ impl Run<'_> {
                                 && finder_state(latest) == finder_state(f)
                                 && engine.preferences() == *c.p,
                             "Finder changed. No click sent."
+                        );
+                    }
+                    if export {
+                        ensure!(
+                            deadline.is_some() && safe_export(latest),
+                            "Export context changed. No input sent."
                         );
                     }
                     if finish_bound {
@@ -3313,6 +3413,11 @@ impl Run<'_> {
         if let Some(SecondClick::Review { first_clicked }) = self.second_click {
             self.second_click = Some(SecondClick::Dispatch { first_clicked });
         }
+        let finish = self.finish.map(|_| {
+            self.finish_turn.areas.push(action.target.rect);
+            self.finish_turn.dispatch.clone()
+        });
+        let expires = self.prior_finish.as_ref().map(|r| r.until);
         tokio::task::spawn_blocking(move || {
             // Recheck selection and press only the reviewed tab's own AX button.
             if let Some(expected) = tabs {
@@ -3352,7 +3457,18 @@ impl Run<'_> {
                     "Approval expired. No click sent."
                 );
             }
-            dev.dispatch_with_endpoint(&latest.window, &a, &lock, t, endpoint)
+            if let Some(state) = &finish {
+                ensure!(expires.is_none_or(|end| Instant::now() < end), FRESH_FINISH);
+                *state.lock().unwrap() = FinishDispatch::Uncertain;
+                ensure!(lock.live(t), "Stopped");
+            }
+            let result = dev.dispatch_with_endpoint(&latest.window, &a, &lock, t, endpoint);
+            if let Some(state) = finish {
+                if result.is_ok() {
+                    *state.lock().unwrap() = FinishDispatch::Sent;
+                }
+            }
+            result
         })
         .await??;
         f.clocks.dispatch = elapsed(start);
@@ -3614,7 +3730,7 @@ mod tests {
             r#"Open the note named "Done when ready""#,
             "Open Messages and ask Sam if he'll be done when the build finishes",
         ] {
-            assert!(matches!(finish_request(text), Ok(None)), "{text}");
+            assert!(matches!(finish_request(text, false), Ok(None)), "{text}");
         }
     }
 
@@ -3783,7 +3899,7 @@ fn phase150_literal_no_comma() {
         "Open Messages and tell Sam I'll be done when the build shows green",
         "Click the search field and enter done when Sam says yes",
     ] {
-        assert!(matches!(finish_request(text), Ok(None)), "{text}");
+        assert!(matches!(finish_request(text, false), Ok(None)), "{text}");
     }
 }
 
@@ -3796,11 +3912,11 @@ fn phase150_router() {
         "shows the progress bar reaching 100%",
     ] {
         let text = format!("Click Refresh Metrics, done when Hover Peer {state}");
-        let (step, _, name) = finish_request(&text).unwrap().unwrap();
+        let (step, _, name) = finish_request(&text, false).unwrap().unwrap();
         assert_eq!(name.as_deref(), Some("Hover Peer"));
         assert!(!step.goal.contains("Peer"));
         assert!(
-            finish_request(&format!("tell Sam done when Hover Peer {state}"))
+            finish_request(&format!("tell Sam done when Hover Peer {state}"), false)
                 .unwrap()
                 .is_none()
         );
@@ -3813,6 +3929,6 @@ fn phase150_router() {
         "Click Refresh Metrics done when Hover Peer shows saved",
         "Open Mail, done when Hover Peer says synced",
     ] {
-        assert!(finish_request(text).is_err(), "{text}");
+        assert!(finish_request(text, false).is_err(), "{text}");
     }
 }

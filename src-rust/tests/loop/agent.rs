@@ -20,6 +20,9 @@ struct Device {
     peer_reads: AtomicUsize,
     peer_after: AtomicUsize,
     peer_focus: AtomicUsize,
+    chain_case: AtomicUsize,
+    during_dispatch: tokio::sync::Notify,
+    release_dispatch: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     finish_samples: Mutex<VecDeque<&'static str>>,
     incomplete: AtomicUsize,
     settling: tokio::sync::Notify,
@@ -225,10 +228,14 @@ impl DesktopDriver for Device {
             assert_eq!((w.pid, w.id), (17, 6));
             ensure!(self.peer_focus.load(SeqCst) == 0, "Hover still owns focus");
         }
+        if let Some(release) = self.release_dispatch.lock().unwrap().take() {
+            self.during_dispatch.notify_one();
+            release.recv_timeout(Duration::from_secs(3))?;
+        }
         self.window.dispatch(w, action, lock, t)
     }
     fn accessibility_windows(&self) -> Result<Vec<Display>> {
-        let source = WindowInfo {
+        let mut source = WindowInfo {
             pid: 17,
             id: 6,
             app: "Notes".into(),
@@ -240,6 +247,12 @@ impl DesktopDriver for Device {
                 h: 700.,
             },
         };
+        if self.chain_case.load(SeqCst) == 2 {
+            source.title = "Different".into();
+        }
+        if self.chain_case.load(SeqCst) == 5 {
+            source.bounds.w += 10.;
+        }
         let other = WindowInfo {
             app: "Hover Peer".into(),
             title: "Fixture".into(),
@@ -353,6 +366,44 @@ impl DesktopDriver for Device {
                 }
             }
         }
+        let chain = self.chain_case.load(SeqCst);
+        if chain != 0 {
+            let clicks = self.window.writes.load(SeqCst);
+            let export = clicks == 1 && chain != 3;
+            frame.targets = vec![Target {
+                role: "AXButton".into(),
+                label: if export { "Export" } else { "Refresh" }.into(),
+                rect: Rect {
+                    x: if export && chain != 7 { 240. } else { 18. },
+                    y: 25.,
+                    w: 100.,
+                    h: 25.,
+                },
+                ..Default::default()
+            }];
+            if chain == 6 {
+                frame.scene_signals.push(Target {
+                    role: "AXStatus".into(),
+                    label: "Upload to public site".into(),
+                    rect: frame.window.bounds,
+                    ..Default::default()
+                });
+            }
+            if clicks > 0 {
+                frame.scene_signals.push(Target {
+                    role: "AXStatus".into(),
+                    label: if clicks == 1 { "Synced" } else { "Saved" }.into(),
+                    rect: Rect {
+                        x: 420.,
+                        y: 80.,
+                        w: 90.,
+                        h: 20.,
+                    },
+                    ..Default::default()
+                });
+            }
+            return Ok(frame);
+        }
         let mut samples = self.finish_samples.lock().unwrap();
         let sample = if samples.len() > 1 {
             samples.pop_front().unwrap()
@@ -387,6 +438,9 @@ impl DesktopDriver for Device {
             self.window.writes.load(SeqCst) == 0 || self.away.load(SeqCst) == 0,
             "Read another app's window while waiting for Grok"
         );
+        if self.chain_case.load(SeqCst) != 0 {
+            return self.observe_monitor((17, 6));
+        }
         let read = self.observations.fetch_add(1, SeqCst) + 1;
         if self.selection.is_some() && self.destinations.lock().unwrap().is_empty() {
             let mut frame = self.window.observe(pixels)?;
@@ -1329,6 +1383,12 @@ impl Scenario {
     }
     fn screens(&self) -> Vec<bool> {
         self.plan.screens.lock().unwrap().clone()
+    }
+    async fn reviewed_click(&self, goal: &str) -> Result<Value> {
+        let mut task = self.start(goal, Origin::Local);
+        let review = tokio::select! {out=&mut task=>return out.unwrap(),card=self.review()=>card};
+        self.rt.respond(&review.nonce, true)?;
+        task.await?
     }
     async fn run(&self, goal: &str) -> Result<Value> {
         self.rt.run("test".into(), goal.into(), Origin::Local).await
@@ -8867,7 +8927,7 @@ async fn phase145_needs_two_matching_reads() {
         (vec!["", "", "", "", "", "Saved", "Saved"], true),
     ] {
         let lab = finish_lab(&samples, vec![click("Refresh Metrics"), done()]);
-        let result = lab.run(FINISH).await.unwrap();
+        let result = lab.reviewed_click(FINISH).await.unwrap();
         assert_eq!(result["verified"], expected);
         assert_eq!((lab.clicks(), lab.screens().len()), (1, 1));
     }
@@ -8879,7 +8939,7 @@ async fn phase145_page_text_cannot_supply_condition() {
         &["page", "page", "page", "Synced"],
         vec![click("Refresh Metrics")],
     );
-    assert_eq!(lab.run(FINISH).await.unwrap()["verified"], false);
+    assert_eq!(lab.reviewed_click(FINISH).await.unwrap()["verified"], false);
     assert_eq!(lab.clicks(), 1);
     assert!(!lab.plan.prior.lock().unwrap()[0].0.contains("done when"));
 }
@@ -8901,7 +8961,7 @@ async fn phase145_incomplete_hint_once_then_stops() {
         vec![click("Refresh Metrics"), click("Refresh Metrics")],
     );
     let started = std::time::Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(8), lab.run(FINISH))
+    let result = tokio::time::timeout(Duration::from_secs(8), lab.reviewed_click(FINISH))
         .await
         .unwrap()
         .unwrap();
@@ -8923,7 +8983,7 @@ async fn phase145_window_change_stops() {
         (vec!["", "", "", "Saved", "partial"], 1),
     ] {
         let lab = finish_lab(&samples, vec![click("Refresh Metrics")]);
-        assert!(lab.run(FINISH).await.is_err());
+        assert!(lab.reviewed_click(FINISH).await.is_err());
         assert_eq!(lab.clicks(), sent);
     }
 }
@@ -9024,7 +9084,7 @@ async fn phase145_local_planner_configuration_and_wire_click_reach_the_loop() {
     let keys = Keys::default();
     reflexdesk::endpoint::Target::new(&prefs, &keys).unwrap();
     let reply = lab
-        .run("Click the Refresh Metrics button, done when it says synced")
+        .reviewed_click("Click the Refresh Metrics button, done when it says synced")
         .await
         .unwrap();
     assert_eq!(reply["verified"], true);
@@ -9088,7 +9148,7 @@ async fn phase145_settling_accepts_delayed_state_and_stops_on_lost_pin() {
             &["", "", "", "", "", "", "", "", "", last],
             vec![click("Refresh Metrics")],
         );
-        let result = lab.run(FINISH).await;
+        let result = lab.reviewed_click(FINISH).await;
         if last == "Saved" {
             assert_eq!(result.unwrap()["verified"], true);
         } else {
@@ -9103,6 +9163,7 @@ async fn phase145_settling_accepts_delayed_state_and_stops_on_lost_pin() {
 async fn phase145_stop_cancels_settling_without_another_read_or_click() {
     let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
     let task = lab.start(FINISH, Origin::Local);
+    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
     // The incomplete receipt follows the click and the first unmatched pair.
     tokio::time::timeout(Duration::from_secs(3), lab.d.settling.notified())
         .await
@@ -9673,7 +9734,7 @@ async fn phase147_refused_while_unresolved() {
 #[tokio::test]
 async fn phase147_strict_and_voice_reviews_cannot_change() {
     let lab = finish_lab(&["", "", "", "Saved"], vec![click("Refresh Metrics")]);
-    lab.run(FINISH).await.unwrap();
+    lab.reviewed_click(FINISH).await.unwrap();
     assert_eq!(lab.clicks(), 1);
     assert!(lab.d.checkpoints.lock().unwrap().is_empty());
 
@@ -10218,4 +10279,287 @@ async fn phase150_exact_refresh_variants() {
         assert_eq!(task.await.unwrap().unwrap()["verified"], true);
         assert_eq!(lab.clicks(), 1);
     }
+}
+
+const REFRESH_CHAIN: &str = "Click Refresh, done when it says synced";
+const EXPORT_CHAIN: &str = "Now click Export, done when it says saved";
+
+async fn verified_chain() -> Scenario {
+    let lab = finish_lab(&[""], vec![click("Refresh"), click("Export")]);
+    lab.d.chain_case.store(1, SeqCst);
+    assert_eq!(
+        lab.reviewed_click(REFRESH_CHAIN).await.unwrap()["verified"],
+        true
+    );
+    assert_eq!(lab.clicks(), 1);
+    lab
+}
+
+#[tokio::test]
+async fn phase151_reviewed_voice_and_typed_receipts_are_local() {
+    for voice in [false, true] {
+        let lab = verified_chain().await;
+        let reads = lab.d.observations.load(SeqCst);
+        let token = lab.rt.snapshot()["finish"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let result = lab
+            .rt
+            .run("answer".into(), "Did that work?".into(), Origin::Local)
+            .await
+            .unwrap();
+        assert!(result["answer"].as_str().unwrap().contains("Synced"));
+        let result = lab
+            .rt
+            .reviewed_finish("voice".into(), "What changed?".into(), &token)
+            .await
+            .unwrap();
+        assert_eq!(result["receipt_only"], true);
+        assert_eq!(lab.screens().len(), 1);
+        assert_eq!(lab.d.observations.load(SeqCst), reads);
+        lab.plan.screens.lock().unwrap().clear();
+        let rt = lab.rt.clone();
+        let mut task = tokio::spawn(async move {
+            if voice {
+                rt.reviewed_finish("next".into(), EXPORT_CHAIN.into(), &token)
+                    .await
+            } else {
+                rt.run("next".into(), EXPORT_CHAIN.into(), Origin::Local)
+                    .await
+            }
+        });
+        let card = tokio::select! {r=lab.review()=>r,out=&mut task=>panic!("{out:?}")};
+        assert!(card.label.contains("Export"));
+        assert_eq!(lab.clicks(), 1);
+        lab.rt.respond(&card.nonce, true).unwrap();
+        assert_eq!(task.await.unwrap().unwrap()["verified"], true);
+        assert_eq!(lab.rt.snapshot()["finish"]["label"], "Saved");
+        assert_eq!(lab.clicks(), 2);
+    }
+}
+
+#[tokio::test]
+async fn phase151_drift_repeat_and_expired_chain_refused() {
+    for case in [2, 3, 4, 5] {
+        let lab = verified_chain().await;
+        lab.d.chain_case.store(case, SeqCst);
+        if case == 4 {
+            lab.rt.clear_chat();
+        }
+        let goal = if case == 3 {
+            "Now click Refresh, done when it says saved"
+        } else {
+            EXPORT_CHAIN
+        };
+        assert!(lab
+            .rt
+            .run("next".into(), goal.into(), Origin::Local)
+            .await
+            .is_err());
+        assert_eq!((lab.clicks(), lab.screens().len()), (1, 1));
+        assert!(lab.rt.snapshot()["finish"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn phase151_stopped_peer_receipt_never_retries() {
+    let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+    let task = peer_review(&lab, PEER, 4).await;
+    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), lab.d.settling.notified())
+        .await
+        .unwrap();
+    lab.rt.stop();
+    let err = task.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("Clicked once"), "{err}");
+    let reply = lab
+        .rt
+        .run("question".into(), "What changed?".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(reply["answer"].as_str().unwrap().contains("not verified"));
+    assert!(lab
+        .rt
+        .run("again".into(), EXPORT_CHAIN.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!((lab.clicks(), lab.screens().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn phase151_pending_dispatch_is_uncertain() {
+    let lab = finish_lab(&[""], vec![click("Refresh Metrics")]);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    *lab.d.release_dispatch.lock().unwrap() = Some(rx);
+    let task = lab.start(FINISH, Origin::Local);
+    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), lab.d.during_dispatch.notified())
+        .await
+        .unwrap();
+    lab.rt.stop();
+    let err = task.await.unwrap().unwrap_err();
+    tx.send(()).unwrap();
+    assert!(err.to_string().contains("uncertain"), "{err}");
+    let result = lab
+        .rt
+        .run("receipt".into(), "Did that work?".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(result["answer"].as_str().unwrap().contains("uncertain"));
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
+async fn phase151_peer_receipt_stays_bound_to_source() {
+    let lab = finish_lab(&[""], vec![click("Refresh Metrics"), click("Export")]);
+    let task = peer_review(&lab, PEER, 1).await;
+    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+    assert_eq!(task.await.unwrap().unwrap()["verified"], true);
+    let result = lab
+        .rt
+        .run("receipt".into(), "What changed?".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(result["answer"]
+        .as_str()
+        .unwrap()
+        .contains("second app showed Synced"));
+    let reads = lab.d.peer_reads.load(SeqCst);
+    lab.plan.screens.lock().unwrap().clear();
+    lab.d.chain_case.store(1, SeqCst);
+    let rt = lab.rt.clone();
+    let task = tokio::spawn(async move {
+        rt.run("export".into(), EXPORT_CHAIN.into(), Origin::Local)
+            .await
+    });
+    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+    assert_eq!(task.await.unwrap().unwrap()["verified"], true);
+    assert_eq!(lab.d.peer_reads.load(SeqCst), reads);
+    assert_eq!(lab.clicks(), 2);
+}
+
+#[tokio::test]
+async fn phase151_stale_voice_and_unreviewed_requests_cannot_act() {
+    let lab = verified_chain().await;
+    assert!(lab
+        .rt
+        .reviewed_finish(
+            "stale".into(),
+            EXPORT_CHAIN.into(),
+            "00000000-0000-0000-0000-000000000000"
+        )
+        .await
+        .is_err());
+    assert!(lab
+        .rt
+        .run_local_voice("unbound".into(), EXPORT_CHAIN.into())
+        .await
+        .is_err());
+    assert!(lab
+        .rt
+        .run("remote".into(), EXPORT_CHAIN.into(), Origin::Mcp)
+        .await
+        .is_err());
+    assert!(lab
+        .rt
+        .run(
+            "unsafe".into(),
+            "Now click Send, done when it says saved".into(),
+            Origin::Local
+        )
+        .await
+        .is_err());
+    assert_eq!((lab.clicks(), lab.screens().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn phase151_no_receipt_preserves_questions() {
+    let lab = finish_lab(&[""], vec![done()]);
+    let result = lab.run("What changed?").await;
+    assert!(
+        format!("{result:?}").contains("Watch this window for changes"),
+        "{result:?}"
+    );
+    let lab = finish_lab(&[""], vec![done()]);
+    let result = lab.run("Did that work?").await;
+    assert!(!format!("{result:?}").contains("Start fresh"), "{result:?}");
+}
+
+#[tokio::test]
+async fn phase151_no_receipt_now_finish_is_a_new_request() {
+    let lab = finish_lab(&[""], vec![click("Refresh")]);
+    lab.d.chain_case.store(1, SeqCst);
+    assert_eq!(
+        lab.reviewed_click(&format!("Now {REFRESH_CHAIN}"))
+            .await
+            .unwrap()["verified"],
+        true
+    );
+    assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn phase151_no_receipt_export_is_unsafe() {
+    let lab = finish_lab(&[""], vec![]);
+    let error = lab.run(EXPORT_CHAIN).await.unwrap_err();
+    assert!(error.to_string().contains("safe, named button"), "{error}");
+    assert_eq!((lab.clicks(), lab.d.observations.load(SeqCst)), (0, 0));
+}
+
+#[tokio::test]
+async fn phase151_plain_now_click_is_an_ordinary_request() {
+    let lab = finish_lab(&[""], vec![click("Refresh"), done()]);
+    lab.d.chain_case.store(1, SeqCst);
+    lab.d.launch_checks.store(1, SeqCst);
+    let result = lab.reviewed_click("Now click Refresh").await;
+    assert_eq!(lab.clicks(), 1, "{result:?}");
+    let lab = verified_chain().await;
+    // The ordinary Export replaces Refresh at the old click position.
+    lab.d.chain_case.store(7, SeqCst);
+    lab.plan.screens.lock().unwrap().clear();
+    lab.d.launch_checks.store(1, SeqCst);
+    let rt = lab.rt.clone();
+    let mut task = tokio::spawn(async move {
+        rt.run("plain".into(), "Now click Export".into(), Origin::Local)
+            .await
+    });
+    let review = tokio::select! {r=lab.review()=>r,out=&mut task=>panic!("{out:?}")};
+    assert!(review.label.contains("Export"));
+    assert!(lab.rt.snapshot()["finish"].is_null());
+    lab.rt.respond(&review.nonce, false).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn phase151_malformed_chains_do_not_fall_back() {
+    for goal in [
+        "Now click Export done when it says saved",
+        "Now click Export and Send, done when it says saved",
+    ] {
+        let lab = verified_chain().await;
+        assert!(lab
+            .rt
+            .run("bad".into(), goal.into(), Origin::Local)
+            .await
+            .is_err());
+        assert_eq!((lab.clicks(), lab.screens().len()), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn phase151_export_rechecks_surrounding_risk_after_approval() {
+    let lab = verified_chain().await;
+    lab.plan.screens.lock().unwrap().clear();
+    let rt = lab.rt.clone();
+    let task = tokio::spawn(async move {
+        rt.run("risk".into(), EXPORT_CHAIN.into(), Origin::Local)
+            .await
+    });
+    let review = lab.review().await;
+    lab.d.chain_case.store(6, SeqCst);
+    lab.rt.respond(&review.nonce, true).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(lab.clicks(), 1);
 }

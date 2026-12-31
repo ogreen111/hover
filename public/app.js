@@ -1,5 +1,5 @@
 import { learning } from './learning.js'
-import { localVoice } from './local-voice.js'
+import { localVoice, finishDestination } from './local-voice.js'
 import { holdToTalk } from './hold-to-talk.js'
 import { desktopAccess, accessPrompt, desktopHint, safetyStopMessage } from './access.js'
 import { widgetGesture } from './widget.js'
@@ -1740,13 +1740,13 @@ async function run(previewId = '', listing = '', spoken = null) {
     if (currentReq !== id) return
     const result = spoken?.question
       ? await send('local_question', { id, goal, previous: spoken.previous, settings: spoken.settings })
-      : await send(spoken ? 'local_voice_run' : 'run', { id, goal })
+      : await send(spoken ? 'local_voice_run' : 'run', { id, goal, ...(spoken?.finish ? { finish: spoken.finish } : {}) })
     if (id !== currentReq) return
     answer({ ...result, req_id: id })
     if (generation !== learningSession) return
     if (spoken && typeof result.answer === 'string' && result.answer_only === true)
       dictation.remember(goal, result.answer, spoken.settings)
-    if (!fromLibrary && !previewId && !listing && !retry && !spoken?.automatic && !spoken?.previous &&
+    if (!result.receipt_only && !fromLibrary && !previewId && !listing && !retry && !spoken?.automatic && !spoken?.previous &&
         !result.proposed && !result.needs_drive && result.verified !== false &&
         (result.verified === true || result.answer || result.saved)) lessons?.observe(goal)
     if (spoken?.aloud && !connected) dictation.speak(result.answer || result.message)
@@ -1761,6 +1761,7 @@ async function run(previewId = '', listing = '', spoken = null) {
   } finally {
     if (currentReq === id) currentReq = ''
     if (submitted?.id === id) submitted = null
+    if (main && generation === learningSession) void protect(null, refresh)
   }
 }
 function renderClocks(step) {
@@ -2163,6 +2164,14 @@ function event(kind, payload) {
       }
       protect(null, refresh)
       break
+    case 'finish_interrupted':
+      if (main && lastRequest?.id === payload.req_id && !lastRequest.interrupted) {
+        lastRequest.interrupted = true
+        seen(seenResults, payload.req_id)
+        ui.answer(plain(payload.answer))
+        void protect(null, refresh)
+      }
+      break
     case 'halt':
       dictation?.cancel()
       plan.start(null)
@@ -2440,10 +2449,12 @@ async function init() {
         const { vessel, answer_route: route, mic } = state.prefs
         if (!['codex', 'claude', 'local'].includes(vessel) || !['off', 'subscription', 'local'].includes(route))
           return { error: 'Choose Codex, Claude or Local and turn off Gemini answer routing in Connections.' }
+        const finish = finishDestination(state)
         const label = route === 'subscription' && vessel !== 'local'
           ? (vessel === 'codex' ? 'Codex → Claude → Local' : 'Claude → Codex → Local')
           : providers[vessel]
-        return { mic, settings: state.settings_id, label: route === 'local' ? label + ' · Local answers only' : label }
+        const ordinary = route === 'local' ? label + ' · Local answers only' : label
+        return { mic, settings: state.settings_id, ordinary, label: ordinary, ...finish }
       },
     })
   }

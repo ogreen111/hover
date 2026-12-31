@@ -1509,6 +1509,9 @@ impl Desktop {
                             arg(&data, "settings")?,
                         )
                         .await
+                    } else if data.get("finish").is_some() {
+                        rt.reviewed_finish(req_id.clone(), goal.into(), arg(&data, "finish")?)
+                            .await
                     } else {
                         rt.run_local_voice(req_id.clone(), goal.into()).await
                     }
