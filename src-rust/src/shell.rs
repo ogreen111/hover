@@ -1162,7 +1162,7 @@ impl Desktop {
         }
         if label == "confirm" {
             return match op {
-                "card" => Ok(rt.review_payload()),
+                "card" => Ok(json!(rt.card_payload())),
                 "take_over_navigation" => {
                     rt.take_over_navigation(arg(&data, "nonce")?)?;
                     Ok(json!({"acked":true}))
@@ -1176,7 +1176,16 @@ impl Desktop {
                     Ok(json!({"acked":true}))
                 }
                 "review" => {
-                    rt.respond(arg(&data, "nonce")?, data["allow"] == true)?;
+                    let nonce = arg(&data, "nonce")?;
+                    if data["allow"] == true && data.get("windowIndex").is_some() {
+                        let index = data["windowIndex"]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .context("Invalid window choice")?;
+                        rt.choose_window(nonce, index)?;
+                    } else {
+                        rt.respond(nonce, data["allow"] == true)?;
+                    }
                     Ok(json!({"acked":true}))
                 }
                 _ => bail!("Review window only"),

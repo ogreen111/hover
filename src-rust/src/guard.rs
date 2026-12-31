@@ -572,6 +572,7 @@ fn is_scroll_gesture(gesture: &Gesture) -> bool {
     }
 }
 
+pub(crate) const INSERT_TEXT: &str = "Insert text in another application";
 pub(crate) const PARTIAL_REVIEW: &str = "Hover read only part of this window. Check the action.";
 pub(crate) fn window_review(f: &Frame, allow_capped_scroll: bool) -> Option<&'static str> {
     if sensitive_window(&f.window) {
@@ -744,7 +745,7 @@ fn assess(
             Allow
         }
         Gesture::Enter => Confirm("Enter may submit a form".into()),
-        Gesture::Type { .. } => Confirm("Insert text in another application".into()),
+        Gesture::Type { .. } => Confirm(INSERT_TEXT.into()),
         _ => Confirm("Review the target and effect".into()),
     }
 }

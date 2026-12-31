@@ -131,6 +131,8 @@ To click or type in other apps on macOS, open **Desktop setup** from the mode me
 
 **Desktop control stopped after approval?** An approval card covers one action. Both Safety and YOLO need a working input monitor so you can interrupt Hover. If Desktop setup stays on **Reconnecting input**, fully quit and reopen the same copy of Hover. To isolate a voice issue, try typing **Scroll down** with a regular, scrollable page in front and check Activity.
 
+**[Review draft again on Mac](docs/img/confirm-draft-again.png)**. If you type a draft-only request in Safety mode after confirming a window, Hover may ask you to review it once more. This happens when a complete Accessibility scan shows only a layout change to a button outside the field or an elapsed time update on that button. Hover discards the first approval without typing. Check the app, conversation, recipient, field and text again. Cancel if anything looks wrong. If you approve, Hover checks the new view again before typing. Another change stops the step. [Test details `V51`](docs/VERIFICATION.md#records)
+
 **Typing stopped after review?** Check the message or open **Activity** and find the stopped step. Before typing, Hover checks the window again. Even with images off, a change to the title, field, nearby controls or visible text can invalidate your approval. **Field match changed** means Hover could no longer match the same field in the scan. **Other controls changed** can appear even if the draft looks untouched. Hover discards that step without typing or retrying it.
 
 Keep Safety on. Check the draft and recipient first. Wait for the app to finish updating, keep the window in place and close any suggestions. To test, use a disposable draft with a short sample and ask for typing only. If it stops again, report just the category, app and version. Leave out screenshots, logs and message contents. [Test details `V47`](docs/VERIFICATION.md#records)
@@ -207,16 +209,32 @@ Bring a disposable document to the front. Type **Read screen** in Hover. Check t
 
 **Read without Screen Recording on Mac.** Turn on **Read the active window** in Hover and allow macOS Accessibility. Bring the window forward and type **Read screen via Accessibility** by itself. Look for **Accessibility text only** on the approval card. This one read skips screenshots and OCR even if images are enabled. Approving shares the redacted window title, available text and control labels with the listed model. The app may expose only part of the page. If the scan is incomplete or contains no visible text or controls, Hover stops. [Test details `V48`](docs/VERIFICATION.md#records)
 
-<details>
-<summary>See the Accessibility approval card</summary>
+**Choose a Mac window before Hover reads it.** With the same permissions, type **Pick window via Accessibility** by itself. This works when another app is in front. No window is selected by default.
 
-![Hover asks to share Accessibility text only from a sample Notes window with Codex CLI.](docs/img/confirm-accessibility.png)
+1. Choose the app and window. The list shows the display number, size and position from the top left of that display. Window titles stay out of the list.
+2. Choose **Scan locally**. Hover reads only that window through Accessibility, without screenshots, OCR or a focus change. If the window disappears, moves or cannot be distinguished from another, Hover stops. Move matching windows apart and pick again.
+3. Check the app, title if available, and model on the separate **Accessibility text only** card. Choose **Approve once** to share the captured text or **Cancel** to keep it local. Safety checks apply in both Safety and YOLO. [Test details `V49`](docs/VERIFICATION.md#records)
+
+**Check what Hover found before sharing.** Both Accessibility commands show whether Hover found text beyond the title and control labels. The card also counts controls and editable fields. **No extra text** means Hover found no separate text beyond the title and controls. **Text at limit** means the window text reached the 3,400-character limit and some content may be missing. **Text found** cannot tell you whether the app exposed the whole conversation.
+
+For a draft test, choose **Cancel** if you see **No extra text** or **0 fields**. Bring the intended window forward, wait for it to load and pick it again. A field count can include a search box. If you choose to share a disposable test window, check for a known, harmless checkpoint in the response. Verify the conversation and composer yourself before typing. [Test details `V52`](docs/VERIFICATION.md#records)
+
+<details>
+<summary>See the window picker and the separate sharing card</summary>
+
+![Hover shows a Notes window on Display 2 and offers to scan it locally.](docs/img/confirm-pick-window.png)
+
+![Hover found text, eight controls and one editable field before requesting approval to share with Codex CLI.](docs/img/confirm-accessibility.png)
+
+![A limited read found no extra text, one control and no editable fields. Cancel before sharing.](docs/img/confirm-limited.png)
 
 </details>
 
 **Why can a normal text-only read ask for Screen Recording?** Turning off **Include window images** keeps images out of the model request. A normal **Read screen** can still use a local picture to recognize text when Accessibility returns too few controls. The Accessibility command applies only to that read. Other commands can still use OCR.
 
-**Keep working in that window.** After you approve either read, keep the same window in front for typed actions like **Type a draft here**, **Scroll down** or **Click Send**. If another window takes its place, even in the same app, Hover stops before sharing that other view with the model or sending input to it. To change targets, bring the new window forward and approve the same read command again. Cancelling keeps the previous target. A read never approves a click or keystroke.
+**Keep working in that window.** After you approve a read, bring that window to the front and keep it there for typed actions like **Type a draft here**, **Scroll down** or **Click Send**. If another window takes its place, even in the same app, Hover stops before sharing that other view with the model or sending input to it. To change targets, bring the new window forward and approve the same read command again. Cancelling keeps the previous target. A read never approves a click or keystroke.
+
+**Draft after picking a Mac window.** Keep Safety on. Click the draft field in the exact window you approved, check the conversation and recipient, then go straight back to Hover’s floating bar in the same chat. The confirmation identifies a window only. A tab or conversation can change inside it. Try **Type “Sample text” here without pressing Enter or sending**. Check the app, field and text on the action card. Cancel if anything is wrong or the action would submit. If focus changes, bring the original window forward and check the field again. If you reopened the window, pick and approve it again. A follow-up may need local screen capture for OCR even with model images off. [Test details `V50`](docs/VERIFICATION.md#records)
 
 This check tracks the window in memory for the current chat. Tabs, documents and recipients inside it can change, so check them before sending. Changing chats, restarting Hover or changing connection settings can clear the target. Voice, connected tools, explicit app launches and dedicated browser commands use their own targeting rules. [Test details `V46`](docs/VERIFICATION.md#records)
 
@@ -323,7 +341,7 @@ If you see **Control label or context · skipping a safety check**, an ordinary 
 
 ![Desktop access with Incognito shield enabled, window images disabled and local previews disabled.](docs/img/access.png)
 
-Window titles, control labels and text read by OCR may go to the configured model even when screenshots are off. Check the active window before starting. Local rules check for prompt injection, with an additional check from Decision 2 when enabled (`V10`).
+Window titles, control labels and text read by OCR may go to the configured model even when screenshots are off. Check the active window or the one you picked before sharing. Local rules check for prompt injection, with an additional check from Decision 2 when enabled (`V10`).
 
 Hover requests capture protection for its own windows by default. Set `HOVER_ALLOW_CAPTURE=1` to include Hover in a recording. [Read the security policy](SECURITY.md).
 

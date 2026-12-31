@@ -1033,3 +1033,9 @@ During a timed control guide, type or say **Pause the guide**. An in-flight chec
 On Mac, type **Watch this window until the text Ready appears in the top right for one minute, then point to the Help button**. With Include window images enabled, Hover checks the phrase twice locally, stops reading images, then verifies the control twice anywhere in the same window. To narrow the second check independently, end with **then point to the Help button in the bottom right**. Both steps share the timer. Hover never clicks. An ordinary watch correction cancels the follow-up.
 
 To branch on a visible status, type **Watch this window until the text Ready or the text Failed appears for one minute, if the first appears then point to the More button**. Use **if the second appears** to follow the other status. Hover checks for the control only when the selected phrase appears alone twice. If the other phrase appears alone twice, Hover points to that text and ends the watch without checking the control. If both appear together, Hover stops.
+
+### Picking a window for follow-up questions
+
+On Mac, type **Pick window via Accessibility**, select a window, then choose **Scan locally**. Review the coverage and field counts before deciding whether to share the text. After approval, bring that window forward for **What am I looking at?** or a watch in the same chat. Hover stops if another window of the same app is in front. Explicit app targets and following app switches have their own rules.
+
+For an unsent draft, Hover may ask you to **Review draft again** once if a button shifts or a time label changes. Check the destination and text again. A changed page or destination stops the draft.

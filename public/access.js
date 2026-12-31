@@ -124,7 +124,7 @@ export function desktopHint(message) {
     case 'Desktop control is reconnecting. Restart Hover if the input monitor stays offline.':
       return 'Open Desktop setup. Check Accessibility and Input Monitoring. If both are on, fully quit and reopen Hover.'
     case 'Screen reading stopped before model access. A local check flagged possible untrusted instructions.':
-      return 'Open Activity to see which app and category triggered the local check. Review the active window and keep safety checks on.'
+      return 'Open Activity to check the app and category. Wrong app on Mac? Type “Pick window via Accessibility”. Keep safety checks on.'
     case 'A control label or its context suggested skipping a safety check. The model was not asked. Check visible permission controls.':
       return 'A visible permission control or assistant panel matched a safety rule. Hide the assistant sidebar or switch windows, and keep safety checks on.'
     case 'Screen reading stopped before model access because of a recent Browser Guard alert.':

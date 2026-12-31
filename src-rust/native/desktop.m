@@ -1718,33 +1718,40 @@ char *rd_post_info(int pid) {
     }
 }
 static os_unfair_lock enhancedLock = OS_UNFAIR_LOCK_INIT;
-static pid_t enhancedPIDs[32];
-static BOOL pidEnhanced(pid_t pid) {
+static struct {
+    pid_t pid;
+    BOOL webTree;
+} enhancedApps[32];
+static BOOL pidEnhanced(pid_t pid, BOOL *webTree) {
     BOOL found = NO;
     os_unfair_lock_lock(&enhancedLock);
     for (int i = 0; i < 32; i++) {
-        if (enhancedPIDs[i] == pid) found = YES;
-        else if (enhancedPIDs[i] > 0 && kill(enhancedPIDs[i], 0) != 0) enhancedPIDs[i] = 0;
+        if (enhancedApps[i].pid == pid) {
+            found = YES;
+            if (webTree) *webTree = enhancedApps[i].webTree;
+        } else if (enhancedApps[i].pid > 0 && kill(enhancedApps[i].pid, 0) != 0) {
+            enhancedApps[i].pid = 0;
+        }
     }
     os_unfair_lock_unlock(&enhancedLock);
     return found;
 }
-static void rememberEnhanced(pid_t pid) {
+static void rememberEnhanced(pid_t pid, BOOL webTree) {
     static int next = 0;
     os_unfair_lock_lock(&enhancedLock);
     int slot = -1;
     for (int i = 0; i < 32 && slot < 0; i++)
-        if (enhancedPIDs[i] == 0 || enhancedPIDs[i] == pid) slot = i;
+        if (enhancedApps[i].pid == 0 || enhancedApps[i].pid == pid) slot = i;
     if (slot < 0) {
         slot = next;
         next = (next + 1) % 32;
     }
-    enhancedPIDs[slot] = pid;
+    enhancedApps[slot].pid = pid;
+    enhancedApps[slot].webTree = webTree;
     os_unfair_lock_unlock(&enhancedLock);
 }
 // A toolbar is present long before the page it belongs to.
-static BOOL webTreeReady(AXUIElementRef app) {
-    id window = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
+static BOOL windowTreeReady(id window) {
     if (!window) return NO;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:window];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
@@ -1759,17 +1766,25 @@ static BOOL webTreeReady(AXUIElementRef app) {
     }
     return NO;
 }
+static BOOL webTreeReady(AXUIElementRef app) {
+    return windowTreeReady(attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow"));
+}
 // Chrome and Electron build their page tree only when asked, and finish after
-// the request returns. Wait once for it. A busy application that missed the
-// request is asked again on the next read.
-static void prepareTree(AXUIElementRef app, pid_t pid) {
-    if (pidEnhanced(pid)) return;
+// the request returns. Enabling AX is per process, but each picked window
+// can still be loading. Keep routine foreground actions on the fast path.
+static BOOL requestTree(AXUIElementRef app, pid_t pid, BOOL picked) {
+    BOOL webTree = NO;
+    if (pidEnhanced(pid, &webTree)) return picked && webTree;
     AXError enhanced = AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
     AXError manual = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-    if (enhanced == kAXErrorCannotComplete || manual == kAXErrorCannotComplete) return;
-    rememberEnhanced(pid);
+    if (enhanced == kAXErrorCannotComplete || manual == kAXErrorCannotComplete) return NO;
     NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if (manual != kAXErrorSuccess && !isBrowserBundle(owner.bundleIdentifier)) return;
+    webTree = manual == kAXErrorSuccess || isBrowserBundle(owner.bundleIdentifier);
+    rememberEnhanced(pid, webTree);
+    return webTree;
+}
+static void prepareTree(AXUIElementRef app, pid_t pid) {
+    if (!requestTree(app, pid, NO)) return;
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     while (!webTreeReady(app) && CFAbsoluteTimeGetCurrent() - start < 1.5) usleep(40000);
 }
@@ -1823,22 +1838,59 @@ bool rd_textedit_stopped(void) {
     }
 }
 
-char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor) {
+// A picker choice never uses focused-window or best-overlap fallback.
+// Query only identity metadata until exactly one standard window matches.
+static id pickedWindow(AXUIElementRef app, CGRect bounds) {
+    NSArray *windows = attribute(app, @"AXWindows");
+    if (![windows isKindOfClass:NSArray.class] || CGRectIsEmpty(bounds)) return nil;
+    id selected = nil;
+    for (id entry in windows) {
+        if ([entry isEqual:(__bridge id)app]) return nil;
+        AXUIElementRef element = (__bridge AXUIElementRef)entry;
+        CGRect r = axBounds(element);
+        if (CGRectIsEmpty(r)) return nil;
+        if (!nearlySameFrame(r, bounds)) continue;
+        if (selected || ![attribute(element, @"AXSubrole") isEqual:@"AXStandardWindow"]) return nil;
+        selected = entry;
+    }
+    return selected;
+}
+
+char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
             return NULL;
         AXUIElementRef app = axApplication(pid, 0.12);
-        prepareTree(app, pid);
-        id win = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
-        // A locked session can return the application itself as every window.
-        BOOL applicationAsWindow = [win isEqual:(__bridge id)app];
-        if (applicationAsWindow) win = nil;
+        if (!app) return NULL;
         CGRect bounds = CGRectMake(x, y, w, h);
+        id win = nil;
+        BOOL applicationAsWindow = NO;
+        if (picked) {
+            // Electron may not list its windows until manual accessibility
+            // is enabled. Never probe the focused window for readiness here.
+            BOOL waitForTree = requestTree(app, pid, YES);
+            win = pickedWindow(app, bounds);
+            if (win && waitForTree) {
+                CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+                while (!windowTreeReady(win) && CFAbsoluteTimeGetCurrent() - start < 1.5) usleep(40000);
+                id current = pickedWindow(app, bounds);
+                if (!current || !CFEqual((__bridge CFTypeRef)win, (__bridge CFTypeRef)current)) win = nil;
+            }
+            if (!win) { CFRelease(app); return NULL; }
+        } else {
+            prepareTree(app, pid);
+            win = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
+            // A locked session can return the application itself as every window.
+            applicationAsWindow = [win isEqual:(__bridge id)app];
+            if (applicationAsWindow) win = nil;
+        }
         // A busy application is not the same as one without any controls.
         BOOL unanswered = NO;
         NSString *pinnedPost = expectedPost ? [NSString stringWithUTF8String:expectedPost] : nil;
         NSString *pinnedAnalytics = [pinnedPost stringByAppendingString:@"/analytics"];
-        if (expectedPost) {
+        if (picked) {
+            CFRelease(app);
+        } else if (expectedPost) {
             CFRelease(app);
             if (!win)
                 return NULL;
@@ -2055,6 +2107,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 }
             }
         }
+        if (picked && !nearlySameFrame(axBounds((__bridge AXUIElementRef)win), bounds)) return NULL;
         return encoded(@{
             @"bounds":box(bounds),
             @"title" : validText(attribute((__bridge AXUIElementRef)win, @"AXTitle")),

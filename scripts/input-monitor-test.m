@@ -45,6 +45,12 @@ static AXError fixtureAttributes(AXUIElementRef el, CFArrayRef keys, AXCopyMulti
         [(NSMutableDictionary *)attrs removeObjectForKey:@"error"];
         return kAXErrorCannotComplete;
     }
+    // This page has a window frame and buttons before its content appears.
+    if ([attrs[@"loading"] intValue] > 0) {
+        int remaining = [attrs[@"loading"] intValue];
+        ((NSMutableDictionary *)attrs)[@"loading"] = @(remaining - 1);
+        attrs = @{@"AXRole": @"AXWebArea", @"AXChildren": @[]};
+    }
     NSMutableArray *found = [NSMutableArray array];
     for (NSString *key in (__bridge NSArray *)keys) {
         AXError missing = [attrs[@"silent"] isEqual:key] ? kAXErrorCannotComplete : kAXErrorNoValue;
@@ -298,7 +304,7 @@ static void checkTreeRequest(void) {
     assert(!webTreeReady(app)); // A toolbar alone is not the page.
     setResult = kAXErrorCannotComplete;
     prepareTree(app, pid);
-    assert(!pidEnhanced(pid) && sets == 2); // A missed request is made again.
+    assert(!pidEnhanced(pid, NULL) && sets == 2); // A missed request is made again.
     setResult = kAXErrorSuccess;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{
         page[@"AXChildren"] = @[@{@"AXRole": @"AXHeading"}];
@@ -306,7 +312,7 @@ static void checkTreeRequest(void) {
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     prepareTree(app, pid);
     assert(CFAbsoluteTimeGetCurrent() - start > .15 && webTreeReady(app));
-    assert(pidEnhanced(pid) && sets == 4);
+    assert(pidEnhanced(pid, NULL) && sets == 4);
     prepareTree(app, pid);
     assert(sets == 4);
     for (NSString *bundle in @[@"org.chromium.Chromium", @"com.vivaldi.Vivaldi", @"com.operasoftware.Opera",
@@ -328,15 +334,65 @@ static NSDictionary *scanned(NSArray *children) {
     }
     currentApp = @{@"AXFocusedWindow": @{@"AXRole": @"AXWindow", @"AXPosition": at, @"AXSize": extent,
                                          @"AXChildren": items}};
-    char *raw = rd_ax(getpid(), 0, 0, 400, 300, NULL, false);
+    char *raw = rd_ax(getpid(), 0, 0, 400, 300, NULL, false, false);
     assert(raw);
     NSDictionary *tree = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw length:strlen(raw)]
                                                          options:0 error:nil];
     rd_free(raw);
     return tree;
 }
+static void checkPickedWindow(void) {
+    CGPoint pos = CGPointMake(0, 0), left = CGPointMake(-500, 0);
+    CGSize size = CGSizeMake(400, 300);
+    id at = CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &pos));
+    id other = CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &left));
+    id extent = CFBridgingRelease(AXValueCreate(kAXValueCGSizeType, &size));
+    NSDictionary *front = @{@"AXRole":@"AXWindow", @"AXSubrole":@"AXStandardWindow",
+        @"AXPosition":at, @"AXSize":extent, @"AXTitle":@"Wrong window"};
+    NSDictionary *picked = @{@"AXRole":@"AXWindow", @"AXSubrole":@"AXStandardWindow",
+        @"AXPosition":other, @"AXSize":extent, @"AXTitle":@"Selected window",
+        @"AXChildren":@[@{@"AXRole":@"AXStaticText", @"AXPosition":other,
+            @"AXSize":extent, @"AXValue":@"Selected body"}]};
+    NSMutableArray *windows = [NSMutableArray arrayWithObjects:front, picked, nil];
+    currentApp = @{@"AXFocusedWindow":front, @"AXWindows":windows};
+    char *raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, false, true);
+    assert(raw && strstr(raw, "Selected body") && !strstr(raw, "Wrong window"));
+    assert(strstr(raw, "\"scene_signals\":[]"));
+    rd_free(raw);
+    // Monitoring uses the focused window even without a picker list.
+    currentApp = @{@"AXFocusedWindow":picked};
+    raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, true, false);
+    assert(raw && strstr(raw, "\"scene_signals\":[{") && strstr(raw, "AXStaticText"));
+    rd_free(raw);
+    currentApp = @{@"AXFocusedWindow":front, @"AXWindows":windows};
+    // The app was enabled earlier. A newly selected window still needs
+    // its own readiness check, without looking at the focused window.
+    NSMutableDictionary *loading = [@{@"AXRole":@"AXWebArea", @"loading":@2, @"AXPosition":other,
+        @"AXSize":extent, @"AXChildren":@[
+            @{@"AXRole":@"AXStaticText", @"AXPosition":other, @"AXSize":extent, @"AXValue":@"Late checkpoint"},
+            @{@"AXRole":@"AXTextArea", @"AXPosition":other, @"AXSize":extent, @"AXValue":@""}
+        ]} mutableCopy];
+    NSMutableDictionary *lateWindow = [picked mutableCopy];
+    lateWindow[@"AXChildren"] = @[
+        @{@"AXRole":@"AXButton", @"AXPosition":other, @"AXSize":extent, @"AXTitle":@"Zoom"}, loading
+    ];
+    windows[1] = lateWindow;
+    int priorSets = sets;
+    raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, false, true);
+    assert(raw && strstr(raw, "Late checkpoint") && strstr(raw, "AXTextArea") && !strstr(raw, "Wrong window"));
+    assert(sets == priorSets);
+    rd_free(raw);
+    windows[1] = picked;
+    [windows addObject:picked];
+    assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, false, true));
+    [windows removeLastObject];
+    [windows removeLastObject];
+    assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, false, true));
+    assert(!rd_ax(getpid(), 10, 0, 400, 300, NULL, false, true)); // Close overlap is not enough.
+}
 static void checkScanLimits(void) {
     accessibilityGranted = true;
+    checkPickedWindow();
     NSMutableArray *items = [NSMutableArray array];
     for (int i = 0; i < 300; i++) [items addObject:@{@"AXRole": @"AXButton", @"AXTitle": @"Row"}];
     NSDictionary *many = scanned(items);

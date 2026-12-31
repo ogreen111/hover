@@ -146,6 +146,7 @@ impl Run<'_> {
         self.engine.lock.hands_off(self.ticket);
         let mut changes = Changes::default();
         let mut previous = None;
+        let confirmed = self.confirmed_window.as_ref().map(|pin| (pin.pid, pin.id));
         let mut pin = launched.map(|(_, window)| window);
         let mut window_number = 1;
         let mut last_tick = None;
@@ -205,6 +206,11 @@ impl Run<'_> {
                     Ok(from != to)
                 };
                 let front = active()?;
+                ensure!(
+                    confirmed.is_none_or(|pin| pin == front),
+                    "{}",
+                    crate::platform::WINDOW_CHANGED
+                );
                 if switched(pin.unwrap_or(front), front)? {
                     return Ok((front, None));
                 }

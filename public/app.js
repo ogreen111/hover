@@ -1696,6 +1696,7 @@ function displayReview(card) {
   const details = $('[data-action="details"]'),
     context = $('#review-context')
   const manual = card.manual === true
+  const picking = !manual && Array.isArray(card.windows) && card.windows.length > 0
   const change = $('[data-action="change-target"]'),
     takeover = $('[data-action="take-over"]'),
     resume = $('[data-action="resume-navigation"]'),
@@ -1705,14 +1706,27 @@ function displayReview(card) {
   const findLaunch = card.findLaunch === true
   find.textContent = findLaunch ? 'Review change' : 'Find instead'
   target.placeholder = findLaunch ? 'Control name only' : 'Settings or Export in the top right'
-  change.hidden = manual || card.steerable !== true
-  takeover.hidden = manual || card.takeover !== true
+  change.hidden = manual || picking || card.steerable !== true
+  takeover.hidden = manual || picking || card.takeover !== true
   resume.hidden = !manual
   target.value = ''
   target.hidden = find.hidden = true
-  context.hidden = false
   approve.hidden = manual
-  details.hidden = !card.details
+  const picker = $('#window-picker')
+  // A double click on a previous card must not approve the next one.
+  const recheck = card.label === 'Review draft again'
+  const enableAfter = recheck || !picker.hidden ? performance.now() + 650 : 0
+  picker.replaceChildren()
+  $('#window-choice').hidden = !picking
+  picker.hidden = !picking
+  context.hidden = picking
+  if (picking) {
+    const prompt = new Option('Select a window…', '', true, true)
+    prompt.disabled = true
+    picker.append(prompt)
+    card.windows.forEach((label, index) => picker.append(new Option(label, String(index))))
+  }
+  details.hidden = picking || !card.details
   function expand(open) {
     details.textContent = open ? 'Summary' : 'Details'
     details.setAttribute('aria-expanded', String(open))
@@ -1722,7 +1736,7 @@ function displayReview(card) {
     context.tabIndex = open ? 0 : -1
   }
   details.onclick = (e) => {
-    if (e.isTrusted && card.nonce === reviewId) expand(!context.classList.contains('expanded'))
+    if (e.isTrusted && !details.hidden && card.nonce === reviewId) expand(!context.classList.contains('expanded'))
   }
   // An app can give a real button the same name as either model request.
   const question =
@@ -1740,8 +1754,8 @@ function displayReview(card) {
     card.details?.startsWith('Open in a new tab · https://')
   const report = card.rect?.w === 0 && card.rect?.h === 0 &&
     ['Research budget', 'Google Maps comparison'].includes(card.context)
-  approve.firstChild.textContent =
-    report && card.context === 'Google Maps comparison' ? 'Done ' : 'Approve once '
+  $('#review-verb').textContent = picking ? 'Scan locally' :
+    report && card.context === 'Google Maps comparison' ? 'Done' : 'Approve once'
   const showDetails = report || formEntry || newTab || question || snapshot ||
     /^(Type in |Drag |Create item · |Open results · )/.test(card.details)
   expand(!!card.details && showDetails)
@@ -1750,6 +1764,7 @@ function displayReview(card) {
     : plain(card.reason)
   const score = $('#risk-score')
   if (manual) score.textContent = ''
+  else if (picking) score.textContent = 'Local only'
   else if (report) score.textContent = card.context === 'Research budget' ? 'Paid lookup' : 'View only'
   else if (formEntry) score.textContent = 'Form entry'
   else if (newTab) score.textContent = 'New tab'
@@ -1762,7 +1777,7 @@ function displayReview(card) {
   let destination = ''
   const valid = () => destination !== '' && destination === target.value.trim() && !/(^|\s)via(\s|$)/i.test(destination)
   change.onclick = (e) => {
-    if (!e.isTrusted || manual || card.steerable !== true || editingTarget || !active()) return
+    if (!e.isTrusted || change.hidden || editingTarget || !active()) return
     editingTarget = true
     expand(false)
     takeover.hidden = change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
@@ -1831,22 +1846,33 @@ function displayReview(card) {
     $('.timer').textContent = remaining > 0 ? remaining + 's' : 'Expired'
     const locked = confirmed || remaining <= 0
     for (const b of all('button')) b.disabled = locked || b.hidden
+    picker.disabled = !picking || locked
+    approve.disabled = locked || approve.hidden || (picking && !picker.value) || performance.now() < enableAfter
     target.disabled = locked || !editingTarget
     find.disabled = target.disabled || !valid()
     if (remaining <= 0) clearInterval(reviewTimer)
   }
+  picker.onchange = picking ? tick : null
   reviewTimer = setInterval(tick, 200)
   tick()
   $('[data-action="cancel"]').focus({ preventScroll: true })
 }
 async function review(allow) {
   if (!reviewId || confirmed || Date.now() >= reviewExpires) return
-  if (allow && (editingTarget || $('[data-action="approve"]').hidden)) return
+  const approve = $('[data-action="approve"]')
+  if (allow && (editingTarget || approve.hidden || approve.disabled)) return
+  const picker = $('#window-picker')
+  const data = { nonce: reviewId, allow }
+  if (allow && !picker.hidden) {
+    if (!picker.value) return
+    data.windowIndex = Number(picker.value)
+  }
+  picker.disabled = true
   confirmed = true
   const nonce = reviewId
   all('button, #navigation-target').forEach((b) => (b.disabled = true))
   try {
-    await send('review', { nonce, allow })
+    await send('review', data)
   } catch {
     if (reviewId === nonce) $('#reason').textContent = 'This approval is no longer active.'
   }

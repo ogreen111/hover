@@ -13,7 +13,7 @@ test('A late refusal of an old approval leaves the newer card’s reason alone',
     reviewId: 'first',
     reviewExpires: Date.now() + 45000,
     confirmed: false, editingTarget: false,
-    $: () => reason,
+    $: (selector) => selector === '#window-picker' ? { hidden: true } : reason,
     all: () => [],
     send: () => new Promise((_, reject) => (refuse = reject)),
   }
@@ -38,12 +38,19 @@ function reviewUI() {
   const elements = new Map()
   const $ = (selector) => {
     if (!elements.has(selector)) elements.set(selector, {
-      hidden: false, firstChild: {}, classList: { toggle() {} }, setAttribute() {}, style: { setProperty() {} }, focus() {},
+      hidden: false, classList: { toggle() {} }, setAttribute() {}, style: { setProperty() {} }, focus() {},
     })
     return elements.get(selector)
   }
+  Object.assign($('#window-picker'), {
+    hidden: true, options: [],
+    replaceChildren() { this.options = []; this.value = '' },
+    append(option) { this.options.push(option) },
+  })
   const buttons = ['change-target', 'cancel', 'take-over', 'resume-navigation', 'approve', 'redirect', 'details'].map(action => $(`[data-action="${action}"]`))
   const ui = { $, all: () => buttons, plain: String, reviewId: null, reviewExpires: null, reviewTimer: null, confirmed: false, editingTarget: false,
+    now: 0, performance: { now: () => ui.now },
+    Option: function (text, value) { this.text = text; this.value = value },
     clearInterval() {}, setInterval(fn) { ui.tick = fn } }
   runInNewContext(displaySource + '\n' + source, ui)
   return ui
@@ -68,7 +75,7 @@ test('Phase 13 shows exact form and link details before approval without relabel
     ui.displayReview({ ...field, nonce: context, context, rect: { w: 0, h: 0 }, details: 'Reviewed data' })
     assert.equal($('#review-context').textContent, 'Reviewed data')
     assert.equal($('#risk-score').textContent, badge)
-    assert.equal($('[data-action="approve"]').firstChild.textContent.trim(), action)
+    assert.equal($('#review-verb').textContent, action)
   }
   for (const [card, badge] of [[field, 'Form entry'], [link, 'New tab']]) {
     ui.displayReview(card)
@@ -85,7 +92,7 @@ test('An approval expiring between countdown ticks cannot send a decision', asyn
   const sent = []
   const card = {
     reviewId: 'expired', reviewExpires: 1000, confirmed: false, editingTarget: false,
-    Date: { now: () => 1000 }, $: () => ({}), all: () => [],
+    Date: { now: () => 1000 }, $: (selector) => ({ hidden: selector === '#window-picker' }), all: () => [],
     send: (_, data) => sent.push(data),
   }
   runInNewContext(source, card)
@@ -366,4 +373,81 @@ test('Find launch corrections request a new review without approving the app', a
   ui.displayReview({ ...navigation, nonce: 'other' })
   assert.equal(find.textContent, 'Find instead')
   assert.equal(target.value, '')
+})
+
+test('A window choice replaces navigation and sends only its zero-based index once', async () => {
+  const ui = reviewUI()
+  const { $ } = ui
+  const sent = []
+  ui.send = (op, data) => sent.push([op, { ...data }])
+  ui.displayReview(offer)
+  $('[data-action="change-target"]').onclick(trusted)
+  const target = $('#navigation-target')
+  target.value = 'Export'
+  target.oninput(trusted)
+  const redirect = $('[data-action="redirect"]').onclick
+  ui.displayReview({ ...offer, nonce: 'pick', windows: ['Mail', 'Notes'], details: 'Previous details' })
+  const picker = $('#window-picker')
+  assert.deepEqual(picker.options.map(o => o.text), ['Select a window…', 'Mail', 'Notes'])
+  assert.equal(picker.options[0].disabled, true)
+  assert.equal($('#window-choice').hidden, false)
+  assert.equal($('#review-context').hidden, true)
+  assert.equal(target.hidden, true)
+  assert.equal(target.value, '')
+  assert.equal($('#risk-score').textContent, 'Local only')
+  assert.equal($('#review-verb').textContent, 'Scan locally')
+  for (const action of ['details', 'change-target', 'take-over', 'resume-navigation', 'redirect']) {
+    const button = $(`[data-action="${action}"]`)
+    assert.equal(button.hidden, true)
+    assert.equal(button.disabled, true)
+    await button.onclick(trusted)
+  }
+  await redirect(trusted)
+  await ui.review(true)
+  assert.deepEqual(sent, [])
+  picker.value = '0'
+  picker.onchange()
+  await ui.review(true)
+  await ui.review(true)
+  assert.equal(picker.disabled, true)
+  assert.deepEqual(sent, [['review', { nonce: 'pick', allow: true, windowIndex: 0 }]])
+})
+
+test('Cancellation and fresh reviews discard the selection and guard against double clicks', async () => {
+  const ui = reviewUI()
+  const { $ } = ui
+  const sent = []
+  ui.send = (_, data) => sent.push({ ...data })
+  ui.displayReview({ ...navigation, windows: ['Mail', 'Notes'] })
+  const picker = $('#window-picker')
+  const stale = picker.onchange
+  picker.value = '1'
+  picker.onchange()
+  await ui.review(false)
+  ui.displayReview({ ...navigation, nonce: 'share', windows: [], label: 'Share this window?',
+    context: 'Window snapshot', rect: { w: 0, h: 0 }, details: 'Notes' })
+  assert.equal(picker.options.length, 0)
+  assert.equal(picker.onchange, null)
+  assert.equal(picker.disabled, true)
+  assert.equal($('#window-choice').hidden, true)
+  assert.equal($('#review-context').hidden, false)
+  assert.equal($('#review-context').textContent, 'Notes')
+  assert.equal($('#risk-score').textContent, 'Screen read')
+  assert.equal($('#review-verb').textContent, 'Approve once')
+  ui.now = 649
+  ui.tick()
+  stale()
+  await ui.review(true)
+  assert.deepEqual(sent, [{ nonce: 'one', allow: false }])
+  ui.now = 650
+  ui.tick()
+  await ui.review(true)
+  assert.deepEqual(sent[1], { nonce: 'share', allow: true })
+  ui.displayReview({ ...navigation, nonce: 'again', label: 'Review draft again' })
+  await ui.review(true)
+  assert.equal(sent.length, 2)
+  ui.now += 650
+  ui.tick()
+  await ui.review(true)
+  assert.deepEqual(sent[2], { nonce: 'again', allow: true })
 })

@@ -103,6 +103,7 @@ test('Safety stop hints match local diagnostic suffixes while rejecting arbitrar
   const readBrowser =
     'Screen reading stopped before model access because of a recent Browser Guard alert.'
   assert.match(desktopHint(readBlock), /Open Activity/)
+  assert.match(desktopHint(readBlock + ' Checked ChatGPT (Screen text, claimed approval).'), /Pick window via Accessibility/)
   assert.match(
     desktopHint(readBlock + ' Checked Google Chrome (Screen text, skipping a safety check).'),
     /Open Activity/,

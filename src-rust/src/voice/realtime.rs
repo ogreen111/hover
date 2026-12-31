@@ -1838,7 +1838,7 @@ mod tests {
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 };
-                assert_eq!(rt.review_payload()["takeover"], true);
+                assert_eq!(rt.card_payload().unwrap()["takeover"], true);
                 assert_eq!(rt.voice_route_nonce(&chat).as_deref(), Some(old.as_str()));
                 assert!(rt.resume_navigation(&old).is_err());
                 rt.take_over_navigation(&old).unwrap();
@@ -1849,7 +1849,7 @@ mod tests {
                 assert_eq!(card.expires, expires);
                 let manual = card.nonce;
                 assert_ne!(old, manual);
-                let payload = rt.review_payload();
+                let payload = rt.card_payload().unwrap();
                 assert_eq!(payload["manual"], true);
                 assert_ne!(payload["takeover"], true);
                 assert_ne!(payload["steerable"], true);

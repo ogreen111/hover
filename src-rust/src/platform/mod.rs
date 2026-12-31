@@ -3,6 +3,10 @@ use anyhow::{ensure, Result};
 use std::sync::Arc;
 pub(crate) const AX_UNAVAILABLE: &str = "Accessibility could not read this window. Nothing shared.";
 
+pub(crate) const WINDOW_CHANGED: &str = "The window confirmed with Read screen is no longer in front. Bring that exact window forward, then return directly to Hover in the same chat.";
+pub(crate) const CAPTURE_UNAVAILABLE: &str =
+    "Screen capture unavailable. Check Screen Recording permission.";
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -523,6 +527,14 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_for_point(&self, _window: &WindowInfo) -> Result<Frame> {
         self.observe(false)
     }
+    /// Refuse a known mismatch before scanning. The caller must still verify
+    /// the returned frame, including on drivers without a foreground probe.
+    fn observe_confirmed(&self, pixels: bool, expected: (u32, u64)) -> Result<Frame> {
+        if let Some(front) = self.observe_front_window() {
+            ensure!(front == expected, "{WINDOW_CHANGED}");
+        }
+        self.observe(pixels)
+    }
     /// Never fall back to observe(false), which may capture pixels for local OCR.
     fn observe_accessibility(&self) -> Result<Frame> {
         anyhow::bail!("Read screen via Accessibility is available on Mac only.")
@@ -533,6 +545,13 @@ pub trait DesktopDriver: Send + Sync + 'static {
         } else {
             self.observe(false)
         }
+    }
+    /// Local window metadata only. Listing must never walk an Accessibility tree.
+    fn accessibility_windows(&self) -> Result<Vec<Display>> {
+        anyhow::bail!("Pick window via Accessibility is available on Mac only.")
+    }
+    fn observe_picked_window(&self, _window: &WindowInfo) -> Result<Frame> {
+        anyhow::bail!("Pick window via Accessibility is available on Mac only.")
     }
     fn textedit_stopped(&self) -> bool {
         false

@@ -2268,6 +2268,11 @@ dialog dt {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#window-picker {
+  height: 36px;
+  padding-block: 6px;
+  font-size: 12px;
+}
 #review-context {
   color: var(--muted);
   font-size: 12px;

@@ -170,6 +170,11 @@ pub struct Frame {
     #[serde(skip)]
     pub scene_signals: Vec<Target>,
 }
+pub(crate) static ELAPSED_LABEL: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(Updated |Refreshed )[0-9]{1,7}(s ago| seconds? ago)$").unwrap()
+    });
+
 impl Frame {
     pub fn index(&mut self) -> Result<()> {
         ensure!(
@@ -265,9 +270,6 @@ impl Frame {
             .unwrap_or(self.window.bounds)
     }
     fn frame_digest(&self, elapsed: bool) -> String {
-        static TIMER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"^(Updated |Refreshed )[0-9]{1,7}(s ago| seconds? ago)$").unwrap()
-        });
         fn feed_str(h: &mut Sha256, s: &str) {
             h.update((s.len() as u64).to_le_bytes());
             h.update(s.as_bytes());
@@ -300,7 +302,7 @@ impl Frame {
         }
         h.update((self.spans.len() as u64).to_le_bytes());
         for s in &self.spans {
-            if let Some(m) = elapsed.then(|| TIMER.captures(&s.text)).flatten() {
+            if let Some(m) = elapsed.then(|| ELAPSED_LABEL.captures(&s.text)).flatten() {
                 h.update([1]);
                 feed_str(&mut h, &m[1]);
                 feed_str(&mut h, &m[2]);
@@ -320,6 +322,7 @@ impl Frame {
         feed_str(&mut h, &self.x_page.url);
         format!("{:x}", h.finalize())
     }
+    pub(crate) const SUMMARY_TEXT_LIMIT: usize = 3400;
     pub fn summary(&self) -> Value {
         let mut exact_labels = std::collections::HashSet::with_capacity(self.targets.len());
         let mut near_contexts: Vec<String> = Vec::with_capacity(self.targets.len());
@@ -347,7 +350,7 @@ impl Frame {
         // Keep the complete tree for local policy, and spend the model's text
         // allowance on distinct material not already represented by a control.
         let mut seen = std::collections::HashSet::new();
-        let mut text = String::with_capacity(3400);
+        let mut text = String::with_capacity(Self::SUMMARY_TEXT_LIMIT);
         let mut chars_written = 0usize;
         for span in &self.spans {
             let s = span.text.trim();
@@ -364,11 +367,11 @@ impl Frame {
             }
             text.push_str(s);
             chars_written += s.chars().count();
-            if chars_written >= 3400 {
+            if chars_written >= Self::SUMMARY_TEXT_LIMIT {
                 break;
             }
         }
-        json!({"app":self.window.app,"title":short(&self.window.title,150),"elements":elements,"other_text":short(&text,3400)})
+        json!({"app":self.window.app,"title":short(&self.window.title,150),"elements":elements,"other_text":short(&text,Self::SUMMARY_TEXT_LIMIT)})
     }
 }
 

@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "reflexdesk"
-version = "0.9.21"
+version = "0.9.25"
 dependencies = [
  "aho-corasick",
  "anyhow",

@@ -977,7 +977,20 @@ impl Run<'_> {
         self.engine
             .event("plan", json!({"req_id":self.id,"steps":steps}));
         self.report(0, total, "running", &first);
-        let mut expected = None;
+        // A local follow-up stays on the shared window unless the user explicitly
+        // requests another app or asks to follow windows in the current app.
+        if guide.app.is_none()
+            && !matches!(
+                guide.watch,
+                Watch::Changes {
+                    mode: MonitorMode::Follow,
+                    ..
+                }
+            )
+        {
+            self.bind_confirmed_window();
+        }
+        let mut expected = self.confirmed_window.as_ref().map(|pin| (pin.pid, pin.id));
         if let Some(app) = guide.app {
             ensure!(
                 std::env::var_os("REFLEXDESK_TARGET_PID").is_none(),

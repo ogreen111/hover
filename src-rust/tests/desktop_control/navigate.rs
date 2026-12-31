@@ -470,6 +470,7 @@ async fn steer_navigation_first_review_never_clicks_and_requires_a_unique_match(
             tokio::join!(rt.run("first".into(), GOAL.into(), Origin::Local), async {
                 for _ in 0..300 {
                     if let Some(card) = rt.card() {
+                        assert!(rt.choose_window(&card.nonce, 0).is_err());
                         rt.redirect_navigation(&card.nonce, name).unwrap();
                         assert!(rt.respond(&card.nonce, true).is_err());
                         return;

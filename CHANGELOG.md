@@ -2,6 +2,26 @@
 
 All notable changes to Hover are documented here.
 
+## [0.9.25] - 2026-12-31
+
+- On Mac, both Accessibility read commands now show whether Hover found text beyond the title and controls, plus counts of controls and editable fields. Check these before approving a share.
+- When you pick a window in a browser or an app that loads its Accessibility content on request, Hover now waits briefly for that window even if the app was already enabled. Thanks to @bulucommits for the follow-up on #43.
+
+## [0.9.24] - 2026-12-30
+
+- Mac Safety mode can offer **Review draft again** once when a separate button moves, resizes or updates its elapsed time in a confirmed window. Check the recipient, field and draft again. Hover discards the first approval without typing and checks the updated window after the new approval. Thanks to @bulucommits for #43.
+- This applies only to local typed drafts without submission and complete Accessibility scans. A changed field, new control, ordinary label change or further movement still stops the step.
+
+## [0.9.23] - 2026-12-30
+
+- On Mac, Hover checks the confirmed window before scanning controls for a follow-up. If focus changed, bring the original window forward and return directly to Hover in the same chat. A draft still needs its own Safety review.
+- Hover now distinguishes an unavailable screen capture or failed read from a change of focus when starting a follow-up. Thanks to @bulucommits for the report on #42.
+
+## [0.9.22] - 2026-12-30
+
+- On Mac, type **Pick window via Accessibility** to choose a window before Hover reads its text. **Scan locally** leaves focus alone and uses no images or OCR. A separate card asks before sharing with the model. Thanks to @bulucommits for the follow-up on #42.
+- Hover stops if the selected window changes or matches multiple windows. The existing **Read screen via Accessibility** command still uses the active window.
+
 ## [0.9.21] - 2026-12-29
 
 - On Mac, type **Read screen via Accessibility** to review and share window text without taking a screenshot or running OCR. Hover stops if the scan is incomplete or has no visible text or controls. Thanks to @bulucommits for reporting the capture failure in #42.

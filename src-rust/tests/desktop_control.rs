@@ -2608,6 +2608,7 @@ fn native_fixture_frames(vision: bool) -> Result<(Vec<Frame>, FixtureWindow)> {
             h: f64,
             expected: *const c_char,
             monitor: bool,
+            picked: bool,
         ) -> *mut c_char;
         fn rd_capture(
             pid: i32,
@@ -2673,6 +2674,7 @@ fn native_fixture_frames(vision: bool) -> Result<(Vec<Frame>, FixtureWindow)> {
                     b.h,
                     std::ptr::null(),
                     !vision,
+                    false,
                 )
             };
             anyhow::ensure!(
