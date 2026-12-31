@@ -977,3 +977,7 @@ During a timed or region-specific control or text watch, type **Watch the middle
 ### Phase 108 — Redirect a control watch by voice
 
 During a timed or region-specific control watch in a call, say **Actually, watch the top right instead** or **Watch the whole window instead**. This changes only the area. Hover keeps the same control or pair and the original deadline. The first reply confirms the request. Wait for a verified match before acting.
+
+### Phase 109 — Find a control after a reviewed voice action
+
+In Safety mode on Mac during a call, say **Click Tools in this window and expect Preferences, then find General**. If Preferences is already visible, Hover skips Tools. Otherwise it waits for your on-screen approval before clicking Tools once. It checks Preferences twice, then locates General in the same window without clicking it. A second click still requires a typed request.

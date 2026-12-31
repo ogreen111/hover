@@ -2448,6 +2448,7 @@ mod tests {
         struct Menu {
             visible: bool,
             fail_after_click: bool,
+            switch_after_click: bool,
             clicks: AtomicUsize,
         }
 
@@ -2510,6 +2511,15 @@ mod tests {
                     }],
                     ..Default::default()
                 };
+                if self.switch_after_click && self.clicks.load(SeqCst) > 0 {
+                    frame.window.id += 1;
+                }
+                if label == "Preferences" {
+                    let mut last = frame.targets[0].clone();
+                    last.label = "General".into();
+                    last.rect.x = 960.;
+                    frame.targets.push(last);
+                }
                 frame.index()?;
                 Ok(frame)
             }
@@ -2536,6 +2546,7 @@ mod tests {
             let menu = Arc::new(Menu {
                 visible,
                 fail_after_click: calls[0]["id"] == "unverified",
+                switch_after_click: calls[0]["id"] == "switch",
                 ..Default::default()
             });
             let lab = lab_with(menu.clone(), true);
@@ -2636,13 +2647,45 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn phase109_unverified_final_point_reports_the_click_once() {
+            for (id, last) in [("missing", "Unavailable"), ("switch", "General")] {
+                let goal = format!("{GOAL}, then find {last}");
+                let reply = request(&[task(id, &goal)], Mode::Drive, false, Some(true)).await;
+                assert_eq!(reply, json!({"error":"Clicked once. Check the window. Do not repeat the click."}));
+            }
+            let goal = format!("{GOAL}, then find Unavailable");
+            let reply = request(&[task("skip", &goal)], Mode::Drive, true, None).await;
+            assert_eq!(reply, json!({"error":"Could not verify the final control. Nothing clicked."}));
+        }
+
+        #[tokio::test]
+        async fn phase109_verify_one_click_then_point_only() {
+            let goal = format!("{GOAL}, then find General");
+            for visible in [false, true] {
+                let reply = request(&[task("point", &goal)], Mode::Drive, visible, (!visible).then_some(true)).await;
+                assert_eq!(reply["area"], "top right", "{reply}");
+                assert_eq!(reply["verified"], true);
+                assert_eq!(reply["clicked"], !visible);
+                assert_eq!(reply["hops"], usize::from(!visible));
+                assert!(!reply.to_string().contains("General"));
+            }
+            request(&[task("point", &goal)], Mode::Drive, false, Some(false)).await;
+            for mode in [Mode::DryRun, Mode::Guide, Mode::Yolo, Mode::Background] {
+                request(&[task("point", &goal)], mode, false, None).await;
+            }
+            let batch = [task("extra", "Open Notes"), task("point", &goal)];
+            let reply = request(&batch, Mode::Drive, false, None).await;
+            assert_eq!(reply["error"], "Ask for one navigation task by itself. No action was taken.");
+        }
+
+        #[tokio::test]
         async fn phase100_mixed_batch_and_chained_goals_never_review_or_dispatch() {
             for prefix in ["", "Please ", "Hey Hover, please "] {
                 let calls = [task("extra", "Open Notes"), task("expect", &format!("{prefix}{GOAL}"))];
                 let reply = request(&calls, Mode::Drive, false, None).await;
                 assert_eq!(reply["error"], "Ask for one navigation task by itself. No action was taken.");
             }
-            for suffix in ["then click Preferences and expect General", "then find General"] {
+            for suffix in ["then click Preferences and expect General", "then find General in Notes"] {
                 let call = task("chain", &format!("{GOAL}, {suffix}"));
                 request(&[call], Mode::Drive, false, None).await;
             }

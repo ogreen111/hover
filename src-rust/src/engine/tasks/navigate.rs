@@ -147,7 +147,6 @@ impl Route {
                 && self.app.is_none()
                 && !self.adaptive
                 && self.via.len() == 1
-                && self.after_expect.is_none()
                 && !self.click_expected;
         }
         if self.voice_locator() {

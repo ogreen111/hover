@@ -83,6 +83,7 @@ const stopMessages = {
   tab_unconfirmed: 'Input sent once. Hover could not confirm a tab closed. Check the tab strip before trying again.',
   chrome_tab: 'Bring Chrome to the front and name one tab with a visible Close button.',
   watch_conflict: 'Both controls appeared. Watch stopped.',
+  final_unverified: 'Could not verify the final control. Nothing clicked.',
   click_unverified: 'Clicked once. Check the window. Do not repeat the click.',
   chrome_unverified: 'The tab closure was not confirmed. Check Chrome before trying again.',
 }

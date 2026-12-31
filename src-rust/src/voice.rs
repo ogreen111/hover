@@ -43,7 +43,7 @@ pub(crate) fn instructions(native: bool) -> String {
     "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
     "For 'Find the Downloads button in Safari in the top right', 'Show me the Downloads button in Safari', 'Where is the Preview link in this window?' or 'Show me the Preview link in the middle right', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
     "For 'Watch this window until the Ready button or the Retry link appears', send both options in one run_desktop_task call, alone. Preserve the order, area and duration. Report which appeared without clicking. To redirect, pass 'Watch for the Done button or the Help link instead' unchanged. ",
-    "For 'Click [button] in this window and expect [control]', forward the exact single request once as the only run_desktop_task call. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
+    "For 'Click [button] in this window and expect [control]', keep an optional “, then find [final control]” suffix intact. Forward the exact request once as the only run_desktop_task call. The final control is for pointing only. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
@@ -289,6 +289,14 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
     if name == "run_desktop_task" {
         if message == "Both controls appeared. Watch stopped." {
             return Some(("watch_conflict", "Both controls appeared. Watch stopped."));
+        }
+        if matches!(
+            message.as_str(),
+            "The final control did not stay visible. Nothing clicked."
+                | "More than one final control appeared. Nothing clicked."
+                | "Final control is unclear. Nothing clicked."
+        ) {
+            return Some(("final_unverified", "Could not verify the final control. Nothing clicked."));
         }
         if message.starts_with("Clicked once. ") {
             return Some(("click_unverified", "Clicked once. Check the window. Do not repeat the click."));
