@@ -3395,6 +3395,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phase137_spoken_location_before_the_verb_selects_the_right_duplicate() {
+        let lab = navigation_targets([("Text Size", "AXButton"), ("Text Size", "AXButton")]);
+        let reply = phase61_find(lab, "Could you tell me when the Text Size button in the top left shows up, please?").await;
+        assert_eq!(reply["area"], "top left", "{reply}");
+        assert_eq!(reply["verified"], true);
+        assert_eq!(reply["executed"], false);
+    }
+
+    #[tokio::test]
     async fn phase133_natural_watch_uses_the_requested_region() {
         for goal in [
             "Tell me when the Preview button shows up in the top left for one minute.",

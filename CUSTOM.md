@@ -1020,6 +1020,8 @@ To check both sides of a transition, type **Watch this window until the Loading 
 
 For a reviewed handoff, type **Open Notes and watch this window until the Loading button disappears and the Preview button appears, then find the Downloads link in Safari**. Choose controls that exist in your apps. Review each launch separately. Keep the first window active through the second review. The one-minute watch starts after the first launch and includes the second review. To extend it, put **for two minutes** before the comma. Hover points only in the second app and never clicks.
 
+The area can also come before the event, as in **Tell me when the Text Size button in the top left shows up**. Name the area once. A name ending with a control type such as “button” refers to a native control. Disappearance alerts always cover the whole window.
+
 Try **Tell me when the Preview button shows up in the top left** by voice or keyboard. For disappearance alerts, type **Let me know when the Loading button goes away**. These requests watch one named control in the active Mac window for one minute by default. They never click.
 
 On Mac, type **Watch this window until the Loading button disappears for one minute**. Hover needs two matching views of the control, then two without it, with another labeled control steady throughout. It reports visibility only. This does not prove that a task succeeded. No clicks, text recognition, or app switches.

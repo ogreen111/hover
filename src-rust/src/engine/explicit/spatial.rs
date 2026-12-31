@@ -212,7 +212,8 @@ fn watch_minutes(duration: &str) -> Option<u64> {
 }
 
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
-    let request = crate::utterance::core(text).to_lowercase();
+    let mut request = crate::utterance::core(text).to_lowercase();
+    let mut notice = false;
     if let Some(goal) = request.strip_prefix("tell me when the ")
         .or_else(|| request.strip_prefix("let me know when the "))
     {
@@ -221,18 +222,28 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             (" disappears", "disappears"), (" goes away", "disappears"),
         ] {
             if let Some((target, tail)) = goal.rsplit_once(verb) {
-                if target.starts_with("text ") {
-                    return Some(Task::Invalid("For visible text, type “Watch this window until the text Ready appears”."));
-                }
+                let (name, scope) = if safe_control(target) {
+                    (target, "")
+                } else if let Some((name, _)) = target.rsplit_once(" in the ") {
+                    (name, &target[name.len()..])
+                } else {
+                    (target, "")
+                };
                 if ![" button", " link", " tab", " checkbox", " switch", " menu item"]
-                    .iter().any(|role| target.ends_with(role))
+                    .iter().any(|role| name.ends_with(role))
                 {
-                    return None;
+                    return name.starts_with("text ").then_some(Task::Invalid(
+                        "For visible text, type “Watch this window until the text Ready appears”.",
+                    ));
                 }
-                if !safe_control(target) || text.contains(char::is_control) || tail.contains(',') {
-                    return Some(Task::Invalid("Name one control without follow-up actions."));
+                if !safe_control(name) || text.contains(char::is_control) || tail.contains(',')
+                    || (!scope.is_empty() && tail.starts_with(" in the "))
+                {
+                    return Some(Task::Invalid("Name one control and at most one area without follow-up actions."));
                 }
-                return plan(&format!("watch this window until the {target} {canonical}{tail}"));
+                notice = true;
+                request = format!("watch this window until the {name} {canonical}{scope}{tail}");
+                break;
             }
         }
     }
@@ -310,7 +321,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 return Some(invalid);
             };
             let name = name.strip_prefix("the ").unwrap_or(name);
-            let name = if name.starts_with("text ") {
+            let name = if !notice && name.starts_with("text ") {
                 let (first, other) = name.split_once(" or the ").map_or((name, None), |(a, b)| (a, Some(b)));
                 let phrase = |part: &str| {
                     part.strip_prefix("text ").is_some_and(|label| {
@@ -1668,6 +1679,23 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use crate::model::Rect;
+
+    #[test]
+    fn phase137_area_before_event_preserves_duration_and_rejects_ambiguous_scope() {
+        assert!(matches!(plan("Tell me when the Text Size button in the center appears"),
+            Some(Task::Guide(g)) if !g.visual && g.label.as_deref() == Some("text size button")));
+        let Some(Task::Guide(g)) = plan("Let me know when the Preview link in the bottom-right appears for two minutes") else { panic!() };
+        assert_eq!(g.region, "bottom right");
+        assert!(matches!(g.watch, Watch::Until(2)));
+        for goal in [
+            "Tell me when the More button in the top left appears in the center",
+            "Tell me when the More button in the corner appears",
+            "Tell me when the More button in the center goes away",
+            "Tell me when the More button in the center shows up, then launch Mail",
+        ] {
+            assert!(matches!(plan(goal), Some(Task::Invalid(_))), "{goal}");
+        }
+    }
 
     #[test]
     fn phase133_unrelated_notifications_stay_out_of_control_watches() {
