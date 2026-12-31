@@ -79,6 +79,7 @@ const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
     "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
     "For 'Show me the Downloads button in Safari', 'Where is the Preview link in this window?' or 'Show me the Preview link in the middle right', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
+    "For 'Watch this window until the Ready button or the Retry link appears', send both options in one run_desktop_task call, alone. Preserve the order, area and duration. Report which appeared without clicking. To redirect, pass 'Watch for the Done button or the Help link instead' unchanged. ",
     "For 'Click [button] in this window and expect [control]', forward the exact single request once as the only run_desktop_task call. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
@@ -2809,6 +2810,83 @@ mod tests {
             assert!(!error.contains("Invoice") && !error.contains("Preview"));
             assert!(lab.rt.card().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn phase101_voice_pair_requires_safety_time_and_standalone_request() {
+        let mut lab = phase57_lab();
+        let chat = phase57_chat(&lab);
+        let goal = "Please watch this window until the Preview button or the Options link appears";
+        *lab.rt.mode.lock().unwrap() = crate::model::Mode::Guide;
+        let err = lab.rt.voice_desktop(goal, &chat).await.unwrap_err();
+        assert!(err.to_string().contains("Use Safety mode"), "{err}");
+        *lab.rt.mode.lock().unwrap() = crate::model::Mode::Drive;
+        let long = format!("{goal} for five minutes");
+        let err = lab.rt.voice_desktop(&long, &chat).await.unwrap_err();
+        assert!(err.to_string().contains("during this call"), "{err}");
+        let calls = [
+            json!({"id":"watch","name":"run_desktop_task","args":{"goal":goal}}),
+            json!({"id":"other","name":"run_desktop_task","args":{"goal":"Open Notes"}}),
+        ];
+        lab.owner.schedule(lab.rt.clone(), &lab.id, &calls).unwrap();
+        let batch = timeout(Duration::from_secs(2), lab.replies.recv()).await.unwrap().unwrap();
+        let replies = batch["toolResponse"]["functionResponses"].as_array().unwrap();
+        assert_eq!(replies.len(), 2);
+        for result in replies {
+            assert_eq!(result["response"]["error"], "Ask for one navigation task by itself. No action was taken.");
+        }
+        assert!(lab.rt.voice_watch_ticket(&chat).is_none() && lab.rt.card().is_none());
+    }
+
+    #[tokio::test]
+    async fn phase101_voice_reports_only_the_matching_outcome() {
+        for (pair, outcome) in [
+            ("Preview button or the Options link", 1),
+            ("Options link or the Preview button", 2),
+        ] {
+            let goal = format!("Watch this window until the {pair} appears in the top left");
+            let reply = phase61_find(phase57_lab(), &goal).await;
+            assert_eq!(reply["outcome"], outcome, "{reply}");
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["executed"], false);
+            assert_eq!(reply["area"], "top left");
+            assert!(!reply.to_string().contains("Preview"));
+            assert!(!reply.to_string().contains("Options"));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase101_change_both_choices_in_the_same_call() {
+        let mut lab = phase57_lab();
+        let chat = phase57_chat(&lab);
+        let goal = "Watch this window until the Ready button or the Retry link appears";
+        let call = json!({"id":"pair","name":"run_desktop_task","args":{"goal":goal}});
+        lab.owner.schedule(lab.rt.clone(), &lab.id, &[call]).unwrap();
+        timeout(Duration::from_secs(6), async {
+            while lab.rt.voice_watch_ticket(&chat).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ticket = lab.rt.voice_watch_ticket(&chat).unwrap();
+            assert!(lab.rt.voice_watch_change(&chat, "Watch for the Preview button instead").is_err());
+            let correction = "Watch for the Done button or the Preview button instead";
+            let control = Interruption::parse(correction).unwrap();
+            let receipt = lab.owner.transcribed_control(
+                &lab.rt, &lab.id, control, &Steering::Watch(ticket),
+            ).unwrap();
+            assert!(receipt["answer"].is_string(), "{receipt}");
+            let response = lab.replies.recv().await.unwrap();
+            let reply = &response["toolResponse"]["functionResponses"][0]["response"];
+            assert_eq!(reply["outcome"], 2, "{reply}");
+            assert_eq!(reply["executed"], false);
+            assert!(lab.rt.voice_watch_time(ticket).is_err());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase101_both_outcomes_stop_without_choosing() {
+        let goal = "Watch this window until the Preview button or the Preview link appears";
+        let reply = phase61_find(phase57_lab(), goal).await;
+        assert_eq!(reply, json!({"error":"Both controls appeared. Watch stopped."}));
     }
 
     #[tokio::test]

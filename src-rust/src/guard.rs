@@ -43,6 +43,12 @@ static RISK: LazyLock<Regex> = LazyLock::new(|| {
 static SAFE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:mark (?:all |all threads )?(?:as )?read|refresh(?:\s+[\w ]{1,36})?|next page|previous page|back|go back|zoom (?:in|out)|expand|collapse|preview|show details|view details|open (?:notes|details)|unread|all mail|inbox|sort by [\w ]+|search|filter|cancel|close preview|play|pause|pause video|play video|next video|previous video|show more|show less|more details|videos|latest|home|library|fullscreen|full screen|exit full screen|next|previous|view|sort)$").unwrap()
 });
+
+// Compile before the first action runs deep inside a voice navigation call.
+pub(crate) fn prepare_action_checks() {
+    LazyLock::force(&SAFE);
+}
+
 static VAULT_WINDOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:1password|bitwarden|keychain|passwords|keepass|private vault|vault backup|authenticator|credential manager)").unwrap()
 });

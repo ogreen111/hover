@@ -939,3 +939,9 @@ The second button must match the first expected control. Hover checks the same w
 In Safety mode on Mac, say **Click Tools in this window and expect Preferences**. Hover skips Tools if Preferences is already visible. Otherwise, review Tools on screen and choose **Approve once** or cancel. Spoken approval cannot authorize the click.
 
 Hover verifies Preferences twice in the same window and points to it. If verification fails, check the window before asking again. Hover never repeats the click. Ask for this action by itself. Longer click sequences still require typed input.
+
+### Phase 101 — Listen for either outcome during a call
+
+Say **Watch this window until the Ready button or the Retry link appears**. Hover reports which control stayed visible for two checks and where it appeared. If both appear together, the watch stops without choosing. Nothing is clicked.
+
+Name both controls when changing a pair. To replace both choices, say **Watch for the Done button or the Help link instead**. The original time limit still applies. Use Safety mode with the same window in front. This works with accessible controls only. No app launch or image reading is included.

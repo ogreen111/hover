@@ -1773,6 +1773,7 @@ impl Runtime {
         sink: Sink,
     ) -> Result<Self> {
         prefs.validate()?;
+        guard::prepare_action_checks();
         guard::set_incognito_shield(prefs.incognito_shield);
         Ok(Self {
             #[cfg(feature = "desktop")]

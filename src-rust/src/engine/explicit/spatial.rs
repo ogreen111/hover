@@ -580,8 +580,7 @@ impl Run<'_> {
                 && matches!(guide.watch, Watch::Until(_))
                 && guide.app.is_none()
                 && guide.then_find.is_none()
-                && !guide.visual
-                && guide.alternative.is_none();
+                && !guide.visual;
             if spoken_control {
                 ensure!(self.mode == Mode::Drive, "Use Safety mode for a timed watch during a call.");
                 let limit = crate::voice::tool_limit(c.p.voice).as_secs() / 60;
