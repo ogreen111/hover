@@ -1016,6 +1016,8 @@ To change just the current guide step, type or say **Watch the top right for ste
 
 If you handled a step yourself, type or say **Skip step one** while that numbered control step is active. Hover checks the next control twice in its own area under the same deadline. It does not count the skipped step as verified. Text checks and the final step cannot be skipped. A skip applies only to that step. If it has already advanced, the next step stays active. Use Stop to end the guide.
 
+To check both sides of a transition, type **Watch this window until the Loading button disappears and the Preview button appears for one minute**. Hover checks twice that Loading is visible without Preview and then twice that Preview is visible without Loading, then reports where Preview appeared. A stable neighboring control is required throughout. No input is sent.
+
 Try **Tell me when the Preview button shows up in the top left** by voice or keyboard. For disappearance alerts, type **Let me know when the Loading button goes away**. These requests watch one named control in the active Mac window for one minute by default. They never click.
 
 On Mac, type **Watch this window until the Loading button disappears for one minute**. Hover needs two matching views of the control, then two without it, with another labeled control steady throughout. It reports visibility only. This does not prove that a task succeeded. No clicks, text recognition, or app switches.

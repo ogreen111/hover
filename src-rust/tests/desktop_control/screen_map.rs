@@ -4734,3 +4734,78 @@ async fn phase133_natural_watch_keeps_the_window_pin_and_rejects_followups() {
         phase132_run(invalid, Origin::Local, &[&p], 0..=0, false).await;
     }
 }
+
+const PHASE134_GOAL: &str =
+    "Watch this window until the Loading button disappears and the Preview button appears for one minute";
+
+#[tokio::test]
+async fn phase134_requires_two_stable_loading_then_two_stable_preview_frames() {
+    let help = ("AXButton", "Help", 80., 40.);
+    let loading = scene("Notes", &[help, ("AXButton", "Loading", 960., 40.)]);
+    let moved_loading = scene("Notes", &[help, ("AXButton", "Loading", 960., 240.)]);
+    let gap = scene("Notes", &[help]);
+    let preview = scene("Notes", &[help, ("AXButton", "Preview", 960., 40.)]);
+    let moved_preview = scene("Notes", &[help, ("AXButton", "Preview", 960., 240.)]);
+    let (l, g, p) = (&loading, &gap, &preview);
+    for frames in [
+        vec![l, l, p, p],
+        vec![l, l, g, g, p, p],
+        vec![p, p, l, l, p, p],
+        vec![l, &moved_loading, p, p, l, l, p, p],
+        vec![l, l, p, &moved_preview, &moved_preview],
+        vec![l, l, p, g, p, p],
+        vec![l, l, p, l, p, p, l, l, p, p],
+    ] {
+        phase132_run(PHASE134_GOAL, Origin::Local, &frames, frames.len()..=frames.len(), true).await;
+    }
+}
+
+#[tokio::test]
+async fn phase134_ignores_existing_preview_and_wrong_roles() {
+    let help = ("AXButton", "Help", 80., 40.);
+    let loading = ("AXButton", "Loading", 960., 40.);
+    let preview = ("AXButton", "Preview", 560., 40.);
+    let both = scene("Notes", &[help, loading, preview]);
+    let l = scene("Notes", &[help, loading]);
+    let p = scene("Notes", &[help, preview]);
+    let wrong_loading = scene("Notes", &[help, ("AXStaticText", "Loading", 960., 40.)]);
+    let wrong_preview = scene("Notes", &[help, ("AXStaticText", "Preview", 560., 40.)]);
+    let mut stop = scene("Notes", &[help]);
+    stop.window.title = "Different document".into();
+    let gap = scene("Notes", &[help]);
+    let moved = scene("Notes", &[("AXButton", "Help", 80., 240.), preview]);
+    for after in [&both, &moved] {
+        phase132_run(PHASE134_GOAL, Origin::Local,
+            &[&l, &l, &gap, after, after, &stop], 6..=6, false).await;
+    }
+    for (before, after) in [(&both, &p), (&wrong_loading, &p), (&l, &wrong_preview)] {
+        phase132_run(PHASE134_GOAL, Origin::Local,
+            &[before, before, after, after, &stop], 5..=5, false).await;
+    }
+}
+
+#[tokio::test]
+async fn phase134_rejects_ambiguous_buttons_voice_and_actions() {
+    let help = ("AXButton", "Help", 80., 40.);
+    let loading = ("AXButton", "Loading", 960., 40.);
+    let l = scene("Notes", &[help, loading]);
+    let duplicate_loading = scene("Notes", &[help, loading, ("AXButton", "Loading", 960., 240.)]);
+    let duplicate_preview = scene("Notes", &[help, ("AXButton", "Preview", 960., 40.),
+        ("AXButton", "Preview", 960., 240.)]);
+    for ambiguous in [&duplicate_loading, &duplicate_preview] {
+        phase132_run(PHASE134_GOAL, Origin::Local, &[&l, &l, ambiguous], 3..=3, false).await;
+    }
+    for origin in [Origin::Voice, Origin::Mcp] {
+        phase132_run(PHASE134_GOAL, origin, &[&l], 0..=0, false).await;
+    }
+    for invalid in [
+        PHASE134_GOAL.replace("Preview", "loading"),
+        PHASE134_GOAL.replace("appears for", "appears in the top right for"),
+        PHASE134_GOAL.replace("disappears", "goes away"),
+        PHASE134_GOAL.replace("disappears and the Preview button appears", "appears and the Preview button disappears"),
+    ] {
+        phase132_run(&invalid, Origin::Local, &[&l], 0..=0, false).await;
+    }
+    let action = format!("{PHASE134_GOAL}, then click the Preview button");
+    phase132_run(&action, Origin::Local, &[&l], 0..=0, false).await;
+}

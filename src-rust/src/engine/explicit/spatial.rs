@@ -139,6 +139,7 @@ pub(in crate::engine) struct Guide {
     pub(in crate::engine) region: String,
     pub(in crate::engine) visual: bool,
     disappears: bool,
+    successor: Option<String>,
     query: Query,
     watch: Watch,
     pub(in crate::engine) next: std::collections::VecDeque<(String, String)>,
@@ -289,6 +290,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         let mut next = std::collections::VecDeque::new();
         let mut visual = false;
         let mut disappears = false;
+        let mut successor = None;
         if let Some(goal) = request.strip_prefix("watch this window until ") {
             let invalid = Task::Invalid("Try “Watch this window until the Preview button appears”, “Watch this window until the Loading button disappears”, or “Watch this window until the text Ready appears”.");
             disappears = goal.rsplit_once(" disappears").is_some_and(|(name, _)| {
@@ -339,6 +341,18 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             {
                 return Some(invalid);
             }
+            let rest = if let Some(after) = rest.strip_prefix(" and the ").filter(|_| disappears) {
+                let Some((other, duration)) = after.split_once(" appears") else { return Some(invalid) };
+                if other == name || !safe_control(other)
+                    || other.split_whitespace().any(|w| matches!(w, "and" | "or" | "then" | "via"))
+                {
+                    return Some(invalid);
+                }
+                successor = Some(other.to_owned());
+                duration
+            } else {
+                rest
+            };
             if disappears && (visual || app.is_some() || alternative.is_some()
                 || text.contains(char::is_control) || rest.contains(',') || rest.starts_with(" in the "))
             {
@@ -422,6 +436,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             region,
             visual,
             disappears,
+            successor,
             query: Query::All,
             watch: if label.is_some() {
                 Watch::Until(minutes)
@@ -499,6 +514,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             region: if single { region } else { first_area },
             visual: false,
             disappears: false,
+            successor: None,
             query: Query::All,
             watch,
             next: labels,
@@ -539,6 +555,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         point_when: None,
         visual: false,
         disappears: false,
+        successor: None,
         query: Query::Plan { goal, coach },
     }))
 }
@@ -556,6 +573,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
             point_when: None,
             visual: false,
             disappears: false,
+            successor: None,
             query,
         }));
     }
@@ -595,6 +613,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
         point_when: None,
         visual: m.get(2).is_some(),
         disappears: false,
+        successor: None,
         label: m.get(2).or_else(|| m.get(3)).map(|s| s.as_str().to_owned()),
         region: m.get(4).map_or_else(String::new, |s| {
             s.as_str().to_ascii_lowercase().replace('-', " ")
@@ -660,7 +679,7 @@ impl Run<'_> {
         mut guide: Guide,
     ) -> Result<Value> {
         guide.query.validate(&c.k.redactor)?;
-        for label in guide.label.iter().chain(guide.next.iter().map(|(label, _)| label)).chain(&guide.alternative) {
+        for label in guide.label.iter().chain(guide.next.iter().map(|(label, _)| label)).chain(&guide.alternative).chain(&guide.successor) {
             ensure!(
                 !c.k.redactor.secret(label) && !guard::injected(label),
                 "Use a plain control label."
@@ -806,7 +825,9 @@ impl Run<'_> {
             } else {
                 format!("the {}", guide.region)
             };
-            description = if guide.disappears {
+            description = if guide.successor.is_some() {
+                format!("Watch this window for up to {minutes} {unit}. Confirm only the first control twice, then only the second twice. No clicks.")
+            } else if guide.disappears {
                 format!("Watch this window locally for up to {minutes} {unit}. Confirm the control twice, then check twice that it is gone. No clicks.")
             } else if guide.visual && !guide.next.is_empty() {
                 let destination = guide.next.front()
@@ -1226,11 +1247,17 @@ impl Run<'_> {
                 if let Some(label) = label {
                     if guide.disappears {
                         let prior = locate(before, label, "")?;
+                        let successor = |frame: &Frame| -> Result<Option<Rect>> {
+                            let Some(next) = guide.successor.as_deref() else { return Ok(None) };
+                            Ok(locate(frame, next, "")?.map(|t| t.rect))
+                        };
+                        let now = successor(&f)?;
+                        let was = successor(before)?;
                         if attempt < match_after || before.window.bounds != f.window.bounds {
                             witnesses.clear();
                         } else if let Some(target) = current {
                             witnesses.clear();
-                            if prior.is_some_and(|t| t.rect == target.rect) {
+                            if now.is_none() && was.is_none() && prior.is_some_and(|t| t.rect == target.rect) {
                                 // A second stable control distinguishes loss of the target
                                 // from a transient empty or replaced accessibility tree.
                                 witnesses.extend(visible(&f).filter(|(t, role)| {
@@ -1245,9 +1272,18 @@ impl Run<'_> {
                                 visible(&f).any(|(t, kind)| kind == *role && t.label == *name && t.rect == *rect)
                             });
                             if !witnesses.is_empty() && prior.is_none() {
-                                self.report(2, 2, "running", "Control no longer visible");
-                                return Ok(json!({"disappeared":true,"executed":false,
-                                    "answer":"The control is no longer visible in this window. Nothing clicked."}));
+                                if guide.successor.is_some() {
+                                    if let Some(rect) = now.filter(|_| now == was) {
+                                        let area = super::position(f.window.bounds, rect);
+                                        self.report(2, 2, "running", "Control change verified");
+                                        return Ok(json!({"disappeared":true,"executed":false,"area":area,
+                                            "answer":format!("The first control disappeared. The second is in the {area}. Nothing clicked.")}));
+                                    }
+                                } else {
+                                    self.report(2, 2, "running", "Control no longer visible");
+                                    return Ok(json!({"disappeared":true,"executed":false,
+                                        "answer":"The control is no longer visible in this window. Nothing clicked."}));
+                                }
                             }
                         }
                     } else if guide.visual {
@@ -1535,7 +1571,9 @@ impl Run<'_> {
                             } else {
                                 format!("the {}", guide.region)
                             };
-                            timed = if guide.disappears {
+                            timed = if guide.successor.is_some() {
+                                format!("Waiting for the first control to be replaced · {left}s left")
+                            } else if guide.disappears {
                                 format!("Waiting for the control to disappear · {left}s left")
                             } else if text_watch && guide.alternative.is_some() {
                                 format!("Watching locally for either phrase in {area} · {left}s left")
