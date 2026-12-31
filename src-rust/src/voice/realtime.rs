@@ -2208,6 +2208,12 @@ mod tests {
             for (goal, approval, area) in [
                 ("Show me the Preview link in Notes", Some(true), "top right"),
                 (
+                    "Find the Preview link in Notes in the top right",
+                    Some(true),
+                    "top right",
+                ),
+                ("Find the Preview button in this window", None, "top left"),
+                (
                     "Where is the Preview button in Notes?",
                     Some(true),
                     "top left",

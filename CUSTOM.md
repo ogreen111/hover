@@ -825,3 +825,11 @@ On Mac, open the conversation and choose **Watch area** or type **Watch the top 
 In Safety mode on Mac, type **Open Notes and watch this window for the first layout change in the top right for two minutes**. Review the app, area and duration before opening it. For a running summary, try **Open Notes then watch this window for changes**.
 
 Hover checks the opened window before reading its controls. Switching windows stops the watch. The watch uses Accessibility without sampling images, clicking or typing. Use the local text box for these requests.
+
+### Phase 81 — Find a button or link by app and area
+
+Say or type **Find the Downloads button in Safari**. If two controls have the same name, add an area such as **in the top right**. You can put the area before or after the app name. To stay in the active window, try **Find the Preview link in this window**.
+
+Hover reviews the app launch before opening it and points without clicking. Use a button or link label, with no extra steps.
+
+For a literal label ending in a role word, omit the article. **Find Copy link in this window** looks for the label “Copy link”. **Find the Copy link in this window** looks for a link named “Copy”.

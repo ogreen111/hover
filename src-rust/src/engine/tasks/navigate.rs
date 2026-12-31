@@ -122,7 +122,7 @@ pub(crate) fn is_voice_locator(goal: &str) -> bool {
 fn control_question(text: &str, core: &str) -> Option<Task> {
     static QUESTION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^(?:show me|where is|where['’]s) (?:the )?(.+?) (button|link|checkbox) in (.+)$",
+            r"(?i)^(?:find the |(?:show me|where is|where['’]s) (?:the )?)(.+?) (button|link|checkbox) in (.+)$",
         )
         .unwrap()
     });
@@ -143,6 +143,32 @@ fn control_question(text: &str, core: &str) -> Option<Task> {
     let label = &parts[1];
     let role = &parts[2];
     let scope = &parts[3];
+    if normalized.starts_with("find the ") {
+        // Leave literal labels, explicit paths and site research to their existing routes.
+        if role == "checkbox"
+            || normalized.contains(" as a ")
+            || label.contains(" on this site ")
+            || scope.starts_with("this window via ")
+        {
+            return None;
+        }
+        let mut target = scope;
+        for separator in [" in ", " and ", " then ", " via "] {
+            if let Some((head, _)) = target.split_once(separator) {
+                target = head;
+            }
+        }
+        let area = target
+            .strip_prefix("the ")
+            .unwrap_or(target)
+            .replace('-', " ");
+        if target != "this window"
+            && navigation::application(target).is_none()
+            && !explicit::REGIONS.iter().flatten().any(|&r| r == area)
+        {
+            return None;
+        }
+    }
     if text.contains(char::is_control)
         || role == "checkbox"
         || invalid_route_label(label)
@@ -154,6 +180,13 @@ fn control_question(text: &str, core: &str) -> Option<Task> {
     }
     // A region alone refers to the current window. Never guess an app.
     let (position, scope) = match scope.split_once(" in ") {
+        Some((app, area)) if navigation::application(app).is_some() || app == "this window" => {
+            let area = area.strip_prefix("the ").unwrap_or(area).replace('-', " ");
+            if !explicit::REGIONS.iter().flatten().any(|&r| r == area) {
+                return Some(invalid);
+            }
+            (format!(" in the {area}"), app)
+        }
         Some((area, rest)) if area.starts_with("the ") => (format!(" in {area}"), rest),
         Some(_) => return Some(invalid),
         None => {
@@ -225,6 +258,11 @@ pub(super) fn parse(text: &str) -> Option<Task> {
                 routes.push(route);
             }
             return Some(Task::Navigate(routes));
+        }
+        if normalized.starts_with("find the ") {
+            if let Some(question) = control_question(text, &normalized) {
+                return Some(question);
+            }
         }
     }
     if core.split_whitespace().next().is_some_and(|word| {
@@ -1412,5 +1450,93 @@ fn phase64_scoped_questions_are_not_searches_or_steps() {
             matches!(parse(question), Some(Task::Invalid(_))),
             "{question}"
         );
+    }
+}
+
+#[test]
+fn phase81_find_one_scoped_control_without_starting_a_search() {
+    for (goal, app, region) in [
+        ("Find the Downloads button in Safari.", Some("Safari"), None),
+        (
+            "Find the Downloads button in Safari in the top-right",
+            Some("Safari"),
+            Some("top right"),
+        ),
+        (
+            "Find the Downloads button in the top right in Safari",
+            Some("Safari"),
+            Some("top right"),
+        ),
+        ("Find the Downloads button in this window", None, None),
+        (
+            "Find the Downloads button in this window in the center",
+            None,
+            Some("center"),
+        ),
+        (
+            "Find the Downloads button in the center",
+            None,
+            Some("center"),
+        ),
+    ] {
+        let Some(Task::Navigate(routes)) = parse(goal) else {
+            panic!("{goal}")
+        };
+        assert_eq!(routes.len(), 1);
+        let route = &routes[0];
+        assert_eq!(route.app, app);
+        assert_eq!(route.destination, "downloads");
+        assert_eq!(route.role.as_deref(), Some("button"));
+        assert_eq!(route.region.as_deref(), region);
+        assert!(route.via.is_empty() && route.voice_locator());
+    }
+    for bad in [
+        "Find the Downloads button in Safari and click it",
+        "Find the Preview link in Notes in the kitchen",
+        "Find the Preview link in Notes in the center then click Save",
+        "Find the Preview link in Notes in the center in the top left",
+        "Find the Preview link in Notes via More",
+        "Find the Downloads button in Safari and save the link in Notes",
+    ] {
+        assert!(matches!(parse(bad), Some(Task::Invalid(_))), "{bad}");
+    }
+    for other in [
+        "Find reports in Notes",
+        "Find the download link in my email",
+        "Find the reset link in Gmail",
+        "Find the release link in the Rust docs",
+        "Find the download link in Safari for Rust 1.90",
+        "Find the Downloads button in UnknownApp",
+        "Find the warranty policy on this site and save the link in Notes",
+        "Find the warranty policy on this site then save the link in Notes",
+    ] {
+        assert!(parse(other).is_none(), "{other}");
+    }
+}
+
+#[test]
+fn phase81_preserves_literal_checkbox_and_explicit_navigation() {
+    let Some(Task::Navigate(routes)) = parse("Find the Preview as a link in this window") else {
+        panic!("missing role retry")
+    };
+    assert_eq!(routes[0].role.as_deref(), Some("link"));
+    assert_eq!(routes[0].destination, "the preview");
+    for (goal, literal) in [
+        (
+            "Find the Remember me checkbox in this window",
+            "the remember me checkbox",
+        ),
+        (
+            "Find the Preview button in this window via Tools",
+            "the preview button",
+        ),
+        ("Find Copy link in this window", "copy link"),
+    ] {
+        let Some(Task::Navigate(routes)) = parse(goal) else {
+            panic!("{goal}")
+        };
+        assert_eq!(routes[0].destination, literal);
+        assert_eq!(routes[0].role, None);
+        assert_eq!(routes[0].via.is_empty(), !goal.contains(" via "));
     }
 }
