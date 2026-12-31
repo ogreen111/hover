@@ -3375,6 +3375,9 @@ async fn phase88_malformed_and_guide_requests_never_open_or_read() {
     for (mode, goal) in [
         (Mode::Guide, PHASE88_GOAL.to_owned()),
         (Mode::Guide, PHASE103_GOAL.to_owned()),
+        (Mode::Guide, PHASE103_GOAL.replace("first", "second")),
+        (Mode::Drive, PHASE103_GOAL.replace("first", "third")),
+        (Mode::Drive, PHASE103_GOAL.replace("first", "second").replace("then find", "then click")),
         (Mode::Drive, PHASE103_GOAL.split_once(',').unwrap().0.to_owned()),
         (Mode::Drive, PHASE103_GOAL.replace("if the first appears ", "")),
         (Mode::Drive, PHASE103_GOAL.replace(" or the Retry button", "")),
@@ -3413,6 +3416,9 @@ async fn phase88_malformed_and_guide_requests_never_open_or_read() {
             let reply = result.unwrap();
             let preview = reply["proposed"].as_str().unwrap();
             assert!(preview.contains("Notes") && preview.contains("Safari"));
+            if goal.contains("if the second") {
+                assert!(preview.contains("second-named control"));
+            }
             if goal == PHASE103_GOAL {
                 assert!(preview.contains("first-named control"));
             }
@@ -4106,11 +4112,21 @@ const PHASE103_GOAL: &str = "Open Notes and watch this window until the Search b
 
 #[tokio::test]
 async fn phase103_only_the_first_outcome_can_offer_a_second_review() {
+    check_conditional_route("first").await;
+}
+
+#[tokio::test]
+async fn phase110_only_the_second_outcome_can_offer_a_second_review() {
+    check_conditional_route("second").await;
+}
+
+async fn check_conditional_route(trigger: &str) {
     for case in ["first", "second", "both", "change", "deny"] {
         let mut last = safari(&["Downloads"]);
         last.targets[0].role = "AXLink".into();
         let d = ControlledDriver::new("macos", last);
         let names: &[&str] = match case {
+            "deny" if trigger == "second" => &["Retry"],
             "second" => &["Retry"],
             "both" => &["Search", "Retry"],
             "change" => &["Options"],
@@ -4126,7 +4142,7 @@ async fn phase103_only_the_first_outcome_can_offer_a_second_review() {
         let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
         let review = async {
             let first = pending_review(&rt).await;
-            assert!(first.details.contains("first") && first.details.contains("Safari"));
+            assert!(first.details.contains(&format!("{trigger}-named")) && first.details.contains("Safari"));
             rt.respond(&first.nonce, true).unwrap();
             if case == "change" {
                 while !events.lock().unwrap().iter().any(|(_, v)| v["pairWatch"] == true) {
@@ -4134,7 +4150,7 @@ async fn phase103_only_the_first_outcome_can_offer_a_second_review() {
                 }
                 rt.steer_watch("pair", "Watch for the Options button or the Tools link instead").unwrap();
             }
-            if matches!(case, "first" | "deny") {
+            if case == trigger || case == "deny" {
                 while rt.card().is_none_or(|card| card.nonce == first.nonce) {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
@@ -4142,17 +4158,21 @@ async fn phase103_only_the_first_outcome_can_offer_a_second_review() {
                 assert!(second.label.contains("Safari"));
                 assert_eq!(d.launches(), ["Notes"]);
                 *d.front.lock().unwrap() = Some((60, 600));
-                rt.respond(&second.nonce, case == "first").unwrap();
+                rt.respond(&second.nonce, case == trigger).unwrap();
             }
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            tokio::join!(rt.run("pair".into(), PHASE103_GOAL.into(), Origin::Local), review)
+            tokio::join!(rt.run("pair".into(), PHASE103_GOAL.replace("if the first", &format!("if the {trigger}")), Origin::Local), review)
         }).await.unwrap_or_else(|_| panic!("{case}"));
         assert!(rt.card().is_none() && d.actions().is_empty());
         assert_eq!(brain.call_count(), 0);
-        assert_eq!(d.launches(), &["Notes", "Safari"][..if case == "first" { 2 } else { 1 }]);
+        assert_eq!(d.launches(), &["Notes", "Safari"][..if case == trigger { 2 } else { 1 }]);
         match case {
-            "first" => assert_eq!(result.unwrap()["appsCompleted"], 2),
+            matched if matched == trigger => {
+                let reply = result.unwrap();
+                assert_eq!(reply["appsCompleted"], 2);
+                assert_eq!(reply["outcome"], if trigger == "first" { 1 } else { 2 });
+            }
             "both" | "deny" => assert!(result.is_err()),
             _ => assert!(result.unwrap()["answer"].as_str().unwrap().contains("skipped the second app")),
         }

@@ -981,3 +981,7 @@ During a timed or region-specific control watch in a call, say **Actually, watch
 ### Phase 109 — Find a control after a reviewed voice action
 
 In Safety mode on Mac during a call, say **Click Tools in this window and expect Preferences, then find General**. If Preferences is already visible, Hover skips Tools. Otherwise it waits for your on-screen approval before clicking Tools once. It checks Preferences twice, then locates General in the same window without clicking it. A second click still requires a typed request.
+
+### Phase 110 — Continue on the second outcome
+
+In Safety mode on Mac, type **Open Notes and watch this window until the Search button or the Retry button appears, if the second appears then find the Downloads link in Safari**. Hover offers a separate Safari review only when Retry appears alone twice. Search skips the second app. Both appearing together stops the watch. Changing the targets or area cancels the follow-up. Neither control is clicked.

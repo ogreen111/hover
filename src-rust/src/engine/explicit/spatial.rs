@@ -142,7 +142,7 @@ pub(in crate::engine) struct Guide {
     watch: Watch,
     next: std::collections::VecDeque<String>,
     pub(in crate::engine) alternative: Option<String>,
-    then_find: Option<Route>,
+    then_find: Option<(Route, u8)>,
 }
 
 fn verify_web_area(f: &Frame) -> Result<()> {
@@ -288,15 +288,16 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             }
             label = Some(name.to_owned());
             let handoff = if alternative.is_some() {
-                ", if the first appears then find the "
+                rest.split_once(", if the first appears then find the ").map(|leg| (leg, 1))
+                    .or_else(|| rest.split_once(", if the second appears then find the ").map(|leg| (leg, 2)))
             } else {
-                ", then find the "
+                rest.split_once(", then find the ").map(|leg| (leg, 1))
             };
-            if let Some((duration, leg)) = rest.split_once(handoff) {
+            if let Some(((duration, leg), trigger)) = handoff {
                 let Some(route) = app.and_then(|first| Route::after_watch(text, leg, first)) else {
                     return Some(invalid);
                 };
-                then_find = Some(route);
+                then_find = Some((route, trigger));
                 tail = Some(duration);
             } else if alternative.is_some() && app.is_some() {
                 return Some(invalid);
@@ -572,8 +573,14 @@ impl Run<'_> {
         let follow = guide
             .then_find
             .as_ref()
-            .map(|route| route.follow_up_app(&c.k.redactor))
+            .map(|(route, _)| route.follow_up_app(&c.k.redactor))
             .transpose()?;
+        let trigger = guide.then_find.as_ref().map(|(_, trigger)| *trigger);
+        let condition = match (guide.alternative.is_some(), trigger) {
+            (true, Some(1)) => Some("first"),
+            (true, Some(2)) => Some("second"),
+            _ => None,
+        };
         let next_app = follow.map(|app| format!("Review opening {app}"));
         let watching = matches!(guide.watch, Watch::Control | Watch::Until(_));
         let seconds = match guide.watch {
@@ -702,7 +709,7 @@ impl Run<'_> {
             description = if guide.visual && guide.alternative.is_some() {
                 format!("Read the whole window locally for up to {minutes} {unit}. Point to either phrase seen alone twice in {area}. Stop if both appear. No clicks or image sharing.")
             } else if guide.alternative.is_some() {
-                format!("Watch {area} locally for up to {minutes} {unit}. Point to the first control seen alone twice. Stop if both appear. No clicks.")
+                format!("Watch {area} locally for up to {minutes} {unit}. Point to whichever control appears alone twice. Stop if both appear. No clicks.")
             } else if guide.visual {
                 format!("Read the whole window locally for up to {minutes} {unit} and point to matching text in {area}. No clicks or image sharing.")
             } else {
@@ -743,7 +750,9 @@ impl Run<'_> {
         if matches!(self.mode, Mode::DryRun | Mode::Guide) {
             let mut preview = format!("{first}, then {second}");
             if let Some(next) = &next_app {
-                let condition = if guide.alternative.is_some() { "Only if the first-named control appears alone twice" } else { "Only after verification" };
+                let condition = condition.map_or_else(|| "Only after verification".to_owned(), |which| {
+                    format!("Only if the {which}-named control appears alone twice")
+                });
                 preview.push_str(&format!(". {condition}, {next} and point to the requested control without clicking."));
             }
             return Ok(json!({"proposed":preview,"message":preview}));
@@ -784,7 +793,7 @@ impl Run<'_> {
             self.engine.device.require_control()?;
             self.sequence_started = true;
             let handoff = if let Watch::Until(minutes) = guide.watch {
-                Handoff::AppWatch(minutes, follow, guide.alternative.is_some())
+                Handoff::AppWatch(minutes, follow, condition)
             } else if matches!(guide.watch, Watch::Changes { .. }) {
                 Handoff::LayoutWatch(second)
             } else {
@@ -1155,14 +1164,14 @@ impl Run<'_> {
                                 tokio::time::sleep(Duration::from_millis(400)).await;
                                 continue;
                             }
-                            if follow.is_some() && guide.alternative.is_some() && (outcome == 2 || guide.then_find.is_none()) {
+                            if follow.is_some() && guide.alternative.is_some() && (Some(outcome) != trigger || guide.then_find.is_none()) {
                                 let which = if outcome == 1 { "first" } else { "second" };
                                 self.report(total, total, "running", "Second app skipped");
                                 return Ok(json!({"verified":true,"located":true,"area":area,"executed":false,
                                     "outcome":outcome,"appsCompleted":1,
                                     "answer":format!("I found the {which} control in the {area}. I skipped the second app. Nothing clicked.")}));
                             }
-                            if let Some(route) = guide.then_find.take() {
+                            if let Some((route, _)) = guide.then_find.take() {
                                 let app = guide.app.context("No watch app.")?;
                                 let (pid, window) = expected.context("No watch window.")?;
                                 tokio::time::timeout_at(deadline.into(), self.ready())
@@ -1196,7 +1205,12 @@ impl Run<'_> {
                                 let last = result["area"]
                                     .as_str()
                                     .context("Second control not verified.")?;
-                                result["answer"] = json!(format!("First control verified in the {area}. Second control found in the {last}. Nothing clicked."));
+                                if let Some(which) = condition {
+                                    result["answer"] = json!(format!("The {which}-named control appeared in the {area}. The next app’s control is in the {last}. Nothing clicked."));
+                                    result["outcome"] = json!(outcome);
+                                } else {
+                                    result["answer"] = json!(format!("First control verified in the {area}. Second control found in the {last}. Nothing clicked."));
+                                }
                                 result["appsCompleted"] = json!(2);
                                 result["executed"] = json!(false);
                                 self.report(total, total, "running", "Both controls verified");
