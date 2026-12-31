@@ -232,12 +232,26 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             .filter(|(name, _)| watch_minutes(&rest[name.len()..]).is_some())
             .map_or((rest, ""), |(name, _)| (name, &rest[name.len()..]));
         if !safe_control(from) || !safe_control(to) || text.contains(char::is_control)
-            || transition(from).is_some() || transition(to).is_some()
+            || from == to || transition(from).is_some() || transition(to).is_some()
+            || from.split_whitespace().chain(to.split_whitespace())
+                .any(|w| matches!(w, "and" | "or" | "then" | "via"))
         {
             return Some(Task::Invalid("Name two controls and an optional duration of one to five minutes."));
         }
-        notice = true;
-        request = format!("watch this window until the {from} disappears and the {to} appears{duration}");
+        return Some(Task::Guide(Guide {
+            app: None,
+            region: String::new(),
+            visual: false,
+            disappears: true,
+            successor: Some(to.to_owned()),
+            query: Query::All,
+            watch: Watch::Until(watch_minutes(duration).unwrap_or(1)),
+            label: Some(from.to_owned()),
+            next: Default::default(),
+            alternative: None,
+            then_find: None,
+            point_when: None,
+        }));
     } else if let Some(goal) = alert.as_deref() {
         for (verb, canonical) in [
             (" appears", "appears"), (" shows up", "appears"),
@@ -1702,6 +1716,10 @@ mod tests {
 
     #[test]
     fn phase138_alert_preserves_label_words_and_unrelated_requests() {
+        for label in ["Appears on hover menu item", "Disappears on hover button"] {
+            let goal = format!("Tell me when the Loading button changes to the {label}");
+            assert!(matches!(plan(&goal), Some(Task::Guide(g)) if g.successor == Some(label.to_lowercase())));
+        }
         assert!(matches!(plan("Tell me when the Search for Help button changes to the Preview button"),
             Some(Task::Guide(g)) if g.label.as_deref() == Some("search for help button")));
         assert!(plan("Let me know when the meeting starts\nthanks").is_none());
