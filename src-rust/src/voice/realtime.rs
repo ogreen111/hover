@@ -1678,8 +1678,8 @@ mod tests {
                     role: role.into(),
                     label: label.to_string(),
                     rect: Rect {
-                        x: 60. + 900. * i as f64,
-                        y: 50.,
+                        x: 60. + 900. * (i % 2) as f64,
+                        y: 50. + 350. * (i / 2) as f64,
                         w: 90.,
                         h: 36.,
                     },
@@ -1882,7 +1882,8 @@ mod tests {
                 ]),
             ] {
                 let mut lab = pending().await;
-                lab.rt = changed.rt;
+                // Keep the original Stop subscription alive while replacing only the view.
+                Arc::get_mut(&mut lab.rt).unwrap().device = changed.rt.device.clone();
                 refused(&lab, "the link").await;
             }
         }
