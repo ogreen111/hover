@@ -616,6 +616,11 @@ impl Run<'_> {
             }
             self.check_drive_mode()?;
             let f = if timed_watch {
+                ensure!(
+                    self.engine.prefs.read().unwrap().screen,
+                    "Screen access disabled."
+                );
+                let start = std::time::Instant::now();
                 let front = expected.context("Cannot verify the active window.")?;
                 let device = self.engine.device.clone();
                 let frame = tokio::task::spawn_blocking(move || {
@@ -630,6 +635,13 @@ impl Run<'_> {
                     Ok::<_, anyhow::Error>(frame)
                 })
                 .await??;
+                self.check_drive_mode()?;
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                ensure!(
+                    self.engine.prefs.read().unwrap().screen,
+                    "Screen access disabled."
+                );
+                let frame = self.engine.check_observation(frame, start)?;
                 self.check_agent_frame(frame)?
             } else if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
                 self.ready().await?;

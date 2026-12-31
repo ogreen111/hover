@@ -2522,6 +2522,7 @@ async fn phase68_until_rechecks_after_geometry_change_but_rejects_new_document()
         "resize",
         "web resize",
         "web move",
+        "sidebar",
         "new page",
         "document only",
         "new title",
@@ -2544,10 +2545,11 @@ async fn phase68_until_rechecks_after_geometry_change_but_rejects_new_document()
         match case {
             "new title" => moved.window.title = "Different document".into(),
             "new page" => moved.x_page.url = "https://example.org/other".into(),
+            "sidebar" => moved.document.as_mut().unwrap().w -= 12.,
             "document only" => moved.window.bounds = f.window.bounds,
             _ => {}
         }
-        let different = matches!(case, "new title" | "new page" | "document only");
+        let different = matches!(case, "new title" | "new page" | "document only" | "sidebar");
         let d = marker_driver(f.clone());
         d.observe_queue
             .lock()
@@ -2607,4 +2609,41 @@ async fn phase68_until_replacement_keeps_area_and_needs_fresh_evidence() {
     assert_eq!(result.unwrap()["area"], "top right");
     assert!(d.observe_queue.lock().unwrap().is_empty());
     assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase68_until_respects_observation_guards() {
+    for case in ["secret", "alert", "revoked"] {
+        let mut f = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+        if case == "secret" {
+            f.field_values.push("passcode = private-test-value".into());
+        }
+        let d = marker_driver(f.clone());
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(f.clone()), Ok(f)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        if case == "alert" {
+            rt.web_block("Fixture".into());
+        }
+        let run = rt.run("guard".into(), UNTIL.into(), Origin::Local);
+        let revoke = async {
+            if case == "revoked" {
+                while d.observe_queue.lock().unwrap().len() == 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                rt.prefs.write().unwrap().screen = false;
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(run, revoke)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{case}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{case}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
 }
