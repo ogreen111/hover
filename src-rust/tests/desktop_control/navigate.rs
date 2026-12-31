@@ -2714,3 +2714,66 @@ async fn phase64_hidden_button_never_opens_a_disclosure() {
     .is_err());
     assert!(d.actions().is_empty() && d.launches().is_empty());
 }
+
+#[tokio::test]
+async fn phase66_points_only_when_role_and_region_match() {
+    let mut f = view(&[
+        "Preferences",
+        "Preferences",
+        "Preferences",
+        "Preferences",
+        "More",
+    ]);
+    for (target, x) in f.targets.iter_mut().zip([80., 210., 850., 980.]) {
+        target.rect.x = x;
+        target.rect.y = 350.;
+    }
+    f.targets[1].role = "AXLink".into();
+    f.targets[3].role = "AXLink".into();
+    for (goal, area, index) in [
+        (
+            "Show me the Preferences link in the middle right",
+            "middle right",
+            3,
+        ),
+        (
+            "Where’s the Preferences button in the middle left?",
+            "middle left",
+            0,
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", f.clone());
+        for query in [goal.to_owned(), goal.replace("middle ", "middle-")] {
+            let reply = navigate(d.clone(), &query, true).await.unwrap();
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["area"], area);
+            assert_eq!(reply["hops"], 0);
+            assert!(d.actions().is_empty());
+        }
+
+        let mut wrong_area = f.clone();
+        wrong_area.targets[index].rect.y = 48.;
+        for frame in [wrong_area, view(&["More"])] {
+            let d = ControlledDriver::new("macos", frame);
+            assert!(navigate(d.clone(), goal, true).await.is_err());
+            assert!(d.actions().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase66_where_is_keeps_phase13_spatial_pointing() {
+    let d = ControlledDriver::new("macos", phase13_window());
+    let reply = navigate(
+        d.clone(),
+        "Where is the Export button in the top right?",
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["area"], "top right");
+    assert_eq!(reply["verified"], true);
+    assert!(reply.get("hops").is_none());
+    assert!(d.actions().is_empty());
+}

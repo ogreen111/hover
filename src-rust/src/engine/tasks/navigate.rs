@@ -152,10 +152,21 @@ fn control_question(text: &str, core: &str) -> Option<Task> {
     {
         return Some(invalid);
     }
+    // A region alone refers to the current window. Never guess an app.
     let (position, scope) = match scope.split_once(" in ") {
         Some((area, rest)) if area.starts_with("the ") => (format!(" in {area}"), rest),
         Some(_) => return Some(invalid),
-        None => (String::new(), scope),
+        None => {
+            let area = scope
+                .strip_prefix("the ")
+                .unwrap_or(scope)
+                .replace('-', " ");
+            if explicit::REGIONS.iter().flatten().any(|&r| r == area) {
+                (format!(" in the {area}"), "this window")
+            } else {
+                (String::new(), scope)
+            }
+        }
     };
     let prefix = if scope == "this window" {
         String::new()
@@ -1290,6 +1301,34 @@ fn phase62_expired_choice_is_rejected_before_observation() {
     };
     assert!(resolve_find("the button", Some(pending)).is_err());
     assert!(!is_voice_locator("the link instead"));
+}
+
+#[test]
+fn phase66_regional_questions_stay_in_one_window() {
+    for question in [
+        "Show me the Preview link in the top right.",
+        "Where’s the Preview link in top-right?",
+        "Where's the Preview link in the top right, please?",
+    ] {
+        let Some(Task::Navigate(routes)) = parse(question) else {
+            panic!("missing locator: {question}");
+        };
+        assert!(is_voice_locator(question));
+        assert_eq!(routes.len(), 1);
+        let route = &routes[0];
+        assert_eq!(route.region.as_deref(), Some("top right"));
+        assert_eq!(route.role.as_deref(), Some("link"));
+        assert!(route.app.is_none() && route.via.is_empty());
+    }
+    for bad in [
+        "Show me the Preview link in the top right and click it",
+        "Where’s the Preview link in the middle-right via More?",
+        "Show me the Preview link in the top-right in Terminal",
+        "Where's the Preview link in the far right?",
+        "Show me the Preview link in the top right or bottom left",
+    ] {
+        assert!(matches!(parse(bad), Some(Task::Invalid(_))), "{bad}");
+    }
 }
 
 #[test]

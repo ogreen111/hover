@@ -735,3 +735,7 @@ In Safety mode, an app name triggers a local review before the app opens. For **
 During a provider voice call in Safety mode, say **Navigate in this window to Preferences via More**. When Hover offers to click More, select **I’ll do this step** on the Mac. Wait for the card to change, open More yourself, then choose **Resume navigation** on that card. The original 45-second deadline still applies.
 
 The assistant cannot approve or resume the step by voice. Hover checks the window and looks for the destination again. If another click is needed, it requires a new review. You can cancel the manual step or stop navigation at any time.
+
+### Phase 66 — Locate a control by region
+
+In Safety mode, try **Show me the Preferences link in the middle right** or **Where’s the Preferences button in the middle left?** You can also say these during a provider voice call. When you name only a region, Hover looks in the current window. It checks both the control type and its position and never clicks. If you’re unsure of the position, ask **Number the controls in this window** first.

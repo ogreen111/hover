@@ -18,7 +18,7 @@ GUIDANCE = ("coaching_", "live_guide_", "steer_navigation_", "natural_navigation
 def main():
     counts = Counter()
     for binary, filters in [
-        (["--lib"], (*LEARNING, "phase45_", "phase48_", "phase49_", "phase57_", "phase60_", "phase61_", "phase62_", "phase63_", "phase64_", "phase65_")),
+        (["--lib"], (*LEARNING, "phase45_", "phase48_", "phase49_", "phase57_", "phase60_", "phase61_", "phase62_", "phase63_", "phase64_", "phase65_", "phase66_")),
         (["--test", "loop"], ["phase31_"]),
         (["--test", "desktop_control"], ["navigate::", "approval_refresh::", "phase29_", "phase28_", "phase49_", *GUIDANCE]),
     ]:
