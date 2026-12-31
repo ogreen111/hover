@@ -7,6 +7,8 @@ pub(super) struct Scene {
     menu: bool,
     loading: bool,
     error: bool,
+    // Store only fixed categories. Separate notices can coexist in a single window.
+    indicators: std::collections::BTreeSet<&'static str>,
 }
 
 impl Scene {
@@ -17,6 +19,7 @@ impl Scene {
             menu: false,
             loading: false,
             error: false,
+            indicators: Default::default(),
         };
         let bounds = frame.window.bounds;
         // Untyped spans can also come from disabled controls or document prose.
@@ -32,9 +35,10 @@ impl Scene {
                 "menu" | "menuitem" => scene.menu = true,
                 "progressindicator" | "busyindicator" | "progressbar" => scene.loading = true,
                 "statictext" | "status" | "alert" if t.label.len() <= 48 => {
-                    match t.label.trim().to_ascii_lowercase().as_str() {
+                    let indicator = match t.label.trim().to_ascii_lowercase().as_str() {
                         "loading" | "loading..." | "loading…" | "in progress" => {
-                            scene.loading = true
+                            scene.loading = true;
+                            continue;
                         }
                         "error"
                         | "an error occurred"
@@ -42,9 +46,27 @@ impl Scene {
                         | "failed to load"
                         | "connection failed"
                         | "something went wrong"
-                        | "something went wrong." => scene.error = true,
-                        _ => {}
+                        | "something went wrong." => {
+                            scene.error = true;
+                            continue;
+                        }
+                        "saving" | "saving..." | "saving…" => "Saving",
+                        "saved" | "all changes saved" => "Saved",
+                        "save failed" | "failed to save" => "Save failure",
+                        "syncing" | "syncing..." | "syncing…" => "Syncing",
+                        "synced" => "Synced",
+                        "sync failed" | "failed to sync" => "Sync failure",
+                        _ => continue,
+                    };
+                    // A button or link can expose its caption again as a text child.
+                    if matches!(role.as_str(), "axstatictext" | "statictext")
+                        && frame.targets.iter().any(|control| {
+                            !std::ptr::eq(control, t) && control.rect.contains(r.center())
+                        })
+                    {
+                        continue;
                     }
+                    scene.indicators.insert(indicator);
                 }
                 _ => {}
             }
@@ -71,6 +93,9 @@ impl Scene {
             if active {
                 answer.push_str(description);
             }
+        }
+        for name in &self.indicators {
+            answer.push_str(&format!(" {name} indicator visible."));
         }
         let mut groups: Vec<_> = self.controls.iter().collect();
         groups.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
@@ -108,8 +133,14 @@ impl Scene {
             ),
         ] {
             if now != before {
-                changes.push(if now { on } else { off });
+                changes.push(if now { on } else { off }.to_owned());
             }
+        }
+        for name in previous.indicators.difference(&self.indicators) {
+            changes.push(format!("{name} indicator disappeared."));
+        }
+        for name in self.indicators.difference(&previous.indicators) {
+            changes.push(format!("{name} indicator appeared."));
         }
         (!changes.is_empty()).then(|| changes.join(" "))
     }
@@ -145,6 +176,92 @@ mod tests {
             },
             ..Target::default()
         }
+    }
+
+    #[test]
+    fn phase140_status_transitions_are_exact_scoped_and_label_free() {
+        let mut f = frame();
+        let idle = Scene::read(&f, "");
+        for (text, category) in [
+            (" Saving… ", "Saving"),
+            ("ALL CHANGES SAVED", "Saved"),
+            ("Save failed", "Save failure"),
+            ("Syncing...", "Syncing"),
+            ("Synced", "Synced"),
+            ("Sync failed", "Sync failure"),
+        ] {
+            f.scene_signals = vec![target("AXStaticText", text), target("AXStatus", text)];
+            let next = Scene::read(&f, "top left");
+            assert_eq!(
+                next.overview(),
+                format!("0 visible controls. {category} indicator visible.")
+            );
+            assert_eq!(
+                next.delta(&idle).unwrap(),
+                format!("{category} indicator appeared.")
+            );
+            assert_eq!(
+                idle.delta(&next).unwrap(),
+                format!("{category} indicator disappeared.")
+            );
+            assert_eq!(Scene::read(&f, "bottom right"), idle);
+            f.scene_signals.reverse();
+            assert_eq!(Scene::read(&f, ""), next);
+        }
+    }
+
+    #[test]
+    fn phase140_concurrent_notices_change_independently() {
+        let mut f = frame();
+        f.scene_signals = vec![
+            target("AXStatus", "Saving"),
+            target("AXStaticText", "Syncing…"),
+        ];
+        let before = Scene::read(&f, "");
+        f.scene_signals.reverse();
+        f.scene_signals[1] = target("AXAlert", "Failed to save");
+        let after = Scene::read(&f, "");
+        assert_eq!(
+            after.delta(&before).unwrap(),
+            "Saving indicator disappeared. Save failure indicator appeared."
+        );
+        assert!(after.overview().contains("Syncing indicator visible."));
+    }
+
+    #[test]
+    fn phase140_control_captions_are_not_save_notices() {
+        for role in ["AXButton", "AXLink", "AXCell", "AXTextField"] {
+            let mut f = frame();
+            f.targets.push(target(role, "Saved"));
+            let idle = Scene::read(&f, "");
+            let mut caption = target("AXStaticText", "Saved");
+            caption.rect.w = 10.;
+            f.scene_signals.push(caption);
+            assert_eq!(Scene::read(&f, ""), idle, "{role}");
+            f.scene_signals[0].rect.x += 40.;
+            assert_eq!(
+                Scene::read(&f, "").delta(&idle).unwrap(),
+                "Saved indicator appeared."
+            );
+        }
+    }
+
+    #[test]
+    fn phase140_ignores_prose_actions_and_hidden_or_private_status_text() {
+        let mut f = frame();
+        let idle = Scene::read(&f, "");
+        f.scene_signals = vec![
+            target("AXStatus", "Saved"),
+            target("AXAlert", "Sync failed"),
+            target("AXStaticText", "Saving"),
+            target("AXStaticText", "Saved to private-project"),
+            target("AXStaticText", "Not synced"),
+            target("AXButton", "Saved"),
+        ];
+        f.scene_signals[0].protected = true;
+        f.scene_signals[1].editable = true;
+        f.scene_signals[2].rect.y = -120.;
+        assert_eq!(Scene::read(&f, ""), idle);
     }
 
     #[test]

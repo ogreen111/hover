@@ -1039,3 +1039,9 @@ To branch on a visible status, type **Watch this window until the text Ready or 
 On Mac, type **Pick window via Accessibility**, select a window, then choose **Scan locally**. Review the coverage and field counts before deciding whether to share the text. After approval, bring that window forward for **What am I looking at?** or a watch in the same chat. Hover stops if another window of the same app is in front. Explicit app targets and following app switches have their own rules.
 
 For an unsent draft, Hover may ask you to **Review draft again** once if a button shifts or a time label changes. Check the destination and text again. A changed page or destination stops the draft.
+
+### Phase 140 — Save and sync indicators
+
+On Mac, type **Watch this window for visual changes**. Ask **What changed?** or **What changed recently?** during the watch. Hover can now report when a saving, saved, syncing, synced, save failure or sync failure indicator appears or disappears, even if the controls stay in place. **What am I looking at?** lists the indicators currently visible.
+
+Hover checks for matching English text exposed through Accessibility on two consecutive reads. A regional watch only reports indicators in its area. The summary uses fixed categories and omits filenames and surrounding text. An indicator describes what the app shows. It cannot verify that a file reached disk or the cloud. Hover skips static text centered inside a detected control to avoid counting captions. Standalone text can still resemble a notice. Custom graphics, other wording and brief notices can be missed.

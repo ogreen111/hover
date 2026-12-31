@@ -4846,3 +4846,59 @@ async fn phase138_transition_notices_reject_actions_and_uncertain_targets() {
         phase132_run(&invalid, Origin::Local, &[&l], 0..=0, false).await;
     }
 }
+
+#[tokio::test]
+async fn window_monitor_phase140_verifies_save_status_without_control_changes() {
+    let status = |label: &str| {
+        let mut frame = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+        let mut signal = button("", label, 180., 80.);
+        signal.role = "AXStaticText".into();
+        frame.scene_signals.push(signal);
+        frame
+    };
+    let saving = status("Saving…");
+    let saved = status("Saved");
+    let d = marker_driver(saved.clone());
+    // A single Saved frame between stable Saving pairs must not count.
+    d.observe_queue.lock().unwrap().extend([
+        Ok(saving.clone()),
+        Ok(saving.clone()),
+        Ok(saved.clone()),
+        Ok(saving.clone()),
+        Ok(saving),
+        Ok(saved),
+    ]);
+    d.visual_samples
+        .lock()
+        .unwrap()
+        .extend(vec![vec![17; 96 * 96 * 3]; 6]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run("save".into(), VISUAL_WATCH.into(), Origin::Local)
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    assert_marker_privacy(&d, &brain, &events);
+    let events = events.lock().unwrap();
+    assert!(!format!("{events:?}").contains("Saving…"));
+    let mut updates = events
+        .iter()
+        .map(|(_, v)| v)
+        .filter(|v| v["visual"] == true && v["overview"].is_string());
+    let first = updates.next().unwrap();
+    assert!(first["overview"]
+        .as_str()
+        .unwrap()
+        .contains("Saving indicator visible."));
+    assert_eq!(first["lastChange"], "No verified changes yet.");
+    let last = updates.next_back().unwrap();
+    assert!(last["overview"]
+        .as_str()
+        .unwrap()
+        .contains("Saved indicator visible."));
+    let change = last["lastChange"].as_str().unwrap();
+    assert!(change.starts_with("Change 1.") && change.contains("Saved indicator appeared."));
+    assert!(change.ends_with("Total added 0, removed 0."));
+    assert!(updates.all(|v| v["lastChange"] == "No verified changes yet."));
+}
