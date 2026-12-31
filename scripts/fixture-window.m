@@ -11,8 +11,40 @@
 //   /tmp/hover-fixture
 #import <Cocoa/Cocoa.h>
 
+// --icons supplies one match, two ambiguous siblings and a close non-sibling.
+static void addIcons(NSView *view) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [NSColor.controlAccentColor setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:rect] fill];
+        return YES;
+    }];
+    void (^icon)(NSView *, CGFloat, CGFloat) = ^(NSView *parent, CGFloat x, CGFloat y) {
+        NSButton *button = [NSButton buttonWithImage:image target:nil action:nil];
+        button.title = @"";
+        button.frame = NSMakeRect(x, y, 32, 28);
+        [parent addSubview:button];
+    };
+    void (^label)(NSString *, CGFloat, CGFloat) = ^(NSString *text, CGFloat x, CGFloat y) {
+        NSTextField *field = [NSTextField labelWithString:text];
+        field.frame = NSMakeRect(x, y + 4, 100, 20);
+        [view addSubview:field];
+    };
+    label(@"Downloads", 40, 150);
+    icon(view, 154, 150);
+    label(@"Total", 130, 70);
+    icon(view, 45, 70);
+    icon(view, 85, 70);
+    label(@"Status", 540, 175);
+    NSBox *pane = [[NSBox alloc] initWithFrame:NSMakeRect(530, 95, 120, 70)];
+    pane.titlePosition = NSNoTitle;
+    [view addSubview:pane];
+    icon(pane.contentView, 34, 18);
+}
+
+
 @interface Board : NSObject <NSApplicationDelegate>
 @property(strong) NSWindow *window;
+@property(assign) BOOL icons;
 @property(copy) NSString *overlayMode;
 @property(assign) NSRect overlayRect;
 @end
@@ -50,8 +82,9 @@
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     self.window.title = @"Hover Fixture";
+    if (self.icons) addIcons(self.window.contentView);
     NSArray<NSString *> *titles = @[ @"Refresh", @"Export", @"Archive", @"Preview" ];
-    for (NSUInteger i = 0; i < titles.count; i++) {
+    for (NSUInteger i = 0; !self.icons && i < titles.count; i++) {
         NSButton *button = [NSButton buttonWithTitle:titles[i] target:self action:@selector(press:)];
         button.frame = NSMakeRect(40 + i * 170, 90, 140, 36);
         [self.window.contentView addSubview:button];
@@ -73,6 +106,7 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         Board *board = [Board new];
+        board.icons = argc == 2 && strcmp(argv[1], "--icons") == 0;
         if (argc >= 6 && (strcmp(argv[1], "--overlay=passthrough") == 0 ||
                           strcmp(argv[1], "--overlay=opaque") == 0)) {
             app.activationPolicy = NSApplicationActivationPolicyAccessory;

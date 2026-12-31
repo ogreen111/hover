@@ -93,6 +93,13 @@ static AXError fixturePid(AXUIElementRef element, pid_t *pid) {
 static int fixturePath(int pid, void *path, uint32_t size) {
     return pid == 42 ? (int)strlcpy(path, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", size) : 0;
 }
+static AXError fixtureActions(AXUIElementRef element, CFArrayRef *names) {
+    NSDictionary *item = (__bridge NSDictionary *)element;
+    if (item[@"actionError"]) return kAXErrorCannotComplete;
+    *names = (CFArrayRef)CFBridgingRetain(item[@"actions"] ?: @[]);
+    return kAXErrorSuccess;
+}
+#define AXUIElementCopyActionNames fixtureActions
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
 #define AXUIElementCopyElementAtPosition fixturePosition
 #define AXUIElementGetPid fixturePid
@@ -457,8 +464,46 @@ static void checkPickedWindow(void) {
     assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, false, true));
     assert(!rd_ax(getpid(), 10, 0, 400, 300, NULL, false, true)); // Close overlap is not enough.
 }
+static NSDictionary *iconScan(void) {
+    char *raw = rd_icon_ax(getpid(), 0, 0, 400, 300);
+    assert(raw);
+    NSDictionary *tree = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw length:strlen(raw)]
+                                                         options:0 error:nil];
+    rd_free(raw);
+    return tree;
+}
+static void checkIcons(void) {
+    NSDictionary *label = @{@"AXRole":@"AXStaticText", @"AXTitle":@"Downloads"};
+    NSDictionary *button = @{@"AXRole":@"AXButton", @"AXEnabled":@YES, @"actions":@[@"AXPress"]};
+    NSDictionary *image = @{@"AXRole":@"AXImage", @"AXEnabled":@YES, @"actions":@[@"AXPress"]};
+    NSDictionary *ordinary = scanned(@[label, button, image, @{@"AXRole":@"AXImage"},
+        @{@"AXRole":@"AXButton", @"AXEnabled":@NO, @"actions":@[@"AXPress"]},
+        @{@"AXRole":@"AXSwitch", @"AXTitle":@"Named switch"}, @{@"AXRole":@"AXGroup"}]);
+    assert([ordinary[@"icon_evidence"] count] == 0);
+    NSDictionary *tree = iconScan();
+    assert(![tree[@"partial"] boolValue] && ![tree[@"changed"] boolValue]);
+    assert([tree[@"targets"] count] == 1 && [tree[@"spans"] count] == 1);
+    NSArray *items = tree[@"icon_evidence"];
+    assert(items.count == 7 && [items[0][@"context"] isEqual:items[2][@"context"]]);
+    assert([items[1][@"role"] isEqual:@"AXButton"] && [items[2][@"role"] isEqual:@"AXImage"]);
+    for (NSDictionary *item in items) assert(!item[@"label"] && !item[@"id"]);
+    for (NSUInteger i = 3; i < items.count; i++) {
+        assert([items[i][@"role"] isEqual:@"blocker"] && [items[i] count] == 3);
+        assert([items[i][@"context"] isEqual:items[0][@"context"]]);
+    }
+    NSMutableArray *dense = [NSMutableArray new];
+    for (int i = 0; i < 513; i++) [dense addObject:@{@"AXRole":@"AXGroup"}];
+    scanned(dense);
+    NSDictionary *capped = iconScan();
+    assert([capped[@"partial"] boolValue] && [capped[@"icon_evidence"] count] == 512);
+    scanned(@[button, @{@"AXRole":@"AXImage", @"actionError":@YES}]);
+    assert([iconScan()[@"partial"] boolValue]);
+    scanned(@[button, @{@"AXRole":@"AXButton", @"silent":@"AXTitle"}]);
+    assert([iconScan()[@"changed"] boolValue]);
+}
 static void checkScanLimits(void) {
     accessibilityGranted = true;
+    checkIcons();
     checkProgress();
     checkPickedWindow();
     NSMutableArray *items = [NSMutableArray array];

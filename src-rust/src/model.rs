@@ -169,6 +169,10 @@ pub struct Frame {
     /// Noninteractive Accessibility evidence. Never part of the planner or action index.
     #[serde(skip)]
     pub scene_signals: Vec<Target>,
+    /// Only the pinned icon scan fills these unnamed controls and static text
+    /// bounds. Context is a scan-local pane number, never an action ID.
+    #[serde(skip)]
+    pub icon_evidence: Vec<Target>,
 }
 pub(crate) static ELAPSED_LABEL: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| {

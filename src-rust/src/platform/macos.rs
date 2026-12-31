@@ -94,6 +94,7 @@ extern "C" {
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> i32;
+    fn rd_icon_ax(pid: i32, x: f64, y: f64, w: f64, h: f64) -> *mut c_char;
     fn rd_ax(
         pid: i32,
         x: f64,
@@ -185,6 +186,7 @@ struct Tree {
     unread: bool,
     application_as_window: bool,
     scene_signals: Vec<Target>,
+    icon_evidence: Vec<Target>,
 }
 impl Tree {
     /// A failed read is never a complete, empty window without a password field.
@@ -242,6 +244,7 @@ enum Scan<'a> {
     },
     AccessibilityOnly,
     Monitor,
+    Icons,
     Picked(&'a WindowInfo),
 }
 
@@ -356,16 +359,20 @@ fn tree(win: &WindowInfo, scan: Scan<'_>) -> Result<(Tree, f64)> {
     let b = win.bounds;
     let now = Instant::now();
     let raw = unsafe {
-        rd_ax(
-            win.pid as i32,
-            b.x,
-            b.y,
-            b.w,
-            b.h,
-            std::ptr::null(),
-            matches!(scan, Scan::Monitor),
-            picked,
-        )
+        if matches!(scan, Scan::Icons) {
+            rd_icon_ax(win.pid as i32, b.x, b.y, b.w, b.h)
+        } else {
+            rd_ax(
+                win.pid as i32,
+                b.x,
+                b.y,
+                b.w,
+                b.h,
+                std::ptr::null(),
+                matches!(scan, Scan::Monitor),
+                picked,
+            )
+        }
     };
     let result = if raw.is_null() {
         ensure!(
@@ -697,6 +704,7 @@ impl Native {
         frame.x_page = ax.x_page;
         frame.targets = ax.targets;
         frame.scene_signals = ax.scene_signals;
+        frame.icon_evidence = ax.icon_evidence;
         frame.spans = ax.spans;
         frame.field_values = ax.values;
         frame.blank_textedit = ax.blank_textedit;
@@ -744,6 +752,7 @@ impl Native {
                 frame.x_page = retry.x_page;
                 frame.targets = retry.targets;
                 frame.scene_signals = retry.scene_signals;
+                frame.icon_evidence = retry.icon_evidence;
                 frame.spans = retry.spans;
                 frame.field_values = retry.values;
                 frame.blank_textedit = retry.blank_textedit;
@@ -788,7 +797,7 @@ impl Native {
             // Do not copy nearby (possibly off-window) labels into controls.
             // The read path checks the full scan before selecting visible text.
             ensure!(
-                !ax.unread && (!matches!(scan, Scan::Monitor) || ax.bounds.valid()),
+                !ax.unread && (!matches!(scan, Scan::Monitor | Scan::Icons) || ax.bounds.valid()),
                 super::AX_UNAVAILABLE
             );
         } else {
@@ -1412,6 +1421,12 @@ impl DesktopDriver for Native {
     }
     fn observe_accessibility(&self) -> Result<Frame> {
         self.read_window(Scan::AccessibilityOnly, None)
+    }
+    fn observe_icons(&self, front: (u32, u64)) -> Result<Frame> {
+        let _guard = SCAN.lock().unwrap();
+        let expected = top()?;
+        ensure!((expected.pid, expected.id) == front, "{WINDOW_CHANGED}");
+        self.scan_window(Scan::Icons, None, Some(&expected), 0, false)
     }
     fn observe_monitor(&self, front: (u32, u64)) -> Result<Frame> {
         // Another scan may have held the lock while the user switched apps.

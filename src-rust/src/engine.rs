@@ -1048,6 +1048,7 @@ fn needs_initial_screen(goal: &str, planning: &PlanningContext) -> bool {
             )
     });
     if chat
+        || screen_map::relative_description(goal)
         || planning.conversation
         || small_talk(&text)
         || discovery::web_task(goal)
@@ -1255,7 +1256,10 @@ pub(crate) fn local_route(goal: &str) -> Option<(Lane, bool)> {
     if discovery::web_task(goal) {
         return Some((Lane::FirecrawlResearch, false));
     }
-    if plain_question(goal) || crate::controls::image_instructions(goal) {
+    if screen_map::relative_description(goal)
+        || plain_question(goal)
+        || crate::controls::image_instructions(goal)
+    {
         return Some((Lane::VoiceAnswerOnly, false));
     }
     if looks_like_desktop_nav(goal) {
@@ -3390,6 +3394,7 @@ impl Runtime {
         .filter(|w| crate::navigation::app_plan(&w.request).is_some());
         let understood = if !local_voice
             && direct.is_none()
+            && !screen_map::relative_description(said)
             && origin != Origin::Mcp
             && lane_bound
             && named_plan.is_none()

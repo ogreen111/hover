@@ -17,11 +17,73 @@ pub(super) enum Query {
         coach: bool,
     },
     Group(&'static str),
+    Relative {
+        label: String,
+        side: &'static str,
+        region: String,
+        button: bool,
+    },
     Find {
         label: String,
         role: String,
         region: String,
     },
+}
+
+static RELATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)^(?:the\s+)?(icon|button)\s+(?:to\s+the\s+)?(right\s+of|left\s+of|above|below|under)\b(.*)$").unwrap()
+});
+
+// A reference alone is neither a lookup nor permission to inspect the screen.
+pub(super) fn relative_description(text: &str) -> bool {
+    RELATION.is_match(crate::utterance::core(text))
+}
+
+pub(super) fn relative(text: &str) -> Option<Result<Query, &'static str>> {
+    static ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^([\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}?)",
+            r"(?: (?:in|at) (?:the )?((?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)|center))?$"
+        )).unwrap()
+    });
+    let lower = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let request = [
+        "point to ",
+        "where is ",
+        "where's ",
+        "where’s ",
+        "highlight ",
+        "show me ",
+    ]
+    .iter()
+    .find_map(|lead| lower.strip_prefix(lead))?;
+    let m = RELATION.captures(request)?;
+    let Some(anchor) = ANCHOR.captures(m[3].trim()) else {
+        return Some(Err("Specify one visible text label."));
+    };
+    if anchor[1]
+        .split_whitespace()
+        .any(|word| matches!(word, "and" | "then" | "click" | "press" | "launch" | "tap"))
+    {
+        return Some(Err("Ask for one icon without additional actions."));
+    }
+    Some(Ok(Query::Relative {
+        label: anchor[1].trim().into(),
+        side: match &m[2] {
+            "right of" => "right of",
+            "left of" => "left of",
+            "above" => "above",
+            _ => "below",
+        },
+        region: anchor
+            .get(2)
+            .map_or(String::new(), |v| v.as_str().replace('-', " ")),
+        button: &m[1] == "button",
+    }))
 }
 
 pub(super) fn parse(text: &str) -> Option<Query> {
@@ -122,8 +184,131 @@ fn anchor(f: &Frame, t: &Target, wanted: &str) -> Option<Rect> {
         .then_some(span.rect)
 }
 
+fn adjacent(anchor: Rect, icon: Rect, side: &str) -> bool {
+    let (x, y) = anchor.center();
+    let (ix, iy) = icon.center();
+    let (gap, aligned) = match side {
+        "right of" => (
+            icon.x - anchor.x - anchor.w,
+            (iy - y).abs() <= anchor.h.min(icon.h) / 2.,
+        ),
+        "left of" => (
+            anchor.x - icon.x - icon.w,
+            (iy - y).abs() <= anchor.h.min(icon.h) / 2.,
+        ),
+        "above" => (
+            anchor.y - icon.y - icon.h,
+            (ix - x).abs() <= anchor.w.min(icon.w) / 2.,
+        ),
+        "below" => (
+            icon.y - anchor.y - anchor.h,
+            (ix - x).abs() <= anchor.w.min(icon.w) / 2.,
+        ),
+        _ => return false,
+    };
+    aligned && (0.0..=80.0).contains(&gap)
+}
+
+fn relative_read<'a>(
+    f: &'a Frame,
+    label: &str,
+    side: &'static str,
+    region: &str,
+    button: bool,
+) -> Result<Vec<Reading<'a>>> {
+    let bounds = f.window.bounds;
+    let visible = |r: Rect| {
+        r.valid()
+            && bounds.contains((r.x, r.y))
+            && r.x + r.w <= bounds.x + bounds.w
+            && r.y + r.h <= bounds.y + bounds.h
+    };
+    let mut spans = f
+        .spans
+        .iter()
+        .filter(|s| s.text.trim().to_lowercase() == label && visible(s.rect));
+    let Some(span) = spans.next() else {
+        return Ok(vec![]);
+    };
+    ensure!(
+        spans.next().is_none() && !guard::injected(&span.text),
+        "Use one unique visible label."
+    );
+    let mut anchors = f
+        .icon_evidence
+        .iter()
+        .filter(|t| t.role == "AXStaticText" && t.rect == span.rect);
+    let Some(anchor) = anchors.next() else {
+        return Ok(vec![]);
+    };
+    ensure!(
+        anchors.next().is_none()
+            && !anchor.context.is_empty()
+            && !anchor.protected
+            && !anchor.editable,
+        "Cannot confirm the label's pane."
+    );
+    let mut matches = f.icon_evidence.iter().filter(|t| {
+        (t.role == "AXButton" || (!button && t.role == "AXImage"))
+            && t.label.is_empty()
+            && t.id.is_empty()
+            && !t.protected
+            && !t.editable
+            && visible(t.rect)
+            && t.context == anchor.context
+            && f.document
+                .is_none_or(|d| d.contains(span.rect.center()) == d.contains(t.rect.center()))
+            && adjacent(span.rect, t.rect, side)
+            && (region.is_empty() || position(bounds, t.rect) == region)
+    });
+    let Some(target) = matches.next() else {
+        return Ok(vec![]);
+    };
+    ensure!(
+        matches.next().is_none(),
+        "More than one icon there. Add an area."
+    );
+    // Consider all siblings, including candidates outside the requested region.
+    // Any overlap with the box enclosing the pair makes adjacency uncertain.
+    let a = anchor.rect;
+    let b = target.rect;
+    let blocked = f.icon_evidence.iter().any(|other| {
+        if other.context != anchor.context
+            || std::ptr::eq(other, anchor)
+            || std::ptr::eq(other, target)
+        {
+            return false;
+        }
+        let r = other.rect;
+        !r.valid()
+            || (r.x < (a.x + a.w).max(b.x + b.w)
+                && r.x + r.w > a.x.min(b.x)
+                && r.y < (a.y + a.h).max(b.y + b.h)
+                && r.y + r.h > a.y.min(b.y))
+    });
+    ensure!(
+        !blocked,
+        "Cannot confirm an adjacent icon. Nothing clicked."
+    );
+    Ok(vec![Reading {
+        target,
+        role: side,
+        area: position(bounds, target.rect),
+        anchor: Some(span.rect),
+    }])
+}
+
 impl Query {
     pub(super) fn read<'a>(&self, f: &'a Frame) -> Result<Vec<Reading<'a>>> {
+        if let Self::Relative {
+            label,
+            side,
+            region,
+            button,
+        } = self
+        {
+            return relative_read(f, label, side, region, *button);
+        }
         let mut readings = Vec::new();
         for t in &f.targets {
             let Some((kind, area)) = layout::describe(t, f.window.bounds, f.document) else {
@@ -131,6 +316,7 @@ impl Query {
             };
             let mut nearby = None;
             match self {
+                Self::Relative { .. } => unreachable!(),
                 Self::All | Self::Plan { .. } => {}
                 Self::Group(role) if !matches_role(kind, role) => continue,
                 Self::Group(_) => {}
@@ -177,11 +363,12 @@ impl Query {
     }
 
     pub(super) fn is_find(&self) -> bool {
-        matches!(self, Self::Find { .. })
+        matches!(self, Self::Find { .. } | Self::Relative { .. })
     }
 
     pub(super) fn validate(&self, redactor: &guard::Redactor) -> Result<()> {
         if let Self::Find { label, .. }
+        | Self::Relative { label, .. }
         | Self::Plan {
             goal: Goal::Named { label, .. },
             ..
@@ -236,4 +423,66 @@ pub(super) fn summary(readings: &[Reading<'_>]) -> String {
         lines.push(format!("{area} ({items})"));
     }
     format!("Visible controls by location. {}.", lines.join(". "))
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn phase149_relations_are_aligned_and_bounded() {
+        let anchor = Rect {
+            x: 100.,
+            y: 100.,
+            w: 40.,
+            h: 40.,
+        };
+        for (side, dx, dy) in [
+            ("right of", 1., 0.),
+            ("left of", -1., 0.),
+            ("above", 0., -1.),
+            ("below", 0., 1.),
+        ] {
+            let at = |gap, drift| Rect {
+                x: 100. + dx * (40. + gap) + dy * drift,
+                y: 100. + dy * (40. + gap) + dx * drift,
+                ..anchor
+            };
+            assert!(adjacent(anchor, at(80., 0.), side));
+            assert!(!adjacent(anchor, at(81., 0.), side));
+            assert!(!adjacent(anchor, at(-1., 0.), side));
+            assert!(!adjacent(anchor, at(5., 21.), side));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phase149_requires_a_lookup_before_claiming_a_conversation() {
+    assert!(matches!(
+        super::tasks::parse("On this site show me the icon under Status"),
+        Some(super::tasks::Task::Site { discover: true, .. })
+    ));
+    assert!(super::discovery::web_task(
+        "Search the web for the icon above Status"
+    ));
+    for text in [
+        "The button below the chart isn't working.",
+        "The icon above is broken, why?",
+        "the icon under Status in the top right",
+        "icon left of Total",
+    ] {
+        assert!(relative(crate::utterance::core(text)).is_none(), "{text}");
+        for voice in [true, false] {
+            let preview = super::preview::preview(
+                text,
+                super::preview::Context {
+                    voice,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(preview.route, "lane.answer", "{text}");
+            assert!(!preview.reads_screen, "{text}");
+        }
+    }
 }

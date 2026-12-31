@@ -1116,3 +1116,9 @@ When **Change or Go back** appears, type “Go back” or “Undo that step” u
 This option lasts up to 45 seconds after the first action in a typed local Safety run. It requires one reviewed Finder toolbar Forward click between two distinct folder titles in the same window. The English Back and Forward buttons must form a pair with only Forward enabled before the click and only Back enabled afterward. Missing native evidence, ambiguous controls, editable fields (including a visible editable Search field) or a changed window prevent the return. Use one request by itself. “Go back, please.” is accepted. “Go back and click Share” is refused.
 
 Hover keeps only in-memory fingerprints for this comparison. Two fresh Accessibility reads must match the original visible state. A match cannot establish file contents, hidden state or changes on disk. Hover never retries Back, sends Command-Z, presses Escape or dismisses a sheet for this request.
+
+### Phase 149 — Point to an unnamed icon
+
+On Mac in Safety mode, try “Where’s the icon right of Downloads?”, “Point to the button left of Total” or “Show me the icon under Status in the top right”. You can also say “above” or “below”. Use the exact visible text. Start with “Point to”, “Where is”, “Where’s”, “Highlight” or “Show me”. An area narrows the icon search, but Hover won’t skip over another visible item to reach it.
+
+Hover checks the active window twice through Accessibility. The text and the enabled, unnamed button or pressable image must share a parent and align within 80 points. Separate groups, duplicate labels, moving controls and ambiguous matches can prevent a highlight. Hover points without clicking or guessing what the icon does. This lookup uses no window images. The icon stays out of the click index and planner.

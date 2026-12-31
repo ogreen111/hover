@@ -637,22 +637,26 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     }))
 }
 
+pub(in crate::engine) fn map_query(query: Query) -> Task {
+    Task::Guide(Guide {
+        app: None,
+        label: None,
+        region: String::new(),
+        watch: Watch::Off,
+        next: Default::default(),
+        alternative: None,
+        then_find: None,
+        point_when: None,
+        visual: false,
+        disappears: false,
+        successor: None,
+        query,
+    })
+}
+
 pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
     if let Some(query) = screen_map::parse(text) {
-        return Some(Task::Guide(Guide {
-            app: None,
-            label: None,
-            region: String::new(),
-            watch: Watch::Off,
-            next: Default::default(),
-            alternative: None,
-            then_find: None,
-            point_when: None,
-            visual: false,
-            disappears: false,
-            successor: None,
-            query,
-        }));
+        return Some(map_query(query));
     }
     static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -756,6 +760,11 @@ impl Run<'_> {
         mut guide: Guide,
     ) -> Result<Value> {
         guide.query.validate(&c.k.redactor)?;
+        let icons = matches!(guide.query, Query::Relative { .. });
+        ensure!(
+            !icons || self.engine.device.supports().platform == "macos",
+            "Finding unnamed icons requires Mac Accessibility."
+        );
         for label in guide.label.iter().chain(guide.next.iter().map(|(label, _)| label)).chain(&guide.alternative).chain(&guide.successor) {
             ensure!(
                 !c.k.redactor.secret(label) && !guard::injected(label),
@@ -1064,7 +1073,8 @@ impl Run<'_> {
         // A sparse window may lose its OCR supplement when a control appears.
         // Use one pinned native source throughout a scoped Mac watch.
         let accepts_area = timed_watch || !guide.region.is_empty();
-        let native_watch = timed_watch
+        let native_watch = icons
+            || timed_watch
             || (watching
                 && !guide.region.is_empty()
                 && self.engine.device.supports().platform == "macos");
@@ -1101,7 +1111,7 @@ impl Run<'_> {
                     self.update_progress("watching", "Resuming. Rechecking the same window.");
                 }
             }
-            if watching {
+            if watching || icons {
                 match tokio::time::timeout_at(deadline.into(), self.ready()).await {
                     Ok(result) => result?,
                     Err(_) => break,
@@ -1143,7 +1153,11 @@ impl Run<'_> {
                 let front = expected.context("Cannot verify the active window.")?;
                 let device = self.engine.device.clone();
                 let frame = tokio::task::spawn_blocking(move || {
-                    let frame = device.observe_monitor(front);
+                    let frame = if icons {
+                        device.observe_icons(front)
+                    } else {
+                        device.observe_monitor(front)
+                    };
                     device.release_capture();
                     ensure!(
                         device.observe_front_window() == Some(front),
@@ -1216,6 +1230,12 @@ impl Run<'_> {
                     "Text recognition unavailable on this page. Watch for a named control instead."
                 );
             }
+            if icons {
+                ensure!(
+                    f.source == "Accessibility" && !c.k.redactor.secret(&f.all_text()),
+                    "Cannot safely verify the icon."
+                );
+            }
             if native_watch {
                 verify_web_area(&f)?;
                 ensure!(
@@ -1223,12 +1243,12 @@ impl Run<'_> {
                     "Close the dialog or sheet and try again."
                 );
             }
-            if watching {
+            if watching || icons {
                 let device = self.engine.device.clone();
                 let window = f.window.clone();
                 tokio::task::spawn_blocking(move || {
                     device.check_dialog(&window)?;
-                    if text_watch {
+                    if text_watch || icons {
                         ensure!(
                             device.observe_front_window() == Some((window.pid, window.id)),
                             "Focus changed. Watch stopped."
@@ -1635,6 +1655,22 @@ impl Run<'_> {
                         }
                         if guide.query.is_find() {
                             let (rect, role, area, evidence) = screen_map::point(&items);
+                            if icons {
+                                ensure!(
+                                    self.engine.prefs.read().unwrap().screen,
+                                    "Screen access disabled."
+                                );
+                                // Geometry goes only to the transient overlay, never the journal.
+                                self.engine.event(
+                                    "icon_point",
+                                    json!({"req_id":self.id,"phase":"point","rect":rect}),
+                                );
+                                self.report(2, 2, "running", "Icon located");
+                                return Ok(
+                                    json!({"verified":true,"located":true,"executed":false,"area":area,
+                                    "answer":format!("Look {role} the label in the {area}. Nothing clicked.")}),
+                                );
+                            }
                             let answer = if evidence == "nearby_label" {
                                 format!("A {role} is near the matching label in the {area}. Nothing clicked.")
                             } else {
@@ -1715,7 +1751,7 @@ impl Run<'_> {
                 .await;
                 continue;
             }
-            if attempt == 2 {
+            if attempt == 2 || (icons && attempt == 1) {
                 break;
             }
             self.report(

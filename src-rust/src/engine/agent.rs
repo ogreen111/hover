@@ -1663,6 +1663,7 @@ impl Run<'_> {
                     browser_alert: f.browser_alert,
                     controls_capped: f.controls_capped,
                     scene_signals: Vec::new(),
+                    icon_evidence: Vec::new(),
                     jpeg: if c.p.pixels && !area_pending {
                         f.jpeg.clone()
                     } else {

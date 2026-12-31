@@ -539,6 +539,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_accessibility(&self) -> Result<Frame> {
         anyhow::bail!("Read screen via Accessibility is available on Mac only.")
     }
+    fn observe_icons(&self, front: (u32, u64)) -> Result<Frame> {
+        self.observe_monitor(front)
+    }
     fn observe_monitor(&self, _front: (u32, u64)) -> Result<Frame> {
         if self.supports().platform == "macos" {
             self.observe_accessibility()

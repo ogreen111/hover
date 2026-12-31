@@ -1686,7 +1686,7 @@ char *rd_browser_executable(const char *bundle) {
         return executable ? encoded(@[executable]) : NULL;
     }
 }
-static NSArray *readAttributes(AXUIElementRef e) {
+static NSArray *attributeNames(void) {
     static NSArray *names;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1695,8 +1695,11 @@ static NSArray *readAttributes(AXUIElementRef e) {
           @"AXEnabled", @"AXChildren", @"AXHelp", @"AXPlaceholderValue", @"AXURL"
       ];
     });
+    return names;
+}
+static NSArray *readAttributes(AXUIElementRef e) {
     CFArrayRef values = NULL;
-    if (AXUIElementCopyMultipleAttributeValues(e, (__bridge CFArrayRef)names, 0, &values) != kAXErrorSuccess)
+    if (AXUIElementCopyMultipleAttributeValues(e, (__bridge CFArrayRef)attributeNames(), 0, &values) != kAXErrorSuccess)
         return nil;
     return CFBridgingRelease(values);
 }
@@ -1888,7 +1891,7 @@ static NSString *progressContext(NSArray *values) {
     return @"progress:75";
 }
 
-char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked) {
+static char *scanAX(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked, bool icons) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
             return NULL;
@@ -1990,6 +1993,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             ]];
         });
         NSMutableArray *signals = [NSMutableArray new];
+        // The traversal number of the immediate parent is local to this scan.
+        // Requiring siblings keeps evidence from crossing panes or nested groups.
+        NSMutableArray *parents = icons ? [NSMutableArray arrayWithObject:@0] : nil;
+        NSMutableArray *evidence = [NSMutableArray new];
+        int actionReads = 0;
         int progressReads = 0;
         CGRect cullBounds = CGRectInset(bounds, -40, -40);
         NSMutableArray *stack = [NSMutableArray arrayWithObject:win], *targets = [NSMutableArray new],
@@ -2012,7 +2020,10 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         while (stack.count > 0 && ++count <= 4000 && CFAbsoluteTimeGetCurrent() - start < .7) {
             id obj = stack.lastObject;
             [stack removeLastObject];
-            NSArray *v = readAttributes((__bridge AXUIElementRef)obj);
+            NSNumber *parent = parents.lastObject;
+            [parents removeLastObject];
+            NSArray *v = icons ? readTogether((__bridge AXUIElementRef)obj, attributeNames())
+                               : readAttributes((__bridge AXUIElementRef)obj);
             if (v.count < 11) {
                 // A view may replace its children while the tree is being read.
                 // Missing elements cannot prove that a control disappeared.
@@ -2123,6 +2134,26 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 } else if ([sceneRoles containsObject:signal] && (!text || (label.length && label.length <= 48)))
                     [signals addObject:@{@"role":signal, @"rect":box(r), @"label":text ? label : @""}];
             }
+            if (icons && visible && parent.integerValue != 0) {
+                // Retain only sibling geometry for anything that cannot be selected.
+                // A clipped, named, disabled or decorative view can still intervene.
+                if (evidence.count >= 512) { dropped = YES; break; }
+                BOOL inside = CGRectContainsRect(bounds, r);
+                BOOL keep = inside && [role isEqual:@"AXStaticText"] && label.length;
+                if (inside && !label.length && ([role isEqual:@"AXButton"] || [role isEqual:@"AXImage"]) &&
+                    [controlRole(role, validText(v[1])) isEqual:role] && ![v[7] isEqual:@NO]) {
+                    if (++actionReads > 64) { dropped = YES; break; }
+                    CFArrayRef raw = NULL;
+                    AXError status = AXUIElementCopyActionNames((__bridge AXUIElementRef)obj, &raw);
+                    NSArray *actions = CFBridgingRelease(raw);
+                    if (status != kAXErrorSuccess || !actions) dropped = YES;
+                    if ([actions containsObject:@"AXPress"]) {
+                        if (![v[7] isEqual:@YES]) dropped = YES;
+                        else keep = YES;
+                    }
+                }
+                [evidence addObject:@{@"role":keep ? role : @"blocker", @"rect":box(r), @"context":parent.stringValue}];
+            }
             if ([controls containsObject:role] && visible &&
                 !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
                 targets.count < 240) {
@@ -2143,9 +2174,10 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                                           !CGRectIntersectsRect(cullBounds, r);
                 if (!offscreenLeafGroup) {
                     for (id child in [v[8] reverseObjectEnumerator]) {
-                        if (stack.count < 6000)
+                        if (stack.count < 6000) {
                             [stack addObject:child];
-                        else
+                            if (icons) [parents addObject:@(count)];
+                        } else
                             dropped = YES;
                     }
                 }
@@ -2157,6 +2189,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"title" : validText(attribute((__bridge AXUIElementRef)win, @"AXTitle")),
             @"targets" : targets,
             @"scene_signals" : signals,
+            @"icon_evidence" : evidence,
             @"document" : document ?: NSNull.null,
             @"page_digest" : pageDigest,
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
@@ -2172,6 +2205,14 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"many_controls" : targets.count >= 240 ? @YES : @NO
         });
     }
+}
+
+char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked) {
+    return scanAX(pid, x, y, w, h, expectedPost, monitor, picked, false);
+}
+
+char *rd_icon_ax(int pid, double x, double y, double w, double h) {
+    return scanAX(pid, x, y, w, h, NULL, true, false, true);
 }
 
 // One application window, screen pixels only. A new task cannot inherit an old frame.

@@ -837,6 +837,12 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                 retire_overlay(app, 3500);
             }
         }
+        "icon_point" => {
+            if let Ok(rect) = serde_json::from_value::<Rect>(payload["rect"].clone()) {
+                show_target(app, rect, &payload);
+            }
+            return;
+        }
         "step" | "target" if OVERLAY => {
             if let Ok(rect) = serde_json::from_value::<Rect>(payload["rect"].clone()) {
                 show_target(app, rect, &payload);

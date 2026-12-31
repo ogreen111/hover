@@ -244,6 +244,13 @@ fn check_fields(request: &str) -> Task {
 }
 
 pub(super) fn parse(text: &str) -> Option<Task> {
+    if let Some(query) = screen_map::relative(crate::utterance::core(text)) {
+        return Some(match query {
+            Ok(query) if !text.contains(char::is_control) => explicit::spatial::map_query(query),
+            Ok(_) => Task::Invalid("Ask on one line."),
+            Err(message) => Task::Invalid(message),
+        });
+    }
     if let Some(task) = markers::parse(text)
         .or_else(|| gesture::parse(text))
         .or_else(|| navigate::parse(text))
