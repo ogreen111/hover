@@ -702,13 +702,15 @@ function activeMonitor() {
 }
 let monitorSelection = null
 let areaWatch = null
-function localVoiceWatch() {
+function localVoiceWatch(allowPending = false) {
   const monitor = activeMonitor()
+  const pending = allowPending && areaWatch?.pending && areaWatch.id === currentReq
   const visual = monitor?.visual === true && state.prefs.pixels &&
-    ['Visual changes', 'First visual change', 'Quiet'].includes(monitor.watchMode)
+    ['Visual changes', 'First visual change', 'Quiet'].includes(monitor.watchMode || (pending && areaWatch.watchMode))
   if (!(visual || (monitor?.layout === true && monitor.watchState)) ||
       monitor.req_id !== currentReq || connected || voiceStarting || preferenceChange ||
       state.mode !== 'drive' || !state.prefs.local_only || !state.prefs.screen || !plan.watchSeconds()) return null
+  if (pending && (!monitor.areaRevision || areaWatch.revision === monitor.areaRevision)) return areaWatch
   return areaWatch?.id === currentReq && areaWatch.target === monitor.watchState && !areaWatch.pending &&
     areaWatch.revision === monitor.areaRevision && areaWatch.watchMode === monitor.watchMode ? areaWatch : null
 }
@@ -2443,9 +2445,9 @@ async function init() {
       queued: (watch, kind) => markMonitorPending(watch, kind),
       run: (goal, aloud, options) => protect(null, () => run('', '', { goal, aloud, ...options })),
       ready: () => {
-        if (areaWatch?.pending && activeMonitor())
-          return { error: 'Updating watch. Use the console Stop button to cancel.' }
-        const watch = localVoiceWatch()
+        const watch = localVoiceWatch(true)
+        if (watch?.pending) return { mic: state.prefs.mic, settings: state.settings_id, watch,
+          label: 'Updating this watch · Say Stop only, or use the console Stop button immediately.' }
         if (watch) return { mic: state.prefs.mic, settings: state.settings_id, watch,
           label: 'This watch only · ' + (watch.watchMode || watch.target) +
             ' · Ask for status, watch the center or whole window instead' +

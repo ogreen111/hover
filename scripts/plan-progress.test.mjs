@@ -1763,6 +1763,9 @@ test('reviewed visual and quiet commands require a verified current watch with i
     ui.state.prefs.pixels = true
     ui.markMonitorPending(link, 'area')
     assert.equal(ui.localVoiceWatch(), null)
+    assert.equal(ui.localVoiceWatch(true), link)
+    ui.updatePlan('plan_progress', { ...offer, watchMode: undefined, areaRevision: undefined })
+    assert.equal(ui.localVoiceWatch(true), link)
     assert.equal(ui.answer.textContent, 'Updating watch area…')
   }
 })
@@ -1872,4 +1875,54 @@ test('phase157 halting a visual point shows Stopped once without Edit or replay'
   assert.equal(ui.pendingPreview, null)
   assert.equal(ui.lastRequest?.goal, undefined)
   assert.equal(ui.submitted, null)
+})
+
+test('phase158 only reviewed Stop keeps the original watch revision through a change', async t => {
+  const { localVoice } = await import('../public/local-voice.js')
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', prefs: { local_only: true, screen: true } })
+  const fields = {}, calls = []
+  const field = id => fields[id] ??= { value: '', showModal() { this.open = true }, close() { this.open = false } }
+  globalThis.document = { getElementById: field, addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  let settings = 'device'
+  localVoice({
+    ready: () => {
+      const watch = ui.localVoiceWatch(true)
+      return { watch, settings, label: watch?.pending ? 'Updating' : watch?.target }
+    },
+    run: () => assert.fail('watch transcript reached the planner'),
+    notify() {},
+    send: async (op, data) => { calls.push([op, data]); return { answer: 'Watch stopped.' } },
+  })
+  const open = () => field('local-open').onclick()
+  const submit = goal => {
+    field('local-transcript').value = goal
+    return field('local-submit').onclick()
+  }
+  const offer = revision => ui.updatePlan('plan_progress', { ...stateWatch, areaRevision: revision, watchState: revision })
+  offer('9-0')
+  open()
+  ui.markMonitorPending(ui.localVoiceWatch(), 'state')
+  await submit('Stop then click')
+  await submit('What are you watching?')
+  assert.equal(calls.length, 0)
+  await submit('Stop')
+  assert.deepEqual(calls.pop(), ['local_voice_watch', { id: stateWatch.req_id, revision: '9-0', settings, goal: 'Stop' }])
+  open()
+  offer('9-1')
+  await submit('Watch the center instead')
+  settings = 'changed'
+  await submit('Stop')
+  settings = 'device'
+  assert.equal(calls.length, 0)
+  await submit('Stop the watch.')
+  assert.deepEqual(calls.pop(), ['local_voice_watch', { id: stateWatch.req_id, revision: '9-0', settings, goal: 'Stop the watch.' }])
+  open()
+  offer('13-0')
+  await submit('Stop')
+  ui.plan.watchSeconds = () => 0
+  await submit('Stop')
+  assert.equal(calls.length, 0)
 })

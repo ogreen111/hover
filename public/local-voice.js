@@ -79,7 +79,7 @@ export function localVoice({ send, ready, run, notify, queued }) {
   const status = get('status'), submit = get('submit'), stop = get('silence')
   const synth = window.speechSynthesis
   const auto = get('auto'), follow = get('follow'), hold = get('hold')
-  let active, speaking, pending, previous, destination, watch, finish
+  let active, speaking, pending, previous, destination, watch, stopOnly, finish
   function usesReceipt() {
     const goal = text.value.trim()
     return finish && (!goal || /^(did that work|what changed)[?.!]*$/i.test(goal) ||
@@ -138,6 +138,7 @@ export function localVoice({ send, ready, run, notify, queued }) {
     silence()
     destination = check.settings
     watch = check.watch
+    stopOnly = !!watch?.pending
     finish = check.finish
     auto.disabled = !!watch || !!finish
     if (watch || finish) auto.checked = false
@@ -232,14 +233,20 @@ export function localVoice({ send, ready, run, notify, queued }) {
     const check = ready()
     if (check.error) return reset(check.error)
     if (check.finish !== finish) return reset('Window receipt changed. Close and reopen Local Voice.')
-    if (check.watch !== watch) return reset('Watch changed. Close and reopen Local Voice.')
+    const goal = text.value.trim()
+    // Never rebind a reviewed transcript. Send the captured revision for Rust to verify.
+    const stop = watch && /^(?:stop|stop watching|stop the watch)[.!?]*$/i.test(goal)
+    const sameTicket = stop && check.watch?.id === watch.id && watch.retired?.has(watch.revision) &&
+      check.watch.retired === watch.retired && /^[0-9]+-[0-9]+$/.test(watch.revision) &&
+      watch.revision.split('-')[0] === check.watch.revision.split('-')[0]
+    if ((check.watch !== watch && !sameTicket) || ((stopOnly || watch?.pending) && !stop))
+      return reset('Watch changed. Close and reopen Local Voice.')
     if (check.settings !== destination) return reset('Settings changed. Close and reopen Local Voice.')
     if (follow.checked && !valid(check)) return reset('Follow-up expired. Close and reopen Local Voice.')
-    if (destinationLabel(check) !== get('destination').textContent) {
+    if (!stop && destinationLabel(check) !== get('destination').textContent) {
       get('destination').textContent = destinationLabel(check)
       return reset('Settings changed. Check where your request will go.')
     }
-    const goal = text.value.trim()
     const aloud = get('aloud').checked
     if (watch) {
       const original = watch

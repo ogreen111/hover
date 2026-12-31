@@ -265,6 +265,14 @@ test('reviewed Local Voice transcripts stay linked to the watch captured before 
   assert.equal(field('voice').open, false)
   assert.equal(field('transcript').value, '')
   assert.deepEqual(calls, [])
+  const retired = new Set()
+  watch = { id: 'a', revision: '5-0', retired }
+  await record('Stop')
+  retired.add('5-0')
+  watch = { id: 'a', revision: '5-1', retired }
+  await field('submit').onclick()
+  assert.deepEqual(calls, [['local_voice_watch', { id: 'a', revision: '5-0', settings: 'device', goal: 'Stop' }]])
+  assert.deepEqual(notices, [])
 })
 
 test('Phase 151 binds a manually reviewed transcript to one current receipt', async () => {

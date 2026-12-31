@@ -5631,10 +5631,10 @@ async fn phase144_reviewed_transcripts_share_a_verified_watch_only() {
             assert_eq!(reply["queued"], false);
             let change = say(rev, "Watch for sync failure instead.").unwrap();
             assert_eq!(change["queued"], true);
-            assert!(say(rev, "Stop").is_err());
+            assert!(say(rev, "How long is left?").is_err());
             let second = monitor_offer(&events, rev).await;
             let next = second["areaRevision"].as_str().unwrap();
-            assert!(say(rev, "Stop").is_err());
+            assert!(say(rev, "How long is left?").is_err());
             assert!(say(next, "What are you waiting for?").unwrap()["answer"]
                 .as_str()
                 .unwrap()
@@ -6520,10 +6520,10 @@ async fn window_monitor_phase156_reviewed_area_commands_are_scoped_and_single_us
                 let change = say(rev, "Watch the center instead").unwrap();
                 assert_eq!(change["areaChanged"], true);
                 assert_eq!(change["queued"], true);
-                assert!(say(rev, "Stop").is_err());
+                assert!(say(rev, "How long is left?").is_err());
                 let next = monitor_offer(&events, rev).await;
                 let current = next["areaRevision"].as_str().unwrap();
-                assert!(say(rev, "Stop").is_err());
+                assert!(say(rev, "How long is left?").is_err());
                 assert!(say(current, "What are you watching?").unwrap()["answer"]
                     .as_str()
                     .unwrap()
@@ -6593,7 +6593,7 @@ async fn window_monitor_phase156_quiet_redirect_requires_new_motion() {
             // A flat sample stream must not complete on the previous area's movement.
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             assert!(say(current, "How long is left?").is_ok());
-            assert!(say(rev, "Stop").is_err());
+            assert!(say(rev, "How long is left?").is_err());
             say(current, "Stop").unwrap();
         }
     );
@@ -6799,6 +6799,57 @@ async fn phase157_local_voice_stops_between_visual_reads() {
             .unwrap()
             .iter()
             .any(|(k, _)| k == "icon_point"));
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase158_only_stop_survives_an_update_on_the_same_ticket() {
+    for (goal, pending) in [
+        (WAIT_SAVED, true),
+        (WAIT_SAVED, false),
+        (VISUAL_WATCH, true),
+        (QUIET_WINDOW, false),
+    ] {
+        let d = marker_driver(notices(&["Saving"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = true;
+        let settings = signature(rt.preferences());
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .extend((0..24).map(|_| vec![0; 96 * 96 * 3]));
+        let say = |rev: &str, text: &str| rt.local_voice_watch("watch", rev, &settings, text);
+        let (result, ()) =
+            tokio::join!(rt.run("watch".into(), goal.into(), Origin::Local), async {
+                let first = monitor_offer(&events, "").await;
+                let rev = first["areaRevision"].as_str().unwrap();
+                if goal == WAIT_SAVED {
+                    rt.steer_state("watch", rev, "tell me when it says synced").unwrap();
+                } else {
+                    rt.steer_visual_area("watch", rev, "center").unwrap();
+                }
+                if !pending {
+                    monitor_offer(&events, rev).await;
+                }
+                for invalid in ["Stop then click", "How long is left?", "Watch the center instead"] {
+                    assert!(say(rev, invalid).is_err());
+                }
+                let ticket = rev.split_once('-').unwrap().0;
+                for bad in ["0-0", &format!("{ticket}-999"), &format!("{ticket}-00")] {
+                    assert!(say(bad, "Stop").is_err());
+                }
+                assert!(rt.local_voice_watch("watch", rev, "old", "Stop").is_err());
+                assert!(rt.local_voice_watch("other", rev, &settings, "Stop").is_err());
+                let reply = say(rev, "Stop watching!").unwrap();
+                assert_eq!(reply["answer"], "Watch stopped.");
+                assert_eq!(reply["queued"], false);
+                assert_eq!(reply["areaChanged"], false);
+                assert!(say(rev, "How long is left?").is_err());
+            });
+        assert!(result.is_err());
         assert_marker_privacy(&d, &brain, &events);
     }
 }

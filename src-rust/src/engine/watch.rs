@@ -376,7 +376,8 @@ pub(super) enum MonitorChange {
 pub(super) struct AreaOffer {
     ticket: u64,
     id: String,
-    revision: String,
+    generation: u64,
+    updating: bool,
     current: String,
     deadline: Instant,
     state: Option<Condition>,
@@ -439,7 +440,8 @@ impl Runtime {
             .trim_end_matches(['.', '?', '!'])
             .to_ascii_lowercase();
         let mut slot = self.pending_area.lock().unwrap();
-        let offer = self.monitor_offer(&mut slot, id, revision)?;
+        let stop = matches!(command.as_str(), "stop" | "stop watching" | "stop the watch");
+        let offer = self.monitor_offer(&mut slot, id, revision, stop)?;
         let mode = match (offer.state, offer.visual_mode) {
             (Some(state), None) => state.description(),
             (None, Some(mode)) if prefs.pixels && grants.capture => mode,
@@ -451,6 +453,11 @@ impl Runtime {
             .as_nanos()
             .div_ceil(1_000_000_000) as u64;
         ensure!(seconds > 0, "Watch expired.");
+        if stop {
+            // Finish only this ticket, never a newer task or a queued edit.
+            self.lock.finish(offer.ticket);
+            return Ok(json!({"answer":"Watch stopped.","executed":false,"queued":false,"areaChanged":false}));
+        }
         let answer = match command.as_str() {
             "what are you waiting for" | "what are you watching" => {
                 let area = if offer.current.is_empty() {
@@ -461,11 +468,6 @@ impl Runtime {
                 format!("{mode} · {area} · {seconds} seconds left.")
             }
             "how long is left" | "how much time is left" => format!("{seconds} seconds left."),
-            "stop" | "stop watching" | "stop the watch" => {
-                // Finish only this ticket, never a newer task.
-                self.lock.finish(offer.ticket);
-                "Watch stopped.".into()
-            }
             "watch the center instead" | "watch the whole window instead" => {
                 let region = if command == "watch the center instead" { "center" } else { "" };
                 ensure!(offer.current != region, "Choose a different area.");
@@ -506,24 +508,36 @@ impl Runtime {
         slot: &'a mut Option<AreaOffer>,
         id: &str,
         revision: &str,
+        stop: bool,
     ) -> Result<&'a mut AreaOffer> {
         let offer = slot
             .as_mut()
             .context("Wait for a verified layout or visual watch.")?;
+        // Generations start at zero and advance once per published offer.
+        // Only Stop may use an earlier revision from this very same ticket.
+        let generation = revision
+            .split_once('-')
+            .and_then(|(_, n)| n.parse::<u64>().ok())
+            .context("Invalid watch revision.")?;
         ensure!(
             offer.id == id
-                && offer.revision == revision
+                && revision == format!("{}-{generation}", offer.ticket)
+                && generation <= offer.generation
+                && (stop || generation == offer.generation)
                 && self.lock.live(offer.ticket)
                 && Instant::now() < offer.deadline,
             "This watch changed or ended."
         );
-        ensure!(offer.replacement.is_none(), "Wait for the watch to update.");
+        ensure!(
+            stop || (!offer.updating && offer.replacement.is_none()),
+            "Wait for the watch to update."
+        );
         Ok(offer)
     }
 
     fn queue_monitor_change(&self, id: &str, revision: &str, change: MonitorChange) -> Result<()> {
         let mut slot = self.pending_area.lock().unwrap();
-        let offer = self.monitor_offer(&mut slot, id, revision)?;
+        let offer = self.monitor_offer(&mut slot, id, revision, false)?;
         match change {
             MonitorChange::Area(region) => ensure!(offer.current != region, "Choose a different area."),
             MonitorChange::State(target) => ensure!(
@@ -575,17 +589,20 @@ impl AreaSession<'_> {
             if offer.replacement.is_some() {
                 return false;
             }
-            *slot = None;
-            self.generation += 1;
+            if !offer.updating {
+                *slot = None;
+                self.generation += 1;
+            }
         }
         true
     }
 
     pub(super) fn take(&mut self) -> Option<MonitorChange> {
         let mut slot = self.engine.pending_area.lock().unwrap();
-        let offer = slot.as_ref().filter(|o| o.ticket == self.ticket)?;
-        let next = offer.replacement?;
-        *slot = None;
+        let offer = slot.as_mut().filter(|o| o.ticket == self.ticket)?;
+        let next = offer.replacement.take()?;
+        // Keep a Stop-only binding until two fresh readings verify the change.
+        offer.updating = true;
         self.generation += 1;
         Some(next)
     }
@@ -601,17 +618,18 @@ impl AreaSession<'_> {
         if !self.engine.lock.live(self.ticket) || Instant::now() >= self.deadline {
             return None;
         }
-        if let Some(current) = slot.as_ref().filter(|o| o.ticket == self.ticket) {
+        if let Some(current) = slot.as_ref().filter(|o| o.ticket == self.ticket && !o.updating) {
             return current
                 .replacement
                 .is_none()
-                .then(|| current.revision.clone());
+                .then(|| format!("{}-{}", current.ticket, current.generation));
         }
         let revision = format!("{}-{}", self.ticket, self.generation);
         *slot = Some(AreaOffer {
             ticket: self.ticket,
             id: id.to_owned(),
-            revision: revision.clone(),
+            generation: self.generation,
+            updating: false,
             current: region.to_owned(),
             state,
             visual_mode,
@@ -620,4 +638,40 @@ impl AreaSession<'_> {
         });
         Some(revision)
     }
+}
+
+#[test]
+fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
+    let (rt, _dir) = local_no_screen_runtime();
+    let ticket = rt.lock.begin().unwrap();
+    let mut session = AreaSession {
+        engine: &rt,
+        ticket,
+        generation: 0,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    let rev = session.offer("id", "", None, Some("Quiet")).unwrap();
+    rt.steer_visual_area("id", &rev, "center").unwrap();
+    assert!(session.take().is_some());
+    assert!(session.take().is_none());
+    assert!(session.suspend());
+    assert!(rt.steer_visual_area("id", &rev, "center").is_err());
+    {
+        let mut slot = rt.pending_area.lock().unwrap();
+        assert!(rt.monitor_offer(&mut slot, "id", &rev, true).is_ok());
+        slot.as_mut().unwrap().deadline = Instant::now();
+        assert!(rt.monitor_offer(&mut slot, "id", &rev, true).is_err());
+    }
+    drop(session);
+    rt.lock.finish(ticket);
+    let next = AreaSession {
+        engine: &rt,
+        ticket: rt.lock.begin().unwrap(),
+        generation: 0,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    next.offer("id", "", None, Some("Quiet")).unwrap();
+    assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, true).is_err());
+    assert!(rt.lock.live(next.ticket));
+    rt.lock.finish(next.ticket);
 }
