@@ -154,6 +154,8 @@ impl Run<'_> {
             _ => None,
         };
         let mut detector = visual::Visual::default();
+        let quiet = mode == MonitorMode::Quiet;
+        let mut activity = visual::Activity::default();
         let mut pending = None;
         let mut delays = FIRST_CHANGE_DELAYS.into_iter().cycle();
         let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
@@ -208,6 +210,7 @@ impl Run<'_> {
                 prior_loading = None;
                 pending = None;
                 detector = visual::Visual::default();
+                activity = visual::Activity::default();
                 previous = None;
                 changes = Changes::default();
                 published = false;
@@ -296,7 +299,7 @@ impl Run<'_> {
             let watch_time = (!following).then_some((remaining, region, current_mode));
             let tick = last_tick != Some(remaining);
             let mut frame = match read {
-                Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
+                Err(e) if !quiet && failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
                     if let Some(area) = session.as_mut() {
                         area.suspend();
                     }
@@ -430,17 +433,39 @@ impl Run<'_> {
                 }
                 // Consume pixels only after the next safe read confirms the same
                 // window, document and layout. No pixels enter a frame or event.
-                let mut regions = pending
-                    .take()
-                    .map(|sample| detector.observe(sample, mode == MonitorMode::FirstChange))
-                    .transpose()?
-                    .unwrap_or_default();
+                let mut regions = Vec::new();
+                if quiet {
+                    ensure!(self.engine.device.permissions().capture, "Screen Recording unavailable.");
+                    if let Some((sample, at)) = pending.take() {
+                        if let Some((area, seconds)) = activity.observe(sample, at, Instant::now(), region)? {
+                            if session.as_mut().is_some_and(|s| !s.suspend()) {
+                                continue;
+                            }
+                            ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                            ensure!(Instant::now() < deadline, "Watch expired.");
+                            self.report(2, 2, "running", "Quiet interval observed");
+                            return Ok(json!({"verified":true,"executed":false,"quietSeconds":seconds,
+                                "answer":format!("Last sampled pixel movement in the {area}. No movement detected for {seconds} seconds.")}));
+                        }
+                        regions.extend(activity.last_movement());
+                    }
+                } else if let Some((sample, _)) = pending.take() {
+                    regions = detector.observe(sample, mode == MonitorMode::FirstChange)?;
+                }
                 if !region.is_empty() {
                     regions.retain(|&area| area == region);
                 }
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
-                    changes.verify(scene.clone(), &regions, !following);
+                    if quiet {
+                        changes.baseline = Some(scene.clone());
+                        if let Some(area) = regions.first() {
+                            changes.recent.truncate(2);
+                            changes.recent.insert(0, format!("Movement in the {area}."));
+                        }
+                    } else {
+                        changes.verify(scene.clone(), &regions, !following);
+                    }
                     if matches!(mode, MonitorMode::FirstChange | MonitorMode::FirstLayout)
                         && changes.updates > 0
                     {
@@ -471,6 +496,12 @@ impl Run<'_> {
                         continue;
                     }
                     detector = visual::Visual::default();
+                    if quiet {
+                        if let Some((discarded, at)) = pending.take() {
+                            activity.relayout(discarded, at, Instant::now())?;
+                        }
+                        changes.baseline = None;
+                    }
                 }
                 if minutes.is_some() && (published || previous.is_none() || tick) {
                     self.publish_scene(None, follow, watch_time, None);
@@ -500,7 +531,11 @@ impl Run<'_> {
                             "Watch ended."
                         );
                     }
-                    device.visual_sample(&window)
+                    let started = Instant::now();
+                    let pixels = device.visual_sample(&window)?;
+                    let at = Instant::now();
+                    ensure!(!quiet || at - started <= Duration::from_millis(750), "Visual capture delayed.");
+                    Ok::<_, anyhow::Error>((pixels, at))
                 })
                 .await?;
                 // A sample queued at expiry cannot be verified by a later read.
@@ -514,7 +549,7 @@ impl Run<'_> {
                 ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
             }
             previous = Some(scene);
-            let delay = if mode == MonitorMode::FirstChange {
+            let delay = if quiet || mode == MonitorMode::FirstChange {
                 delays.next().unwrap()
             } else if minutes.is_some() {
                 400
@@ -529,7 +564,9 @@ impl Run<'_> {
         }
         self.check_drive_mode()?;
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
-        let result = if let Some(goal) = state {
+        let result = if quiet {
+            json!({"verified":false,"executed":false,"answer":"Time expired before I could verify movement followed by quiet."})
+        } else if let Some(goal) = state {
             if session.as_mut().and_then(|s| s.take()).is_some() {
                 json!({"verified":false,"executed":false,
                     "answer":"Time expired before I could verify the updated watch. No input sent."})

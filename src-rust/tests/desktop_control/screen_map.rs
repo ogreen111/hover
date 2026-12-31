@@ -5999,3 +5999,175 @@ async fn phase149_bad_lookups_never_scan_or_dispatch() {
         }
     }
 }
+
+const QUIET_WINDOW: &str = "Tell me when this window stops changing";
+const QUIET_LOG: &str = "Tell me when the log stops scrolling";
+
+#[tokio::test]
+async fn window_monitor_phase152_activity_then_quiet_is_local() {
+    let d = marker_driver(scene("Notes", &[]));
+    for level in [0, 80, 160, 240].into_iter().chain([240; 15]) {
+        let mut sample = vec![0; 96 * 96 * 3];
+        sample[..96].fill(level);
+        d.visual_samples.lock().unwrap().push_back(sample);
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let reply = rt
+        .run("quiet".into(), QUIET_WINDOW.into(), Origin::Local)
+        .await
+        .unwrap();
+    assert_eq!(reply["verified"], true);
+    assert_eq!(reply["executed"], false);
+    assert!(reply["answer"].as_str().unwrap().contains("top left"));
+    assert!(reply["quietSeconds"].as_u64().unwrap() >= 3);
+    assert!(events.lock().unwrap().iter().any(|(_, e)| {
+        e["visual"] == true
+            && e["lastChange"] == "Movement in the top left."
+            && e["recentChanges"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("top left")
+    }));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase152_requires_typing_and_fresh_capture() {
+    for goal in [QUIET_LOG, QUIET_WINDOW] {
+        let d = marker_driver(scene("Notes", &[]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .push_back(vec![0; 96 * 96 * 3]);
+        assert!(rt
+            .run_local_voice("spoken".into(), goal.into())
+            .await
+            .is_err());
+        assert!(rt
+            .run("call".into(), goal.into(), Origin::Voice)
+            .await
+            .is_err());
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+        let err = rt
+            .run("quiet".into(), goal.into(), Origin::Local)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("End visual fixture"), "{err}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase152_area_change_and_stop_discard_evidence() {
+    let d = marker_driver(scene("Notes", &[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    d.visual_samples.lock().unwrap().extend(
+        [0, 80, 160, 240, 240, 240, 240, 240, 240, 240].map(|level| vec![level; 96 * 96 * 3]),
+    );
+    let (result, ()) = tokio::join!(
+        rt.run("area".into(), QUIET_LOG.into(), Origin::Local),
+        async {
+            let first = monitor_offer(&events, "").await;
+            let rev = first["areaRevision"].as_str().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !events.lock().unwrap().iter().any(|(_, e)| {
+                    e["lastChange"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Movement"))
+                }) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            rt.steer_visual_area("area", rev, "center").unwrap();
+            let next = monitor_offer(&events, rev).await;
+            assert_eq!(next["visualRegion"], "center");
+            assert_eq!(next["recentChanges"], "No verified changes yet.");
+            assert!(rt.steer_visual_area("area", rev, "bottom right").is_err());
+            rt.stop();
+        }
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .to_lowercase()
+        .contains("stop"));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+async fn quiet_after_relayout(interrupt: &str) {
+    let d = marker_driver(scene("Notes", &[]));
+    let busy = scene("Notes", &[("AXBusyIndicator", "PrivateDraft", 80., 40.)]);
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend((0..5).map(|_| Ok(busy.clone())));
+    for level in [0, 80, 160, 240].into_iter().chain([240; 14]) {
+        let mut sample = vec![0; 96 * 96 * 3];
+        sample[..96].fill(level);
+        d.visual_samples.lock().unwrap().push_back(sample);
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let (result, ()) = tokio::join!(
+        rt.run("log".into(), QUIET_LOG.into(), Origin::Local),
+        async {
+            let first = monitor_offer(&events, "").await;
+            let next = monitor_offer(&events, first["areaRevision"].as_str().unwrap()).await;
+            assert_eq!(next["visual"], true);
+            assert!(events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, e)| e["lastChange"] == "Movement in the top left."));
+            match interrupt {
+                "title" => d.steady_frame.lock().unwrap().window.title = "Other".into(),
+                "dialog" => d.dialog.store(true, SeqCst),
+                "focus" => *d.front.lock().unwrap() = Some((50, 501)),
+                "stop" => rt.stop(),
+                "" => (),
+                _ => unreachable!(),
+            }
+        }
+    );
+    if interrupt.is_empty() {
+        let reply = result.unwrap();
+        assert_eq!(reply["verified"], true);
+        assert_eq!(reply["executed"], false);
+        assert!(reply["quietSeconds"].as_u64().unwrap() >= 3);
+        assert!(reply["answer"].as_str().unwrap().contains("top left"));
+    } else {
+        let error = result.unwrap_err().to_string().to_lowercase();
+        let expected = if interrupt == "title" {
+            "window changed"
+        } else {
+            interrupt
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase152_quiet_after_relayout() {
+    quiet_after_relayout("").await;
+}
+
+#[tokio::test]
+async fn window_monitor_phase152_interrupt_after_relayout() {
+    tokio::join!(
+        quiet_after_relayout("title"),
+        quiet_after_relayout("dialog"),
+        quiet_after_relayout("focus"),
+        quiet_after_relayout("stop")
+    );
+}

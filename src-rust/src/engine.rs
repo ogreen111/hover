@@ -508,6 +508,7 @@ struct Run<'a> {
     peer: Option<agent::Peer>,
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
+    typed_console: bool,
     offer_correction: bool,
     finder_pair: Option<agent::FinderCheckpoint>,
     correction_pin: Option<(u32, u64, String)>,
@@ -3085,6 +3086,7 @@ impl Runtime {
             peer: None,
             finish: None,
             typed_local: false,
+            typed_console: false,
             offer_correction: false,
             finder_pair: None,
             correction_pin: None,
@@ -3787,6 +3789,8 @@ impl Runtime {
             && direct.is_none()
             && selected_workflow.is_none()
             && origin != Origin::Mcp;
+        job.typed_console = console && !reviewed && typed == goal
+            && resumed.is_none() && selected_workflow.is_none();
         job.literal_shortcut = first_look.route == "shortcut"
             && typed == goal
             && resumed.is_none()

@@ -103,13 +103,14 @@ enum MonitorMode {
     Follow,
     Visual,
     FirstChange,
+    Quiet,
     FirstLayout,
     State(scene::Condition),
 }
 
 impl MonitorMode {
     fn visual(self) -> bool {
-        matches!(self, Self::Visual | Self::FirstChange)
+        matches!(self, Self::Visual | Self::FirstChange | Self::Quiet)
     }
 }
 
@@ -329,8 +330,15 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     }
     let overview = request == "what am i looking at" || request.starts_with("what am i looking at in ");
     let following = request.starts_with("follow windows");
-    if state.is_some() || overview || following || request.starts_with("watch this window") {
-        let (command, mode) = if let Some((length, goal)) = state {
+    let quiet = ["tell me when this window stops changing", "tell me when the log stops scrolling"]
+        .into_iter().find(|prefix| request.starts_with(prefix));
+    if quiet.is_some() && text.contains(char::is_control) {
+        return Some(Task::Invalid("Use one window watch command."));
+    }
+    if quiet.is_some() || state.is_some() || overview || following || request.starts_with("watch this window") {
+        let (command, mode) = if let Some(command) = quiet {
+            (command, MonitorMode::Quiet)
+        } else if let Some((length, goal)) = state {
             (&request[..length], MonitorMode::State(goal))
         } else if overview {
             ("what am i looking at", MonitorMode::Pinned)
@@ -855,7 +863,11 @@ impl Run<'_> {
                     self.engine.device.supports().platform == "macos",
                     "Visual monitoring requires Mac."
                 );
-                if mode == MonitorMode::FirstChange {
+                if mode == MonitorMode::Quiet {
+                    ensure!(self.typed_console, "Type this watch directly in Hover.");
+                    let scope = if guide.region.is_empty() { "whole window" } else { &guide.region };
+                    format!("Sample the whole window locally for up to {minutes} {unit}. Look for movement followed by three quiet seconds in the {scope}. Stop on focus change. No images saved or shared.")
+                } else if mode == MonitorMode::FirstChange {
                     let scope = if guide.region.is_empty() {
                         "the window".to_owned()
                     } else {
