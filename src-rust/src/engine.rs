@@ -424,6 +424,8 @@ struct Run<'a> {
     /// Windows that existed just before the last input.
     known_windows: Vec<u64>,
     finish: Option<explicit::spatial::Condition>,
+    // Local samples never enter a Frame, planner request or receipt.
+    reviewed_area: Option<agent::ReviewedArea>,
 }
 impl Drop for Run<'_> {
     fn drop(&mut self) {
@@ -2851,6 +2853,7 @@ impl Runtime {
             confirmed_window: None,
             known_windows: Vec::new(),
             finish: None,
+            reviewed_area: None,
         };
         Ok((job, p))
     }

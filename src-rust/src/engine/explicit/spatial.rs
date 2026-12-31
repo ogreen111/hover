@@ -95,7 +95,7 @@ impl Condition {
         Ok(self.matches(&scene, None))
     }
 }
-mod visual;
+pub(in crate::engine) mod visual;
 
 #[derive(Clone, Copy, PartialEq)]
 enum MonitorMode {

@@ -4,7 +4,7 @@ use crate::{
     providers::AgentMove,
 };
 use std::collections::{HashMap, HashSet};
-use explicit::spatial::Condition;
+use explicit::spatial::{visual, Condition};
 
 pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition)>> {
     static MARKER: std::sync::LazyLock<regex::Regex> =
@@ -590,6 +590,81 @@ fn may_change_nothing(gesture: &Gesture) -> bool {
         ),
         _ => false,
     }
+}
+
+// The review constrains continuation even when no visual sample is available.
+pub(super) struct ReviewedArea {
+    baseline: Option<Vec<u8>>,
+    feedback: &'static str,
+}
+
+fn click_area(rect: Rect) -> Rect {
+    Rect {
+        x: rect.x - 16.,
+        y: rect.y - 16.,
+        w: rect.w + 32.,
+        h: rect.h + 32.,
+    }
+}
+
+fn complete_scan(f: &Frame) -> bool {
+    !f.controls_capped && !f.source.contains("(partial)")
+}
+
+fn feedback_safe(c: &Session<'_>, f: &Frame) -> bool {
+    !(f.restricted
+        || f.browser_alert
+        || guard::private_frame(f)
+        || guard::sensitive_window(&f.window)
+        || f.targets.iter().chain(&f.scene_signals).any(|t| {
+            t.protected || c.k.redactor.secret(&t.label) || c.k.redactor.secret(&t.context)
+        })
+        || c.k.redactor.secret(&f.all_text())
+        || f.field_values.iter().any(|value| c.k.redactor.secret(value)))
+}
+
+fn area_words(frame: &Frame, rect: Rect) -> Option<HashSet<String>> {
+    // Missing OCR is not evidence that a word disappeared.
+    if !frame.source.contains(" + Vision") || frame.visual_digest.is_empty() {
+        return None;
+    }
+    let area = click_area(rect);
+    // Accessibility controls can suppress Vision words in add_word.
+    if frame.targets.iter().any(|t| {
+        !matches!(t.role.as_str(), "ocr" | "grid")
+            && (area.contains(t.rect.center()) || t.rect.contains(rect.center()))
+    }) {
+        return None;
+    }
+    Some(
+        frame
+            .targets
+            .iter()
+            .filter(|t| t.role == "ocr" && t.rect.valid() && area.contains(t.rect.center()))
+            .map(|t| t.label.trim().to_lowercase())
+            .filter(|label| !label.is_empty())
+            .collect(),
+    )
+}
+
+// Vision can split or merge labels between captures. Compare words across
+// groups, but require a new phrase to occur together in one observation.
+fn area_text_changed(target: &Target, old: &HashSet<String>, new: &HashSet<String>) -> bool {
+    let old_words: HashSet<_> = old.iter().flat_map(|s| s.split_whitespace()).collect();
+    let new_words: HashSet<_> = new.iter().flat_map(|s| s.split_whitespace()).collect();
+    let clicked = target.label.trim().to_lowercase();
+    let gone = target.role == "ocr"
+        && old.contains(&clicked)
+        && clicked.split_whitespace().all(|w| !new_words.contains(w));
+    gone || new.iter().any(|phrase| {
+        let mut words = phrase.split_whitespace();
+        let Some(first) = words.next() else {
+            return false;
+        };
+        !old_words.contains(first)
+            && words.clone().any(|w| w != first)
+            && words.all(|w| !old_words.contains(w))
+    })
 }
 
 /// Stateful keypad buttons (for example Calculator's "+" or "Multiply" operator)
@@ -1318,6 +1393,8 @@ impl Run<'_> {
         let mut count = 0;
         let mut submissions = 0;
         let mut last_verified = false;
+        let mut area_pending = false;
+        let mut reviewed_clicks = Vec::<(u32, u64, Rect)>::new();
         let mut launched_app = false;
         let mut moved = 0;
         // A window where a committing action was sent and the result is still unknown.
@@ -1378,7 +1455,7 @@ impl Run<'_> {
                 Some(prev)
             } else {
                 Some(
-                    self.agent_observation(c.p.pixels || c.p.thumbnails, expected)
+                    self.agent_observation(!area_pending && (c.p.pixels || c.p.thumbnails), expected)
                         .await?,
                 )
             };
@@ -1400,7 +1477,7 @@ impl Run<'_> {
                     browser_alert: f.browser_alert,
                     controls_capped: f.controls_capped,
                     scene_signals: Vec::new(),
-                    jpeg: if c.p.pixels {
+                    jpeg: if c.p.pixels && !area_pending {
                         f.jpeg.clone()
                     } else {
                         String::new()
@@ -1593,6 +1670,18 @@ impl Run<'_> {
                     _ => bail!("Only the requested single button may be clicked."),
                 }
             }
+            if area_pending {
+                ensure!(
+                    matches!(
+                        mv,
+                        AgentMove::Done { .. }
+                            | AgentMove::Clarify { .. }
+                            | AgentMove::Wait { .. }
+                            | AgentMove::Click { double: false, .. }
+                    ),
+                    "Check the window before requesting another action."
+                );
+            }
             let (mut step, hint, choice) = match mv {
                 AgentMove::Clarify { question } => {
                     let question = short(&c.k.redactor.display(question.trim()), 320);
@@ -1662,6 +1751,9 @@ impl Run<'_> {
                     }
                     ensure!(count >= needed,
                         "The execution model stopped before completing all requested steps. Check the current window. {said}");
+                    if let Some(review) = &self.reviewed_area {
+                        return Ok(json!({"answer":review.feedback,"steps":count,"verified":false}));
+                    }
                     if !last_verified || unresolved.is_some() {
                         self.log(
                             "unverified",
@@ -2002,6 +2094,24 @@ impl Run<'_> {
                 unresolved != Some(here) || matches!(action.gesture, Gesture::Scroll { .. }),
                 "I sent that once but couldn’t confirm it went through, so I stopped before sending anything else. Check the window."
             );
+            if area_pending {
+                let verdict = guard::judge_with(
+                    &f, &step, &pick, self.mode, self.origin, false, c.p.client_yolo,
+                );
+                ensure!(
+                    matches!(action.gesture, Gesture::Click) && matches!(verdict, Verdict::Confirm(_)),
+                    "Check the result before continuing."
+                );
+            }
+            if matches!(action.gesture, Gesture::Click | Gesture::Double) {
+                ensure!(
+                    !reviewed_clicks.iter().any(|&(pid, id, rect)| {
+                        (pid, id) == here && (rect.contains(action.target.rect.center())
+                            || action.target.rect.contains(rect.center()))
+                    }),
+                    "Already clicked this area once. Check the window."
+                );
+            }
             // Tab only moves focus. Calculator keypad digits and operators can
             // legitimately repeat within one expression (for example "1+1").
             // Any other repeat needs the user to have asked for it, and a risky
@@ -2084,6 +2194,11 @@ impl Run<'_> {
                 return self.finish_result(condition, &f.window, 1).await
                     .context("Clicked once. Finish condition not verified. Check the window before retrying.");
             }
+            area_pending = self.reviewed_area.is_some();
+            if area_pending {
+                self.workflow_uncertain = true;
+                reviewed_clicks.push((here.0, here.1, action.target.rect));
+            }
             visits.push((view, key));
             let (verified_change, after_frame) = self
                 .verify_agent_action(
@@ -2138,15 +2253,15 @@ impl Run<'_> {
             if matches!(action.gesture, Gesture::Type { submit: true, .. }) {
                 submissions += 1;
             }
-            last_verified = verified_change;
+            last_verified = verified_change && !area_pending;
             looked_up = types && guard::looks_up(&action.target);
             // Landing on another page is also an answer.
-            if commits && !verified_change && guard::same_page(&f, &after_frame) {
+            if commits && !last_verified && guard::same_page(&f, &after_frame) {
                 unresolved = Some(here);
             }
             let next_window = (after_frame.window.pid, after_frame.window.id);
             let unchanged = after_frame.content_identity() == f.content_identity();
-            if !(c.p.pixels || c.p.thumbnails) {
+            if area_pending || !(c.p.pixels || c.p.thumbnails) {
                 cached_after = Some(after_frame);
             }
             count += 1;
@@ -2155,7 +2270,9 @@ impl Run<'_> {
             history.push(format!(
                 "Sent once: {}. {}",
                 c.k.redactor.display(&action.label()),
-                if next_window.1 != f.window.id {
+                if area_pending {
+                    "Outcome unconfirmed. Do not repeat the click."
+                } else if next_window.1 != f.window.id {
                     "It opened a new window of the same app, which is now in front."
                 } else if last_verified {
                     "Control changed."
@@ -2401,6 +2518,30 @@ impl Run<'_> {
         self.note_windows(action, &f.window).await;
         let start = Instant::now();
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");
+        // Sample only after review. The ordinary fresh target and digest checks
+        // still run after sampling, immediately before dispatch.
+        self.reviewed_area = None;
+        if visual
+            && deadline.is_some()
+            && self.finish.is_none()
+            && !seek
+            && !direct_gesture
+            && self.mode == Mode::Drive
+            && self.origin == Origin::Local
+            && matches!(action.gesture, Gesture::Click)
+            && engine.device.supports().platform == "macos"
+        {
+            let sequence = engine.lock.sequence();
+            self.focus_with_retry(&f.window, true).await?;
+            self.reviewed_area = Some(ReviewedArea {
+                baseline: self.area_sample(c, f, action).await?,
+                feedback: "Clicked once. Check the window to confirm the result.",
+            });
+            ensure!(
+                engine.lock.sequence() == sequence,
+                "Review interrupted. No click sent."
+            );
+        }
         let reviewed_typing = self.origin == Origin::Local
             && deadline.is_some()
             && matches!(action.gesture, Gesture::Type { .. })
@@ -2410,6 +2551,7 @@ impl Run<'_> {
             && self.confirmed_window.is_some()
             && matches!(&verdict, Verdict::Confirm(reason) if reason == guard::INSERT_TEXT);
         let finish_bound = self.finish.is_some();
+        let area_sequence = self.reviewed_area.as_ref().map(|_| engine.lock.sequence());
         let (latest, refresh) = self
             .before_input(
                 &f.window,
@@ -2425,6 +2567,10 @@ impl Run<'_> {
                                 && (transfer.is_none() || untitled_document(latest).is_some()),
                             "I could no longer verify the TextEdit document. No text sent."
                         );
+                    }
+                    if let Some(sequence) = area_sequence {
+                        ensure!(engine.lock.sequence() == sequence && engine.preferences() == *c.p
+                            && latest.window == f.window, "Review interrupted. No click sent.");
                     }
                     if finish_bound {
                         ensure!(latest.source == f.source && latest.targets == f.targets
@@ -2646,6 +2792,50 @@ impl Run<'_> {
         f.clocks.dispatch = elapsed(start);
         Ok(None)
     }
+    async fn area_sample(
+        &mut self,
+        c: &Session<'_>,
+        f: &Frame,
+        action: &Action,
+    ) -> Result<Option<Vec<u8>>> {
+        self.ready().await?;
+        self.check_drive_mode()?;
+        let engine = self.engine;
+        if !c.p.screen
+            || !c.p.pixels
+            || !engine.device.permissions().capture
+            || engine.preferences() != *c.p
+            || !feedback_safe(c, f)
+            || !complete_scan(f)
+            // inspect_fields consumes ordinary values and leaves their digest.
+            || !f.field_values.is_empty()
+            || !f.field_digest.is_empty()
+        {
+            return Ok(None);
+        }
+        let window = f.window.clone();
+        let device = engine.device.clone();
+        let lock = engine.lock.clone();
+        let ticket = self.ticket;
+        let sequence = lock.sequence();
+        let area = click_area(action.target.rect);
+        let sample = tokio::task::spawn_blocking(move || {
+            if !lock.live(ticket) || lock.sequence() != sequence || !device.permissions().capture {
+                return None;
+            }
+            let rgb = device.visual_sample(&window).ok()?;
+            visual::crop(window.bounds, area, &rgb)
+        })
+        .await?;
+        self.ready().await?;
+        self.check_drive_mode()?;
+        ensure!(
+            engine.lock.sequence() == sequence && engine.preferences() == *c.p,
+            "Area check interrupted."
+        );
+        Ok(sample)
+    }
+
     pub(super) async fn verify_agent_action(
         &mut self,
         c: &Session<'_>,
@@ -2655,6 +2845,10 @@ impl Run<'_> {
         literal: Option<&str>,
         seek: bool,
     ) -> Result<(bool, Frame)> {
+        let reviewed = self.reviewed_area.is_some();
+        let mut area = self.reviewed_area.as_mut().and_then(|r| r.baseline.take());
+        let mut previous_area: Option<(Vec<u8>, Option<HashSet<String>>)> = None;
+        let sequence = self.engine.lock.sequence();
         let expected = literal.map(|text| signature([text]));
         let start = Instant::now();
         let original = before.content_identity();
@@ -2664,6 +2858,13 @@ impl Run<'_> {
         for ms in [50, 140, 290, 510, 850, 1350, 2100] {
             tokio::time::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed())).await;
             self.ready().await?;
+            if reviewed {
+                self.check_drive_mode()?;
+                ensure!(
+                    self.engine.lock.sequence() == sequence && self.engine.preferences() == *c.p,
+                    "Area check interrupted."
+                );
+            }
             let frame = self.engine.observe(false).await?;
             let after = self.checked_view(frame, true)?;
             let opened = self.opened_window(&before.window, &after.window);
@@ -2673,6 +2874,71 @@ impl Run<'_> {
                         && after.window.id == before.window.id),
                 "Focus changed. I stopped before working in a different window."
             );
+            // Always evaluate normal window feedback. Only compare pixels while
+            // the original, exact visual pin remains intact.
+            let sample = if reviewed {
+                self.check_drive_mode()?;
+                ensure!(
+                    self.engine.lock.sequence() == sequence && self.engine.preferences() == *c.p,
+                    "Area check interrupted."
+                );
+                ensure!(
+                    feedback_safe(c, &after),
+                    "Clicked once. Check the window before continuing."
+                );
+                if area.is_some()
+                    && after.window == before.window
+                    && start.elapsed() < Duration::from_millis(2100)
+                {
+                    self.area_sample(c, &after, action).await?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if reviewed {
+                ensure!(
+                    self.engine.lock.sequence() == sequence,
+                    "Area check interrupted."
+                );
+            }
+            let sample = sample.filter(|_| start.elapsed() <= Duration::from_millis(2100));
+            if let (Some(base), Some(sample)) = (&area, sample) {
+                let words = area_words(&after, action.target.rect);
+                if let Some((first, previous)) = &previous_area {
+                    if previous == &words && visual::settled(base, first, &sample) {
+                        let text_changed = area_words(before, action.target.rect)
+                            .zip(words)
+                            .is_some_and(|(old, new)| {
+                                area_text_changed(&action.target, &old, &new)
+                            });
+                        // A tooltip or recognition error can change even stable text.
+                        let feedback = if text_changed {
+                            "Recognized text changed. Check the window to confirm the result."
+                        } else {
+                            "Area changed. Check the window to confirm the result."
+                        };
+                        if let Some(review) = &mut self.reviewed_area {
+                            review.feedback = feedback;
+                        }
+                        before.clocks.feedback = elapsed(start);
+                        self.log(
+                            "changed",
+                            &label,
+                            feedback,
+                            Some(before),
+                            Some(pick),
+                            Some(action.target.rect),
+                        )?;
+                        return Ok((false, after));
+                    }
+                }
+                previous_area = Some((sample, words));
+            } else {
+                area = None;
+                previous_area = None;
+            }
             let identity = after.content_identity();
             // A dense page is cut short on every read. Two identical reads
             // that differ from the first still show that the window changed.
@@ -2691,15 +2957,22 @@ impl Run<'_> {
                 seen = Some(after);
                 continue;
             }
-            let gone = opened
-                || matches!(action.gesture, Gesture::Click | Gesture::Double)
-                    && before.lost_target(&after, &action.target);
+            // Content identity omits scan completeness. Never pair a partial
+            // read with a complete one as proof of a newly opened window.
+            let complete = !reviewed || complete_scan(&after);
+            let observation = (identity, complete);
+            let gone = if reviewed {
+                opened && complete && complete_scan(before)
+            } else {
+                opened || matches!(action.gesture, Gesture::Click | Gesture::Double)
+                    && before.lost_target(&after, &action.target)
+            };
             let typed = matches!(action.gesture, Gesture::Type { submit: false, .. })
                 && !after.field_digest.is_empty()
                 && after.field_digest != before.field_digest;
             // A transient empty page or a field that reverts on validation
             // must not authorize the next input. Require a stable observation.
-            if last.as_ref() == Some(&identity) {
+            if last.as_ref() == Some(&observation) {
                 if seek {
                     ensure!(
                         !after.browser_alert
@@ -2711,6 +2984,9 @@ impl Run<'_> {
                     let window = after.window.clone();
                     tokio::task::spawn_blocking(move||dev.check_dialog(&window)).await?
                         .context("Clicked once. Check the window for a dialog or sheet before continuing.")?;
+                }
+                if let Some(review) = &mut self.reviewed_area {
+                    review.feedback = "Window changed. Check the window to confirm the result.";
                 }
                 before.clocks.feedback = elapsed(start);
                 self.log(
@@ -2742,7 +3018,7 @@ impl Run<'_> {
                 }
                 return Ok((gone || typed, after));
             }
-            last = Some(identity);
+            last = Some(observation);
         }
         before.clocks.feedback = elapsed(start);
         self.log(

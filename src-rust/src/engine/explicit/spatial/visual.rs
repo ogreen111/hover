@@ -28,6 +28,52 @@ fn different(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) >= 28)
 }
 
+/// Crop to the reviewed control plus a small margin, in window coordinates.
+/// Keep only this crop while waiting for a second observation.
+pub(in crate::engine) fn crop(
+    window: crate::model::Rect,
+    target: crate::model::Rect,
+    sample: &[u8],
+) -> Option<Vec<u8>> {
+    if sample.len() != SIDE * SIDE * 3 || !target.valid() || !window.contains(target.center()) {
+        return None;
+    }
+    let mut pixels = Vec::new();
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let point = (
+                window.x + (x as f64 + 0.5) * window.w / SIDE as f64,
+                window.y + (y as f64 + 0.5) * window.h / SIDE as f64,
+            );
+            if target.contains(point) {
+                let i = (y * SIDE + x) * 3;
+                pixels.extend_from_slice(&sample[i..i + 3]);
+            }
+        }
+    }
+    (pixels.len() >= 16 * 3).then_some(pixels)
+}
+
+pub(in crate::engine) fn settled(before: &[u8], first: &[u8], second: &[u8]) -> bool {
+    if before.len() != first.len() || first.len() != second.len() {
+        return false;
+    }
+    let mut updates = 0;
+    for ((old, a), b) in before
+        .chunks_exact(3)
+        .zip(first.chunks_exact(3))
+        .zip(second.chunks_exact(3))
+    {
+        if different(a, b) {
+            return false;
+        }
+        if different(old, a) && different(old, b) {
+            updates += 1;
+        }
+    }
+    updates >= 16
+}
+
 impl Visual {
     pub(super) fn observe(&mut self, sample: Vec<u8>, first_change: bool) -> Result<Vec<&'static str>> {
         ensure!(sample.len() == SIDE * SIDE * 3, "Incomplete visual sample.");
