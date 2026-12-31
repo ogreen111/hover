@@ -262,8 +262,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 alternative = other.map(|b| b[5..].to_owned());
                 &first[5..]
             } else if let Some((first, other)) = name.split_once(" or the ") {
-                if app.is_some()
-                    || text.contains(char::is_control)
+                if text.contains(char::is_control)
                     || other.starts_with("text ")
                     || first == other
                     || !safe_control(first)
@@ -286,12 +285,19 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 return Some(invalid);
             }
             label = Some(name.to_owned());
-            if let Some((duration, leg)) = rest.split_once(", then find the ") {
+            let handoff = if alternative.is_some() {
+                ", if the first appears then find the "
+            } else {
+                ", then find the "
+            };
+            if let Some((duration, leg)) = rest.split_once(handoff) {
                 let Some(route) = app.and_then(|first| Route::after_watch(text, leg, first)) else {
                     return Some(invalid);
                 };
                 then_find = Some(route);
                 tail = Some(duration);
+            } else if alternative.is_some() && app.is_some() {
+                return Some(invalid);
             } else {
                 tail = Some(rest);
             }
@@ -723,7 +729,8 @@ impl Run<'_> {
         if matches!(self.mode, Mode::DryRun | Mode::Guide) {
             let mut preview = format!("{first}, then {second}");
             if let Some(next) = &next_app {
-                preview.push_str(&format!(". Only after verification, {next} and point to the requested control without clicking."));
+                let condition = if guide.alternative.is_some() { "Only if the first-named control appears alone twice" } else { "Only after verification" };
+                preview.push_str(&format!(". {condition}, {next} and point to the requested control without clicking."));
             }
             return Ok(json!({"proposed":preview,"message":preview}));
         }
@@ -763,7 +770,7 @@ impl Run<'_> {
             self.engine.device.require_control()?;
             self.sequence_started = true;
             let handoff = if let Watch::Until(minutes) = guide.watch {
-                Handoff::AppWatch(minutes, follow)
+                Handoff::AppWatch(minutes, follow, guide.alternative.is_some())
             } else if matches!(guide.watch, Watch::Changes { .. }) {
                 Handoff::LayoutWatch(second)
             } else {
@@ -1128,6 +1135,13 @@ impl Run<'_> {
                                 previous = Some(f);
                                 tokio::time::sleep(Duration::from_millis(400)).await;
                                 continue;
+                            }
+                            if follow.is_some() && guide.alternative.is_some() && (outcome == 2 || guide.then_find.is_none()) {
+                                let which = if outcome == 1 { "first" } else { "second" };
+                                self.report(total, total, "running", "Second app skipped");
+                                return Ok(json!({"verified":true,"located":true,"area":area,"executed":false,
+                                    "outcome":outcome,"appsCompleted":1,
+                                    "answer":format!("I found the {which} control in the {area}. I skipped the second app. Nothing clicked.")}));
                             }
                             if let Some(route) = guide.then_find.take() {
                                 let app = guide.app.context("No watch app.")?;

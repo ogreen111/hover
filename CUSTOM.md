@@ -951,3 +951,9 @@ Name both controls when changing a pair. To replace both choices, say **Watch fo
 In Safety mode on Mac with **Include window images** and Screen Recording enabled, type **Watch this window until the text Ready or the text Failed appears in the middle right**. Hover reads the whole window locally. It points only after the same phrase appears alone in the same place twice. Use distinct phrases. If both appear together, including when one phrase also matches inside the other, Hover stops. A text match does not establish that a control works. Nothing is clicked or shared with a model.
 
 Change both choices with **Watch for the text Completed or the text Cancelled instead**. The original deadline remains in effect. Keep the same window in front. Use a separate control watch for buttons and links.
+
+### Phase 103 — Continue to another app only on the first outcome
+
+In Safety mode on Mac, type **Open Notes and watch this window until the Search button or the Retry button appears, if the first appears then find the Downloads link in Safari**. Review Notes first. Only Search appearing alone for two checks offers a separate Safari review. Retry appearing alone ends the task in Notes. If both appear together, Hover stops.
+
+Changing either target requires replacing the pair and cancels the Safari step. The same deadline covers both apps. Keep the first window in front until you approve the second app. Hover points without clicking. Guide and Dry Run show the condition without opening apps.

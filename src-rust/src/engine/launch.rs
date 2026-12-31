@@ -40,7 +40,7 @@ pub(super) enum Handoff<'a> {
     AppFind {
         editable: bool,
     },
-    AppWatch(u64, Option<&'static str>),
+    AppWatch(u64, Option<&'static str>, bool),
     LayoutWatch(&'a str),
     Single,
     First,
@@ -381,10 +381,14 @@ impl Run<'_> {
                     reason: reason.clone(),
                     details: if let Handoff::LayoutWatch(description) = handoff {
                         format!("Open {}{on_display}. {description}", nav.target())
-                    } else if let Handoff::AppWatch(minutes, follow) = handoff {
+                    } else if let Handoff::AppWatch(minutes, follow, pair) = handoff {
                         let unit = if minutes == 1 { "minute" } else { "minutes" };
                         let next = follow
-                            .map(|app| format!(" If verified, review opening {app} separately."))
+                            .map(|app| if pair {
+                                format!(" Only if the first-named control appears alone twice, review opening {app} separately.")
+                            } else {
+                                format!(" If verified, review opening {app} separately.")
+                            })
                             .unwrap_or_default();
                         format!("Open {}{on_display} and watch its window locally for up to {minutes} {unit}. Point only, without clicking.{next}", nav.target())
                     } else if handoff.app_find() {

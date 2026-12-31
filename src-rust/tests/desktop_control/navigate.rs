@@ -3374,6 +3374,11 @@ async fn phase88_watch_then_find_reviews_each_launch_and_only_points() {
 async fn phase88_malformed_and_guide_requests_never_open_or_read() {
     for (mode, goal) in [
         (Mode::Guide, PHASE88_GOAL.to_owned()),
+        (Mode::Guide, PHASE103_GOAL.to_owned()),
+        (Mode::Drive, PHASE103_GOAL.split_once(',').unwrap().0.to_owned()),
+        (Mode::Drive, PHASE103_GOAL.replace("if the first appears ", "")),
+        (Mode::Drive, PHASE103_GOAL.replace(" or the Retry button", "")),
+        (Mode::Drive, PHASE103_GOAL.replace("Search button or the Retry button", "text Ready or the text Retry")),
         (
             Mode::Guide,
             PHASE88_GOAL.replace("appears,", "appears in the top left for two minutes,"),
@@ -3408,6 +3413,9 @@ async fn phase88_malformed_and_guide_requests_never_open_or_read() {
             let reply = result.unwrap();
             let preview = reply["proposed"].as_str().unwrap();
             assert!(preview.contains("Notes") && preview.contains("Safari"));
+            if goal == PHASE103_GOAL {
+                assert!(preview.contains("first-named control"));
+            }
         } else {
             assert!(result.is_err(), "{goal}");
         }
@@ -4091,6 +4099,63 @@ async fn phase99_one_fleeting_match_cannot_verify_either_step() {
             if fleeting == "Preferences" { 1 } else { 2 }
         );
         assert!(d.observe_queue.lock().unwrap().is_empty());
+    }
+}
+
+const PHASE103_GOAL: &str = "Open Notes and watch this window until the Search button or the Retry button appears, if the first appears then find the Downloads link in Safari.";
+
+#[tokio::test]
+async fn phase103_only_the_first_outcome_can_offer_a_second_review() {
+    for case in ["first", "second", "both", "change", "deny"] {
+        let mut last = safari(&["Downloads"]);
+        last.targets[0].role = "AXLink".into();
+        let d = ControlledDriver::new("macos", last);
+        let names: &[&str] = match case {
+            "second" => &["Retry"],
+            "both" => &["Search", "Retry"],
+            "change" => &["Options"],
+            _ => &["Search"],
+        };
+        let notes = app_view("Notes", names);
+        *d.front.lock().unwrap() = Some((notes.window.pid, notes.window.id));
+        queue_visit(&d, notes.clone());
+        if case == "change" {
+            *d.steady_frame.lock().unwrap() = notes;
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let review = async {
+            let first = pending_review(&rt).await;
+            assert!(first.details.contains("first") && first.details.contains("Safari"));
+            rt.respond(&first.nonce, true).unwrap();
+            if case == "change" {
+                while !events.lock().unwrap().iter().any(|(_, v)| v["pairWatch"] == true) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                rt.steer_watch("pair", "Watch for the Options button or the Tools link instead").unwrap();
+            }
+            if matches!(case, "first" | "deny") {
+                while rt.card().is_none_or(|card| card.nonce == first.nonce) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let second = rt.card().unwrap();
+                assert!(second.label.contains("Safari"));
+                assert_eq!(d.launches(), ["Notes"]);
+                *d.front.lock().unwrap() = Some((60, 600));
+                rt.respond(&second.nonce, case == "first").unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(rt.run("pair".into(), PHASE103_GOAL.into(), Origin::Local), review)
+        }).await.unwrap_or_else(|_| panic!("{case}"));
+        assert!(rt.card().is_none() && d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        assert_eq!(d.launches(), &["Notes", "Safari"][..if case == "first" { 2 } else { 1 }]);
+        match case {
+            "first" => assert_eq!(result.unwrap()["appsCompleted"], 2),
+            "both" | "deny" => assert!(result.is_err()),
+            _ => assert!(result.unwrap()["answer"].as_str().unwrap().contains("skipped the second app")),
+        }
     }
 }
 
