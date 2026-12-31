@@ -4666,9 +4666,11 @@ async fn phase132_requires_stable_exact_presence_then_two_consecutive_absences()
     let absent = scene("Notes", &[help]);
     let near = scene("Notes", &[help, ("AXButton", "Loading more", 960., 40.)]);
     let moved = scene("Notes", &[help, ("AXButton", "Loading", 960., 240.)]);
+    let extra = scene("Notes", &[("AXButton", "Cancel", 560., 40.), help, loading]);
     let (p, a) = (&present, &absent);
     for frames in [
         vec![p, p, a, a],
+        vec![&extra, &extra, a, a],
         vec![a, a, p, p, a, a],
         vec![p, &moved, a, a, p, p, a, a],
         vec![&near, &near, a, a, p, p, a, a],

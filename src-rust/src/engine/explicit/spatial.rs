@@ -935,7 +935,7 @@ impl Run<'_> {
         let mut skipped = 0;
         let mut skipped_steps = Vec::new();
         let mut match_after = 0;
-        let mut witness: Option<(String, &'static str, Rect)> = None;
+        let mut witnesses: Vec<(String, &'static str, Rect)> = Vec::new();
         let mut retries = 0;
         let text_guide = timed_steps && guide.visual;
         let mut switching_source = false;
@@ -1204,23 +1204,24 @@ impl Run<'_> {
                     if guide.disappears {
                         let prior = locate(before, label, "")?;
                         if attempt < match_after || before.window.bounds != f.window.bounds {
-                            witness = None;
+                            witnesses.clear();
                         } else if let Some(target) = current {
-                            witness = None;
+                            witnesses.clear();
                             if prior.is_some_and(|t| t.rect == target.rect) {
                                 // A second stable control distinguishes loss of the target
                                 // from a transient empty or replaced accessibility tree.
-                                witness = visible(&f).find(|(t, role)| {
+                                witnesses.extend(visible(&f).filter(|(t, role)| {
                                     t.rect != target.rect && !t.label.trim().is_empty()
                                         && visible(before).any(|(old, kind)| {
                                             kind == *role && old.label == t.label && old.rect == t.rect
                                         })
-                                }).map(|(t, role)| (t.label.clone(), role, t.rect));
+                                }).map(|(t, role)| (t.label.clone(), role, t.rect)));
                             }
-                        } else if let Some((name, role, rect)) = &witness {
-                            if !visible(&f).any(|(t, kind)| kind == *role && t.label == *name && t.rect == *rect) {
-                                witness = None;
-                            } else if prior.is_none() {
+                        } else {
+                            witnesses.retain(|(name, role, rect)| {
+                                visible(&f).any(|(t, kind)| kind == *role && t.label == *name && t.rect == *rect)
+                            });
+                            if !witnesses.is_empty() && prior.is_none() {
                                 self.report(2, 2, "running", "Control no longer visible");
                                 return Ok(json!({"disappeared":true,"executed":false,
                                     "answer":"The control is no longer visible in this window. Nothing clicked."}));
