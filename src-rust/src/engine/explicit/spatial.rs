@@ -93,12 +93,21 @@ enum Watch {
 
 type Layout = BTreeMap<(&'static str, &'static str), usize>;
 
-fn layout(frame: &Frame) -> Layout {
+fn layout(frame: &Frame, region: &str) -> Layout {
+    // Regional reports share the pixel grid, including toolbars and documents.
+    let document = if region.is_empty() {
+        frame.document
+    } else {
+        None
+    };
     let mut counts = Layout::new();
     for target in &frame.targets {
         if let Some((kind, area)) =
-            screen_map::layout::describe(target, frame.window.bounds, frame.document)
+            screen_map::layout::describe(target, frame.window.bounds, document)
         {
+            if !region.is_empty() && area != region {
+                continue;
+            }
             // Icon classifications can depend on the label. Ignore those distinctions.
             let role = if target.role.eq_ignore_ascii_case("AXButton")
                 || target.role.eq_ignore_ascii_case("button")
@@ -171,11 +180,9 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
             _ if overview => 0,
-            _ if mode == MonitorMode::Visual => {
-                return Some(Task::Invalid(
-                    "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
-                ))
-            }
+            _ if mode == MonitorMode::Visual => return Some(Task::Invalid(
+                "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
+            )),
             _ if following => {
                 return Some(Task::Invalid(
                     "Follow windows in this app for 1 to 5 whole minutes.",

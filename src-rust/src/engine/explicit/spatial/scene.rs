@@ -12,15 +12,12 @@ pub(super) struct Scene {
 impl Scene {
     pub(super) fn read(frame: &Frame, region: &str) -> Self {
         let mut scene = Self {
-            controls: layout(frame),
+            controls: layout(frame, region),
             dialog: false,
             menu: false,
             loading: false,
             error: false,
         };
-        if !region.is_empty() {
-            scene.controls.retain(|&(_, area), _| area == region);
-        }
         let bounds = frame.window.bounds;
         // Untyped spans can also come from disabled controls or document prose.
         for t in frame.targets.iter().chain(&frame.scene_signals) {
@@ -148,6 +145,32 @@ mod tests {
             },
             ..Target::default()
         }
+    }
+
+    #[test]
+    fn regional_controls_use_window_coordinates_even_in_a_document_or_toolbar() {
+        let mut f = frame();
+        f.document = Some(Rect {
+            x: 0.,
+            y: 50.,
+            w: 300.,
+            h: 250.,
+        });
+        let mut toolbar = target("AXButton", "Preview");
+        toolbar.rect.x = 250.;
+        let mut link = target("AXLink", "Details");
+        link.rect.x = 250.;
+        link.rect.y = 60.;
+        f.targets = vec![toolbar, link];
+        let scoped = Scene::read(&f, "top right");
+        assert_eq!(scoped.controls.get(&("button", "top right")), Some(&1));
+        assert_eq!(scoped.controls.get(&("link", "top right")), Some(&1));
+        let full = Scene::read(&f, "");
+        assert_eq!(full.controls.get(&("button", "right of toolbar")), Some(&1));
+        assert_eq!(
+            full.controls.get(&("link", "top right of document")),
+            Some(&1)
+        );
     }
 
     #[test]
