@@ -8,6 +8,7 @@ enum Verb {
     Navigate,
     Find,
     Take,
+    Expect,
 }
 
 pub(in crate::engine) struct Route {
@@ -219,6 +220,46 @@ fn control_question(text: &str, core: &str) -> Option<Task> {
 
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
+    if core
+        .split_whitespace()
+        .next()?
+        .eq_ignore_ascii_case("click")
+    {
+        let normalized = core
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if normalized.contains(" and expect ") || normalized.ends_with(" and expect") {
+            let invalid = Task::Invalid("Try “Click Tools in this window and expect Preferences”.");
+            let Some((button, destination)) = normalized
+                .strip_prefix("click ")?
+                .split_once(" in this window and expect ")
+            else {
+                return Some(invalid);
+            };
+            if text.contains(char::is_control)
+                || [button, destination].iter().any(|name| {
+                    invalid_route_label(name)
+                        || guard::danger(name)
+                        || name.contains(" in the ")
+                        || name.contains(" as a ")
+                        || name
+                            .split_whitespace()
+                            .any(|w| matches!(w, "expect" | "or" | "instead"))
+                })
+            {
+                return Some(invalid);
+            }
+            let Some(Task::Navigate(mut routes)) = single(&format!(
+                "Navigate in this window to {destination} via {button}"
+            )) else {
+                return Some(invalid);
+            };
+            routes[0].verb = Verb::Expect;
+            return Some(Task::Navigate(routes));
+        }
+    }
     if core
         .split_whitespace()
         .next()
@@ -776,7 +817,10 @@ impl Run<'_> {
             ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
         }
         let reviewed_apps = across && routes[0].role.is_some();
-        let preview = if reviewed_apps {
+        let expect = routes[0].verb == Verb::Expect;
+        let preview = if expect {
+            "If the expected control is missing, review one button click and check for the new control twice. Never repeat the click."
+        } else if reviewed_apps {
             "Review each app before opening it, then point at the requested control without clicking."
         } else if routes[0].role.is_some() {
             "Look for the requested control type in this window and point without clicking."
@@ -904,6 +948,14 @@ impl Run<'_> {
             }
             let mut answer = format!("Found the destination in the {area}. I left it untouched.");
             let mut result = json!({"verified":true,"located":true,"hops":hops,"redirected":redirected,"area":area});
+            if expect {
+                result["clicked"] = json!(hops == 1);
+                answer = if hops == 1 {
+                    format!("Clicked once. The expected control appeared in the {area}. I left it untouched.")
+                } else {
+                    format!("The expected control is already in the {area}. Nothing clicked.")
+                };
+            }
             if across {
                 result["appsCompleted"] = json!(completed);
                 let summary = if redirected {
@@ -932,6 +984,70 @@ impl Run<'_> {
             return Ok(result);
         }
         bail!("Missing navigation destination.")
+    }
+
+    async fn confirm_expected(&mut self, pin: &Pin, destination: &str) -> Result<Outcome> {
+        self.report(
+            1,
+            2,
+            "running",
+            "Clicked once. Checking for the expected control",
+        );
+        let mut previous = None;
+        for delay in [100, 150, 250, 400, 600, 800, 800, 800, 300] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            self.check_drive_mode()?;
+            ensure!(
+                self.engine.prefs.read().unwrap().screen,
+                "Screen access disabled."
+            );
+            let f = self
+                .agent_observation(false, Some((pin.window.pid, pin.window.id)))
+                .await?;
+            check(&f, pin)?;
+            let dev = self.engine.device.clone();
+            let window = f.window.clone();
+            tokio::task::spawn_blocking(move || dev.check_dialog(&window)).await??;
+            self.check_drive_mode()?;
+            ensure!(self.engine.lock.live(self.ticket), "Stopped");
+            ensure!(
+                self.engine.prefs.read().unwrap().screen,
+                "Screen access disabled."
+            );
+            let mut matches = f.targets.iter().filter(|t| name(t) == destination);
+            let target = matches.next();
+            ensure!(
+                matches.next().is_none(),
+                "More than one expected control appeared."
+            );
+            if let Some(t) = target {
+                ensure!(
+                    t.is_button_or_link() && visible(&f, t),
+                    "Expected control is unclear."
+                );
+                if previous.as_ref() == Some(t) {
+                    let area = explicit::position(f.window.bounds, t.rect);
+                    self.step = 2;
+                    self.log(
+                        "point",
+                        "Expected control verified",
+                        area,
+                        None,
+                        None,
+                        Some(t.rect),
+                    )?;
+                    self.report(2, 2, "running", "Expected control verified");
+                    return Ok(Outcome::Located {
+                        area,
+                        redirected: false,
+                        steps: 1,
+                        manual: 0,
+                    });
+                }
+            }
+            previous = target.cloned();
+        }
+        bail!("The expected control did not stay visible.")
     }
 
     async fn locate_control(
@@ -1143,6 +1259,10 @@ impl Run<'_> {
             }
             if let Some(&target) = matches.first() {
                 ensure!(
+                    route.verb != Verb::Expect || target.is_button_or_link(),
+                    "Expected a button or link. Nothing clicked."
+                );
+                ensure!(
                     matches.len() == 1 && visible(&f, target),
                     "Destination ambiguous or clipped. {}",
                     match_hint(&f, &matches, route.role.as_deref(), route.region.as_deref())
@@ -1273,7 +1393,7 @@ impl Run<'_> {
             let mut checks = agent::ActionChecks::default();
             checks.seek = true;
             checks.replan = replan;
-            checks.steerable = true;
+            checks.steerable = route.verb != Verb::Expect;
             let taken_over = match self
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
                 .await
@@ -1305,6 +1425,32 @@ impl Run<'_> {
                     continue;
                 }
             };
+            if route.verb == Verb::Expect {
+                return tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.confirm_expected(&pin, &route.destination),
+                )
+                .await
+                .context(
+                    "Clicked once. Verification timed out. Check the window before trying again.",
+                )?
+                .map_err(|error| {
+                    // Device errors may contain private window data.
+                    let cause = error.to_string();
+                    let reason = match cause.as_str() {
+                        "The window changed or cannot be checked safely. Navigation stopped."
+                        | "Focus changed. I stopped before working in a different window."
+                        | "More than one expected control appeared."
+                        | "Expected control is unclear."
+                        | "The expected control did not stay visible."
+                        | "Screen access disabled."
+                        | "Mode changed"
+                        | "Stopped" => cause.as_str(),
+                        _ => "Could not verify the expected control.",
+                    };
+                    anyhow::anyhow!("Clicked once. {reason} I won't click again.")
+                });
+            }
             if replan {
                 *replans += 1;
             } else if wanted.is_some() {

@@ -2988,3 +2988,158 @@ async fn phase85_navigation_does_not_continue_onto_a_new_address_after_a_reviewe
     assert!(error.to_string().contains("window changed"), "{error}");
     assert_eq!(d.actions().len(), 1);
 }
+
+const PHASE86_EXPECT: &str = "Click Tools in this window and expect Preferences";
+
+#[tokio::test]
+async fn phase86_one_reviewed_click_requires_two_fresh_destination_reads() {
+    for case in [
+        "immediate",
+        "delayed",
+        "missing",
+        "fleeting",
+        "private",
+        "duplicate",
+        "text",
+        "page",
+        "window",
+    ] {
+        let mut start = view(&["Tools"]);
+        start.document = Some(start.window.bounds);
+        start.page_digest = "original".into();
+        let mut destination = view(&["Preferences"]);
+        if case == "duplicate" {
+            destination = view(&["Preferences", "Preferences"]);
+        } else if case == "text" {
+            destination.targets[0].role = "AXStaticText".into();
+        }
+        destination.document = start.document.clone();
+        destination.page_digest = start.page_digest.clone();
+        let d = ControlledDriver::new("macos", start);
+        let driver = Arc::downgrade(&d);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |action, frame| {
+            assert_eq!(action.gesture, Gesture::Click);
+            assert_eq!(action.target.label, "Tools");
+            let driver = driver.upgrade().unwrap();
+            let mut reads = driver.observe_queue.lock().unwrap();
+            if case == "private" {
+                reads.push_back(Err(anyhow::anyhow!("private fixture name")));
+                return;
+            }
+            if case == "delayed" {
+                reads.push_back(Ok(frame.clone()));
+            }
+            if case != "missing" {
+                reads.push_back(Ok(destination.clone()));
+            }
+            if !matches!(case, "missing" | "fleeting") {
+                *frame = destination.clone();
+                match case {
+                    "page" => frame.page_digest = "replacement".into(),
+                    "window" => frame.window.id += 1,
+                    _ => {}
+                }
+                reads.push_back(Ok(frame.clone()));
+            }
+        }));
+        let result = reviewed_gesture(&d, PHASE86_EXPECT, true, |_| {}).await;
+        assert_eq!(d.actions().len(), 1, "{case}");
+        if matches!(case, "immediate" | "delayed") {
+            let result = result.unwrap();
+            assert_eq!(result["verified"], true);
+            assert_eq!(result["clicked"], true);
+            assert!(d.observe_queue.lock().unwrap().is_empty());
+        } else {
+            let message = result.unwrap_err().to_string();
+            let reason = match case {
+                "duplicate" => "More than one",
+                "text" => "unclear",
+                "page" => "window changed",
+                "window" => "Focus changed",
+                "private" => {
+                    assert!(!message.contains("private fixture name"));
+                    "Could not verify"
+                }
+                _ => "did not stay visible",
+            };
+            assert!(
+                message.starts_with("Clicked once.") && message.contains(reason),
+                "{case}: {message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase86_visible_destination_or_denial_never_clicks() {
+    let visible = view(&["Tools", "Preferences"]);
+    let d = ControlledDriver::new("macos", visible.clone());
+    d.observe_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(visible.clone()), Ok(visible)]);
+    let result = navigate(d.clone(), PHASE86_EXPECT, true).await.unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["clicked"], false);
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert!(d.actions().is_empty());
+
+    let d = ControlledDriver::new("macos", view(&["Tools"]));
+    assert!(reviewed_gesture(&d, PHASE86_EXPECT, false, |_| {})
+        .await
+        .is_err());
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase86_malformed_compounds_never_click_or_plan() {
+    for goal in [
+        "Click Tools in this window and expect",
+        "Click Tools in this window and expect Preferences and click More",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Tools", "More"]));
+        assert!(navigate(d.clone(), goal, true).await.is_err(), "{goal}");
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase86_only_typed_local_safety_mode_can_request_a_click() {
+    for (mode, origin, goal) in [
+        (Mode::Drive, Origin::Voice, PHASE86_EXPECT),
+        (Mode::Drive, Origin::Mcp, PHASE86_EXPECT),
+        (Mode::Yolo, Origin::Local, PHASE86_EXPECT),
+        (Mode::Guide, Origin::Local, PHASE86_EXPECT),
+        (Mode::DryRun, Origin::Local, PHASE86_EXPECT),
+        (
+            Mode::Drive,
+            Origin::Local,
+            "Click Delete in this window and expect Preferences",
+        ),
+        (
+            Mode::Drive,
+            Origin::Local,
+            "Click Tools in this window and expect Send",
+        ),
+        (
+            Mode::Drive,
+            Origin::Local,
+            "Click Tools in this window and expect Preferences via More",
+        ),
+    ] {
+        let f = view(&["Tools"]);
+        let d = ControlledDriver::new("macos", f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = rt.run("expect".into(), goal.into(), origin).await;
+        if matches!(mode, Mode::Guide | Mode::DryRun) {
+            assert!(result.unwrap()["proposed"].is_string());
+        } else {
+            assert!(result.is_err(), "{goal}: {result:?}");
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

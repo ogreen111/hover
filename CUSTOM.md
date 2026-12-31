@@ -855,3 +855,9 @@ When macOS identifies a single visible web page, Hover compares its local addres
 This check cannot distinguish pages that expose the same address or never expose an address. Existing control and window checks still apply.
 
 A legitimate link to a new address also ends the current route. A disappearing web area or a second visible web area can stop an in-progress review, even during a refresh. Wait for the page to settle before asking again.
+
+### Phase 86 — Check the result of one reviewed click
+
+Type **Click Tools in this window and expect Preferences** in Safety mode on Mac. Use the exact name of a visible navigation button and the name of a button or link you expect to appear. Guide and Dry Run preview the request without reading the screen.
+
+If the expected control is already visible, Hover points without clicking. Otherwise, review the single click. Hover then requires the same control on two consecutive checks of the same window and page. If only text matches before review, Hover stops without clicking. It stops on ambiguity, a different window or a changed page. Menu items and plain text do not count. Verification ends within eight seconds, so slow results may need a separate Find request. A missing result does not undo the click or trigger another one.
