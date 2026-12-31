@@ -3894,6 +3894,205 @@ async fn phase95_previews_and_ignores_static_disclosure_labels() {
     }
 }
 
+const PHASE99_GOAL: &str =
+    "Click Tools in this window and expect Preferences, then click Preferences and expect General";
+
+#[tokio::test]
+async fn phase99_reviews_only_needed_clicks_and_verifies_each_result() {
+    for case in [
+        "both",
+        "deny second",
+        "skip then deny",
+        "changed window",
+        "skip first",
+        "skip both",
+    ] {
+        let start = match case {
+            "skip first" | "skip then deny" => view(&["Tools", "Preferences"]),
+            "skip both" => view(&["Tools", "Preferences", "General"]),
+            _ => view(&["Tools"]),
+        };
+        let d = ControlledDriver::new("macos", start);
+        let driver = Arc::downgrade(&d);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |action, frame| {
+            assert_eq!(action.gesture, Gesture::Click);
+            assert_eq!(frame.window.id, 500);
+            *frame = match action.target.label.as_str() {
+                "Tools" => view(&["Tools", "Preferences"]),
+                "Preferences" => {
+                    let mut general = view(&["Tools", "Preferences", "General"]);
+                    general.targets[2].rect.x = 930.;
+                    general
+                }
+                _ => panic!("unexpected click"),
+            };
+            let driver = driver.upgrade().unwrap();
+            driver
+                .observe_queue
+                .lock()
+                .unwrap()
+                .extend([Ok(frame.clone()), Ok(frame.clone())]);
+        }));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let review = async {
+            if case == "skip both" {
+                return;
+            }
+            let mut card = pending_review(&rt).await;
+            assert!(d.actions().is_empty());
+            if !matches!(case, "skip first" | "skip then deny") {
+                assert!(card.label.to_lowercase().contains("tools"));
+                let old = card.nonce;
+                rt.respond(&old, true).unwrap();
+                while rt.card().is_none_or(|c| c.nonce == old) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                card = rt.card().unwrap();
+                assert_eq!(d.actions().len(), 1);
+                assert_eq!(d.actions()[0].target.label, "Tools");
+                assert!(d.observe_queue.lock().unwrap().is_empty());
+                assert!(rt.respond(&old, true).is_err());
+                assert_eq!(rt.card().unwrap().nonce, card.nonce);
+            }
+            assert!(card.label.to_lowercase().contains("preferences"));
+            if case == "changed window" {
+                d.steady_frame.lock().unwrap().window.id += 1;
+            }
+            rt.respond(&card.nonce, !matches!(case, "deny second" | "skip then deny")).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(
+                rt.run("phase99".into(), PHASE99_GOAL.into(), Origin::Local),
+                review
+            )
+        })
+        .await
+        .unwrap();
+        let clicks = match case {
+            "both" => 2usize,
+            "skip both" | "skip then deny" => 0,
+            _ => 1,
+        };
+        assert_eq!(d.actions().len(), clicks, "{case}");
+        assert!(d.observe_queue.lock().unwrap().is_empty());
+        assert!(d.launches().is_empty() && rt.card().is_none());
+        assert_eq!(brain.call_count(), 0);
+        if case == "skip then deny" {
+            let reason = result.unwrap_err().to_string();
+            assert!(!reason.contains("first click") && reason.contains("Nothing clicked."), "{reason}");
+        } else if matches!(case, "deny second" | "changed window") {
+            let reason = result.unwrap_err().to_string();
+            assert!(reason.contains("first click"), "{case}: {reason}");
+        } else {
+            let reply = result.unwrap();
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["hops"], clicks);
+            assert_eq!(reply["clicked"], clicks > 0);
+            if case == "skip first" {
+                assert!(reply["answer"].as_str().unwrap().contains("second button only"));
+            }
+            if clicks > 0 {
+                assert_eq!(d.actions().last().unwrap().target.label, "Preferences");
+                assert_eq!(reply["area"], "top right");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase99_rejects_invalid_chains_and_unreviewed_sources() {
+    for (goal, origin, mode) in [
+        (
+            PHASE99_GOAL.replace("click Preferences", "click Settings"),
+            Origin::Local,
+            Mode::Drive,
+        ),
+        (
+            PHASE99_GOAL.replace("Preferences", "Tools"),
+            Origin::Local,
+            Mode::Drive,
+        ),
+        (
+            format!("{PHASE99_GOAL}, then click General and expect Advanced"),
+            Origin::Local,
+            Mode::Drive,
+        ),
+        (PHASE99_GOAL.into(), Origin::Voice, Mode::Drive),
+        (PHASE99_GOAL.into(), Origin::Mcp, Mode::Drive),
+        (PHASE99_GOAL.into(), Origin::Local, Mode::Yolo),
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Tools"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("phase99".into(), goal.clone(), origin),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{goal}");
+        assert!(rt.card().is_none() && d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase99_previews_both_steps_without_review_or_dispatch() {
+    for mode in [Mode::Guide, Mode::DryRun] {
+        let d = ControlledDriver::new("macos", view(&["Tools"]));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("preview".into(), PHASE99_GOAL.into(), Origin::Local),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let message = reply["message"].as_str().unwrap().to_lowercase();
+        for label in ["tools", "preferences", "general"] {
+            assert!(message.contains(label), "{message}");
+        }
+        assert!(rt.card().is_none() && d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase99_one_fleeting_match_cannot_verify_either_step() {
+    for fleeting in ["Preferences", "General"] {
+        let d = ControlledDriver::new("macos", view(&["Tools"]));
+        let driver = Arc::downgrade(&d);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |action, frame| {
+            let expected = match action.target.label.as_str() {
+                "Tools" => "Preferences",
+                "Preferences" => "General",
+                _ => panic!("unexpected click"),
+            };
+            if expected == fleeting {
+                let once = if fleeting == "Preferences" {
+                    view(&["Tools", "Preferences"])
+                } else {
+                    view(&["Tools", "Preferences", "General"])
+                };
+                let driver = driver.upgrade().unwrap();
+                driver.observe_queue.lock().unwrap().push_back(Ok(once));
+            } else {
+                *frame = view(&["Tools", "Preferences"]);
+            }
+        }));
+        let reason = navigate(d.clone(), PHASE99_GOAL, true).await.unwrap_err().to_string();
+        let prefix = if fleeting == "Preferences" { "Clicked once." } else { "Clicked twice." };
+        assert!(reason.starts_with(prefix) && !reason.contains("may have been sent"), "{reason}");
+        assert_eq!(
+            d.actions().len(),
+            if fleeting == "Preferences" { 1 } else { 2 }
+        );
+        assert!(d.observe_queue.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn phase95_final_location_identifies_the_final_control() {
     let d = ControlledDriver::new("macos", view(&["Preferences", "General"]));

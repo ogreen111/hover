@@ -384,6 +384,11 @@ enum DesktopPlan<'a> {
     PhoneButton(&'a Step),
 }
 
+enum SecondClick {
+    Review { first_clicked: bool },
+    Dispatch { first_clicked: bool },
+}
+
 struct Run<'a> {
     id: String,
     ticket: u64,
@@ -400,6 +405,7 @@ struct Run<'a> {
     workflow_steps: Vec<WorkflowStep>,
     workflow_uncertain: bool,
     sequence_started: bool,
+    second_click: Option<SecondClick>,
     progress: Option<(usize, usize)>,
     paused_apps: Option<launch::AppPlan>,
     paused_site: Option<post_tabs::site::Checkpoint>,
@@ -2758,6 +2764,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             sequence_started: false,
+            second_click: None,
             progress: None,
             paused_apps: None,
             paused_site: None,
@@ -3556,6 +3563,18 @@ impl Runtime {
                 }
             }=>result
         }})).await;
+        // Cancellation can win the select while the second review is open.
+        if let Some(state) = &job.second_click {
+            let receipt = match state {
+                SecondClick::Review { first_clicked: false } => "Nothing clicked.",
+                SecondClick::Review { first_clicked: true } => "The first click was verified.",
+                SecondClick::Dispatch { first_clicked: true } => "The first click was verified. The second click may have been sent.",
+                SecondClick::Dispatch { first_clicked: false } => "The first button was skipped. The second click may have been sent.",
+            };
+            output = output.map_err(|err| anyhow::anyhow!(
+                "{receipt} Check the window before retrying. {err}"
+            ));
+        }
         if let Some((done, total)) = job.progress {
             // Refusing a card can cancel the task future before it sees the refusal.
             // The first completed step checks the group. Each subsequent step verifies one write.

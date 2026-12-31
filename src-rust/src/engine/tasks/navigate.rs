@@ -21,6 +21,7 @@ pub(in crate::engine) struct Route {
     region: Option<String>,
     role: Option<String>,
     after_expect: Option<String>,
+    click_expected: bool,
     follow_up: Option<(Box<FindProof>, Choice)>,
 }
 
@@ -351,7 +352,20 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             else {
                 return Some(invalid);
             };
-            let (destination, next) = match destination.split_once(", then find ") {
+            let click_expected = destination.contains(", then click ");
+            let next_step = if click_expected {
+                let (expected, rest) = destination.split_once(", then click ")?;
+                let Some((second, last)) = rest.split_once(" and expect ") else {
+                    return Some(invalid);
+                };
+                if second != expected {
+                    return Some(invalid);
+                }
+                Some((expected, last))
+            } else {
+                destination.split_once(", then find ")
+            };
+            let (destination, next) = match next_step {
                 Some((expected, next)) => {
                     if next == button
                         || next == expected
@@ -385,6 +399,7 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             };
             routes[0].verb = Verb::Expect;
             routes[0].after_expect = next.map(str::to_owned);
+            routes[0].click_expected = click_expected;
             return Some(Task::Navigate(routes));
         }
     }
@@ -652,6 +667,7 @@ fn single(text: &str) -> Option<Task> {
         region,
         role,
         after_expect: None,
+        click_expected: false,
         follow_up: None,
     }]))
 }
@@ -919,6 +935,7 @@ enum Outcome {
         redirected: bool,
         steps: usize,
         manual: usize,
+        skipped_first: bool,
     },
     Preview(Value),
 }
@@ -946,6 +963,7 @@ fn verification_reason(error: anyhow::Error) -> String {
         | "Final control is unclear."
         | "The expected control did not stay visible."
         | "The final control did not stay visible."
+        | "Verification timed out. Check the window before trying again."
         | "Screen access disabled."
         | "Mode changed"
         | "Stopped" => cause.as_str(),
@@ -980,6 +998,7 @@ impl Run<'_> {
         let reviewed_apps = (across || previous.is_some()) && routes[0].role.is_some();
         let expect = routes[0].verb == Verb::Expect;
         let chained = routes[0].after_expect.is_some();
+        let two_clicks = routes[0].click_expected;
         let discover = routes[0].verb == Verb::Discover;
         let preview = if discover {
             "Look for the destination in this window. Review up to two disclosure clicks separately. Point without clicking the destination."
@@ -1005,6 +1024,11 @@ impl Run<'_> {
                         .join(", ")
                 ),
                 Some(app) => format!("Open {app}. {preview}"),
+                None if two_clicks => format!(
+                    "Review {} to reveal {}, then review {} to reveal {}. Skip a click if its result is already visible. Verify each result twice in this window.",
+                    routes[0].via[0], routes[0].destination, routes[0].destination,
+                    routes[0].after_expect.as_deref().context("Missing final control.")?
+                ),
                 None => preview.to_owned(),
             };
             let preview = if adaptive && !discover {
@@ -1114,17 +1138,17 @@ impl Run<'_> {
             } else {
                 self.agent_observation(false, None).await?
             };
-            let (area, redirected, steps, manual) = match self
-                .locate_control(c, route, f, hops + manual_steps, across, &mut replans)
-                .await?
-            {
+            // Keep the nested review and verification state off the voice worker's stack.
+            let locating = self.locate_control(c, route, f, hops + manual_steps, across, &mut replans);
+            let (area, redirected, steps, manual, skipped_first) = match Box::pin(locating).await? {
                 Outcome::Preview(value) => return Ok(value),
                 Outcome::Located {
                     area,
                     redirected,
                     steps,
                     manual,
-                } => (area, redirected, steps, manual),
+                    skipped_first,
+                } => (area, redirected, steps, manual, skipped_first),
             };
             hops += steps - manual;
             manual_steps += manual;
@@ -1142,9 +1166,17 @@ impl Run<'_> {
             let mut answer = format!("Found the destination in the {area}. I left it untouched.");
             let mut result = json!({"verified":true,"located":true,"hops":hops,"redirected":redirected,"area":area});
             if expect {
-                result["clicked"] = json!(hops == 1);
+                result["clicked"] = json!(hops > 0);
                 answer = if chained {
-                    let action = if hops == 1 {
+                    let action = if hops == 2 {
+                        "Clicked twice."
+                    } else if hops == 1 && two_clicks {
+                        if skipped_first {
+                            "Clicked the second button only."
+                        } else {
+                            "Clicked the first button only."
+                        }
+                    } else if hops == 1 {
                         "Clicked once."
                     } else {
                         "Nothing clicked."
@@ -1186,21 +1218,128 @@ impl Run<'_> {
         bail!("Missing navigation destination.")
     }
 
-    async fn confirm_expected(
+    async fn finish_expected(
+        &mut self,
+        c: &Session<'_>,
+        pin: &Pin,
+        mut route: Route,
+        initial: Option<Target>,
+    ) -> Result<Outcome> {
+        let skipped_first = initial.is_some();
+        let mut clicks = usize::from(!skipped_first);
+        let mut second = if route.click_expected {
+            route.after_expect.take()
+        } else {
+            None
+        };
+        let total = if second.is_some() { 3 } else { 2 };
+        let mut anchor = initial.filter(|_| second.is_none());
+        loop {
+            self.report(
+                if second.is_some() { 1 } else { total - 1 },
+                total,
+                "running",
+                "Checking for the expected control",
+            );
+            let (mut frame, target) = tokio::time::timeout(
+                Duration::from_secs(8),
+                self.wait_expected(pin, &route, anchor.take()),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Verification timed out. Check the window before trying again.")
+            })
+            .and_then(|result| result)
+            .map_err(|error| {
+                let reason = verification_reason(error);
+                match clicks {
+                    0 if reason.starts_with("Verification timed out.") => {
+                        anyhow::anyhow!("Verification timed out. Nothing clicked.")
+                    }
+                    0 => anyhow::anyhow!("{reason} Nothing clicked."),
+                    1 => anyhow::anyhow!("Clicked once. {reason} I won't click again."),
+                    _ => anyhow::anyhow!("Clicked twice. {reason} I won't click again."),
+                }
+            })?;
+            if let Some(last) = second.take() {
+                route.destination = last;
+                if !frame.targets.iter().any(|t| name(t) == route.destination) {
+                    self.second_click = Some(SecondClick::Review {
+                        first_clicked: !skipped_first,
+                    });
+                    let result = self
+                        .review_second_button(c, &mut frame, &target, clicks + 1)
+                        .await?;
+                    if let Some(preview) = result {
+                        ensure!(skipped_first, "Second action switched to preview.");
+                        self.second_click = None;
+                        return Ok(Outcome::Preview(preview));
+                    }
+                    self.second_click = None;
+                    clicks += 1;
+                }
+                continue;
+            }
+            let area = explicit::position(frame.window.bounds, target.rect);
+            let status = if total == 3 || route.after_expect.is_some() { "Final control located" } else { "Expected control verified" };
+            self.step = 2;
+            self.log(
+                "point",
+                status,
+                area,
+                None,
+                None,
+                Some(target.rect),
+            )?;
+            self.report(total, total, "running", status);
+            return Ok(Outcome::Located {
+                area,
+                redirected: false,
+                steps: clicks,
+                manual: 0,
+                skipped_first,
+            });
+        }
+    }
+
+    async fn review_second_button(
+        &mut self,
+        c: &Session<'_>,
+        frame: &mut Frame,
+        target: &Target,
+        step_number: usize,
+    ) -> Result<Option<Value>> {
+        ensure!(
+            !loading(frame)
+                && !target.editable
+                && matches!(target.role.as_str(), "AXButton" | "button")
+                && !guard::danger(&target.label)
+                && !guard::danger(&target.context),
+            "The second button is not safe to click."
+        );
+        let step = Step::new(format!("Click {}", target.label));
+        let pick = agent::window_pick(&target.id);
+        let action = Action::resolve(frame, &step, &pick)?;
+        ensure!(
+            matches!(action.gesture, Gesture::Click) && action.target == *target,
+            "The second button changed."
+        );
+        self.step = step_number;
+        self.sequence_started = true;
+        self.report(2, 3, "running", "Review the second button");
+        let mut checks = agent::ActionChecks::default();
+        checks.seek = true;
+        checks.steerable = false;
+        self.execute_agent_action(c, frame, &step, &pick, &action, checks)
+            .await
+    }
+
+    async fn wait_expected(
         &mut self,
         pin: &Pin,
         route: &Route,
         mut anchor: Option<Target>,
-    ) -> Result<Outcome> {
-        let clicked = anchor.is_none();
-        if clicked {
-            self.report(
-                1,
-                2,
-                "running",
-                "Clicked once. Checking for the expected control",
-            );
-        }
+    ) -> Result<(Frame, Target)> {
         let mut previous = None;
         for delay in [100, 150, 250, 400, 600, 800, 800, 800, 300] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -1271,24 +1410,8 @@ impl Run<'_> {
                         );
                         continue;
                     }
-                    let area = explicit::position(f.window.bounds, t.rect);
-                    let status = if anchor.is_some() { "Final control located" } else { "Expected control verified" };
-                    self.step = 2;
-                    self.log(
-                        "point",
-                        status,
-                        area,
-                        None,
-                        None,
-                        Some(t.rect),
-                    )?;
-                    self.report(2, 2, "running", status);
-                    return Ok(Outcome::Located {
-                        area,
-                        redirected: false,
-                        steps: usize::from(clicked),
-                        manual: 0,
-                    });
+                    let target = t.clone();
+                    return Ok((f, target));
                 }
             }
             previous = target.cloned();
@@ -1515,15 +1638,9 @@ impl Run<'_> {
                     match_hint(&f, &matches, route.role.as_deref(), route.region.as_deref())
                 );
                 if route.after_expect.is_some() {
-                    return tokio::time::timeout(
-                        Duration::from_secs(8),
-                        self.confirm_expected(&pin, &route, Some(target.clone())),
-                    )
-                    .await
-                    .context("Verification timed out. Nothing clicked.")?
-                    .map_err(|error| {
-                        anyhow::anyhow!("{} Nothing clicked.", verification_reason(error))
-                    });
+                    return self
+                        .finish_expected(c, &pin, route, Some(target.clone()))
+                        .await;
                 }
                 let area = explicit::position(pin.window.bounds, target.rect);
                 self.log(
@@ -1547,6 +1664,7 @@ impl Run<'_> {
                     redirected,
                     steps: used.len(),
                     manual,
+                    skipped_first: false,
                 });
             }
             ensure!(
@@ -1693,20 +1811,7 @@ impl Run<'_> {
                 }
             };
             if route.verb == Verb::Expect {
-                return tokio::time::timeout(
-                    Duration::from_secs(8),
-                    self.confirm_expected(&pin, &route, None),
-                )
-                .await
-                .context(
-                    "Clicked once. Verification timed out. Check the window before trying again.",
-                )?
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "Clicked once. {} I won't click again.",
-                        verification_reason(error)
-                    )
-                });
+                return self.finish_expected(c, &pin, route, None).await;
             }
             if replan {
                 *replans += 1;

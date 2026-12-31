@@ -2190,6 +2190,9 @@ impl Run<'_> {
             action.clone(),
         );
         let start = Instant::now();
+        if let Some(SecondClick::Review { first_clicked }) = self.second_click {
+            self.second_click = Some(SecondClick::Dispatch { first_clicked });
+        }
         tokio::task::spawn_blocking(move || {
             // Recheck selection and press only the reviewed tab's own AX button.
             if let Some(expected) = tabs {
