@@ -49,6 +49,8 @@ extern "C" {
     fn rd_select_browser_tab_for_close(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_verify_selected_browser_tab(pid: i32, wid: u32, tab: u64) -> bool;
     fn rd_textedit_stopped() -> bool;
+    fn rd_prepare_button_vision();
+    fn rd_point_visible(pid: i32, wid: u32, x: f64, y: f64, w: f64, h: f64) -> bool;
     fn rd_visual_sample(
         pid: i32,
         wid: u32,
@@ -60,6 +62,7 @@ extern "C" {
         h: f64,
         rgb: *mut u8,
         len: usize,
+        words: *mut *mut c_char,
     ) -> bool;
     fn rd_gesture_target(
         pid: i32,
@@ -570,6 +573,43 @@ fn calibrated_scroll_pixels(lines: i32, viewport_h: f64) -> i32 {
 #[derive(Default)]
 pub struct Native;
 impl Native {
+    fn window_sample(window: &WindowInfo, rgb: &mut [u8], words: *mut *mut c_char) -> Result<()> {
+        const BLOCKED: &str = "Visual watch stopped. Keep one standard window in front, close dialogs and move focus away from protected fields.";
+        let pid = i32::try_from(window.pid).context(BLOCKED)?;
+        let wid = u32::try_from(window.id).context(BLOCKED)?;
+        let b = window.bounds;
+        ensure!(
+            pid > 0
+                && wid != 0
+                && b.valid()
+                && !window.app.trim().is_empty()
+                && !crate::guard::vault_window(window)
+                && !crate::guard::browser_private_window(window),
+            BLOCKED
+        );
+        let app = CString::new(window.app.as_str()).context(BLOCKED)?;
+        let title = CString::new(window.title.as_str()).context(BLOCKED)?;
+        ensure!(
+            unsafe {
+                rd_visual_sample(
+                    pid,
+                    wid,
+                    app.as_ptr(),
+                    title.as_ptr(),
+                    b.x,
+                    b.y,
+                    b.w,
+                    b.h,
+                    rgb.as_mut_ptr(),
+                    rgb.len(),
+                    words,
+                )
+            },
+            BLOCKED
+        );
+        Ok(())
+    }
+
     fn browser_destination(
         &self,
         expected: &BrowserPage,
@@ -1535,40 +1575,20 @@ impl DesktopDriver for Native {
         top().ok().map(|w| (w.pid, w.id))
     }
     fn visual_sample(&self, window: &WindowInfo) -> Result<Vec<u8>> {
-        const BLOCKED: &str = "Visual watch stopped. Keep one standard window in front, close dialogs and move focus away from protected fields.";
-        let pid = i32::try_from(window.pid).context(BLOCKED)?;
-        let wid = u32::try_from(window.id).context(BLOCKED)?;
-        let b = window.bounds;
-        ensure!(
-            pid > 0
-                && wid != 0
-                && b.valid()
-                && !window.app.trim().is_empty()
-                && !crate::guard::vault_window(window)
-                && !crate::guard::browser_private_window(window),
-            BLOCKED
-        );
-        let app = CString::new(window.app.as_str()).context(BLOCKED)?;
-        let title = CString::new(window.title.as_str()).context(BLOCKED)?;
         let mut rgb = vec![0; 96 * 96 * 3];
-        ensure!(
-            unsafe {
-                rd_visual_sample(
-                    pid,
-                    wid,
-                    app.as_ptr(),
-                    title.as_ptr(),
-                    b.x,
-                    b.y,
-                    b.w,
-                    b.h,
-                    rgb.as_mut_ptr(),
-                    rgb.len(),
-                )
-            },
-            BLOCKED
-        );
+        Self::window_sample(window, &mut rgb, std::ptr::null_mut())?;
         Ok(rgb)
+    }
+    fn prepare_button_vision(&self) {
+        unsafe { rd_prepare_button_vision() }
+    }
+    fn button_words(&self, window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
+        let mut words = std::ptr::null_mut();
+        Self::window_sample(window, &mut [], &mut words)?;
+        decode(words).context("Could not verify the button.")
+    }
+    fn point_visible(&self, window: &WindowInfo, r: Rect) -> bool {
+        unsafe { rd_point_visible(window.pid as i32, window.id as u32, r.x, r.y, r.w, r.h) }
     }
     fn check_finder_history(&self, window: &WindowInfo, target: &Target) -> Result<()> {
         check_control_hit(window, target, true)

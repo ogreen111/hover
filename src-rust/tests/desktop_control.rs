@@ -114,6 +114,8 @@ struct ControlledDriver {
     front: Mutex<Option<(u32, u64)>>,
     front_queue: Mutex<VecDeque<(u32, u64)>>,
     visual_samples: Mutex<VecDeque<Vec<u8>>>,
+    on_warmup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    button_reads: Mutex<VecDeque<Vec<(Target, Option<Rect>)>>>,
     point_scans: AtomicUsize,
     dialog: std::sync::atomic::AtomicBool,
     covered: Mutex<Option<String>>,
@@ -138,6 +140,8 @@ impl ControlledDriver {
             front: Mutex::new(None),
             front_queue: Mutex::default(),
             visual_samples: Mutex::default(),
+            on_warmup: Mutex::default(),
+            button_reads: Mutex::default(),
             point_scans: AtomicUsize::new(0),
             dialog: Default::default(),
             covered: Default::default(),
@@ -211,6 +215,18 @@ impl DesktopDriver for ControlledDriver {
     fn check_dialog(&self, _: &WindowInfo) -> Result<()> {
         anyhow::ensure!(!self.dialog.load(SeqCst), "Unexpected dialog");
         Ok(())
+    }
+    fn prepare_button_vision(&self) {
+        if let Some(hook) = self.on_warmup.lock().unwrap().take() {
+            hook();
+        }
+    }
+    fn button_words(&self, window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
+        assert_eq!(window, &self.steady_frame.lock().unwrap().window);
+        self.button_reads.lock().unwrap().pop_front().ok_or_else(|| anyhow::anyhow!("No sample"))
+    }
+    fn point_visible(&self, _: &WindowInfo, _: Rect) -> bool {
+        self.covered.lock().unwrap().is_none()
     }
     fn visual_sample(&self, window: &WindowInfo) -> Result<Vec<u8>> {
         assert_eq!(window, &self.steady_frame.lock().unwrap().window);

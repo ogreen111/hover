@@ -2514,11 +2514,37 @@ static bool sampleRGB(CGImageRef image, uint8_t *rgb) {
     return true;
 }
 
+void rd_prepare_button_vision(void) {
+    @autoreleasepool { prepareButtonVision(); }
+}
+
+// Independent-window screenshots can include parts hidden behind another window.
+bool rd_point_visible(pid_t pid, uint32_t wid, double x, double y, double w, double h) {
+    @autoreleasepool {
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return false;
+        CGRect target = CGRectMake(x,y,w,h);
+        RDDisplaySnapshot displays = captureDisplays();
+        bool visible = false;
+        for (uint32_t i = 0; i < displays.count; i++)
+            if (CGRectContainsRect(displays.bounds[i], target)) visible = true;
+        if (!visible) return false;
+        for (NSDictionary *entry in visibleWindows()) {
+            if ([entry[(id)kCGWindowNumber] unsignedIntValue] == wid)
+                return [entry[(id)kCGWindowOwnerPID] intValue] == pid &&
+                       CGRectContainsRect(windowRect(entry), target);
+            if ([entry[(id)kCGWindowAlpha] doubleValue] > 0 &&
+                CGRectIntersectsRect(windowRect(entry), target)) return false;
+        }
+        return false;
+    }
+}
+
 bool rd_visual_sample(pid_t pid, uint32_t wid, const char *owner, const char *title,
-                      double x, double y, double w, double h, uint8_t *rgb, size_t len) {
+                      double x, double y, double w, double h, uint8_t *rgb, size_t len, char **words) {
     @autoreleasepool {
         if (NSThread.isMainThread || pid <= 0 || pid == getpid() || !wid || !owner || !title ||
-            !rgb || len != 96 * 96 * 3) return false;
+            (words ? (w < 44 || h < 22 || w > 4096 || h > 4096 || floor(w) != w || floor(h) != h)
+                   : (!rgb || len != 96 * 96 * 3))) return false;
         if (@available(macOS 14.2, *)) {
             CGRect bounds = CGRectMake(x, y, w, h);
             NSDictionary *expected = @{@"pid": @(pid), @"id": @(wid), @"app": @(owner),
@@ -2543,7 +2569,8 @@ bool rd_visual_sample(pid_t pid, uint32_t wid, const char *owner, const char *ti
                 ![(target.title ?: @"") isEqual:expected[@"title"]]) return false;
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
             SCStreamConfiguration *config = [SCStreamConfiguration new];
-            config.width = config.height = 96;
+            config.width = words ? (size_t)w : 96;
+            config.height = words ? (size_t)h : 96;
             config.scalesToFit = YES;
             config.preservesAspectRatio = NO;
             config.showsCursor = NO;
@@ -2561,6 +2588,12 @@ bool rd_visual_sample(pid_t pid, uint32_t wid, const char *owner, const char *ti
                 }];
             if (dispatch_semaphore_wait(ready, deadline) ||
                 !frame || ![sampleWindow(expected, bounds) isEqual:pin]) return false;
+            if (words) {
+                NSArray *result = buttonWords((__bridge CGImageRef)frame, bounds);
+                if (!result || ![sampleWindow(expected, bounds) isEqual:pin]) return false;
+                *words = encoded(result);
+                return *words != NULL;
+            }
             return sampleRGB((__bridge CGImageRef)frame, rgb);
         }
         return false;

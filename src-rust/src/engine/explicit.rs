@@ -89,6 +89,315 @@ pub(super) fn recovery_status(store: &Store, text: &str) -> Result<Value> {
     )
 }
 
+const POINT_BLOCK: &str = "Could not verify one safe, visible button. No input sent.";
+
+pub(super) fn visual_request(goal: &str) -> Result<Option<&str>> {
+    // Reserve whole pointing clauses, including attempts inside an action chain.
+    static CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?is)(?:^|[,;:.!?\r\n]\s*|\b(?:and|then|also)\s+)point\s+(?:to|at)\b",
+            r".*?\bvisually\b\s*(?:$|[,;:.!?\r\n]|\b(?:and|then|also)\b)"
+        ))
+        .unwrap()
+    });
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^point to (?:the )?([a-z0-9][a-z0-9 _'-]{0,47}?) visually$").unwrap()
+    });
+    if !CLAUSE.is_match(crate::utterance::lead(goal)) {
+        return Ok(None);
+    }
+    let label = LABEL
+        .captures(crate::utterance::core(goal))
+        .and_then(|c| c.get(1))
+        .context("Type Point to Refresh visually, using one button label.")?
+        .as_str();
+    ensure!(
+        !goal.contains(char::is_control)
+            && !guard::danger(label)
+            && !guard::injected(label)
+            && !label.split_whitespace().any(|s| matches!(
+                s.to_ascii_lowercase().as_str(),
+                "click"
+                    | "press"
+                    | "type"
+                    | "tap"
+                    | "then"
+                    | "and"
+                    | "visually"
+                    | "drag"
+                    | "scroll"
+            )),
+        POINT_BLOCK
+    );
+    Ok(Some(label))
+}
+
+fn inside(inner: Rect, outer: Rect) -> bool {
+    inner.valid()
+        && outer.valid()
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+fn button_match(
+    frame: &Frame,
+    words: &[(Target, Option<Rect>)],
+    label: &str,
+    redactor: &guard::Redactor,
+) -> Result<(Rect, Rect, Option<Target>)> {
+    let wanted = visual_phrase::normalized(label);
+    let exact = |s: &str| visual_phrase::normalized(s) == wanted;
+    // Decorations and longer captions can create ambiguity. Only the
+    // original exact label can ever supply the point.
+    let tokens = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let needle = tokens(&wanted);
+    ensure!(!needle.is_empty(), POINT_BLOCK);
+    let contains_label = |s: &str| tokens(s).windows(needle.len()).any(|w| w == needle);
+    let mut matches = words.iter().filter(|(t, _)| contains_label(&t.label));
+    let (word, border) = matches.next().context(POINT_BLOCK)?;
+    let border = border.context(POINT_BLOCK)?;
+    ensure!(
+        exact(&word.label)
+            && matches.next().is_none()
+            && inside(word.rect, border)
+            && inside(border, frame.window.bounds)
+            && (44.0..=320.0).contains(&border.w)
+            && (22.0..=72.0).contains(&border.h),
+        POINT_BLOCK
+    );
+    let overlaps = |r| platform::covers(r, border, true, false, false);
+    let mut text = String::new();
+    for (t, _) in words {
+        ensure!(
+            t.role == "ocr"
+                && t.rect.valid()
+                && !t.protected
+                && !t.editable
+                && (std::ptr::eq(t, word) || !overlaps(t.rect)),
+            POINT_BLOCK
+        );
+        text.push_str(&t.label);
+        text.push(' ');
+    }
+    ensure!(
+        !guard::danger(&text) && !guard::injected(&text) && !redactor.secret(&text),
+        POINT_BLOCK
+    );
+    if wanted.contains(' ') {
+        let ocr = Frame {
+            window: frame.window.clone(),
+            targets: words.iter().map(|(t, _)| t.clone()).collect(),
+            ..Default::default()
+        };
+        ensure!(
+            visual_phrase::split_label(&ocr, label)?.is_none(),
+            POINT_BLOCK
+        );
+    }
+    let mut ax = None;
+    for t in &frame.targets {
+        if contains_label(&t.label) || overlaps(t.rect) {
+            ensure!(
+                ax.is_none()
+                    && exact(&t.label)
+                    && t.role == "AXButton"
+                    && t.is_button_or_link()
+                    && inside(word.rect, t.rect)
+                    && inside(t.rect, frame.window.bounds)
+                    && (t.rect.x - border.x).abs() <= 3.
+                    && (t.rect.y - border.y).abs() <= 3.
+                    && (t.rect.w - border.w).abs() <= 6.
+                    && (t.rect.h - border.h).abs() <= 6.,
+                POINT_BLOCK
+            );
+            ax = Some(t.clone());
+        }
+    }
+    for (text, rect) in frame.spans.iter().map(|s| (s.text.as_str(), s.rect)).chain(
+        frame
+            .scene_signals
+            .iter()
+            .map(|t| (t.label.as_str(), t.rect)),
+    ) {
+        if contains_label(text) || overlaps(rect) {
+            ensure!(exact(text) && inside(rect, border), POINT_BLOCK);
+        }
+    }
+    Ok((word.rect, border, ax))
+}
+
+#[test]
+fn phase153_decorated_duplicates_block_but_never_select() {
+    let rect = Rect {
+        x: 10.,
+        y: 10.,
+        w: 100.,
+        h: 36.,
+    };
+    let mut f = Frame::default();
+    f.window.bounds = Rect {
+        x: 0.,
+        y: 0.,
+        w: 500.,
+        h: 400.,
+    };
+    let word = Target {
+        role: "ocr".into(),
+        label: "Refresh".into(),
+        rect: Rect {
+            x: 30.,
+            y: 18.,
+            w: 60.,
+            h: 20.,
+        },
+        ..Default::default()
+    };
+    let good = (word.clone(), Some(rect));
+    let check = |f: &Frame, words: &[_]| {
+        button_match(f, words, "Refresh", &guard::Redactor::default()).is_ok()
+    };
+    assert!(check(&f, std::slice::from_ref(&good)));
+    for label in [
+        "Refresh…",
+        "Refresh ›",
+        "Refresh v",
+        "C Refresh",
+        "⟳ Refresh ›",
+        "Refresh feed",
+    ] {
+        let mut other = word.clone();
+        other.label = label.into();
+        assert!(!check(&f, &[(other.clone(), Some(rect))]), "{label}");
+        other.rect.x += 200.;
+        assert!(
+            !check(&f, &[good.clone(), (other.clone(), None)]),
+            "{label}"
+        );
+        other.role = "AXButton".into();
+        f.targets.push(other);
+        assert!(!check(&f, std::slice::from_ref(&good)), "{label}");
+        f.targets.clear();
+    }
+}
+
+impl Run<'_> {
+    pub(super) async fn visual_point(&mut self, label: &str, prefs: &Prefs) -> Result<Value> {
+        let engine = self.engine;
+        let seq = engine.lock.sequence();
+        let ticket = self.ticket;
+        let mode = self.mode;
+        let check = || -> Result<()> {
+            ensure!(
+                engine.lock.live(ticket) && engine.lock.sequence() == seq,
+                "Stopped"
+            );
+            ensure!(
+                mode == Mode::Drive
+                    && *engine.mode.lock().unwrap() == Mode::Drive
+                    && prefs.local_only
+                    && prefs.vessel == Vessel::Local
+                    && prefs.screen
+                    && prefs.pixels
+                    && signature(engine.preferences()) == signature(prefs)
+                    && engine.device.supports().platform == "macos"
+                    && engine.device.permissions().capture,
+                "Use Device only and Safety with window images enabled on Mac."
+            );
+            Ok(())
+        };
+        check()?;
+        let keys = engine.secrets();
+        ensure!(!keys.redactor.secret(label), POINT_BLOCK);
+        engine.event("request", json!({"req_id":self.id,"goal":"Point to a visible button","desktop":true,"widget":false}));
+        engine.event("desktop", json!({"req_id":self.id,"mode":self.mode}));
+        // Pin before the cold start. Return command-bar activation once and
+        // revalidate the window after warming Vision on synthetic pixels.
+        let pin = self.finish_read(None).await?.window;
+        check()?;
+        self.report(0, 2, "running", "Preparing local text recognition");
+        let device = engine.device.clone();
+        let target = pin.clone();
+        let lock = engine.lock.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            ensure!(lock.live(ticket) && lock.sequence() == seq, "Stopped");
+            device.focus(&target)?;
+            ensure!(lock.live(ticket) && lock.sequence() == seq, "Stopped");
+            device.prepare_button_vision();
+            Ok(())
+        })
+        .await??;
+        let mut first = None;
+        for pass in 0..2 {
+            if pass == 1 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            check()?;
+            let start = Instant::now();
+            let frame = self.finish_read(Some(&pin)).await?;
+            check()?;
+            ensure!(
+                frame.source == "Accessibility"
+                    && !guard::danger(&frame.all_text())
+                    && !frame.scene_signals.iter().any(|t| guard::danger(&t.label)
+                        || guard::danger(&t.context)
+                        || matches!(t.role.as_str(), "AXSheet" | "AXDialog" | "AXMenu")),
+                POINT_BLOCK
+            );
+            let window = pin.clone();
+            let device = engine.device.clone();
+            let lock = engine.lock.clone();
+            let words = tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket) && lock.sequence() == seq, "Stopped");
+                device.button_words(&window)
+            })
+            .await??;
+            check()?;
+            let evidence = button_match(&frame, &words, label, &keys.redactor)?;
+            let rect = evidence.2.as_ref().map_or(evidence.1, |t| t.rect);
+            let device = engine.device.clone();
+            let window = frame.window.clone();
+            let ax = evidence.2.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                device.check_dialog(&window)?;
+                if let Some(target) = ax {
+                    device.check_gesture_target(&window, &target)?;
+                }
+                ensure!(
+                    device.observe_front_window() == Some((window.pid, window.id))
+                        && device.point_visible(&window, rect),
+                    POINT_BLOCK
+                );
+                Ok(())
+            })
+            .await??;
+            check()?;
+            ensure!(start.elapsed() <= Duration::from_secs(5), POINT_BLOCK);
+            if let Some(before) = &first {
+                ensure!(before == &evidence, POINT_BLOCK);
+                let area = position(frame.window.bounds, rect);
+                engine.event(
+                    "icon_point",
+                    json!({"req_id":self.id,"phase":"point","rect":rect}),
+                );
+                return Ok(
+                    json!({"located":true,"executed":false,"visual":evidence.2.is_none(),
+                    "area":area,"answer":format!("Look in the {area} of the window. No input sent.")}),
+                );
+            }
+            self.report(1, 2, "running", "Checking the same button again");
+            first = Some(evidence);
+        }
+        bail!(POINT_BLOCK)
+    }
+}
+
 pub(super) fn parse_point(goal: &str) -> Option<&str> {
     static POINT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(

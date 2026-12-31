@@ -523,6 +523,14 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn visual_sample(&self, _window: &WindowInfo) -> Result<Vec<u8>> {
         anyhow::bail!("Visual sampling is unavailable.")
     }
+    fn prepare_button_vision(&self) {}
+    /// OCR and optional filled-button bounds from a fresh pinned capture.
+    fn button_words(&self, _window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
+        anyhow::bail!("Visual pointing unavailable.")
+    }
+    fn point_visible(&self, _window: &WindowInfo, _rect: Rect) -> bool {
+        false
+    }
     /// Local text recognition for a pointing hint only. Never request a JPEG.
     fn observe_for_point(&self, _window: &WindowInfo) -> Result<Frame> {
         self.observe(false)

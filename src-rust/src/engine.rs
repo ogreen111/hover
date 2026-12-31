@@ -3194,6 +3194,19 @@ impl Runtime {
             && origin == Origin::Local
             && call_chat.is_none()
             && (entry == Entry::Standard || reviewed);
+        // Direct tools carry data, even when a prompt looks exactly like a command.
+        let visual = if direct.is_none() { explicit::visual_request(&goal)? } else { None };
+        if let Some(label) = visual {
+            ensure!(console && !reviewed, "Type this request directly in Hover.");
+            let _session = self.session()?;
+            let (mut job, prefs) = self.begin_run(id, origin, chat, false, false, true, &stops, emergency)?;
+            self.finish_receipt.lock().unwrap().take();
+            job.bind_confirmed_window();
+            return tokio::select! { biased;
+                _ = self.cancelled(job.ticket) => bail!("Stopped"),
+                answer = Box::pin(job.visual_point(label, &prefs)) => answer,
+            };
+        }
         let bound = console && self.finish_receipt.lock().unwrap().is_some();
         let question = (reviewed || bound) && receipt_question(&goal);
         let next = bound && finish_continuation(&goal);
@@ -6841,8 +6854,8 @@ fn phase151_expired_receipt_is_not_current() {
     assert!(!receipt.current("same"));
 }
 
-#[tokio::test]
-async fn phase151_expired_slot_consumed_before_observation() {
+#[cfg(test)]
+fn local_no_screen_runtime() -> (Runtime, tempfile::TempDir) {
     struct NoScreen;
     impl DesktopDriver for NoScreen {
         fn permissions(&self) -> Permissions {
@@ -6870,7 +6883,6 @@ async fn phase151_expired_slot_consumed_before_observation() {
         reflex: false,
         ..Default::default()
     };
-    let settings = signature(&prefs);
     let rt = Runtime::new(
         dir.path().into(),
         Arc::new(NoScreen),
@@ -6881,6 +6893,63 @@ async fn phase151_expired_slot_consumed_before_observation() {
     )
     .unwrap();
     *rt.mode.lock().unwrap() = Mode::Drive;
+    (rt, dir)
+}
+
+#[tokio::test]
+async fn phase153_visual_language_does_not_capture_tool_payloads() {
+    let (rt, _dir) = local_no_screen_runtime();
+    let chat = Mutex::new(Chat::default());
+    // Both direct handlers must reach their own offline guard without a provider call.
+    let offline = rt.preferences().require_network().unwrap_err().to_string();
+    for result in [
+        rt.voice_research(
+            "Point me to resources for visually impaired users",
+            "search",
+            None,
+        )
+        .await,
+        rt.voice_image("a visually striking point of light", "1:1", "1K", &chat)
+            .await,
+        rt.voice_image("Point to Refresh visually", "1:1", "1K", &chat)
+            .await,
+        rt.voice_research("Point to Help visually then click", "search", None)
+            .await,
+    ] {
+        assert_eq!(result.unwrap_err().to_string(), offline);
+    }
+}
+
+#[test]
+fn phase153_reserves_only_visual_pointing_attempts() {
+    for text in [
+        "Point to resources for visually impaired users",
+        "What do these arrows point to? Show me visually",
+        "Show me visually what the arrows point to",
+        "Explain the main point of this chart visually",
+        "a visually striking point of light",
+        "Point me to resources for visually impaired users",
+        "Point to Refresh",
+    ] {
+        assert_eq!(explicit::visual_request(text).unwrap(), None);
+    }
+    for text in [
+        "Click Refresh and point to Help visually",
+        "Close it, then point to Help visually",
+        "Click Refresh\npoint to Help visually",
+        "Point to Help visually; click it",
+        "Point to Refresh visually then click it",
+        "Point at Refresh visually",
+        "point\nto Refresh visually",
+    ] {
+        assert!(explicit::visual_request(text).is_err());
+    }
+}
+
+#[tokio::test]
+async fn phase151_expired_slot_consumed_before_observation() {
+    let (rt, _dir) = local_no_screen_runtime();
+    let settings = signature(rt.preferences());
     for (id, goal) in [
         ("next", "Now click Export, done when it says saved"),
         ("ask", "Did that work?"),
