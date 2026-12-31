@@ -975,6 +975,7 @@ impl Run<'_> {
                     "The launched app changed."
                 );
                 handoff = Handoff::Next {
+                    until: None,
                     find: reviewed_apps,
                     editable: reviewed_apps,
                     app,

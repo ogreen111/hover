@@ -995,6 +995,7 @@ impl Run<'_> {
                                     "Control verified. Review the next app",
                                 );
                                 let pin = Handoff::Next {
+                                    until: Some(deadline),
                                     find: true,
                                     editable: false,
                                     app,

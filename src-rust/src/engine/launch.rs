@@ -45,6 +45,7 @@ pub(super) enum Handoff<'a> {
     Single,
     First,
     Next {
+        until: Option<Instant>,
         find: bool,
         editable: bool,
         app: &'static str,
@@ -213,6 +214,7 @@ impl Run<'_> {
                 .with_context(|| format!("I couldn’t verify the {app} window. Stopped."))?;
             self.report(index + 1, apps.len(), "running", "App window verified");
             previous = Handoff::Next {
+                until: None,
                 find: false,
                 editable: false,
                 app,
@@ -343,6 +345,10 @@ impl Run<'_> {
         let proposal =
             c.k.redactor
                 .display(&format!("Open {}{in_app}{on_display}", nav.label));
+        let until = match handoff {
+            Handoff::Next { until, .. } => until,
+            _ => None,
+        };
         let mut reviewed = false;
         match verdict {
             Verdict::Preview => {
@@ -409,10 +415,11 @@ impl Run<'_> {
                             }
                     )
                 {
-                    self.wait_for_review(card, None, ReviewKind::FindLaunch)
+                    self.wait_for_review(card, None, ReviewKind::FindLaunch, until)
                         .await?;
                 } else {
-                    self.review(card).await?;
+                    self.wait_for_review(card, None, ReviewKind::Standard, until)
+                        .await?;
                 }
                 reviewed = true;
                 self.tick = Some(Instant::now());
@@ -552,6 +559,9 @@ impl Run<'_> {
                     FocusChanged
                 );
                 ensure!(lock.live(ticket), "Stopped before launch");
+            }
+            if let Some(deadline) = until {
+                ensure!(Instant::now() < deadline, "Watch expired before launch.");
             }
             match destination {
                 Destination::Url(url) if post_browser.is_some() => dev.open_post(&url, browser),

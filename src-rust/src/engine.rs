@@ -301,6 +301,13 @@ pub fn understand(intent: &str, confidence: f64, plan: bool, said: &str) -> Unde
     out
 }
 
+fn review_deadline(now: Instant, until: Option<Instant>) -> Result<Instant> {
+    let normal = now + Duration::from_secs(REVIEW_TTL);
+    let deadline = until.map_or(normal, |end| end.min(normal));
+    ensure!(now < deadline, "Watch expired before approval.");
+    Ok(deadline)
+}
+
 fn review_expiry() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
         + REVIEW_TTL as i64 * 1000
@@ -328,7 +335,7 @@ struct Pending {
     card: Review,
     navigation_window: Option<(u32, u64)>,
     ticket: u64,
-    created: Instant,
+    deadline: Instant,
     kind: ReviewKind,
     progress: Option<(usize, usize)>,
     answer: oneshot::Sender<ReviewReply>,
@@ -1994,7 +2001,7 @@ impl Runtime {
                     item.kind,
                     ReviewKind::Navigation | ReviewKind::VoiceNavigation
                 ) && item.card.nonce == nonce
-                    && item.created.elapsed().as_secs() < REVIEW_TTL
+                    && Instant::now() < item.deadline
                     && self.lock.belongs(item.ticket)
                     && self.lock.state() == "review"
                     && !item.answer.is_closed(),
@@ -2025,7 +2032,7 @@ impl Runtime {
                 .filter(|item| {
                     item.kind == ReviewKind::Manual
                         && item.card.nonce == nonce
-                        && item.created.elapsed().as_secs() < REVIEW_TTL
+                        && Instant::now() < item.deadline
                         && !item.answer.is_closed()
                         && self.lock.belongs(item.ticket)
                         && self.lock.state() == "review"
@@ -2051,7 +2058,7 @@ impl Runtime {
         let item = pending.as_ref()?;
         (item.kind == ReviewKind::VoiceNavigation
             && item.card.nonce == nonce
-            && item.created.elapsed().as_secs() < REVIEW_TTL
+            && Instant::now() < item.deadline
             && !item.answer.is_closed()
             && self.lock.belongs(item.ticket)
             && self.lock.state() == "review")
@@ -2105,7 +2112,7 @@ impl Runtime {
             ),
         }
         ensure!(
-            item.card.nonce == nonce && item.created.elapsed().as_secs() < REVIEW_TTL,
+            item.card.nonce == nonce && Instant::now() < item.deadline,
             "Approval expired or incorrect"
         );
         let item = pending.take().unwrap();
@@ -4406,7 +4413,8 @@ impl Run<'_> {
             (true, Origin::Voice) => ReviewKind::VoiceNavigation,
             _ => ReviewKind::Standard,
         };
-        self.wait_for_review(card, navigation_window, kind).await
+        self.wait_for_review(card, navigation_window, kind, None)
+            .await
     }
 
     async fn wait_for_review(
@@ -4414,6 +4422,7 @@ impl Run<'_> {
         mut card: Review,
         navigation_window: Option<(u32, u64)>,
         kind: ReviewKind,
+        until: Option<Instant>,
     ) -> Result<Instant> {
         // Input can pause the run while a target is being chosen. Wait for
         // Resume, as every other step does, and start the approval clock then.
@@ -4424,9 +4433,11 @@ impl Run<'_> {
             }
         }
         self.update_progress("paused", "Waiting for approval");
-        let deadline = Instant::now() + Duration::from_secs(REVIEW_TTL);
+        let now = Instant::now();
+        let deadline = review_deadline(now, until)?;
         let (tx, rx) = oneshot::channel();
-        card.expires = review_expiry();
+        card.expires = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+            + (deadline - now).as_millis() as i64;
         if kind == ReviewKind::VoiceNavigation {
             if let Some(chat) = self.chat {
                 chat.lock().unwrap().route_nonce = Some(card.nonce.clone());
@@ -4436,7 +4447,7 @@ impl Run<'_> {
             card: card.clone(),
             navigation_window,
             ticket: self.ticket,
-            created: Instant::now(),
+            deadline,
             answer: tx,
             progress: self.progress,
             kind,
@@ -5770,6 +5781,20 @@ impl Run<'_> {
 #[cfg(test)]
 mod asset_tests {
     use super::*;
+    #[test]
+    fn phase88_second_review_cannot_outlast_watch_or_normal_approval() {
+        let now = Instant::now();
+        let end = now + Duration::from_secs(2);
+        let normal = now + Duration::from_secs(REVIEW_TTL);
+        assert_eq!(review_deadline(now, Some(end)).unwrap(), end);
+        assert!(review_deadline(end, Some(end)).is_err());
+        assert_eq!(review_deadline(now, None).unwrap(), normal);
+        assert_eq!(
+            review_deadline(now, Some(normal + Duration::from_secs(1))).unwrap(),
+            normal
+        );
+    }
+
     #[test]
     fn desktop_requests_keep_their_intent_and_button_constraints() {
         for goal in [
