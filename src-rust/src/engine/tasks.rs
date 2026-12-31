@@ -545,7 +545,10 @@ impl Run<'_> {
         if let Some((completed, total)) = self.progress {
             let mut progress = json!({"req_id":self.id,"completed":completed,"total":total,"status":status,"detail":detail});
             if status == "watching" {
-                if let Some((text, pair, seconds, region)) = self.active_watch_status() {
+                if let Some((text, pair, seconds, region, guide)) = self.active_watch_status() {
+                    if guide {
+                        progress["guided"] = json!(true);
+                    }
                     progress["watchRegion"] = json!(region);
                     progress["remainingSeconds"] = json!(seconds);
                     progress["steerable"] = json!(true);

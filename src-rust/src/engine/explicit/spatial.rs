@@ -860,7 +860,7 @@ impl Run<'_> {
         if watching && follow.is_none() {
             self.engine.lock.hands_off(self.ticket);
         }
-        let timed_steps = timed_watch && !guide.next.is_empty();
+        let mut timed_steps = timed_watch && !guide.next.is_empty();
         let mut highlights = 0;
         let mut match_after = 0;
         let mut retries = 0;
@@ -1039,6 +1039,7 @@ impl Run<'_> {
                 if let Some(area) = change.area {
                     guide.region = area;
                 }
+                timed_steps = false;
                 guide.next.clear();
                 guide.then_find = None;
                 total = highlights + 2;
@@ -1177,7 +1178,8 @@ impl Run<'_> {
                             highlights += 1;
                             if let Some(next) = guide.next.pop_front() {
                                 guide.label = Some(next);
-                                self.offer_watch(accepts_area, &guide.region, false, false, deadline);
+                                self.offer_watch(accepts_area, &guide.region, false, false, deadline,
+                                    timed_steps.then_some((highlights + 1, total - 1)));
                                 self.report(
                                     highlights + 1,
                                     total,
@@ -1320,7 +1322,8 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(accepts_area, &guide.region, text_watch, guide.alternative.is_some(), deadline);
+                self.offer_watch(accepts_area, &guide.region, text_watch, guide.alternative.is_some(), deadline,
+                    timed_steps.then_some((highlights + 1, total - 1)));
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0

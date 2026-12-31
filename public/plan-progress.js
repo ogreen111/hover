@@ -96,6 +96,13 @@ export function planProgress(box, onExpiry) {
     }
   }
 
+  function guideStep() {
+    if (!watchId() || progress.guided !== true || pairWatch() || textWatch()) return null
+    const { completed: step, total } = progress
+    return Number.isInteger(step) && Number.isInteger(total) && total >= 3 && total <= 6 && step >= 1 && step < total
+      ? { step, count: total - 1 } : null
+  }
+
   function watchScope() {
     if (pendingRegion) return null
     const current = monitor()
@@ -108,6 +115,8 @@ export function planProgress(box, onExpiry) {
       kind = textWatch()
         ? pairWatch() ? 'Watching for either of two phrases' : 'Watching for text'
         : pairWatch() ? 'Watching for either of two controls' : 'Watching for a control'
+      const guide = guideStep()
+      if (guide) kind = `Step ${guide.step} of ${guide.count} · ${kind}`
       area = progress.watchRegion
     }
     if (area === '') return `${kind} · whole window`
@@ -165,7 +174,8 @@ export function planProgress(box, onExpiry) {
         return false
       clearTimeout(heartbeat)
       progress = event
-      if (pendingRegion && watchId() && event.watchRegion === pendingRegion.region) pendingRegion = null
+      if (pendingRegion && watchId() && (pendingRegion.region === null
+        ? event.guided !== true : event.watchRegion === pendingRegion.region)) pendingRegion = null
       if ((watchId() || timedMonitor()) && validSeconds()) {
         watchDeadline = Math.min(watchDeadline, performance.now() + progress.remainingSeconds * 1000)
       }
@@ -189,5 +199,5 @@ export function planProgress(box, onExpiry) {
     return true
   }
 
-  return { start, update, finish, summary, watchId, watchSeconds, watchScope, expectRegion, pairWatch, textWatch, watchDetail, monitor, monitorId: () => monitorId }
+  return { start, update, finish, summary, watchId, watchSeconds, watchScope, guideStep, expectRegion, pairWatch, textWatch, watchDetail, monitor, monitorId: () => monitorId }
 }

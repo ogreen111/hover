@@ -16,6 +16,7 @@ pub(super) struct PendingWatch {
     text: bool,
     pair: bool,
     deadline: Instant,
+    guide: Option<(usize, usize)>,
     replacement: Option<Replacement>,
 }
 
@@ -59,14 +60,15 @@ impl Runtime {
                 Self::watch_area(&watch.region).context("Watch unavailable.")?
             };
             let kind = if watch.pair { "either of two controls" } else { "a control" };
-            format!("Watching for {kind} in the {area}. {time}")
+            let step = watch.guide.map_or_else(String::new, |(step, count)| format!("Step {step} of {count}. "));
+            format!("{step}Watching for {kind} in the {area}. {time}")
         } else {
             time
         };
         Ok(json!({"remainingSeconds":seconds,"answer":answer}))
     }
 
-    pub fn steer_watch(&self, id: &str, goal: &str) -> Result<()> {
+    pub fn steer_watch(&self, id: &str, goal: &str) -> Result<bool> {
         self.queue_watch_change(goal, |watch| watch.id == id)
     }
 
@@ -74,7 +76,7 @@ impl Runtime {
         &self,
         goal: &str,
         matches: impl FnOnce(&PendingWatch) -> bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let request = crate::utterance::core(goal).to_lowercase();
         let watch = request
             .strip_suffix(" instead")
@@ -163,7 +165,7 @@ impl Runtime {
         &self,
         matches: impl FnOnce(&PendingWatch) -> bool,
         change: impl FnOnce(&PendingWatch) -> Result<Replacement>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut slot = self.pending_watch.lock().unwrap();
         let pending = slot
             .as_mut()
@@ -177,7 +179,7 @@ impl Runtime {
             "A change is already pending."
         );
         pending.replacement = Some(change(pending)?);
-        Ok(())
+        Ok(pending.guide.is_some_and(|(step, count)| step < count))
     }
 
     pub(crate) fn voice_watch_ticket(&self, chat: &Mutex<Chat>) -> Option<u64> {
@@ -195,7 +197,9 @@ impl Runtime {
     }
 
     pub(crate) fn change_voice_watch_at(&self, ticket: Option<u64>, goal: &str) -> Result<Value> {
-        self.queue_watch_change(goal, |watch| ticket == Some(watch.ticket))?;
+        if self.queue_watch_change(goal, |watch| ticket == Some(watch.ticket))? {
+            return Ok(json!({"answer":"Correction requested. This replaces the remaining steps and keeps the deadline."}));
+        }
         if crate::utterance::core(goal).to_lowercase().starts_with("watch the ") {
             return Ok(json!({"answer":"Requested a new watch area. The targets and deadline stay the same."}));
         }
@@ -219,6 +223,7 @@ impl Run<'_> {
         text: bool,
         pair: bool,
         deadline: Instant,
+        guide: Option<(usize, usize)>,
     ) {
         if self.origin == Origin::Voice {
             if let Some(chat) = self.chat {
@@ -233,19 +238,20 @@ impl Run<'_> {
             text,
             pair,
             deadline,
+            guide,
             replacement: None,
         });
     }
 
-    pub(super) fn active_watch_status(&self) -> Option<(bool, bool, u64, String)> {
+    pub(super) fn active_watch_status(&self) -> Option<(bool, bool, u64, String, bool)> {
         self.engine
             .pending_watch
             .lock()
             .unwrap()
             .as_ref()
             .filter(|w| w.ticket == self.ticket)
-            .map(|w| (w.text, w.pair, w.seconds_left(), w.region.clone()))
-            .filter(|(_, _, seconds, _)| *seconds > 0)
+            .map(|w| (w.text, w.pair, w.seconds_left(), w.region.clone(), w.guide.is_some()))
+            .filter(|(_, _, seconds, _, _)| *seconds > 0)
     }
 }
 

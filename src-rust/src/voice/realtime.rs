@@ -2564,6 +2564,36 @@ mod tests {
             assert_eq!(menu.clicks.load(SeqCst), 0);
         }
 
+        #[tokio::test]
+        async fn phase117_watch_scope_tracks_the_current_step_and_warns_on_redirect() {
+            let mut lab = navigation_targets([("Tools", "AXButton"), ("Preview", "AXButton")]);
+            let chat = phase57_chat(&lab);
+            let goal = "Guide me to the Tools button then the Options button then the General button for one minute";
+            lab.owner.schedule(lab.rt.clone(), &lab.id, &[task("tour", goal)]).unwrap();
+            timeout(Duration::from_secs(8), async {
+                let mut first = false;
+                loop {
+                    if let Some(ticket) = lab.rt.voice_watch_ticket(&chat) {
+                        if let Ok(reply) = lab.rt.voice_watch_status(ticket, true) {
+                            let answer = reply["answer"].as_str().unwrap();
+                            first |= answer.contains("Step 1 of 3");
+                            if answer.contains("Step 2 of 3") {
+                                assert!(first && !answer.contains("Options"));
+                                let receipt = lab.rt.voice_watch_change(&chat, "Watch for the Preview button instead").unwrap();
+                                assert!(receipt["answer"].as_str().unwrap().contains("remaining steps"));
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let batch = lab.replies.recv().await.unwrap();
+                let reply = &batch["toolResponse"]["functionResponses"][0]["response"];
+                assert_eq!(reply["highlights"], 2);
+                assert_eq!(reply["executed"], false);
+            }).await.unwrap();
+        }
+
         const GOAL: &str = "Click Tools in this window and expect Preferences";
 
         fn task(id: &str, goal: &str) -> Value {

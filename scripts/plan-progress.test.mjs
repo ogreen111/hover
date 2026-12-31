@@ -1236,3 +1236,31 @@ test('watch scope waits for the requested region and stays local without a watch
   assert.equal(answer, 'No active watch.')
   assert.equal(ui.calls.length, 1)
 })
+
+test('guided watches report the current control and warn when steering drops later steps', async () => {
+  const progress = { ...watch, completed: 2, total: 4, remainingSeconds: 50, watchRegion: '', guided: true }
+  const ui = watching('What are you watching?', progress)
+  const answers = []
+  ui.notify = message => answers.push(message)
+  await ui.submitComposer()
+  assert.match(answers[0], /Step 2 of 3/)
+  assert.equal(ui.calls.length, 0)
+  for (const goal of ['Watch the top right instead', 'Watch for the Options button instead']) {
+    const change = watching(goal, progress)
+    change.notify = message => answers.push(message)
+    const sendChange = change.send
+    change.send = (...args) => {
+      sendChange(...args)
+      return { dropsSteps: true }
+    }
+    await change.submitComposer()
+    assert.equal(change.plan.watchScope(), null)
+    change.plan.update('plan_progress', { ...progress, guided: false })
+    assert.doesNotMatch(change.plan.watchScope(), /Step/)
+    assert.match(answers.at(-1), /remaining steps/)
+    assert.deepEqual(change.calls, [['steer_watch', 'a', goal]])
+  }
+  for (const override of [{ completed: 4 }, { total: 7 }, { completed: 0 }, { pairWatch: true }]) {
+    assert.doesNotMatch(watching('', { ...progress, ...override }).plan.watchScope(), /Step|Private/)
+  }
+})

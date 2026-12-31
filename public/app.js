@@ -1514,9 +1514,10 @@ async function submitComposer() {
 async function sendWatchChange(input, draft, id, goal) {
   draftWatch = id
   const area = goal.match(/(?:^watch the| in the) (whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)) instead[?.!]*$/i)?.[1]
-  const undo = area && plan.expectRegion(area.toLowerCase().replace('-', ' '))
+  const undo = plan.guideStep() ? plan.expectRegion(null) : area && plan.expectRegion(area.toLowerCase().replace('-', ' '))
   try {
-    await send('steer_watch', { id, goal })
+    const receipt = await send('steer_watch', { id, goal })
+    if (receipt?.dropsSteps === true && activeWatch() === id) notify('Correction requested. This replaces the remaining steps and keeps the deadline.')
   } catch (error) {
     undo?.()
     throw error

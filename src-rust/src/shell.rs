@@ -1414,7 +1414,10 @@ impl Desktop {
                 arg(&data, "revision")?,
                 arg(&data, "area")?,
             )?,
-            "steer_watch" => rt.steer_watch(arg(&data, "id")?, arg(&data, "goal")?)?,
+            "steer_watch" => {
+                let drops_steps = rt.steer_watch(arg(&data, "id")?, arg(&data, "goal")?)?;
+                return Ok(json!({"ok":true,"dropsSteps":drops_steps}));
+            }
             "stop" => rt.stop_task(),
             "resume" => {
                 ensure!(rt.resume(), "There is no paused run")
