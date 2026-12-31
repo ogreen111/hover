@@ -997,3 +997,5 @@ Type **What are you watching?** or **Where are you watching?** during a timed wa
 ### Phase 113 — Ask about a control watch by voice
 
 Voice status covers only control watches started in the same call. Ask **What are you watching?** Hover reports the number of targets, the area and the remaining time without repeating labels or starting another inspection. If a correction is pending, wait for the update and ask again.
+
+Type **Guide me to the More button then the Preview button for two minutes** to follow two to five controls in the current Mac window. Steps must stay in the same window and page without opening a dialog. The full sequence shares one deadline of one to five minutes. Hover points without clicking. Each next control must appear after the previous step. Changing the target or area cancels the remaining steps.

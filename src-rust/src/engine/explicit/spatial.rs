@@ -178,6 +178,17 @@ fn safe_control(label: &str) -> bool {
     CONTROL.is_match(label) && !guard::danger(label) && !guard::injected(label)
 }
 
+fn watch_minutes(duration: &str) -> Option<u64> {
+    match duration {
+        " for 1 minute" | " for one minute" => Some(1),
+        " for 2 minutes" | " for two minutes" => Some(2),
+        " for 3 minutes" | " for three minutes" => Some(3),
+        " for 4 minutes" | " for four minutes" => Some(4),
+        " for 5 minutes" | " for five minutes" => Some(5),
+        _ => None,
+    }
+}
+
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let request = crate::utterance::core(text).to_lowercase();
     if request
@@ -324,12 +335,9 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         if overview && tail != Some("") {
             return Some(Task::Invalid("Name one area, like “What am I looking at in the top right?”"));
         }
-        let minutes = match tail {
-            Some("" | " for 1 minute" | " for one minute") => 1,
-            Some(" for 2 minutes" | " for two minutes") => 2,
-            Some(" for 3 minutes" | " for three minutes") => 3,
-            Some(" for 4 minutes" | " for four minutes") => 4,
-            Some(" for 5 minutes" | " for five minutes") => 5,
+        let minutes = match tail.and_then(watch_minutes) {
+            Some(n) => n,
+            None if tail == Some("") => 1,
             _ if allows_area && (mode != MonitorMode::Pinned || label.is_some() || !region.is_empty()) => return Some(Task::Invalid(
                 "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
             )),
@@ -386,6 +394,18 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
                 }
             }
         }
+        let mut watch = Watch::Control;
+        if !single {
+            if let Some((route, _)) = names.rsplit_once(" for ") {
+                if let Some(minutes) = watch_minutes(&names[route.len()..]) {
+                    if app.is_some() {
+                        return Some(invalid);
+                    }
+                    names = route;
+                    watch = Watch::Until(minutes);
+                }
+            }
+        }
         let mut labels = names
             .split(" then ")
             .take(6)
@@ -407,7 +427,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             region,
             visual: false,
             query: Query::All,
-            watch: Watch::Control,
+            watch,
             next: labels,
             alternative: None,
             then_find: None,
@@ -601,6 +621,7 @@ impl Run<'_> {
                 && self.chat.is_some()
                 && guide.app.is_none()
                 && guide.then_find.is_none()
+                && guide.next.is_empty()
                 && !guide.visual;
             let spoken_overview = in_call
                 && matches!(guide.watch, Watch::Overview)
@@ -706,7 +727,9 @@ impl Run<'_> {
             } else {
                 format!("the {}", guide.region)
             };
-            description = if guide.visual && guide.alternative.is_some() {
+            description = if !guide.next.is_empty() {
+                format!("Point to each control in order in this window. Wait up to {minutes} {unit} total. No clicks.")
+            } else if guide.visual && guide.alternative.is_some() {
                 format!("Read the whole window locally for up to {minutes} {unit}. Point to either phrase seen alone twice in {area}. Stop if both appear. No clicks or image sharing.")
             } else if guide.alternative.is_some() {
                 format!("Watch {area} locally for up to {minutes} {unit}. Point to whichever control appears alone twice. Stop if both appear. No clicks.")
@@ -838,6 +861,7 @@ impl Run<'_> {
         if watching && follow.is_none() {
             self.engine.lock.hands_off(self.ticket);
         }
+        let timed_steps = timed_watch && !guide.next.is_empty();
         let mut highlights = 0;
         let mut match_after = 0;
         let mut retries = 0;
@@ -853,9 +877,10 @@ impl Run<'_> {
                 break;
             }
             if watching {
-                tokio::time::timeout_at(deadline.into(), self.ready())
-                    .await
-                    .context("Watch expired.")??;
+                match tokio::time::timeout_at(deadline.into(), self.ready()).await {
+                    Ok(result) => result?,
+                    Err(_) => break,
+                }
                 if expected.is_some() || native_watch {
                     let device = self.engine.device.clone();
                     let front = tokio::task::spawn_blocking(move || device.observe_front_window())
@@ -1161,7 +1186,9 @@ impl Run<'_> {
                                     "Check the highlighted control. Waiting for the next control",
                                 );
                                 previous = Some(f);
-                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                tokio::time::sleep(
+                                    Duration::from_millis(interval_ms).min(deadline.saturating_duration_since(std::time::Instant::now())),
+                                ).await;
                                 continue;
                             }
                             if follow.is_some() && guide.alternative.is_some() && (Some(outcome) != trigger || guide.then_find.is_none()) {
@@ -1363,6 +1390,9 @@ impl Run<'_> {
             expected = Some((f.window.pid, f.window.id));
             previous = Some(f);
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if timed_steps {
+            anyhow::bail!("Watch ended. I showed {highlights} of {} controls. Nothing clicked.", total - 1);
         }
         ensure!(!watching, "Watch ended. No input sent.");
         anyhow::bail!("Could not confirm a stable, unambiguous result. Nothing clicked.")

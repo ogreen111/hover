@@ -4067,3 +4067,174 @@ async fn phase104_overview_limits_controls_and_status_to_the_requested_area() {
         assert!(d.actions().is_empty() && d.launches().is_empty());
     }
 }
+
+#[tokio::test]
+async fn phase114_timed_guide_verifies_each_target_twice_on_one_countdown() {
+    let more = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+    let preview = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+    let d = marker_driver(preview.clone());
+    d.observe_queue.lock().unwrap().extend(
+        [
+            scene("Notes", &[("AXButton", "More", 480., 40.)]),
+            more.clone(),
+            more,
+            scene("Notes", &[("AXButton", "Preview", 480., 40.)]),
+            preview.clone(),
+            preview,
+        ]
+        .into_iter()
+        .map(Ok),
+    );
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rt.run("tour".into(), format!("{TOUR} for two minutes"), Origin::Local),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply["verified"], true);
+    assert_eq!(reply["highlights"], 2);
+    assert_eq!(reply["area"], "top right");
+    assert_eq!(reply["executed"], false);
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert_eq!(d.focus_calls.load(SeqCst), 0);
+    assert_marker_privacy(&d, &brain, &events);
+    let log = events.lock().unwrap();
+    let points = log
+        .iter()
+        .filter(|(_, v)| v["phase"] == "point")
+        .map(|(_, v)| v["step"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(points, [1, 2]);
+    let remaining = |step: u64| {
+        log.iter()
+            .find(|(_, v)| v["status"] == "watching" && v["completed"] == step)
+            .unwrap()
+            .1["remainingSeconds"]
+            .as_u64()
+            .unwrap()
+    };
+    let first = remaining(1);
+    assert!((110..=120).contains(&first));
+    assert!(remaining(2) < first);
+}
+
+#[tokio::test]
+async fn phase114_timed_guide_stops_on_a_different_window_after_more() {
+    let more = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+    let mut other = scene("Notes", &[("AXButton", "Preview", 960., 40.)]);
+    other.window.id += 1;
+    let d = marker_driver(more.clone());
+    d.observe_queue.lock().unwrap().extend([
+        Ok(more.clone()), Ok(more), Ok(other.clone()), Ok(other),
+    ]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        rt.run("tour".into(), format!("{TOUR} for five minutes"), Origin::Local),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    let points = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| v["phase"] == "point")
+        .count();
+    assert_eq!(points, 1);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase114_timed_guide_rejects_preview_already_visible() {
+    let both = scene(
+        "Notes",
+        &[
+            ("AXButton", "More", 80., 40.),
+            ("AXButton", "Preview", 960., 40.),
+        ],
+    );
+    let err = inspect(vec![both], &format!("{TOUR} for one minute"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already visible"), "{err}");
+}
+
+#[tokio::test]
+async fn phase114_timed_guide_rejects_invalid_or_voice_requests_before_reading() {
+    for (goal, origin) in [
+        (format!("{TOUR} for 0 minutes"), Origin::Local),
+        (format!("{TOUR} for 6 minutes"), Origin::Local),
+        (format!("{TOUR} for 1.5 minutes"), Origin::Local),
+        (format!("{TOUR} for two minutes then click Save"), Origin::Local),
+        (format!("Open Notes then {TOUR} for two minutes"), Origin::Local),
+        (format!("{TOUR} for two minutes"), Origin::Voice),
+    ] {
+        let f = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("tour".into(), goal.clone(), origin),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1, "{goal}");
+        assert_eq!(d.focus_calls.load(SeqCst), 0, "{goal}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase114_steering_after_first_point_discards_later_steps() {
+    for correction in ["Watch the top right instead", "Watch for the Options button instead"] {
+        let more = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+        let target = scene("Notes", &[
+            ("AXButton", "Preview", 960., 40.),
+            ("AXButton", "Options", 960., 240.),
+            ("AXButton", "General", 80., 40.),
+        ]);
+        let d = marker_driver(target);
+        d.observe_queue.lock().unwrap().extend([Ok(more.clone()), Ok(more)]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let steer = async {
+            while !events.lock().unwrap().iter().any(|(_, v)| {
+                v["status"] == "watching" && v["completed"] == 2 && v["steerable"] == true
+            }) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            rt.steer_watch("tour", correction).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(9), async {
+            tokio::join!(rt.run("tour".into(), format!("{TOUR} then the General button for one minute"), Origin::Local), steer)
+        }).await.unwrap();
+        let reply = result.unwrap();
+        assert_eq!(reply["highlights"], 2);
+        assert_eq!(reply["executed"], false);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase114_tour_deadline_reports_partial_progress() {
+    let more = scene("Notes", &[("AXButton", "More", 80., 40.)]);
+    let d = marker_driver(more);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let start = std::time::Instant::now();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(70),
+        rt.run("tour".into(), format!("{TOUR} for one minute"), Origin::Local)
+    ).await.unwrap().unwrap_err();
+    assert!(start.elapsed().as_secs() >= 60);
+    assert!(err.to_string().contains("1 of 2"), "{err}");
+    assert_marker_privacy(&d, &brain, &events);
+}
