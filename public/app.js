@@ -1341,8 +1341,8 @@ function textCorrection(goal) {
   const target = goal.match(/^watch for the text (.+) instead$/i)?.[1]
     ?.replace(/ in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right))$/i, '')
   return !!target && target === target.trim() && /^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}$/u.test(target) &&
-    !/\b(?:via|then|or|and|appears|instead)\b/i.test(target) &&
-    !/ in the |\b(?:button|link|checkbox|switch|tab|menu item)$/i.test(target)
+    !/(?:^|[^\p{L}\p{N}_])(?:via|then|or|and|appears|instead)(?:$|[^\p{L}\p{N}_])/iu.test(target) &&
+    !/ in the |(?:^|[^\p{L}\p{N}_])(?:button|link|checkbox|switch|tab|menu item)$/iu.test(target)
 }
 function trackWatchDraft() {
   const goal = $('#goal').value.trim()
