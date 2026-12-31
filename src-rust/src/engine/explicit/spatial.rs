@@ -138,6 +138,7 @@ pub(in crate::engine) struct Guide {
     pub(in crate::engine) label: Option<String>,
     pub(in crate::engine) region: String,
     pub(in crate::engine) visual: bool,
+    disappears: bool,
     query: Query,
     watch: Watch,
     pub(in crate::engine) next: std::collections::VecDeque<(String, String)>,
@@ -264,9 +265,14 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         let mut point_when = None;
         let mut next = std::collections::VecDeque::new();
         let mut visual = false;
+        let mut disappears = false;
         if let Some(goal) = request.strip_prefix("watch this window until ") {
-            let invalid = Task::Invalid("Try “Watch this window until the Preview button appears” or “Watch this window until the text Ready appears”.");
-            let Some((name, rest)) = goal.split_once(" appears") else {
+            let invalid = Task::Invalid("Try “Watch this window until the Preview button appears”, “Watch this window until the Loading button disappears”, or “Watch this window until the text Ready appears”.");
+            disappears = goal.rsplit_once(" disappears").is_some_and(|(name, _)| {
+                safe_control(name.strip_prefix("the ").unwrap_or(name))
+            });
+            let parts = if disappears { goal.rsplit_once(" disappears") } else { goal.split_once(" appears") };
+            let Some((name, rest)) = parts else {
                 return Some(invalid);
             };
             let name = name.strip_prefix("the ").unwrap_or(name);
@@ -307,6 +313,11 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             if name
                 .split_whitespace()
                 .any(|w| matches!(w, "and" | "or" | "then" | "via"))
+            {
+                return Some(invalid);
+            }
+            if disappears && (visual || app.is_some() || alternative.is_some()
+                || text.contains(char::is_control) || rest.contains(',') || rest.starts_with(" in the "))
             {
                 return Some(invalid);
             }
@@ -387,6 +398,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             app,
             region,
             visual,
+            disappears,
             query: Query::All,
             watch: if label.is_some() {
                 Watch::Until(minutes)
@@ -463,6 +475,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             label: Some(first),
             region: if single { region } else { first_area },
             visual: false,
+            disappears: false,
             query: Query::All,
             watch,
             next: labels,
@@ -502,6 +515,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         then_find: None,
         point_when: None,
         visual: false,
+        disappears: false,
         query: Query::Plan { goal, coach },
     }))
 }
@@ -518,6 +532,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
             then_find: None,
             point_when: None,
             visual: false,
+            disappears: false,
             query,
         }));
     }
@@ -556,6 +571,7 @@ pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
         then_find: None,
         point_when: None,
         visual: m.get(2).is_some(),
+        disappears: false,
         label: m.get(2).or_else(|| m.get(3)).map(|s| s.as_str().to_owned()),
         region: m.get(4).map_or_else(String::new, |s| {
             s.as_str().to_ascii_lowercase().replace('-', " ")
@@ -662,7 +678,7 @@ impl Run<'_> {
                 && self.chat.is_some()
                 && guide.app.is_none()
                 && guide.then_find.is_none()
-                && !guide.visual;
+                && !guide.visual && !guide.disappears;
             let spoken_overview = in_call
                 && matches!(guide.watch, Watch::Overview)
                 && !guide.region.is_empty()
@@ -767,7 +783,9 @@ impl Run<'_> {
             } else {
                 format!("the {}", guide.region)
             };
-            description = if guide.visual && !guide.next.is_empty() {
+            description = if guide.disappears {
+                format!("Watch this window locally for up to {minutes} {unit}. Confirm the control twice, then check twice that it is gone. No clicks.")
+            } else if guide.visual && !guide.next.is_empty() {
                 let destination = guide.next.front()
                     .filter(|(_, region)| !region.is_empty())
                     .map(|(_, region)| format!("the {region}"))
@@ -917,6 +935,7 @@ impl Run<'_> {
         let mut skipped = 0;
         let mut skipped_steps = Vec::new();
         let mut match_after = 0;
+        let mut witness: Option<(String, &'static str, Rect)> = None;
         let mut retries = 0;
         let text_guide = timed_steps && guide.visual;
         let mut switching_source = false;
@@ -1182,7 +1201,32 @@ impl Run<'_> {
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                 switching_source = false;
                 if let Some(label) = label {
-                    if guide.visual {
+                    if guide.disappears {
+                        let prior = locate(before, label, "")?;
+                        if attempt < match_after || before.window.bounds != f.window.bounds {
+                            witness = None;
+                        } else if let Some(target) = current {
+                            witness = None;
+                            if prior.is_some_and(|t| t.rect == target.rect) {
+                                // A second stable control distinguishes loss of the target
+                                // from a transient empty or replaced accessibility tree.
+                                witness = visible(&f).find(|(t, role)| {
+                                    t.rect != target.rect && !t.label.trim().is_empty()
+                                        && visible(before).any(|(old, kind)| {
+                                            kind == *role && old.label == t.label && old.rect == t.rect
+                                        })
+                                }).map(|(t, role)| (t.label.clone(), role, t.rect));
+                            }
+                        } else if let Some((name, role, rect)) = &witness {
+                            if !visible(&f).any(|(t, kind)| kind == *role && t.label == *name && t.rect == *rect) {
+                                witness = None;
+                            } else if prior.is_none() {
+                                self.report(2, 2, "running", "Control no longer visible");
+                                return Ok(json!({"disappeared":true,"executed":false,
+                                    "answer":"The control is no longer visible in this window. Nothing clicked."}));
+                            }
+                        }
+                    } else if guide.visual {
                         let confirmed = if text_watch {
                             let mut candidate = visual_candidate(&f, label, &guide.region)?;
                             let mut phrase = label;
@@ -1445,8 +1489,10 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(accepts_area, &guide, deadline,
-                    timed_steps.then_some((highlights + skipped + 1, total - 1)));
+                if !guide.disappears {
+                    self.offer_watch(accepts_area, &guide, deadline,
+                        timed_steps.then_some((highlights + skipped + 1, total - 1)));
+                }
                 if redirected || resumed
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0
@@ -1465,7 +1511,9 @@ impl Run<'_> {
                             } else {
                                 format!("the {}", guide.region)
                             };
-                            timed = if text_watch && guide.alternative.is_some() {
+                            timed = if guide.disappears {
+                                format!("Waiting for the control to disappear · {left}s left")
+                            } else if text_watch && guide.alternative.is_some() {
                                 format!("Watching locally for either phrase in {area} · {left}s left")
                             } else if guide.alternative.is_some() {
                                 format!("Watching locally for either control in {area} · {left}s left")

@@ -1016,6 +1016,8 @@ To change just the current guide step, type or say **Watch the top right for ste
 
 If you handled a step yourself, type or say **Skip step one** while that numbered control step is active. Hover checks the next control twice in its own area under the same deadline. It does not count the skipped step as verified. Text checks and the final step cannot be skipped. A skip applies only to that step. If it has already advanced, the next step stays active. Use Stop to end the guide.
 
+On Mac, type **Watch this window until the Loading button disappears for one minute**. Hover needs two matching views of the control, then two without it, with another labeled control steady throughout. It reports visibility only. This does not prove that a task succeeded. No clicks, text recognition, or app switches.
+
 During a timed control guide, type or say **Pause the guide**. An in-flight check may finish. Once paused, Hover starts no new screen reads for the guide. The original timer continues. **Resume the guide** rechecks the same window and requires two fresh matches. A changed window, title or page can end the guide on resume. You cannot pause the text recognition step. Saying **pause** alone stops the task.
 
 On Mac, type **Watch this window until the text Ready appears in the top right for one minute, then point to the Help button**. With Include window images enabled, Hover checks the phrase twice locally, stops reading images, then verifies the control twice anywhere in the same window. To narrow the second check independently, end with **then point to the Help button in the bottom right**. Both steps share the timer. Hover never clicks. An ordinary watch correction cancels the follow-up.

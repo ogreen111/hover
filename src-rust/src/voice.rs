@@ -2294,6 +2294,7 @@ mod tests {
         for (id, goal) in [
             ("open-watch", "Open Notes and watch this window until the Preview button appears"),
             ("visual-watch", "Watch this window for visual changes"),
+            ("gone-watch", "Watch this window until the Loading button disappears for one minute"),
             ("ocr-watch", "Watch this window until the text Ready appears"),
         ] {
             assert!(run(id, goal).await.is_err(), "{goal}");

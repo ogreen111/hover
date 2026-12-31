@@ -4623,3 +4623,96 @@ async fn check_paused_tour(stop: bool) {
         assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
     }
 }
+
+
+const PHASE132_GOAL: &str =
+    "Watch this window until the Loading button disappears for one minute";
+
+async fn phase132_run(goal: &str, origin: Origin, frames: &[&Frame], reads: std::ops::RangeInclusive<usize>, success: bool) {
+    let d = marker_driver((*frames[0]).clone());
+    {
+        let mut queue = d.observe_queue.lock().unwrap();
+        queue.extend(frames.iter().map(|&frame| Ok(frame.clone())));
+        queue.push_back(Err(anyhow::anyhow!("unexpected extra disappearance read")));
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        rt.run("gone".into(), goal.into(), origin),
+    )
+    .await
+    .expect("disappearance watch stalled");
+    assert_marker_privacy(&d, &brain, &events);
+    assert_eq!(d.point_scans.load(SeqCst), 0);
+    assert!(!events.lock().unwrap().iter().any(|(_, v)| v["phase"] == "point"));
+    let consumed = frames.len() + 1 - d.observe_queue.lock().unwrap().len();
+    assert!(reads.contains(&consumed), "{goal} {origin:?}: {consumed} reads, {result:?}");
+    assert!(!format!("{result:?}").contains("PrivateDraft"));
+    if success {
+        let reply = result.unwrap();
+        assert_eq!(reply["disappeared"], true);
+        assert_eq!(reply["executed"], false);
+    } else {
+        assert!(result.is_err(), "{goal} {origin:?}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn phase132_requires_stable_exact_presence_then_two_consecutive_absences() {
+    let help = ("AXButton", "Help", 80., 40.);
+    let loading = ("AXButton", "Loading", 960., 40.);
+    let present = scene("Notes", &[help, loading, ("AXStaticText", "PrivateDraft", 80., 620.)]);
+    let absent = scene("Notes", &[help]);
+    let near = scene("Notes", &[help, ("AXButton", "Loading more", 960., 40.)]);
+    let moved = scene("Notes", &[help, ("AXButton", "Loading", 960., 240.)]);
+    let (p, a) = (&present, &absent);
+    for frames in [
+        vec![p, p, a, a],
+        vec![a, a, p, p, a, a],
+        vec![p, &moved, a, a, p, p, a, a],
+        vec![&near, &near, a, a, p, p, a, a],
+        vec![p, p, a, p, a, p, p, a, a],
+    ] {
+        phase132_run(PHASE132_GOAL, Origin::Local, &frames, frames.len()..=frames.len(), true).await;
+    }
+}
+
+#[tokio::test]
+async fn phase132_rejects_ambiguity_window_changes_and_untrusted_requests() {
+    let help = ("AXButton", "Help", 80., 40.);
+    let loading = ("AXButton", "Loading", 960., 40.);
+    let p = scene("Notes", &[help, loading]);
+    let duplicate = scene("Notes", &[help, loading, ("AXButton", "Loading", 960., 240.)]);
+    let mut changed = scene("Notes", &[help]);
+    changed.window.title = "PrivateDraft".into();
+    for bad in [&duplicate, &changed] {
+        phase132_run(PHASE132_GOAL, Origin::Local, &[&p, &p, bad], 3..=3, false).await;
+    }
+    for origin in [Origin::Voice, Origin::Mcp] {
+        phase132_run(PHASE132_GOAL, origin, &[&p], 0..=0, false).await;
+    }
+    for invalid in [
+        "Watch this window until the Loading button disappears in the top right",
+        "Watch this window until the Loading button disappears for one minute, then point to the Help button",
+        "Watch this window until the Loading button or the Help button disappears",
+    ] {
+        phase132_run(invalid, Origin::Local, &[&p], 0..=0, false).await;
+    }
+    let text = PHASE132_GOAL.replace("Loading button", "text Loading");
+    phase132_run(&text, Origin::Local, &[&p], 0..=0, false).await;
+}
+
+#[tokio::test]
+async fn phase132_empty_or_unrelated_frames_cannot_verify_disappearance() {
+    let p = scene("Notes", &[("AXButton", "Help", 80., 40.), ("AXButton", "Loading", 960., 40.)]);
+    let empty = scene("Notes", &[]);
+    let unrelated = scene("Notes", &[("AXButton", "Other", 80., 40.)]);
+    // A different title ends a still-pending watch after the two inconclusive reads.
+    let mut stop = scene("Notes", &[("AXButton", "Help", 80., 40.)]);
+    stop.window.title = "Different document".into();
+    let moved = scene("Notes", &[("AXButton", "Help", 80., 240.)]);
+    for frame in [&empty, &unrelated, &moved] {
+        phase132_run(PHASE132_GOAL, Origin::Local, &[&p, &p, frame, frame, &stop], 5..=5, false).await;
+    }
+}
