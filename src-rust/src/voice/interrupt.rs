@@ -86,7 +86,7 @@ impl Interruption {
             .strip_prefix("watch the ")
             .and_then(|s| s.strip_suffix(" instead"))
         {
-            Runtime::watch_area(area)?;
+            Runtime::correction_area(area)?;
             return Some(Self::Watch(command.to_owned()));
         }
         // Outside a watch or review these may be ordinary search or travel requests.

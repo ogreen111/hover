@@ -89,7 +89,7 @@ export function planProgress(box, onExpiry) {
 
   function expectRegion(region) {
     const prior = pendingRegion
-    const change = { region: region === 'whole window' ? '' : region }
+    const change = { region: region === 'whole window' ? '' : region, step: guideStep()?.step }
     pendingRegion = change
     return () => {
       if (pendingRegion === change) pendingRegion = prior
@@ -175,7 +175,7 @@ export function planProgress(box, onExpiry) {
       clearTimeout(heartbeat)
       progress = event
       if (pendingRegion && watchId() && (pendingRegion.region === null
-        ? event.guided !== true : event.watchRegion === pendingRegion.region)) pendingRegion = null
+        ? event.guided !== true : event.watchRegion === pendingRegion.region || (pendingRegion.step && pendingRegion.step !== event.completed))) pendingRegion = null
       if ((watchId() || timedMonitor()) && validSeconds()) {
         watchDeadline = Math.min(watchDeadline, performance.now() + progress.remainingSeconds * 1000)
       }

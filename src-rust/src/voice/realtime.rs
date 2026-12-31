@@ -2450,6 +2450,7 @@ mod tests {
             fail_after_click: bool,
             switch_after_click: bool,
             regional_tour: bool,
+            advance_after: Option<usize>,
             tour_reads: Option<AtomicUsize>,
             clicks: AtomicUsize,
         }
@@ -2485,7 +2486,7 @@ mod tests {
                 if self.fail_after_click && self.clicks.load(SeqCst) > 0 {
                     anyhow::bail!("Private fixture window title");
                 }
-                let advanced = self.tour_reads.as_ref().is_some_and(|n| n.fetch_add(1, SeqCst) >= 2);
+                let advanced = self.tour_reads.as_ref().is_some_and(|n| n.fetch_add(1, SeqCst) >= self.advance_after.unwrap_or(2));
                 let label = if advanced || self.visible || self.clicks.load(SeqCst) > 0 {
                     "Preferences"
                 } else {
@@ -2577,6 +2578,46 @@ mod tests {
             assert_eq!(reply["executed"], false);
             assert!(lab.rt.voice_watch_ticket(&chat).is_none() && lab.rt.card().is_none());
             assert_eq!(menu.clicks.load(SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn phase122_spoken_correction_keeps_next_step() {
+            let menu = Arc::new(Menu {
+                regional_tour: true,
+                advance_after: Some(4),
+                tour_reads: Some(AtomicUsize::new(0)),
+                ..Default::default()
+            });
+            let mut lab = lab_with(menu.clone(), true);
+            let chat = phase57_chat(&lab);
+            *lab.rt.mode.lock().unwrap() = Mode::Drive;
+            let goal = "Guide me to the Tools button in the center then the General button in the top right for one minute";
+            lab.owner.schedule(lab.rt.clone(), &lab.id, &[task("tour", goal)]).unwrap();
+            timeout(Duration::from_secs(4), async {
+                while lab.rt.voice_watch_ticket(&chat).is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert!(lab.rt.voice_watch_change(&chat, "Watch the top left for step 2 instead").is_err());
+            let receipt = lab.rt.voice_watch_change(&chat, "Watch the top left for step 1 instead").unwrap();
+            assert!(receipt["answer"].as_str().unwrap().contains("deadline stay the same"));
+            let batch = timeout(Duration::from_secs(10), lab.replies.recv()).await.unwrap().unwrap();
+            let reply = &batch["toolResponse"]["functionResponses"][0]["response"];
+            assert_eq!(reply["highlights"], 2, "{reply}");
+            assert_eq!(reply["area"], "top right");
+            assert_eq!(menu.clicks.load(SeqCst), 0);
+        }
+
+        #[test]
+        fn phase122_step_area_is_a_watch_interruption_only() {
+            for step in ["one", "2", "three", "4", "five"] {
+                let goal = format!("watch the top right for step {step} instead");
+                assert_eq!(Interruption::parse(&goal), Some(Interruption::Watch(goal)));
+            }
+            for step in ["0", "six", "two and launch"] {
+                let goal = format!("watch the center for step {step} instead");
+                assert!(!matches!(Interruption::parse(&goal), Some(Interruption::Watch(_))));
+            }
         }
 
         #[tokio::test]

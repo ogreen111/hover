@@ -1417,9 +1417,18 @@ async function submitComposer() {
         notify(id || activeMonitor() ? 'That watch ended. Submit again to change the current area.' : 'That watch is no longer available.')
         return
       }
-      if (!/^watch the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)) instead[?.!]*$/i.test(goal)) {
+      const match = /^watch the (whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right))(?: for step ([1-5]|one|two|three|four|five))? instead[?.!]*$/i.exec(goal)
+      if (!match) {
         notify('Choose one area, like “Watch the top right instead”.')
         return
+      }
+      if (match[2]) {
+        const step = Number(match[2]) || ['one', 'two', 'three', 'four', 'five'].indexOf(match[2].toLowerCase()) + 1
+        if (step !== plan.guideStep()?.step) {
+          notify('That guide step is not active.')
+          return
+        }
+        return sendWatchChange(input, draft, id, goal, match[1].toLowerCase().replace('-', ' '))
       }
       return sendWatchChange(input, draft, id, goal)
     }
@@ -1511,10 +1520,10 @@ async function submitComposer() {
   }
   return sendWatchChange(input, draft, id, goal)
 }
-async function sendWatchChange(input, draft, id, goal) {
+async function sendWatchChange(input, draft, id, goal, stepArea) {
   draftWatch = id
   const area = goal.match(/(?:^watch the| in the) (whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)) instead[?.!]*$/i)?.[1]
-  const undo = plan.guideStep() ? plan.expectRegion(null) : area && plan.expectRegion(area.toLowerCase().replace('-', ' '))
+  const undo = plan.guideStep() ? plan.expectRegion(stepArea ?? null) : area && plan.expectRegion(area.toLowerCase().replace('-', ' '))
   try {
     const receipt = await send('steer_watch', { id, goal })
     if (receipt?.dropsSteps === true && activeWatch() === id) notify('Correction requested. This replaces the remaining steps and keeps the deadline.')

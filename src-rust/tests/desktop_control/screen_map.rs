@@ -4383,3 +4383,41 @@ async fn phase121_timed_guide_rejects_invalid_regions_before_observing() {
         assert_marker_privacy(&d, &brain, &events);
     }
 }
+
+#[tokio::test]
+async fn phase122_correcting_step_one_preserves_the_next_region() {
+    let blank = scene("Notes", &[]);
+    let d = marker_driver(blank.clone());
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let tour = PHASE121_TOUR.replace("top left", "bottom left");
+    let steer = async {
+        while !events.lock().unwrap().iter().any(|(_, v)| {
+            v["status"] == "watching" && v["completed"] == 1 && v["steerable"] == true
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(rt.steer_watch("tour", "Watch the top left for step two instead").unwrap_err().to_string(), "That guide step is not active.");
+        let goal = "Watch the top left for step one instead";
+        assert!(matches!(rt.steer_watch("tour", goal), Ok(false)));
+        let both = |label| scene("Notes", &[("AXButton", label, 80., 40.), ("AXButton", label, 960., 40.)]);
+        let more = both("More");
+        let preview = both("Preview");
+        d.observe_queue.lock().unwrap().extend([
+            Ok(blank), Ok(more.clone()), Ok(more), Ok(preview.clone()), Ok(preview),
+        ]);
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(rt.run("tour".into(), tour, Origin::Local), steer)
+    }).await.unwrap();
+    let reply = result.unwrap();
+    assert_eq!(reply["highlights"], 2);
+    assert_eq!(reply["executed"], false);
+    assert_marker_privacy(&d, &brain, &events);
+    let log = events.lock().unwrap();
+    let points = log.iter()
+        .filter(|(_, v)| v["phase"] == "point")
+        .map(|(_, v)| (v["step"].as_u64().unwrap(), v["reason"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(points, [(1, "top left"), (2, "top right")]);
+}

@@ -6,6 +6,7 @@ pub(super) struct Replacement {
     pub label: Option<String>,
     pub alternative: Option<String>,
     pub area: Option<String>,
+    pub keep_steps: bool,
 }
 
 pub(super) struct PendingWatch {
@@ -36,6 +37,21 @@ impl Runtime {
             return Some("");
         }
         explicit::REGIONS.iter().flatten().copied().find(|&r| r == area)
+    }
+
+    pub(crate) fn correction_area(area: &str) -> Option<(&'static str, Option<usize>)> {
+        let Some((region, step)) = area.split_once(" for step ") else {
+            return Some((Self::watch_area(area)?, None));
+        };
+        let index = match step {
+            "one" | "1" => 1,
+            "two" | "2" => 2,
+            "three" | "3" => 3,
+            "four" | "4" => 4,
+            "five" | "5" => 5,
+            _ => return None,
+        };
+        Some((Self::watch_area(region)?, Some(index)))
     }
 
     pub(crate) fn voice_watch_time(&self, ticket: u64) -> Result<Value> {
@@ -82,10 +98,13 @@ impl Runtime {
             .strip_suffix(" instead")
             .context("End the correction with instead.")?;
         if let Some(area) = watch.strip_prefix("watch the ") {
-            let region = Self::watch_area(area).context("Choose one watch area.")?;
+            let (region, step) = Self::correction_area(area).context("Choose one watch area.")?;
             return self.update_watch(matches, |pending| {
                 ensure!(pending.accepts_area, "Start a timed or scoped watch to change areas.");
-                Ok(Replacement { label: None, alternative: None, area: Some(region.to_owned()) })
+                if let Some(step) = step {
+                    ensure!(pending.guide.is_some_and(|(current, _)| current == step), "That guide step is not active.");
+                }
+                Ok(Replacement { label: None, alternative: None, area: Some(region.to_owned()), keep_steps: step.is_some() })
             });
         }
         watch
@@ -157,7 +176,7 @@ impl Runtime {
                 "Start a new watch with an area before changing areas."
             );
             let area = (whole.is_some() || !guide.region.is_empty()).then_some(guide.region);
-            Ok(Replacement { label: Some(label), alternative: guide.alternative, area })
+            Ok(Replacement { label: Some(label), alternative: guide.alternative, area, keep_steps: false })
         })
     }
 
@@ -178,8 +197,10 @@ impl Runtime {
             pending.replacement.is_none(),
             "A change is already pending."
         );
-        pending.replacement = Some(change(pending)?);
-        Ok(pending.guide.is_some_and(|(step, count)| step < count))
+        let replacement = change(pending)?;
+        let drops_steps = !replacement.keep_steps && pending.guide.is_some_and(|(step, count)| step < count);
+        pending.replacement = Some(replacement);
+        Ok(drops_steps)
     }
 
     pub(crate) fn voice_watch_ticket(&self, chat: &Mutex<Chat>) -> Option<u64> {

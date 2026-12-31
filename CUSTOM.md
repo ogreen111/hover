@@ -998,7 +998,7 @@ Type **What are you watching?** or **Where are you watching?** during a timed wa
 
 Voice status covers only control watches started in the same call. Ask **What are you watching?** Hover reports the number of targets, the area and the remaining time without repeating labels or starting another inspection. If a correction is pending, wait for the update and ask again.
 
-Type **Guide me to the More button then the Preview button for two minutes** to follow two to five controls in the current Mac window. Steps must stay in the same window and page without opening a dialog. The full sequence shares one deadline of one to five minutes. Hover points without clicking. Each next control must appear after the previous step. Changing the target or area cancels the remaining steps.
+Type **Guide me to the More button then the Preview button for two minutes** to follow two to five controls in the current Mac window. Steps must stay in the same window and page without opening a dialog. The full sequence shares one deadline of one to five minutes. Hover points without clicking. Each next control must appear after the previous step. Changing the target or area cancels the remaining steps unless you name the current step when changing areas.
 
 During a Safety call, say **Guide me to the Tools button then the General button for one minute**. You operate the controls. The whole sequence must fit the call’s watch limit. Hover only points and stops when the window or page changes.
 
@@ -1011,3 +1011,5 @@ Ask **Where is Preferences in this window?** or **Where can I find Preferences i
 A first visual change watch waits for three consistent samples of a pixel change before stopping. Short blinks can pass without ending the watch. Slower animations can still look stable. A change near the deadline may arrive too late to verify. Continuous monitoring and control layout checks keep their original timing.
 
 For a timed guide, type or say **Guide me to the More button in the top left then the Preview button in the top right for one minute**. Each step checks its own area. Without an area that step checks the whole window. A later control must first appear in its requested area after the previous step. The timer covers the whole guide. Hover points and you operate the controls.
+
+To change just the current guide step, type or say **Watch the top right for step two instead**. Hover accepts the step number only while that step is active. It checks the control again and keeps the later steps and the original deadline.

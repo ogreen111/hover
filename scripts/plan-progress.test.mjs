@@ -1264,3 +1264,21 @@ test('guided watches report the current control and warn when steering drops lat
     assert.doesNotMatch(watching('', { ...progress, ...override }).plan.watchScope(), /Step|Private/)
   }
 })
+
+test('a numbered area correction keeps the guide and waits for confirmed progress', async () => {
+  const progress = { ...watch, completed: 2, total: 4, remainingSeconds: 50, watchRegion: '', guided: true }
+  for (const step of ['two', '2']) {
+    const goal = `Watch the top right for step ${step} instead`
+    const ui = watching(goal, progress)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+    assert.equal(ui.plan.watchScope(), null)
+    ui.plan.update('plan_progress', { ...progress, watchRegion: 'top right' })
+    assert.match(ui.plan.watchScope(), /Step 2 of 3.*top right/)
+  }
+  for (const change of [{ guided: false }, { completed: 1 }]) {
+    const ui = watching('Watch the top right for step two instead', { ...progress, ...change })
+    await ui.submitComposer()
+    assert.equal(ui.calls.length, 0)
+  }
+})

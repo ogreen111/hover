@@ -1046,20 +1046,22 @@ impl Run<'_> {
                 if let Some(area) = change.area {
                     guide.region = area;
                 }
-                timed_steps = false;
-                guide.next.clear();
-                guide.then_find = None;
-                total = highlights + 2;
-                steps.truncate(total);
-                steps[total - 1] = if area_only {
-                    "Check for the same target in the updated area twice"
-                } else if text_watch {
-                    "Check for the replacement text twice"
-                } else {
-                    "Verify and highlight the replacement control"
-                };
-                self.engine
-                    .event("plan", json!({"req_id":self.id,"steps":steps}));
+                if !change.keep_steps {
+                    timed_steps = false;
+                    guide.next.clear();
+                    guide.then_find = None;
+                    total = highlights + 2;
+                    steps.truncate(total);
+                    steps[total - 1] = if area_only {
+                        "Check for the same target in the updated area twice"
+                    } else if text_watch {
+                        "Check for the replacement text twice"
+                    } else {
+                        "Verify and highlight the replacement control"
+                    };
+                    self.engine
+                        .event("plan", json!({"req_id":self.id,"steps":steps}));
+                }
             }
             if watching {
                 for (next, area) in &guide.next {
