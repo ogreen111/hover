@@ -1045,6 +1045,14 @@ test('pair watches only accept a complete replacement pair and one optional area
   assert.match(ui.input.placeholder, /or the Retry link/)
   await ui.submitComposer()
   assert.deepEqual(ui.calls, [['steer_watch', 'a', goal]])
+  for (const label of [
+    'Watch for the View in the browser button or the Retry link instead',
+    'Watch for the Ready button or the View in the browser link in the top right instead',
+  ]) {
+    const named = watching(label, pair)
+    await named.submitComposer()
+    assert.deepEqual(named.calls, [['steer_watch', 'a', label]])
+  }
   for (const bad of [
     watching(goal),
     watching('Watch for the Ready button instead', pair),

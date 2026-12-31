@@ -3367,7 +3367,7 @@ async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
     let d = phase89_driver();
     let base = d.steady_frame.lock().unwrap().clone();
     let mut split = base.clone();
-    split.targets.push(button("el_002", "Ready", 100., 380.));
+    split.targets.push(button("el_002", "View in the browser", 100., 380.));
     let mut retry = button("el_003", "Retry", 960., 460.);
     retry.role = "AXLink".into();
     split.targets.push(retry);
@@ -3382,7 +3382,7 @@ async fn phase98_pair_change_keeps_deadline_and_requires_two_fresh_reads() {
     ]);
     let brain = ScriptedBrain::new(vec![]);
     let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
-    let correction = "Watch for the Ready button or the Retry link in the middle right instead";
+    let correction = "Watch for the View in the browser button or the Retry link in the middle right instead";
     let change = async {
         loop {
             if events.lock().unwrap().iter().any(|(name, v)| {

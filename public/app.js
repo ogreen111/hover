@@ -1460,7 +1460,7 @@ async function submitComposer() {
       .replace(/ in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right))$/, '').split(' or the ')
     if (!/^watch for the .+ instead$/i.test(goal) || parts.length !== 2 || parts[0] === parts[1] ||
       parts.some(s => !/^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)$/u.test(s) ||
-        /^(?:text )| (?:and|via|or|then|instead|appears|in the) /.test(s))) {
+        /^(?:text )| (?:and|via|or|then|instead|appears) /.test(s))) {
       notify('Name two controls, like “Watch for the Ready button or the Retry link instead”.')
       return
     }

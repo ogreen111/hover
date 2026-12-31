@@ -65,9 +65,16 @@ impl Runtime {
                 let raw = core
                     .strip_prefix("watch for the ")
                     .context("Name a watch target.")?;
-                let (names, scope) = raw
-                    .split_once(" in the ")
-                    .map_or((raw, ""), |(name, _)| (name, &raw[name.len()..]));
+                // A control label can contain “in the”. Only a trailing area scopes a pair.
+                let split = if pair && !raw.starts_with("text ") {
+                    raw.rsplit_once(" in the ").filter(|(_, area)| {
+                        let area = area.replace('-', " ");
+                        explicit::REGIONS.iter().flatten().any(|&r| r == area)
+                    })
+                } else {
+                    raw.split_once(" in the ")
+                };
+                let (names, scope) = split.map_or((raw, ""), |(name, _)| (name, &raw[name.len()..]));
                 ensure!(
                     !names
                         .split_whitespace()
