@@ -809,8 +809,10 @@ test('ordinary watch requests outside a monitor retain their route', async t => 
   ui.currentReq = ''
   ui.renderMonitor()
   ui.run = () => ui.calls.push(ui.input.value)
-  const goal = 'Watch the build log instead of the terminal'
-  ui.type(goal)
-  await ui.submitComposer()
-  assert.deepEqual(ui.calls, [goal])
+  const goals = ['Watch the build log instead of the terminal', 'Watch the top of the build log instead of the terminal', 'Watch the center stage instead']
+  for (const goal of goals) {
+    ui.type(goal)
+    await ui.submitComposer()
+  }
+  assert.deepEqual(ui.calls, goals)
 })

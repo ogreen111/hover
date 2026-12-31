@@ -1351,12 +1351,11 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
-  const areaDraft = draftMonitor || plan.monitorId() ||
-    /^watch\s+the\s+(?:top|middle|bottom|center|whole|left|right)\b/i.test(goal)
-  if (areaDraft && /^watch\s+the\b.*\binstead\b/is.test(goal)) {
+  if (/^watch\s+the\b.*\binstead\b/is.test(goal)) {
     const match = /^watch the ([a-z -]+) instead[?.!]*$/i.exec(goal.replace(/\s+/g, ' '))
     const area = match?.[1].toLowerCase().replaceAll('-', ' ')
     if (!area || ![...all('#monitor-area button')].some(b => b.dataset.area === area)) {
+      if (!draftArea && !draftMonitor && !plan.monitorId()) return run()
       notify('Choose one area, like “Watch the top right instead”.')
       return
     }
