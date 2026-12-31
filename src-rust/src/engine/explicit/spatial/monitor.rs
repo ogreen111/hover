@@ -131,6 +131,7 @@ impl Run<'_> {
         minutes: Option<u64>,
         mode: MonitorMode,
         mut region: &str,
+        launched: Option<(&str, (u32, u64))>,
     ) -> Result<Value> {
         let following = mode == MonitorMode::Follow;
         let visual = mode.visual();
@@ -140,7 +141,7 @@ impl Run<'_> {
         self.engine.lock.hands_off(self.ticket);
         let mut changes = Changes::default();
         let mut previous = None;
-        let mut pin: Option<(u32, u64)> = None;
+        let mut pin = launched.map(|(_, window)| window);
         let mut window_number = 1;
         let mut last_tick = None;
         let mut app = None;
@@ -273,6 +274,7 @@ impl Run<'_> {
             let f = self.check_agent_frame(frame)?;
             ensure!(
                 (f.window.pid, f.window.id) == front
+                    && launched.is_none_or(|(app, _)| navigation::same_app(app, &f.window.app))
                     && f.window.bounds.valid()
                     && !guard::private_frame(&f)
                     && !guard::sensitive_window(&f.window)

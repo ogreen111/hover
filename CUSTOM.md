@@ -819,3 +819,9 @@ First layout change watches also show the countdown while waiting. They end as s
 ### Phase 79 — Change the layout watch area
 
 On Mac, open the conversation and choose **Watch area** or type **Watch the top right instead**. To reset the scope, type **Watch the whole window instead**. This also works while waiting for the first layout change. Hover keeps the same window and deadline, clears the old history and verifies a fresh baseline before counting changes. Layout watches continue without images.
+
+### Phase 80 — Open an app and watch its layout
+
+In Safety mode on Mac, type **Open Notes and watch this window for the first layout change in the top right for two minutes**. Review the app, area and duration before opening it. For a running summary, try **Open Notes then watch this window for changes**.
+
+Hover checks the opened window before reading its controls. Switching windows stops the watch. The watch uses Accessibility without sampling images, clicking or typing. Use the local text box for these requests.

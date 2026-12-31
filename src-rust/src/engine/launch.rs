@@ -36,9 +36,10 @@ pub(super) fn search_matches(terms: &str, document: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Handoff {
+pub(super) enum Handoff<'a> {
     AppFind,
     AppWatch(u64),
+    LayoutWatch(&'a str),
     Single,
     First,
     Next {
@@ -49,7 +50,7 @@ pub(super) enum Handoff {
     },
 }
 
-impl Handoff {
+impl Handoff<'_> {
     pub(super) fn app_find(self) -> bool {
         matches!(self, Self::AppFind | Self::Next { find: true, .. })
     }
@@ -66,7 +67,7 @@ impl std::error::Error for FocusChanged {}
 
 pub(super) struct AppPlan {
     apps: Vec<&'static str>,
-    previous: Handoff,
+    previous: Handoff<'static>,
     created: Instant,
     saved: bool,
     restored: Option<String>,
@@ -240,7 +241,7 @@ impl Run<'_> {
         origin_frame: Option<&Frame>,
         plan_ms: f64,
         explicit: bool,
-        handoff: Handoff,
+        handoff: Handoff<'_>,
     ) -> Result<Launch> {
         let engine = self.engine;
         self.ready().await?;
@@ -318,11 +319,14 @@ impl Run<'_> {
         {
             verdict = Verdict::Confirm("Review the proposed destination".into());
         }
-        let review_app = handoff.app_find() || matches!(handoff, Handoff::AppWatch(_));
+        let review_app =
+            handoff.app_find() || matches!(handoff, Handoff::AppWatch(_) | Handoff::LayoutWatch(_));
         if review_app && verdict == Verdict::Allow {
-            verdict = Verdict::Confirm(
-                "Open the app and inspect its window to point at a control without clicking".into(),
-            );
+            verdict = Verdict::Confirm(if matches!(handoff, Handoff::LayoutWatch(_)) {
+                "Review opening the app and watching its layout locally.".into()
+            } else {
+                "Open the app and inspect its window to point at a control without clicking".into()
+            });
         }
         frame.clocks.safety = elapsed(start);
         let in_app = nav.browser.map(|b| format!(" in {b}")).unwrap_or_default();
@@ -365,7 +369,9 @@ impl Run<'_> {
                     label: proposal.clone(),
                     context: short(nav.target(), 360),
                     reason: reason.clone(),
-                    details: if let Handoff::AppWatch(minutes) = handoff {
+                    details: if let Handoff::LayoutWatch(description) = handoff {
+                        format!("Open {}{on_display}. {description}", nav.target())
+                    } else if let Handoff::AppWatch(minutes) = handoff {
                         let unit = if minutes == 1 { "minute" } else { "minutes" };
                         format!("Open {}{on_display} and watch its window locally for up to {minutes} {unit}. Point only, without clicking.", nav.target())
                     } else if handoff.app_find() {
@@ -506,16 +512,14 @@ impl Run<'_> {
         if matches!(handoff, Handoff::First) {
             self.sequence_started = true;
         }
+        let previous = match handoff {
+            Handoff::Next { app, pid, window, .. } => Some((app, pid, window)),
+            _ => None,
+        };
         // Running on a blocking thread must not let a cancelled request launch later.
         let dispatch = tokio::task::spawn_blocking(move || {
             ensure!(lock.live(ticket), "Stopped before launch");
-            if let Handoff::Next {
-                app: name,
-                pid,
-                window,
-                ..
-            } = handoff
-            {
+            if let Some((name, pid, window)) = previous {
                 let front = dev.launch_info(None)?;
                 ensure!(
                     front.pid == pid

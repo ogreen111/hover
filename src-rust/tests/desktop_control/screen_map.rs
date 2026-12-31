@@ -3709,3 +3709,195 @@ async fn window_monitor_phase79_switch_during_first_changed_read_retires_old_lay
     assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
     assert_marker_privacy(&d, &brain, &events);
 }
+
+const PHASE80_REGION: &str =
+    "Open Notes and watch this window for the first layout change in the top right for two minutes";
+const PHASE80_WHOLE: &str = "Open Notes then watch this window for changes";
+
+#[tokio::test]
+async fn phase80_reviewed_layout_watch_checks_launch_before_reading() {
+    for (goal, case, remaining) in [
+        (PHASE80_REGION, "first change", 1),
+        (PHASE80_WHOLE, "continuous", 1),
+        (PHASE80_WHOLE, "deny", 5),
+        (PHASE80_REGION, "focus", 5),
+        (PHASE80_REGION, "switch focus", 3),
+        (PHASE80_WHOLE, "wrong app", 4),
+    ] {
+        let base = ("AXButton", "PrivateDraft", 960., 40.);
+        let mut old = scene("Notes", &[base]);
+        let new = scene("Notes", &[base, ("AXLink", "New", 960., 160.)]);
+        let d = marker_driver(old.clone());
+        if case == "focus" {
+            *d.front.lock().unwrap() = Some((old.window.pid, old.window.id + 1));
+        } else if case == "wrong app" {
+            old.window.app = "Safari".into();
+        }
+        d.observe_queue.lock().unwrap().extend([
+            Ok(old.clone()),
+            Ok(old),
+            Ok(new.clone()),
+            Ok(new),
+            Err(anyhow::anyhow!("Unexpected extra monitor read")),
+        ]);
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .push_back(vec![0; 96 * 96 * 3]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = goal == PHASE80_WHOLE;
+        let mut reviewed = false;
+        let mut stopped = false;
+        let mut switched = false;
+        let result = tokio::select! {
+            r = rt.run("open-layout".into(), goal.into(), Origin::Local) => r,
+            _ = async {
+                for _ in 0..400 {
+                    if let Some(card) = rt.card() {
+                        assert!(!reviewed && d.launches().is_empty());
+                        assert_eq!(d.observe_queue.lock().unwrap().len(), 5);
+                        let (limit, area) = if goal == PHASE80_REGION {
+                            ("2 minutes", "top right")
+                        } else {
+                            ("1 minute", "whole window")
+                        };
+                        let details = card.details.to_lowercase();
+                        for term in ["notes", "layout", limit, area] {
+                            assert!(details.contains(term), "{case}: {details}");
+                        }
+                        rt.respond(&card.nonce, case != "deny").unwrap();
+                        reviewed = true;
+                    }
+                    if case == "switch focus" && !switched {
+                        let revision = events.lock().unwrap().iter().find_map(|(_, v)| v["areaRevision"].as_str().map(str::to_owned));
+                        if let Some(revision) = revision {
+                            rt.steer_visual_area("open-layout", &revision, "whole window").unwrap();
+                            *d.front.lock().unwrap() = Some((50, 501));
+                            switched = true;
+                        }
+                    }
+                    if case == "continuous" && !stopped && events.lock().unwrap().iter().any(|(_, v)| {
+                        v["layout"] == true && v.get("layoutRegion").is_none()
+                            && v["lastChange"].as_str().is_some_and(|s| s.starts_with("Change 1."))
+                    }) {
+                        stopped = true;
+                        rt.stop();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => panic!("watch stalled: {case}"),
+        };
+        assert!(reviewed, "{case}: {result:?}");
+        if case == "deny" {
+            assert!(d.launches().is_empty());
+        } else {
+            assert_eq!(d.launches(), ["Notes"]);
+        }
+        assert_eq!(d.observe_queue.lock().unwrap().len(), remaining, "{case}");
+        match case {
+            "first change" => {
+                let reply = result.unwrap();
+                assert_eq!(reply["verified"], true);
+                assert_eq!(reply["changes"], 1);
+                assert_eq!(reply["added"], 1);
+                assert!(events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, v)| v["layout"] == true && v["layoutRegion"] == "top right"));
+            }
+            "continuous" => assert!(stopped, "{result:?}"),
+            "switch focus" => assert!(switched && result.is_err()),
+            _ => assert!(result.is_err(), "{case}"),
+        }
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase80_rejects_voice_malformed_and_visual_launch_before_review() {
+    for (goal, origin) in [
+        (PHASE80_WHOLE.to_owned(), Origin::Voice),
+        (PHASE80_REGION.to_owned(), Origin::Voice),
+        (
+            PHASE80_REGION.replace("top right", "elsewhere"),
+            Origin::Local,
+        ),
+        (format!("{PHASE80_WHOLE} for 6 minutes"), Origin::Local),
+        (format!("{PHASE80_REGION} then click Save"), Origin::Local),
+        (PHASE80_REGION.replace("layout", "visual"), Origin::Local),
+        (
+            PHASE80_WHOLE.replace("changes", "visual changes"),
+            Origin::Local,
+        ),
+    ] {
+        let f = scene("Notes", &[]);
+        let d = marker_driver(f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .push_back(vec![0; 96 * 96 * 3]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("open-layout".into(), goal.clone(), origin),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("unexpected wait: {goal}"));
+        assert!(result.is_err(), "{goal}");
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase80_preview_device_only_and_non_mac_never_open_or_read() {
+    for (mode, platform, goal) in [
+        (
+            Mode::Guide,
+            "macos",
+            "Open Notes, then watch this window for changes",
+        ),
+        (
+            Mode::DryRun,
+            "macos",
+            "Open Notes, and then watch this window for changes",
+        ),
+        (Mode::Drive, "macos", PHASE80_REGION),
+        (Mode::Drive, "windows", PHASE80_WHOLE),
+    ] {
+        let f = scene("Notes", &[]);
+        let d = ControlledDriver::new(platform, f.clone());
+        d.observe_queue.lock().unwrap().push_back(Ok(f));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        rt.prefs.write().unwrap().local_only = mode == Mode::Drive && platform == "macos";
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.run("preview".into(), goal.into(), Origin::Local),
+        )
+        .await
+        .unwrap();
+        if mode == Mode::Drive {
+            assert!(result.is_err());
+        } else {
+            let reply = result.unwrap();
+            let preview = reply["proposed"].as_str().unwrap();
+            assert!(
+                preview.contains("Notes")
+                    && preview.contains("whole window")
+                    && preview.contains("1 minute")
+            );
+        }
+        assert!(rt.card().is_none() && d.launches().is_empty());
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}

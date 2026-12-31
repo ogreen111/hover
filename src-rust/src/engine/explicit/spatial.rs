@@ -193,7 +193,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     // Resolve the entire request before launching anything. Planning alone never launches an app.
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"^open (.+?),? (?:and then |and |then )((?:show me how to|watch for|watch this window until|guide me to) .+)$",
+            r"^open (.+?),? (?:and then |and |then )((?:show me how to|watch for|watch this window (?:until|for)|guide me to) .+)$",
         )
         .unwrap()
     });
@@ -225,6 +225,11 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         } else {
             ("watch this window for changes", MonitorMode::Pinned)
         };
+        if app.is_some() && mode.visual() {
+            return Some(Task::Invalid(
+                "Start visual monitoring in the active window.",
+            ));
+        }
         let mut tail = request.strip_prefix(command);
         let mut label = None;
         if let Some(goal) = request.strip_prefix("watch this window until ") {
@@ -512,7 +517,27 @@ impl Run<'_> {
         let description;
         let second = if let Watch::Changes { minutes, mode } = guide.watch {
             let unit = if minutes == 1 { "minute" } else { "minutes" };
-            description = if mode.visual() {
+            description = if guide.app.is_some() {
+                ensure!(
+                    self.engine.device.supports().platform == "macos",
+                    "Opening an app to watch its layout requires Mac."
+                );
+                ensure!(
+                    matches!(mode, MonitorMode::Pinned | MonitorMode::FirstLayout),
+                    "Choose a layout watch."
+                );
+                let scope = if guide.region.is_empty() {
+                    "whole window"
+                } else {
+                    &guide.region
+                };
+                let what = if mode == MonitorMode::FirstLayout {
+                    "the first layout change"
+                } else {
+                    "layout changes"
+                };
+                format!("Watch the {scope} locally for {what} for up to {minutes} {unit}. Stop on focus change. No images or input.")
+            } else if mode.visual() {
                 ensure!(
                     self.engine.device.supports().platform == "macos",
                     "Visual monitoring requires Mac."
@@ -615,6 +640,9 @@ impl Run<'_> {
                 "Screen recording access is required to locate visible text."
             );
         }
+        if guide.app.is_some() && matches!(guide.watch, Watch::Until(_) | Watch::Changes { .. }) {
+            ensure!(!c.p.local_only, "Device only is enabled.");
+        }
         let mut steps = vec![first.as_str(), second];
         steps.extend(
             guide
@@ -635,8 +663,9 @@ impl Run<'_> {
             self.engine.device.require_control()?;
             self.sequence_started = true;
             let handoff = if let Watch::Until(minutes) = guide.watch {
-                ensure!(!c.p.local_only, "Device only is enabled.");
                 Handoff::AppWatch(minutes)
+            } else if matches!(guide.watch, Watch::Changes { .. }) {
+                Handoff::LayoutWatch(second)
             } else {
                 Handoff::Single
             };
@@ -653,10 +682,14 @@ impl Run<'_> {
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         let mut previous: Option<Frame> = None;
         match guide.watch {
-            Watch::Overview => return self.monitor_window(None, MonitorMode::Pinned, "").await,
+            Watch::Overview => {
+                return self
+                    .monitor_window(None, MonitorMode::Pinned, "", None)
+                    .await
+            }
             Watch::Changes { minutes, mode } => {
                 return self
-                    .monitor_window(Some(minutes), mode, &guide.region)
+                    .monitor_window(Some(minutes), mode, &guide.region, guide.app.zip(expected))
                     .await
             }
             _ => {}
