@@ -405,8 +405,95 @@ impl Runtime {
         self.queue_monitor_change(id, revision, MonitorChange::State(target))
     }
 
-    fn queue_monitor_change(&self, id: &str, revision: &str, change: MonitorChange) -> Result<()> {
+    // A reviewed console transcript can address only the offer captured before recording.
+    // Never submit it as a new task, even if the watch ended during transcription.
+    pub fn local_voice_watch(
+        &self,
+        id: &str,
+        revision: &str,
+        settings: &str,
+        goal: &str,
+    ) -> Result<Value> {
+        let prefs = self.preferences();
+        let grants = self.device.permissions();
+        ensure!(
+            prefs.local_only
+                && prefs.screen
+                && prefs.validate().is_ok()
+                && signature(&prefs) == settings
+                && *self.mode.lock().unwrap() == Mode::Drive
+                && self.device.supports().platform == "macos"
+                && grants.accessibility
+                && grants.monitor,
+            "Use Device only and Safety with screen access on this Mac."
+        );
+        ensure!(
+            goal.len() <= 128
+                && !goal.contains(char::is_control)
+                && !self.secrets().redactor.secret(goal),
+            "Review a short, non-sensitive watch command."
+        );
+        let command = goal
+            .trim()
+            .trim_end_matches(['.', '?', '!'])
+            .to_ascii_lowercase();
         let mut slot = self.pending_area.lock().unwrap();
+        let offer = self.monitor_offer(&mut slot, id, revision)?;
+        let state = offer.state.context("Use a screen state watch.")?;
+        let seconds = offer
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000_000) as u64;
+        ensure!(seconds > 0, "Watch expired.");
+        let answer = match command.as_str() {
+            "what are you waiting for" | "what are you watching" => {
+                let area = if offer.current.is_empty() {
+                    "whole window"
+                } else {
+                    &offer.current
+                };
+                format!("{} · {area} · {seconds} seconds left.", state.description())
+            }
+            "how long is left" | "how much time is left" => format!("{seconds} seconds left."),
+            "stop" | "stop watching" | "stop the watch" => {
+                // Finish only this ticket, never a newer task.
+                self.lock.finish(offer.ticket);
+                "Watch stopped.".into()
+            }
+            _ => {
+                let request = match command.as_str() {
+                    "watch for 100% instead" => "tell me when the progress bar reaches 100%",
+                    "watch for loading to stop instead" => "tell me when loading stops",
+                    "watch for an error instead" => "tell me when an error appears",
+                    "watch for save failure instead" => "tell me when a save failure appears",
+                    "watch for sync failure instead" => "tell me when a sync failure appears",
+                    "watch for saved instead" => "tell me when it says saved",
+                    "watch for saving instead" => "tell me when it says saving",
+                    "watch for synced instead" => "tell me when it says synced",
+                    "watch for syncing instead" => "tell me when it says syncing",
+                    _ => command
+                        .strip_prefix("actually, ")
+                        .or_else(|| command.strip_prefix("actually "))
+                        .context("Ask about the watch, change one state or say Stop.")?,
+                };
+                let (_, target) = Condition::parse(request)
+                    .filter(|(length, _)| *length == request.len())
+                    .context("Choose one supported screen state.")?;
+                ensure!(state != target, "Choose a different state.");
+                offer.replacement = Some(MonitorChange::State(target));
+                "Change queued. Waiting for two fresh readings.".into()
+            }
+        };
+        Ok(json!({"answer":answer,"executed":false,"queued":offer.replacement.is_some()}))
+    }
+
+    fn monitor_offer<'a>(
+        &self,
+        slot: &'a mut Option<AreaOffer>,
+        id: &str,
+        revision: &str,
+    ) -> Result<&'a mut AreaOffer> {
         let offer = slot
             .as_mut()
             .context("Wait for a verified layout or visual watch.")?;
@@ -418,6 +505,12 @@ impl Runtime {
             "This watch changed or ended."
         );
         ensure!(offer.replacement.is_none(), "Wait for the watch to update.");
+        Ok(offer)
+    }
+
+    fn queue_monitor_change(&self, id: &str, revision: &str, change: MonitorChange) -> Result<()> {
+        let mut slot = self.pending_area.lock().unwrap();
+        let offer = self.monitor_offer(&mut slot, id, revision)?;
         match change {
             MonitorChange::Area(region) => ensure!(offer.current != region, "Choose a different area."),
             MonitorChange::State(target) => ensure!(

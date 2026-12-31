@@ -1073,4 +1073,12 @@ During a verified Mac screen state watch, type **Watch for sync failure instead*
 
 The short form accepts **100%**, **loading to stop**, **an error**, **saving**, **saved**, **save failure**, **syncing**, **synced** or **sync failure**. You can also prefix a Phase 142 request with **Actually,** without adding an area or duration. To change the area separately, type **Watch the top right instead**. Wait for verification before another correction.
 
-The window and deadline stay fixed. A correction resets the comparison and history. Hover needs two fresh matching readings and identifies a state already visible on the first verified reading. For loading to stop, Hover must see loading again first. Stop still cancels the watch. Corrections are typed only and cannot request clicks, custom text or another app.
+The window and deadline stay fixed. A correction resets the comparison and history. Hover needs two fresh matching readings and identifies a state already visible on the first verified reading. For loading to stop, Hover must see loading again first. Stop still cancels the watch. Corrections cannot request clicks, custom text or another app.
+
+### Phase 144 — Review a Local Voice correction
+
+On Mac, use **Device only** and **Safety** with screen access. Start a watch by typing **Tell me when it says saved** in the console. Once Hover verifies the window, open **Session → Local Voice** and check for **This watch only**. Record or type one command, review the transcript and choose **Run reviewed command**.
+
+Try **What are you waiting for?**, **How long is left?**, **Watch for sync failure instead** or **Stop**. Reopen Local Voice for each turn. While a change is pending, voice commands including **Stop** are unavailable. Use the console **Stop** button to cancel immediately. Auto-send and follow-ups are off. Only the current verified goal and area accept the command. If either changes, reopen Local Voice. The original window and timer stay fixed.
+
+Local Voice works outside calls. Live calls require a network connection and are unavailable in Device only. Voice cannot start a screen state watch. The linked commands use no planner, provider, window images or desktop input.

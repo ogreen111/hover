@@ -1513,3 +1513,69 @@ test('state redirects replace the old plan goal and keep the earliest deadline',
   assert.ok(box.innerHTML.includes(original))
   assert.ok(plan.watchSeconds() <= 8)
 })
+
+test('Local Voice links only to the verified console watch in Device-only Safety', t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', prefs: { local_only: true, screen: true } })
+  ui.updatePlan('plan_progress', layout)
+  assert.equal(ui.localVoiceWatch(), null)
+  ui.updatePlan('plan_progress', stateWatch)
+  const watch = ui.localVoiceWatch()
+  assert.equal(watch.revision, 'state1')
+  for (const [obj, key, value] of [
+    [ui, 'connected', true], [ui, 'voiceStarting', true], [ui, 'currentReq', 'other'],
+    [ui.state, 'mode', 'yolo'], [ui.state.prefs, 'local_only', false],
+    [ui.state.prefs, 'screen', false], [watch, 'pending', true],
+  ]) {
+    const old = obj[key]
+    obj[key] = value
+    assert.equal(ui.localVoiceWatch(), null)
+    obj[key] = old
+  }
+  ui.updatePlan('plan_progress', { ...stateWatch, areaRevision: 'state2' })
+  assert.notEqual(ui.localVoiceWatch(), watch)
+  ui.plan.watchSeconds = () => 0
+  assert.equal(ui.localVoiceWatch(), null)
+})
+
+test('accepted Local Voice changes disable steering until verified and ignore late replies', async t => {
+  const { localVoice } = await import('../public/local-voice.js')
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', prefs: { local_only: true, screen: true } })
+  ui.updatePlan('plan_progress', stateWatch)
+  const fields = {}, notices = []
+  const field = id => fields[id] ??= { value: '', showModal() { this.open = true }, close() { this.open = false } }
+  globalThis.document = { getElementById: field, addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  let finish
+  localVoice({
+    ready: () => ({ watch: ui.localVoiceWatch(), settings: 'device', label: 'This watch only' }),
+    queued: watch => ui.markMonitorPending(watch, 'state'),
+    notify: value => notices.push(value),
+    send: () => new Promise(resolve => { finish = resolve }),
+  })
+  function submit(goal) {
+    field('local-open').onclick()
+    field('local-transcript').value = goal
+    return field('local-submit').onclick()
+  }
+  const first = submit('Watch for sync failure instead')
+  finish({ queued: true, answer: 'Queued' })
+  await first
+  assert.equal(ui.answer.textContent, 'Updating watch target…')
+  assert.equal(ui.localVoiceWatch(), null)
+  assert.ok(ui.areas.every(button => button.disabled))
+  const next = { ...stateWatch, areaRevision: 'state2', watchState: 'Sync failure' }
+  ui.updatePlan('plan_progress', next)
+  assert.equal(ui.localVoiceWatch().target, 'Sync failure')
+  assert.ok(ui.areas.every(button => !button.disabled))
+  const late = submit('Watch for saving instead')
+  ui.updatePlan('plan_progress', { ...next, areaRevision: 'state3', watchState: 'Saving' })
+  finish({ queued: true, answer: 'Late' })
+  await late
+  assert.equal(ui.localVoiceWatch().target, 'Saving')
+  assert.ok(ui.areas.every(button => !button.disabled))
+  assert.deepEqual(notices, ['Queued'])
+})

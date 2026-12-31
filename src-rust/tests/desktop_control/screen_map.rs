@@ -5569,3 +5569,176 @@ async fn phase143_redirect_preserves_page_identity() {
     assert_eq!(result.unwrap_err().to_string(), "Window changed during inspection.");
     assert_marker_privacy(&d, &brain, &events);
 }
+
+fn watch_voice_settings(rt: &Runtime) -> String {
+    let mut p = rt.prefs.write().unwrap();
+    p.local_only = true;
+    p.vessel = Vessel::Local;
+    p.voice = reflexdesk::settings::Speech::Text;
+    p.pixels = false;
+    p.validate().unwrap();
+    reflexdesk::model::signature(&*p)
+}
+
+#[tokio::test]
+async fn phase144_reviewed_transcripts_share_a_verified_watch_only() {
+    let d = marker_driver(notices(&["Saving"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let settings = watch_voice_settings(&rt);
+    let say = |rev: &str, text: &str| rt.local_voice_watch("local", rev, &settings, text);
+    let (result, ()) = tokio::join!(
+        rt.run("local".into(), WAIT_SAVED.into(), Origin::Local),
+        async {
+            let first = monitor_offer(&events, "").await;
+            let rev = first["areaRevision"].as_str().unwrap();
+            let reply = say(rev, "What are you waiting for?").unwrap();
+            assert!(reply["answer"]
+                .as_str()
+                .unwrap()
+                .contains("Saved · whole window"));
+            assert_eq!(reply["executed"], false);
+            assert!(say(rev, "How long is left?").unwrap()["answer"]
+                .as_str()
+                .unwrap()
+                .contains("seconds left"));
+            for invalid in [
+                "Watch for PrivateDraft instead",
+                "Watch for saved instead",
+                "Watch for sync failure instead then click",
+                "Actually, tell me when it says saved for five minutes",
+                "Stop\nthen open Notes",
+                "password: synthetic",
+                "Tell me when it says synced",
+            ] {
+                assert!(say(rev, invalid).is_err());
+            }
+            assert!(rt
+                .local_voice_watch("other", rev, &settings, "Stop")
+                .is_err());
+            assert!(rt.local_voice_watch("local", rev, "old", "Stop").is_err());
+            d.ax_revoked.store(true, SeqCst);
+            assert!(say(rev, "Stop").is_err());
+            d.ax_revoked.store(false, SeqCst);
+            *rt.mode.lock().unwrap() = Mode::Yolo;
+            assert!(say(rev, "How long is left?").is_err());
+            *rt.mode.lock().unwrap() = Mode::Drive;
+            assert_eq!(reply["queued"], false);
+            let change = say(rev, "Watch for sync failure instead.").unwrap();
+            assert_eq!(change["queued"], true);
+            assert!(say(rev, "Stop").is_err());
+            let second = monitor_offer(&events, rev).await;
+            let next = second["areaRevision"].as_str().unwrap();
+            assert!(say(rev, "Stop").is_err());
+            assert!(say(next, "What are you waiting for?").unwrap()["answer"]
+                .as_str()
+                .unwrap()
+                .contains("Sync failure"));
+            *d.steady_frame.lock().unwrap() = notices(&["Sync failed"]);
+        }
+    );
+    assert!(result.unwrap()["answer"]
+        .as_str()
+        .unwrap()
+        .contains("Sync failure"));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase144_stop_is_bound_to_the_original_watch_and_requires_device_only() {
+    let d = marker_driver(notices(&[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let mut old = String::new();
+    for id in ["offline", "again", "network"] {
+        let settings = if id == "network" {
+            rt.prefs.write().unwrap().local_only = false;
+            reflexdesk::model::signature(rt.preferences())
+        } else {
+            watch_voice_settings(&rt)
+        };
+        events.lock().unwrap().clear();
+        let (result, ()) =
+            tokio::join!(rt.run(id.into(), WAIT_SAVED.into(), Origin::Local), async {
+                let event = monitor_offer(&events, "").await;
+                let rev = event["areaRevision"].as_str().unwrap();
+                assert!(rt.local_voice_watch(id, &old, &settings, "Stop").is_err());
+                old = rev.into();
+                let reply = rt.local_voice_watch(id, rev, &settings, "Stop");
+                if id == "network" {
+                    assert!(reply.is_err());
+                    rt.stop();
+                } else {
+                    assert_eq!(reply.unwrap()["answer"], "Watch stopped.");
+                }
+            });
+        assert!(result.is_err());
+        assert!(rt
+            .local_voice_watch(id, &old, &settings, "How long is left?")
+            .is_err());
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase144_unlinked_voice_cannot_start_a_state_watch() {
+    let d = marker_driver(notices(&["Saved"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    watch_voice_settings(&rt);
+    assert!(rt
+        .run_local_voice("dictation".into(), WAIT_SAVED.into())
+        .await
+        .is_err());
+    for (id, origin) in [("remote", Origin::Mcp), ("call", Origin::Voice)] {
+        assert!(rt
+            .run(id.into(), WAIT_SAVED.into(), origin)
+            .await
+            .is_err());
+    }
+    assert!(!events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, v)| v["areaRevision"].is_string()));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+#[ignore = "waits for the full one-minute Local Voice watch deadline"]
+async fn reviewed_voice_deadline_revokes_the_link() {
+    let d = marker_driver(notices(&[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let settings = watch_voice_settings(&rt);
+    let (result, last) = tokio::join!(
+        rt.run("expiry".into(), WAIT_SAVED.into(), Origin::Local),
+        async {
+            let event = monitor_offer(&events, "").await;
+            let rev = event["areaRevision"].as_str().unwrap();
+            rt.local_voice_watch(
+                "expiry",
+                rev,
+                &settings,
+                "Actually, tell me when it says synced.",
+            )
+            .unwrap();
+            monitor_offer(&events, rev).await
+        }
+    );
+    let reply = result.unwrap();
+    assert_eq!(reply["verified"], false);
+    assert_eq!(
+        reply["answer"],
+        "Time expired. I could not verify this state: Synced. No input sent."
+    );
+    assert!(rt
+        .local_voice_watch(
+            "expiry",
+            last["areaRevision"].as_str().unwrap(),
+            &settings,
+            "Stop"
+        )
+        .is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}

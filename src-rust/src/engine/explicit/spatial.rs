@@ -851,6 +851,7 @@ impl Run<'_> {
                     format!("Sample the whole window locally for {minutes} {unit}. Report changes only in the {}. Stop on focus change. No images saved or shared.", guide.region)
                 }
             } else if let MonitorMode::State(goal) = mode {
+                ensure!(self.chat.is_some(), "Start a screen state watch by typing in Hover.");
                 ensure!(self.engine.device.supports().platform == "macos", "Screen state watches require Mac.");
                 let area = if guide.region.is_empty() { "whole window" } else { &guide.region };
                 format!("Watch the {area} locally for up to {minutes} {unit}. Check twice for this state: {}. No images or input.", goal.description())

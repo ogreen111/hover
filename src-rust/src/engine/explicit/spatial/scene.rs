@@ -35,7 +35,7 @@ impl Condition {
         None
     }
 
-    pub(super) fn description(self) -> &'static str {
+    pub(in crate::engine) fn description(self) -> &'static str {
         match self {
             Self::Maximum => "Progress bar at 100%",
             Self::LoadingStopped => "Loading indicator gone after being visible",

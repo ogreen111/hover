@@ -1443,6 +1443,15 @@ impl Desktop {
                     let _ = rt.device.monitor(rt.lock.clone());
                 }
             }
+            "local_voice_watch" if label == "console" => {
+                ensure!(!self.voice.busy(), "End the voice call first");
+                return rt.local_voice_watch(
+                    arg(&data, "id")?,
+                    arg(&data, "revision")?,
+                    arg(&data, "settings")?,
+                    arg(&data, "goal")?,
+                );
+            }
             "local_transcribe_cancel" if label == "console" => {
                 crate::local_voice::cancel(Uuid::parse_str(arg(&data, "id")?)?);
                 return Ok(json!({}));

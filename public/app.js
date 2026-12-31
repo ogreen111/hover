@@ -702,6 +702,13 @@ function activeMonitor() {
 }
 let monitorSelection = null
 let areaWatch = null
+function localVoiceWatch() {
+  const monitor = activeMonitor()
+  if (!monitor?.watchState || monitor.req_id !== currentReq || connected || voiceStarting || preferenceChange ||
+      state.mode !== 'drive' || !state.prefs.local_only || !state.prefs.screen || !plan.watchSeconds()) return null
+  return areaWatch?.id === currentReq && areaWatch.target === monitor.watchState && !areaWatch.pending &&
+    areaWatch.revision === monitor.areaRevision ? areaWatch : null
+}
 function updatePlan(kind, payload) {
   if (kind === 'plan_progress' && areaWatch && payload.req_id === areaWatch.id &&
       areaWatch.retired.has(payload.areaRevision)) return
@@ -732,6 +739,11 @@ function renderArea(monitor) {
     button.disabled = picker.hidden || areaWatch.pending
   }
 }
+function markMonitorPending(watch, kind) {
+  watch.pending = kind
+  monitorSelection = null
+  renderStatus()
+}
 function steerVisualArea(area) {
   return steerMonitor({ area })
 }
@@ -746,9 +758,7 @@ async function steerMonitor({ area, goal }) {
     picker.querySelector('summary').focus({ preventScroll: true })
     picker.open = false
   }
-  watch.pending = goal ? 'state' : 'area'
-  monitorSelection = null
-  renderStatus()
+  markMonitorPending(watch, goal ? 'state' : 'area')
   try {
     if (goal) await send('steer_watch', { id: watch.id, revision: watch.revision, goal })
     else await send('steer_visual_area', { id: watch.id, revision: watch.revision, area })
@@ -2040,6 +2050,7 @@ function event(kind, payload) {
       updatePlan(kind, payload)
       break
     case 'settled':
+      dictation?.endWatch(payload.req_id)
       ui?.settle(payload.req_id)
       if (fireTask === payload.req_id) fireTask = ''
       if (plan.finish(payload.req_id) || lastRequest?.id === payload.req_id) {
@@ -2311,8 +2322,14 @@ async function init() {
     })
     dictation = localVoice({
       send, notify,
+      queued: watch => markMonitorPending(watch, 'state'),
       run: (goal, aloud, options) => protect(null, () => run('', '', { goal, aloud, ...options })),
       ready: () => {
+        if (areaWatch?.pending && activeMonitor()?.watchState)
+          return { error: 'Updating watch. Use the console Stop button to cancel.' }
+        const watch = localVoiceWatch()
+        if (watch) return { mic: state.prefs.mic, settings: state.settings_id, watch,
+          label: 'This watch only · ' + watch.target + ' · Ask for status, change the state or say Stop.' }
         if (!state || connected || currentReq || preferenceChange || state.state !== 'idle')
           return { error: 'Finish the current task or call first.' }
         if (state.mode === 'yolo') return { error: 'Switch to Safety or Preview first.' }

@@ -200,3 +200,60 @@ test('interrupting a spoken reply ignores its late error and keeps the next repl
   assert.equal(field('local-silence').hidden, true)
   assert.deepEqual(warnings, [])
 })
+
+test('reviewed Local Voice transcripts stay linked to the watch captured before recording', async () => {
+  const fields = {}, calls = [], notices = []
+  const field = id => fields[id] ??= { value: '', focus() {}, showModal() { this.open = true }, close() { this.open = false } }
+  globalThis.document = { getElementById: id => field(id.slice(6)), addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  let port, transcript, watch = { id: 'a', revision: 'r1' }
+  const track = { stop() {} }
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+    getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+  } })
+  globalThis.AudioContext = class {
+    audioWorklet = { async addModule() {} }
+    async resume() {}
+    async close() {}
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+  }
+  globalThis.AudioWorkletNode = class { port = port = { close() {} } }
+  const voice = localVoice({
+    ready: () => ({ watch, settings: 'device', label: 'This watch only' }),
+    run: () => assert.fail('watch transcript reached the planner'),
+    notify: message => notices.push(message),
+    send: async (op, data) => {
+      if (op === 'local_transcribe') {
+        assert.equal(data.follow_up, false)
+        return transcript
+      }
+      calls.push([op, data])
+      return { answer: 'Local reply' }
+    },
+  })
+  async function record(text) {
+    transcript = text
+    field('open').onclick()
+    assert.equal(field('auto').disabled, true)
+    assert.equal(field('context').hidden, true)
+    await field('record').onclick()
+    for (let i = 0; i < 12; i++) port.onmessage({ data: new Int16Array(320).fill(1000) })
+    await field('record').onclick()
+    assert.equal(field('transcript').value, text)
+  }
+  for (const goal of ['What are you waiting for?', 'How long is left?', 'Watch for sync failure instead', 'Stop']) {
+    await record(goal)
+    assert.deepEqual(calls, [])
+    await field('submit').onclick()
+    assert.deepEqual(calls.pop(), ['local_voice_watch', { id: 'a', revision: 'r1', settings: 'device', goal }])
+    assert.equal(notices.pop(), 'Local reply')
+  }
+  await record('Stop')
+  watch = { id: 'a', revision: 'r2' }
+  await field('submit').onclick()
+  assert.match(field('status').textContent, /Watch changed/)
+  voice.endWatch('a')
+  assert.equal(field('voice').open, false)
+  assert.equal(field('transcript').value, '')
+  assert.deepEqual(calls, [])
+})

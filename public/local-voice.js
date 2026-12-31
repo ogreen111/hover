@@ -63,13 +63,13 @@ export function release(turn) {
   turn.context?.close().catch(() => {})
 }
 
-export function localVoice({ send, ready, run, notify }) {
+export function localVoice({ send, ready, run, notify, queued }) {
   const get = id => document.getElementById('local-' + id)
   const dialog = get('voice'), record = get('record'), text = get('transcript')
   const status = get('status'), submit = get('submit'), stop = get('silence')
   const synth = window.speechSynthesis
   const auto = get('auto'), follow = get('follow'), hold = get('hold')
-  let active, speaking, pending, previous, destination
+  let active, speaking, pending, previous, destination, watch
   function review() {
     clearTimeout(pending)
     pending = null
@@ -101,6 +101,7 @@ export function localVoice({ send, ready, run, notify }) {
     if (active?.id) send('local_transcribe_cancel', { id: active.id }).catch(() => {})
     if (active) release(active)
     active = null
+    watch = undefined
     if (dialog.open) dialog.close()
     text.value = ''
     auto.checked = false
@@ -118,8 +119,11 @@ export function localVoice({ send, ready, run, notify }) {
     if (check.error) return notify(check.error, true)
     silence()
     destination = check.settings
+    watch = check.watch
+    auto.disabled = !!watch
+    if (watch) auto.checked = false
     if (!valid(check)) previous = null
-    get('context').hidden = !previous
+    get('context').hidden = !!watch || !previous
     get('topic').textContent = previous ? 'Include the previous exchange for an answer only: ' + previous.question.slice(0, 100) : ''
     follow.checked = false
     review()
@@ -141,9 +145,10 @@ export function localVoice({ send, ready, run, notify }) {
   record.onclick = async () => {
     if (active) return active.finish()
     review()
-    const automatic = auto.checked, include = follow.checked
+    const automatic = !watch && auto.checked, include = !watch && follow.checked
     const check = ready()
     if (check.error) return reset(check.error)
+    if (check.watch !== watch) return reset('Watch changed. Close and reopen Local Voice.')
     if (check.settings !== destination) return reset('Settings changed. Close and reopen Local Voice.')
     const turn = active = { samples: new Int16Array(16000 * 30), length: 0 }
     const fail = (message = 'Microphone disconnected.') => {
@@ -200,6 +205,7 @@ export function localVoice({ send, ready, run, notify }) {
     if (active || !text.value.trim()) return
     const check = ready()
     if (check.error) return reset(check.error)
+    if (check.watch !== watch) return reset('Watch changed. Close and reopen Local Voice.')
     if (check.settings !== destination) return reset('Settings changed. Close and reopen Local Voice.')
     if (follow.checked && !valid(check)) return reset('Follow-up expired. Close and reopen Local Voice.')
     if (check.label !== get('destination').textContent) {
@@ -208,6 +214,22 @@ export function localVoice({ send, ready, run, notify }) {
     }
     const goal = text.value.trim()
     const aloud = get('aloud').checked
+    if (watch) {
+      const original = watch
+      const { id, revision } = original
+      const settings = destination
+      const current = () => {
+        const check = ready()
+        return check.watch === original && original.id === id && original.revision === revision && check.settings === settings
+      }
+      cancel()
+      return send('local_voice_watch', { id, revision, settings, goal }).then(result => {
+        if (!current()) return
+        if (result.queued) queued(original)
+        notify(result.answer)
+        if (aloud) speak(result.answer)
+      }, error => { if (current()) notify(String(error), true) })
+    }
     const options = {
       automatic, settings: destination, question: automatic || follow.checked,
       previous: follow.checked ? JSON.stringify([previous.question, previous.answer]) : '',
@@ -227,5 +249,5 @@ export function localVoice({ send, ready, run, notify }) {
     line.onerror = () => { if (speaking === line) { line.onend(); missing() } }
     synth.speak(line)
   }
-  return { cancel, speak, silence, remember, forget }
+  return { cancel, speak, silence, remember, forget, endWatch(id) { if (watch && watch.id === id) cancel() } }
 }
