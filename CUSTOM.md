@@ -1051,3 +1051,18 @@ Hover checks for matching English text exposed through Accessibility on two cons
 On Mac, try **Watch this window for visual changes**, then **What changed recently?** Hover reports a single progress bar in the watched area in 25% bands after two matching readings. **What am I looking at?** gives the current snapshot. A reading of 100% means the bar shows its maximum. It does not confirm the operation succeeded.
 
 Hover checks numeric Accessibility values for up to four visible bars per window scan. If multiple bars are detected in the watched area or the range is unavailable, Hover reports generic progress. A bar at its minimum also stays generic unless the app explicitly marks it as determinate. Only the band reaches the summary, without the bar label or raw values.
+
+### Phase 142 — Watch for a screen state
+
+On Mac, enable screen access, choose Safety mode and type one request in Hover. Device only works with these watches. Hover checks Accessibility in the active window without taking images, sending input or calling a provider.
+
+- **Tell me when the progress bar reaches 100%**
+- **Let me know when it says saved** (also **saving**, **syncing** or **synced**)
+- **Watch this window until loading stops**
+- **Tell me when a sync failure appears** (also **a save failure appears** or **an error appears**)
+
+Use any of the three openings above. The default is one minute. Add an area before an optional duration of one to five whole minutes, for example **Watch this window until it says saved in the top right for two minutes**. Changing the area starts a fresh comparison and keeps the original deadline. Use Stop to cancel.
+
+Hover requires two matching readings. Hover reports whether the state was visible on the first verified reading or a later one. After a brief Accessibility interruption, it checks the same window and area twice again. It can compare those observations with an earlier verified reading, but cannot tell when or why the screen changed.
+
+Loading must first be visible twice and then absent twice. A visible progress bar counts as loading even at 100%. If a finished bar stays on screen, use the 100% watch instead. A maximum requires one readable bar in the area. Conflicting save or sync notices prevent a match for that category. A timeout means Hover could not verify the requested state. These observations describe the screen only. A full bar or a Saved notice cannot prove an operation succeeded.

@@ -1,11 +1,76 @@
 use super::{layout, Frame, Layout};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Condition {
+    Maximum,
+    LoadingStopped,
+    Error,
+    Indicator(&'static str),
+}
+
+impl Condition {
+    pub(super) fn parse(request: &str) -> Option<(usize, Self)> {
+        let goal = request
+            .strip_prefix("tell me when ")
+            .or_else(|| request.strip_prefix("let me know when "))
+            .or_else(|| request.strip_prefix("watch this window until "))?;
+        for (phrase, condition) in [
+            ("the progress bar reaches 100%", Self::Maximum),
+            ("loading stops", Self::LoadingStopped),
+            ("an error appears", Self::Error),
+            ("it says saving", Self::Indicator("Saving")),
+            ("it says saved", Self::Indicator("Saved")),
+            ("a save failure appears", Self::Indicator("Save failure")),
+            ("it says syncing", Self::Indicator("Syncing")),
+            ("it says synced", Self::Indicator("Synced")),
+            ("a sync failure appears", Self::Indicator("Sync failure")),
+        ] {
+            if let Some(tail) = goal.strip_prefix(phrase) {
+                if tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with(',')
+                {
+                    return Some((request.len() - tail.len(), condition));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::Maximum => "Progress bar at 100%",
+            Self::LoadingStopped => "Loading indicator gone after being visible",
+            Self::Error => "Error indicator",
+            Self::Indicator(name) => name,
+        }
+    }
+
+    pub(super) fn matches(self, scene: &Scene, prior_loading: Option<bool>) -> bool {
+        match self {
+            Self::Maximum => scene.progress == Some("100%"),
+            Self::LoadingStopped => !scene.loading && prior_loading == Some(true),
+            Self::Error => scene.error,
+            Self::Indicator(name) => {
+                let family = match name {
+                    "Saved" | "Saving" | "Save failure" => ["Saved", "Saving", "Save failure"],
+                    _ => ["Synced", "Syncing", "Sync failure"],
+                };
+                scene.indicators.contains(name)
+                    && family
+                        .iter()
+                        .filter(|&&s| scene.indicators.contains(s))
+                        .count()
+                        == 1
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scene {
     pub(super) controls: Layout,
     dialog: bool,
     menu: bool,
-    loading: bool,
+    pub(super) loading: bool,
     progress: Option<&'static str>,
     error: bool,
     // Store only fixed categories. Separate notices can coexist in a single window.
@@ -182,6 +247,31 @@ impl Scene {
 mod tests {
     use super::*;
     use crate::model::{Rect, Target};
+
+    #[test]
+    fn phase142_conditions_require_unambiguous_evidence() {
+        let mut f = frame();
+        let synced = Condition::Indicator("Synced");
+        f.scene_signals.push(target("AXStatus", "Synced"));
+        assert!(synced.matches(&Scene::read(&f, ""), None));
+        for other in ["Syncing", "Sync failed"] {
+            f.scene_signals.push(target("AXStatus", other));
+            let scene = Scene::read(&f, "");
+            assert!(!synced.matches(&scene, None));
+            assert!(!Condition::Indicator("Sync failure").matches(&scene, None));
+            f.scene_signals.pop();
+        }
+        let idle = Scene::read(&f, "");
+        assert!(!Condition::LoadingStopped.matches(&idle, None));
+        assert!(!Condition::LoadingStopped.matches(&idle, Some(false)));
+        assert!(Condition::LoadingStopped.matches(&idle, Some(true)));
+        let mut bar = target("AXProgressIndicator", "");
+        bar.context = "progress:100".into();
+        f.scene_signals.push(bar);
+        let full = Scene::read(&f, "");
+        assert!(Condition::Maximum.matches(&full, None));
+        assert!(!Condition::LoadingStopped.matches(&full, Some(true)));
+    }
 
     fn frame() -> Frame {
         let mut frame = Frame::default();

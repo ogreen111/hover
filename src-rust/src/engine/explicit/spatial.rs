@@ -95,6 +95,7 @@ enum MonitorMode {
     Visual,
     FirstChange,
     FirstLayout,
+    State(scene::Condition),
 }
 
 impl MonitorMode {
@@ -213,9 +214,14 @@ fn watch_minutes(duration: &str) -> Option<u64> {
 
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let mut request = crate::utterance::core(text).to_lowercase();
+    let state = scene::Condition::parse(&request);
+    if state.is_some() && text.contains(char::is_control) {
+        return Some(Task::Invalid("Use one screen state per watch."));
+    }
     let mut notice = false;
     let alert = request.strip_prefix("tell me when the ")
         .or_else(|| request.strip_prefix("let me know when the "))
+        .filter(|_| state.is_none())
         .map(|goal| goal.replace(char::is_control, " "));
     fn names_control(name: &str) -> bool {
         [" button", " link", " tab", " checkbox", " switch", " menu item"]
@@ -309,10 +315,15 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     } else {
         (None, request.as_str())
     };
+    if app.is_some() && scene::Condition::parse(request).is_some() {
+        return Some(Task::Invalid("Start a screen state watch in the active window."));
+    }
     let overview = request == "what am i looking at" || request.starts_with("what am i looking at in ");
     let following = request.starts_with("follow windows");
-    if overview || following || request.starts_with("watch this window") {
-        let (command, mode) = if overview {
+    if state.is_some() || overview || following || request.starts_with("watch this window") {
+        let (command, mode) = if let Some((length, goal)) = state {
+            (&request[..length], MonitorMode::State(goal))
+        } else if overview {
             ("what am i looking at", MonitorMode::Pinned)
         } else if following {
             ("follow windows in this app", MonitorMode::Follow)
@@ -345,7 +356,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
         let mut visual = false;
         let mut disappears = false;
         let mut successor = None;
-        if let Some(goal) = request.strip_prefix("watch this window until ") {
+        if let Some(goal) = request.strip_prefix("watch this window until ").filter(|_| state.is_none()) {
             let invalid = Task::Invalid("Try “Watch this window until the Preview button appears”, “Watch this window until the Loading button disappears”, or “Watch this window until the text Ready appears”.");
             disappears = goal.rsplit_once(" disappears").is_some_and(|(name, _)| {
                 safe_control(name.strip_prefix("the ").unwrap_or(name))
@@ -838,6 +849,10 @@ impl Run<'_> {
                 } else {
                     format!("Sample the whole window locally for {minutes} {unit}. Report changes only in the {}. Stop on focus change. No images saved or shared.", guide.region)
                 }
+            } else if let MonitorMode::State(goal) = mode {
+                ensure!(self.engine.device.supports().platform == "macos", "Screen state watches require Mac.");
+                let area = if guide.region.is_empty() { "whole window" } else { &guide.region };
+                format!("Watch the {area} locally for up to {minutes} {unit}. Check twice for this state: {}. No images or input.", goal.description())
             } else if mode == MonitorMode::FirstLayout {
                 ensure!(
                     self.engine.device.supports().platform == "macos",
@@ -1761,6 +1776,30 @@ mod tests {
         ] {
             assert!(matches!(plan(goal), Some(Task::Invalid(_))), "{goal}");
         }
+    }
+
+    #[test]
+    fn phase142_state_watch_boundaries_and_active_window_hint() {
+        for goal in [
+            "Tell me when it says savedx",
+            "Tell me when the progress bar reaches 100 %",
+        ] {
+            assert!(scene::Condition::parse(&goal.to_lowercase()).is_none());
+        }
+        assert!(matches!(
+            plan("Tell me when it says saved,"),
+            Some(Task::Invalid(_))
+        ));
+        assert!(matches!(
+            plan("Tell me when it says saved\n"),
+            Some(Task::Invalid("Use one screen state per watch."))
+        ));
+        assert!(matches!(
+            plan("Open Notes and watch this window until it says saved"),
+            Some(Task::Invalid(
+                "Start a screen state watch in the active window."
+            ))
+        ));
     }
 
     #[test]

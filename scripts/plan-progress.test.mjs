@@ -1378,3 +1378,14 @@ test('skipped guide steps advance the cursor without verification credit', () =>
   plan.update('plan_progress', { ...event, req_id: 'b', completed: 2 })
   assert.equal(plan.summary(), 'Running · 2/2')
 })
+
+test('state starter and timer use the local layout watch without images', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  assert.match(consoleView(), /data-starter="Tell me when the progress bar reaches 100%".*Mac · Safety mode with screen access/)
+  const ui = monitoring()
+  ui.updatePlan('plan_progress', { ...layout, watchState: 'Saved', layoutRegion: 'top right', areaRevision: '1-0' })
+  assert.equal(ui.timer.textContent, 'Watching · Saved · top right · 60s left')
+  assert.equal(ui.plan.watchScope(), 'Watching · Saved · top right')
+  ui.plan.finish('a')
+  assert.equal(ui.plan.monitor(), null)
+})

@@ -82,12 +82,17 @@ impl Changes {
     }
 }
 
+fn state_timeout(goal: scene::Condition) -> Value {
+    json!({"verified":false,"executed":false,
+        "answer":format!("Time expired. I could not verify this state: {}. No input sent.", goal.description())})
+}
+
 impl Run<'_> {
     fn publish_scene(
         &mut self,
         verified: Option<&Changes>,
         follow: Option<(usize, u64)>,
-        watch_time: Option<(u64, &str, bool)>,
+        watch_time: Option<(u64, &str, MonitorMode)>,
         revision: Option<String>,
     ) {
         self.progress = Some((1, 2));
@@ -98,7 +103,11 @@ impl Run<'_> {
             event["windowNumber"] = json!(number);
             event["remainingSeconds"] = json!(remaining);
         }
-        if let Some((remaining, region, visual)) = watch_time {
+        if let Some((remaining, region, mode)) = watch_time {
+            let visual = mode.visual();
+            if let MonitorMode::State(goal) = mode {
+                event["watchState"] = json!(goal.description());
+            }
             if !region.is_empty() {
                 event[if visual {
                     "visualRegion"
@@ -139,12 +148,19 @@ impl Run<'_> {
     ) -> Result<Value> {
         let following = mode == MonitorMode::Follow;
         let visual = mode.visual();
+        let state = match mode {
+            MonitorMode::State(goal) => Some(goal),
+            _ => None,
+        };
         let mut detector = visual::Visual::default();
         let mut pending = None;
         let mut delays = FIRST_CHANGE_DELAYS.into_iter().cycle();
         let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
         self.engine.lock.hands_off(self.ticket);
         let mut changes = Changes::default();
+        // A short AX retry discards samples and history. Only remember whether
+        // there was a verified reading in this scope and whether it showed loading.
+        let mut prior_loading = None;
         let mut previous = None;
         let confirmed = self.confirmed_window.as_ref().map(|pin| (pin.pid, pin.id));
         let mut pin = launched.map(|(_, window)| window);
@@ -171,9 +187,11 @@ impl Run<'_> {
                 && self.engine.device.supports().platform == "macos");
         let mut session = steerable.then(|| self.area_session(deadline));
         while Instant::now() < deadline {
-            tokio::time::timeout_at(deadline.into(), self.ready())
-                .await
-                .context("Watch expired.")??;
+            match tokio::time::timeout_at(deadline.into(), self.ready()).await {
+                Ok(ready) => ready?,
+                Err(_) if state.is_some() => break,
+                Err(_) => anyhow::bail!("Watch expired."),
+            }
             self.check_drive_mode()?;
             ensure!(
                 self.engine.prefs.read().unwrap().screen,
@@ -183,11 +201,18 @@ impl Run<'_> {
                 // Keep the original deadline, window pin and failure budget.
                 // Never compare an in-flight sample across two areas.
                 region = next;
+                prior_loading = None;
                 pending = None;
                 detector = visual::Visual::default();
                 previous = None;
                 changes = Changes::default();
                 published = false;
+            }
+            if state.is_some() {
+                ensure!(
+                    self.engine.device.permissions().accessibility,
+                    "Check Accessibility in Desktop setup."
+                );
             }
             let start = Instant::now();
             let device = self.engine.device.clone();
@@ -226,7 +251,7 @@ impl Run<'_> {
                 });
                 // Even an error can be the result of a switch during the scan.
                 // Discard this sample only when a same-process handoff is confirmed.
-                if following || read.is_ok() {
+                if following || state.is_some() || read.is_ok() {
                     let after = active()?;
                     if switched(front, after)? {
                         return Ok((after, None));
@@ -245,6 +270,12 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            if state.is_some() {
+                ensure!(
+                    self.engine.device.permissions().accessibility,
+                    "Check Accessibility in Desktop setup."
+                );
+            }
             let remaining = deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
             let Some(read) = read else {
                 window_number += 1;
@@ -257,7 +288,7 @@ impl Run<'_> {
                 continue;
             };
             let follow = following.then_some((window_number, remaining));
-            let watch_time = (!following).then_some((remaining, region, visual));
+            let watch_time = (!following).then_some((remaining, region, mode));
             let tick = last_tick != Some(remaining);
             let mut frame = match read {
                 Err(e) if failures < 2 && e.to_string() == crate::platform::AX_UNAVAILABLE => {
@@ -265,6 +296,9 @@ impl Run<'_> {
                         area.suspend();
                     }
                     failures += 1;
+                    if state.is_some() {
+                        changes = Changes::default();
+                    }
                     pending = None;
                     detector = visual::Visual::default();
                     previous = None;
@@ -329,6 +363,16 @@ impl Run<'_> {
                     && original.4 == f.page_digest,
                 "Window changed during inspection."
             );
+            if state.is_some() {
+                let secrets = self.engine.secrets();
+                ensure!(
+                    !secrets.redactor.secret(&f.all_text())
+                        && !f.scene_signals.iter().any(|t| {
+                            t.protected || secrets.redactor.secret(&t.label) || secrets.redactor.secret(&t.context)
+                        }),
+                    "Sensitive window excluded."
+                );
+            }
             if visual {
                 ensure!(
                     !self.engine.secrets().redactor.secret(&f.all_text()),
@@ -357,6 +401,27 @@ impl Run<'_> {
                         answer = format!("In the {region}: {answer}");
                     }
                     return Ok(json!({"answer":answer,"verified":true,"executed":false}));
+                }
+                if let Some(goal) = state {
+                    if goal.matches(&scene, prior_loading) {
+                        if session.as_mut().is_some_and(|s| !s.suspend()) {
+                            continue;
+                        }
+                        ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let timing = if prior_loading.is_none() {
+                            "Already visible on the first verified reading"
+                        } else {
+                            "Observed on a later verified reading"
+                        };
+                        let area = if region.is_empty() { "whole window" } else { region };
+                        self.report(2, 2, "running", "Screen state verified");
+                        return Ok(json!({"verified":true,"executed":false,
+                            "answer":format!("{timing} ({area}): {}. No input sent.", goal.description())}));
+                    }
+                    prior_loading = Some(scene.loading);
                 }
                 // Consume pixels only after the next safe read confirms the same
                 // window, document and layout. No pixels enter a frame or event.
@@ -457,7 +522,9 @@ impl Run<'_> {
         }
         self.check_drive_mode()?;
         ensure!(self.engine.lock.live(self.ticket), "Stopped");
-        let result = if following {
+        let result = if let Some(goal) = state {
+            state_timeout(goal)
+        } else if following {
             ensure!(ever_verified, "Could not verify a stable layout.");
             json!({"verified":true,"executed":false,"answer":"Finished following windows in this app. No input sent."})
         } else {
@@ -474,6 +541,14 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase142_timeout_never_reports_a_verified_state() {
+        let result = state_timeout(scene::Condition::LoadingStopped);
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["executed"], false);
+        assert!(result["answer"].as_str().unwrap().contains("could not verify"));
+    }
 
     #[test]
     fn phase60_timeout_after_area_switch_never_claims_a_verified_result() {

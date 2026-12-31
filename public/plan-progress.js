@@ -45,9 +45,14 @@ export function planProgress(box, onExpiry) {
     return current?.following === true || current?.visual === true || current?.layout === true
   }
 
+  function layoutTitle() {
+    return progress.watchState ? `Watching · ${progress.watchState}` : 'Local layout watch'
+  }
+
   function summary() {
     if (monitor()?.layout === true) {
-      return progress.layoutRegion ? `Local layout watch · ${progress.layoutRegion}` : 'Local layout watch'
+      const title = layoutTitle()
+      return progress.layoutRegion ? `${title} · ${progress.layoutRegion}` : title
     }
     if (monitor()?.visual === true) {
       return progress.visualRegion ? `Local visual watch · ${progress.visualRegion}` : 'Local visual watch'
@@ -123,7 +128,7 @@ export function planProgress(box, onExpiry) {
     if (current?.following === true) return `Following window ${current.windowNumber}`
     let kind, area
     if (current?.visual || current?.layout) {
-      kind = current.visual ? 'Local visual watch' : 'Local layout watch'
+      kind = current.visual ? 'Local visual watch' : layoutTitle()
       area = (current.visual ? current.visualRegion : current.layoutRegion) ?? ''
     } else if (watchId()) {
       kind = textWatch()

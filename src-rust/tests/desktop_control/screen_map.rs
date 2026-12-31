@@ -5020,3 +5020,357 @@ async fn window_monitor_phase141_ignores_transient_maximum_and_reports_stable_ra
     );
     assert!(updates.all(|v| v["lastChange"] == "No verified changes yet."));
 }
+
+const MAXIMUM: &str = "Tell me when the progress bar reaches 100%";
+const LOADING_STOP: &str = "Watch this window until loading stops";
+
+fn notices(labels: &[&str]) -> Frame {
+    let mut frame = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    for (index, label) in labels.iter().enumerate() {
+        let mut signal = button("", label, 200., 80. + index as f64 * 50.);
+        signal.role = "AXStatus".into();
+        frame.scene_signals.push(signal);
+    }
+    frame
+}
+
+#[tokio::test]
+async fn phase142_typed_states_are_local_and_report_initial_visibility() {
+    for (goal, label, expected) in [
+        (
+            "Let me know when it says saved",
+            "All changes saved",
+            "Saved",
+        ),
+        (
+            "Tell me when a sync failure appears",
+            "Sync failed",
+            "Sync failure",
+        ),
+        (
+            "Watch this window until it says syncing",
+            "Syncing…",
+            "Syncing",
+        ),
+        ("Tell me when it says synced", "Synced", "Synced"),
+        ("Tell me when it says saving", "Saving...", "Saving"),
+        (
+            "Let me know when a save failure appears",
+            "Failed to save",
+            "Save failure",
+        ),
+        (
+            "Tell me when an error appears",
+            "Something went wrong.",
+            "Error indicator",
+        ),
+    ] {
+        let f = notices(&[label]);
+        let result = inspect(vec![f], goal).await.unwrap();
+        let answer = result["answer"].as_str().unwrap();
+        assert!(
+            answer.contains("Already visible") && answer.contains(expected),
+            "{answer}"
+        );
+        assert_eq!(result["executed"], false);
+    }
+}
+
+#[tokio::test]
+async fn phase142_stable_state_in_device_only_safety_without_pixels() {
+    let high = progress("progress:100");
+    let mut multiple = high.clone();
+    let mut other = high.scene_signals[0].clone();
+    other.rect.x = 960.;
+    multiple.scene_signals.push(other);
+    let scoped = inspect(
+        vec![multiple.clone()],
+        &format!("{MAXIMUM} in the top left for two minutes"),
+    )
+    .await
+    .unwrap();
+    assert!(scoped["answer"]
+        .as_str()
+        .unwrap()
+        .contains("Already visible on the first verified reading (top left)"));
+    let d = marker_driver(high.clone());
+    let unknown = progress("");
+    d.observe_queue.lock().unwrap().extend(
+        [
+            multiple.clone(),
+            multiple,
+            high.clone(),
+            unknown.clone(),
+            unknown,
+            high.clone(),
+            high,
+        ]
+        .map(Ok),
+    );
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    {
+        let mut p = rt.prefs.write().unwrap();
+        p.local_only = true;
+        p.vessel = Vessel::Local;
+        p.voice = reflexdesk::settings::Speech::Text;
+        p.validate().unwrap();
+    }
+    let result = rt
+        .run("state".into(), MAXIMUM.into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(d.observe_queue.lock().unwrap().is_empty());
+    assert!(result["answer"]
+        .as_str()
+        .unwrap()
+        .contains("Observed on a later verified reading (whole window): Progress bar at 100%"));
+    assert_eq!(result["executed"], false);
+    assert_eq!(d.focus_calls.load(SeqCst), 0);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase142_conflicts_and_transient_loading_do_not_finish() {
+    let saved = notices(&["Saved"]);
+    let conflict = notices(&["Saved", "Save failed"]);
+    let empty = notices(&[]);
+    let loading = notices(&["Loading"]);
+    for (goal, frames) in [
+        (
+            "Tell me when it says saved",
+            vec![
+                conflict.clone(),
+                conflict,
+                saved.clone(),
+                empty.clone(),
+                saved.clone(),
+                saved,
+            ],
+        ),
+        (
+            LOADING_STOP,
+            vec![
+                empty.clone(),
+                empty.clone(),
+                loading.clone(),
+                empty.clone(),
+                empty.clone(),
+                loading.clone(),
+                loading.clone(),
+                empty.clone(),
+                loading,
+                empty.clone(),
+                empty,
+            ],
+        ),
+    ] {
+        let d = marker_driver(frames.last().unwrap().clone());
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend(frames.into_iter().map(Ok));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = rt
+            .run("state".into(), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert!(result["answer"]
+            .as_str()
+            .unwrap()
+            .contains("Observed on a later verified reading"));
+        assert!(d.observe_queue.lock().unwrap().is_empty());
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase142_loading_baseline_resets_on_area_change_and_stop() {
+    let d = marker_driver(notices(&["Loading"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let (result, ()) = tokio::join!(
+        rt.run("area".into(), LOADING_STOP.into(), Origin::Local),
+        async {
+            for area in ["whole window", "bottom right"] {
+                let revision = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        if let Some(revision) = events.lock().unwrap().iter().find_map(|(_, v)| {
+                            (v["layout"] == true
+                                && v["layoutRegion"].as_str().unwrap_or("whole window") == area)
+                                .then(|| v["areaRevision"].as_str().map(str::to_owned))
+                                .flatten()
+                        }) {
+                            break revision;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                if area == "whole window" {
+                    rt.steer_visual_area("area", &revision, "bottom right")
+                        .unwrap();
+                } else {
+                    rt.stop();
+                }
+            }
+        }
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .to_lowercase()
+        .contains("stop"));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase142_rejects_unsafe_or_nonlocal_requests() {
+    for (goal, origin, screen) in [
+        (MAXIMUM, Origin::Mcp, true),
+        (LOADING_STOP, Origin::Voice, true),
+        (MAXIMUM, Origin::Local, false),
+        (
+            "Tell me when it says saved then click OK",
+            Origin::Local,
+            true,
+        ),
+        (
+            "Tell me when an error appears for six minutes",
+            Origin::Local,
+            true,
+        ),
+        (
+            "Tell me when it says saved in the attic",
+            Origin::Local,
+            true,
+        ),
+    ] {
+        let d = marker_driver(notices(&[]));
+        d.observe_queue.lock().unwrap().push_back(Ok(notices(&[])));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, screen);
+        assert!(
+            rt.run("state".into(), goal.into(), origin).await.is_err(),
+            "{goal}"
+        );
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+    let high = progress("progress:100");
+    let mut changed = high.clone();
+    changed.window.id += 1;
+    assert!(inspect(vec![high.clone(), changed], MAXIMUM).await.is_err());
+    let mut sensitive_notice = high.clone();
+    sensitive_notice.scene_signals[0].label = "password: synthetic".into();
+    assert!(inspect(vec![sensitive_notice], MAXIMUM).await.is_err());
+    let mut secret = high;
+    secret.targets[0].label = "password: synthetic".into();
+    assert!(inspect(vec![secret], MAXIMUM).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "exercises the full one-minute deadline"]
+async fn state_watch_deadline_is_explicitly_negative() {
+    let d = marker_driver(notices(&[]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let started = std::time::Instant::now();
+    let result = rt
+        .run("expiry".into(), LOADING_STOP.into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(started.elapsed().as_secs() >= 60);
+    assert_eq!(result["verified"], false);
+    assert_eq!(result["executed"], false);
+    assert!(result["answer"]
+        .as_str()
+        .unwrap()
+        .contains("could not verify"));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase142_recovers_loading_and_notice_evidence_after_ax_gap() {
+    for (goal, before, after) in [
+        (
+            "Tell me when it says saved",
+            notices(&["Saving"]),
+            notices(&["Saved"]),
+        ),
+        (LOADING_STOP, notices(&["Loading"]), notices(&[])),
+        (MAXIMUM, progress("progress:50"), progress("progress:100")),
+    ] {
+        let d = marker_driver(after.clone());
+        d.observe_queue.lock().unwrap().extend([
+            Ok(before.clone()),
+            Ok(before),
+            Ok(after.clone()),
+            Err(anyhow::anyhow!(
+                "Accessibility could not read this window. Nothing shared."
+            )),
+            Ok(after.clone()),
+            Ok(after),
+            Err(anyhow::anyhow!("unexpected extra scan")),
+        ]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let reply = rt
+            .run("recovery".into(), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert!(reply["answer"]
+            .as_str()
+            .unwrap()
+            .contains("later verified reading"));
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase142_permission_loss_during_a_read_prevents_completion() {
+    let d = marker_driver(progress("progress:100"));
+    let driver = Arc::downgrade(&d);
+    let mut reads = 0;
+    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+        reads += 1;
+        if reads == 2 {
+            driver.upgrade().unwrap().ax_revoked.store(true, SeqCst);
+        }
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let error = rt
+        .run("access".into(), MAXIMUM.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Accessibility"));
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase142_recovery_rejects_a_different_page() {
+    let before = notices(&["Loading"]);
+    let mut after = notices(&[]);
+    after.page_digest = "replacement".into();
+    let d = marker_driver(after.clone());
+    d.observe_queue.lock().unwrap().extend([
+        Ok(before.clone()),
+        Ok(before),
+        Err(anyhow::anyhow!(
+            "Accessibility could not read this window. Nothing shared."
+        )),
+        Ok(after),
+    ]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let error = rt
+        .run("page".into(), LOADING_STOP.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Window changed during inspection.");
+    assert_marker_privacy(&d, &brain, &events);
+}

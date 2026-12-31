@@ -120,6 +120,7 @@ struct ControlledDriver {
     focus_calls: AtomicUsize,
     textedit_stopped: bool,
     on_dispatch: Mutex<Option<DispatchHook>>,
+    ax_revoked: std::sync::atomic::AtomicBool,
     on_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
@@ -143,6 +144,7 @@ impl ControlledDriver {
             focus_calls: AtomicUsize::new(0),
             textedit_stopped: true,
             on_dispatch: Mutex::new(None),
+            ax_revoked: Default::default(),
             on_read: Mutex::new(None),
         })
     }
@@ -164,7 +166,7 @@ impl DesktopDriver for ControlledDriver {
     fn permissions(&self) -> Permissions {
         Permissions {
             capture: true,
-            accessibility: true,
+            accessibility: !self.ax_revoked.load(SeqCst),
             monitor: true,
             monitor_allowed: true,
             microphone: true,
