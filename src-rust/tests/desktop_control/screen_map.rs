@@ -1356,6 +1356,8 @@ async fn window_monitor_rechecks_focus_and_stop_before_retry() {
 async fn window_monitor_questions_require_local_context() {
     for (goal, origin) in [
         ("What changed?", Origin::Local),
+        ("What changed recently?", Origin::Local),
+        ("What changed recently?", Origin::Mcp),
         ("What am I looking at?", Origin::Mcp),
         (MONITOR, Origin::Mcp),
     ] {
@@ -2026,4 +2028,56 @@ async fn phase49_blocks_unsafe_maps_and_previews_without_reading() {
         );
         assert_marker_privacy(&driver, &brain, &events);
     }
+}
+
+#[tokio::test]
+async fn window_monitor_phase58_recent_changes_are_bounded_verified_and_local() {
+    let f = scene("Notes", &[("AXButton", "PrivateDraft", 80., 40.)]);
+    let d = ControlledDriver::new("macos", f.clone());
+    *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+    let mut sample = vec![17; 96 * 96 * 3];
+    for col in [None, Some(0), Some(1), Some(2), Some(0)] {
+        if let Some(col) = col {
+            for pixel in &mut sample[col * 96..(col + 1) * 96] {
+                *pixel = 255 - *pixel;
+            }
+        }
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .extend([sample.clone(), sample.clone()]);
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt
+        .run("history".into(), VISUAL_WATCH.into(), Origin::Local)
+        .await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    let events = events.lock().unwrap();
+    let mut histories = Vec::new();
+    for (_, event) in events.iter() {
+        if let Some(history) = event["recentChanges"].as_str() {
+            assert_eq!(event["visual"], true);
+            assert!(event["overview"].is_string());
+            assert!(history.starts_with(event["lastChange"].as_str().unwrap()));
+            if histories.last() != Some(&history) {
+                histories.push(history);
+            }
+        }
+    }
+    assert_eq!(histories.len(), 5, "{histories:?}");
+    assert_eq!(histories[0], "No verified changes yet.");
+    let latest = histories[4];
+    assert_eq!(latest.lines().count(), 3);
+    for (line, prefix) in latest.lines().zip([
+        "Change 4. Visual change in top left.",
+        "Change 3. Visual change in top right.",
+        "Change 2. Visual change in top center.",
+    ]) {
+        assert!(line.starts_with(prefix), "{line}");
+    }
+    assert!(!format!("{events:?}").contains("PrivateDraft"));
+    assert_eq!(brain.call_count(), 0);
+    assert!(d.actions().is_empty() && d.launches().is_empty());
 }

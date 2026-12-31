@@ -687,3 +687,9 @@ Hover checks the current window again using native control types. It points only
 During a provider voice call on Mac, use Safety mode with **Read the active window** on. Say **Navigate in this window to Preferences as a link** or **Navigate in this window to Preferences as a button in the top right**. Use the label on your screen. If Hover needs a position, repeat the full request including both the type and position.
 
 Hover checks the native control in the current window and points without clicking. A missing type, ambiguous match or wrong position stops the request. The provider must forward the full wording. These requests cannot include an app launch or intermediate steps. Local dictation and requests beginning with **Find** remain outside this voice shortcut.
+
+### Phase 58 — Catch up during a visual watch
+
+Start **Watch this window for visual changes** on Mac. During the watch, choose **Recent changes** in the expanded controls or type **What changed recently?** to see up to three verified changes, newest first. **What changed?** still shows just the latest change.
+
+Hover keeps these summaries in memory for that watch. They describe areas, control types and status changes without saving screenshots or repeating control labels. The history hides while the window is being checked and clears when the watch ends. The question does not start a watch or call a provider.

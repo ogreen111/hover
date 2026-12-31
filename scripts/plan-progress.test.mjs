@@ -209,15 +209,16 @@ const monitor = { ...event, status: 'watching', monitor: true, overview: 'Two bu
 
 function monitoring(goal = 'What changed?') {
   const ui = watching(goal)
+  const recent = { dataset: { monitor: 'recentChanges' }, setAttribute(_, value) { this.pressed = value } }
   const panel = {}, answer = {}, timer = {}, compact = [{}, {}]
   ui.plan.update('plan_progress', monitor)
   ui.$ = selector => ({ '#goal': ui.input, '#monitor': panel, '#monitor-answer': answer, '#follow-time': timer })[selector]
-  ui.all = selector => selector === '.monitor-action' ? compact : []
+  ui.all = selector => selector === '.monitor-action' ? compact : selector === '#monitor button' ? [recent] : []
   ui.renderStatus = ui.renderMonitor
   ui.floating = false
   ui.trackWatchDraft()
   ui.renderMonitor()
-  return Object.assign(ui, { panel, answer, timer, compact })
+  return Object.assign(ui, { panel, answer, timer, compact, recent })
 }
 
 test('window questions use only local progress, never steering, requests or chat', async () => {
@@ -304,6 +305,7 @@ test('window watch is opt-in with named compact and expanded actions and a separ
     assert.match(html, /id="monitor-answer" role="status"/)
     assert.match(html, /data-monitor="overview">What am I looking at\?/)
     assert.match(html, /data-monitor="lastChange">What changed\?/)
+    assert.match(html, /data-monitor="recentChanges" hidden>Recent changes/)
     assert.match(html, /data-action="stop"/)
   }
   assert.match(widget(), /mini-only monitor-action" data-monitor="overview"[^>]*aria-label="Overview · What am I looking at\?"/)
@@ -481,4 +483,86 @@ test('visual watch requires a positive countdown and cannot follow windows', () 
     assert.equal(ui.timer.hidden, true)
     assert.equal(ui.answer.textContent, '')
   }
+})
+
+test('recent visual changes stay local, display verbatim and refresh while selected', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring('  WHAT changed   recently? ')
+  ui.run = () => assert.fail('started a request')
+  const recentChanges = '<img src=x onerror=alert(1)>\nSecond & third\n' + 'Older '.repeat(100)
+  const update = changes => {
+    ui.plan.update('plan_progress', { ...visual, ...changes })
+    ui.renderMonitor()
+  }
+  assert.equal(ui.recent.hidden, true)
+  update({ recentChanges })
+  assert.equal(ui.recent.hidden, false)
+  assert.equal(ui.answer.textContent, visual.lastChange)
+  await ui.submitComposer()
+  assert.equal(ui.input.value, '')
+  assert.equal(ui.recent.pressed, 'true')
+  assert.equal(ui.answer.textContent, recentChanges)
+  assert.equal(ui.answer.innerHTML, undefined)
+  assert.ok(!ui.plan.watchDetail().includes(recentChanges))
+  update({ lastChange: 'New', recentChanges: 'New · Previous' })
+  assert.equal(ui.answer.textContent, 'New · Previous')
+  update({ lastChange: undefined, detail: 'Rechecking.' })
+  assert.equal(ui.answer.textContent, 'Rechecking.')
+  update({ recentChanges: 'Fresh' })
+  assert.equal(ui.answer.textContent, 'Fresh')
+  t.mock.timers.tick(3000)
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.recent.hidden, true)
+  assert.deepEqual(ui.calls, [])
+})
+
+test('recent changes cannot leak into another monitor or dispatch after Stop', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring('What changed recently?')
+  ui.run = () => assert.fail('started a request')
+  ui.plan.update('plan_progress', { ...visual, recentChanges: 'Private' })
+  ui.showMonitor('recentChanges')
+  assert.equal(ui.answer.textContent, 'Private')
+  ui.plan.update('plan_progress', { ...monitor, recentChanges: 'Private' })
+  ui.renderMonitor()
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.recent.hidden, true)
+  await ui.submitComposer()
+  assert.equal(ui.input.value, 'What changed recently?')
+  assert.equal(ui.answer.textContent, '')
+  ui.plan.update('plan_progress', { ...visual, recentChanges: 'Fresh' })
+  ui.input.value = 'What changed recently?'
+  ui.trackWatchDraft()
+  ui.showMonitor('recentChanges')
+  ui.stopTask()
+  await ui.submitComposer()
+  assert.equal(ui.answer.textContent, '')
+  assert.equal(ui.input.value, 'What changed recently?')
+  assert.deepEqual(ui.calls, [['stop', undefined, undefined]])
+})
+
+test('recent question waits through recovery and reads only the resumed visual watch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring('What changed recently?')
+  ui.run = () => assert.fail('started a request')
+  ui.plan.update('plan_progress', { ...visual, status: 'recovering', recentChanges: 'Old' })
+  ui.renderMonitor()
+  await ui.submitComposer()
+  assert.equal(ui.input.value, 'What changed recently?')
+  assert.equal(ui.answer.textContent, '')
+  ui.plan.update('plan_progress', { ...visual, recentChanges: 'New' })
+  await ui.submitComposer()
+  assert.equal(ui.answer.textContent, 'New')
+  assert.deepEqual(ui.calls, [])
+})
+
+test('recent changes without a watch stays local and starts no task', async () => {
+  const ui = monitoring('')
+  ui.plan.finish('a')
+  ui.state.state = 'idle'
+  ui.currentReq = ''
+  ui.input.value = 'What changed recently?'
+  ui.run = () => assert.fail('started a request')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
 })

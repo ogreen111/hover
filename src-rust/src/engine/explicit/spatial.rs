@@ -125,6 +125,14 @@ pub(in crate::engine) struct Guide {
 
 pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     let request = crate::utterance::core(text).to_lowercase();
+    if request
+        .split_whitespace()
+        .eq(["what", "changed", "recently"])
+    {
+        return Some(Task::Invalid(
+            "Type “What changed recently?” or choose Recent changes during a visual watch. No previous window is saved.",
+        ));
+    }
     if request == "what changed" {
         return Some(Task::Invalid(
             "Start “Watch this window for changes” first. No previous window is saved.",

@@ -705,7 +705,9 @@ function renderMonitor() {
   const monitor = activeMonitor()
   const following = monitor?.following === true
   const visual = monitor?.visual === true
-  if (visual && monitorSelection?.lastChange !== monitor.lastChange) monitorSelection = null
+  if (monitorSelection?.field === 'recentChanges') {
+    if (!visual) monitorSelection = null
+  } else if (visual && monitorSelection?.lastChange !== monitor.lastChange) monitorSelection = null
   const windowNumber = following ? monitor.windowNumber : null
   if (!monitor || monitor.req_id !== monitorSelection?.id || windowNumber !== monitorSelection?.windowNumber)
     monitorSelection = null
@@ -724,13 +726,21 @@ function renderMonitor() {
   const output = $('#monitor-answer')
   const text = field ? answer : ''
   if (output.textContent !== text) output.textContent = text
-  for (const button of all('#monitor button')) button.setAttribute('aria-pressed', String(button.dataset.monitor === field))
+  for (const button of all('#monitor button')) {
+    if (button.dataset.monitor === 'recentChanges') button.hidden = !visual
+    button.setAttribute('aria-pressed', String(button.dataset.monitor === field))
+  }
 }
 function showMonitor(field) {
   const monitor = activeMonitor()
-  if (!monitor || !['overview', 'lastChange'].includes(field)) return
+  if (!monitor || !['overview', 'lastChange', 'recentChanges'].includes(field)) return
+  if (field === 'recentChanges' && monitor.visual !== true) {
+    notify('Recent changes are available during a local visual watch.')
+    return false
+  }
   monitorSelection = {
-    id: monitor.req_id, field, lastChange: monitor.lastChange,
+    id: monitor.req_id, field,
+    lastChange: field === 'recentChanges' ? undefined : monitor.lastChange,
     windowNumber: monitor.following === true ? monitor.windowNumber : null,
   }
   renderMonitor()
@@ -1264,6 +1274,7 @@ let draftMonitor = null
 function monitorQuestion(goal) {
   if (/^what\s+am\s+i\s+looking\s+at[?.!]*$/i.test(goal)) return 'overview'
   if (/^what\s+changed[?.!]*$/i.test(goal)) return 'lastChange'
+  if (/^what\s+changed\s+recently[?.!]*$/i.test(goal)) return 'recentChanges'
   return null
 }
 function trackWatchDraft() {
@@ -1282,6 +1293,10 @@ async function submitComposer() {
   const draft = input.value
   const goal = draft.trim()
   const field = monitorQuestion(goal)
+  if (field === 'recentChanges' && !draftMonitor && !plan.monitorId()) {
+    notify('Start “Watch this window for visual changes” first.')
+    return
+  }
   if (field && (draftMonitor || plan.monitorId())) {
     const monitor = activeMonitor()
     if (!monitor || (draftMonitor && draftMonitor !== monitor.req_id)) {
@@ -1293,7 +1308,7 @@ async function submitComposer() {
       }
       return
     }
-    showMonitor(field)
+    if (showMonitor(field) === false) return
     input.value = ''
     draftMonitor = null
     draftWatch = null

@@ -4,14 +4,14 @@ use std::time::Instant;
 #[derive(Default)]
 struct Changes {
     baseline: Option<Scene>,
-    latest: Option<String>,
+    recent: Vec<String>,
     updates: usize,
     added: usize,
     removed: usize,
 }
 
 impl Changes {
-    fn verify(&mut self, next: Scene, regions: &[&str]) {
+    fn verify(&mut self, next: Scene, regions: &[&str], visual: bool) {
         let Some(previous) = self.baseline.replace(next) else {
             return;
         };
@@ -53,10 +53,15 @@ impl Changes {
             description.push_str(&details.join(", "));
             description.push('.');
         }
-        self.latest = Some(format!(
-            "Change {}. {} Total added {}, removed {}.",
-            self.updates, description, self.added, self.removed
-        ));
+        // Retain only the redacted summaries, never the sampled frames.
+        self.recent.truncate(if visual { 2 } else { 0 });
+        self.recent.insert(
+            0,
+            format!(
+                "Change {}. {} Total added {}, removed {}.",
+                self.updates, description, self.added, self.removed
+            ),
+        );
     }
 
     fn finish(&self) -> Result<Value> {
@@ -91,14 +96,16 @@ impl Run<'_> {
         if let Some(changes) = verified {
             if let Some(scene) = &changes.baseline {
                 event["overview"] = json!(scene.overview());
-                event["lastChange"] = json!(changes
-                    .latest
-                    .as_deref()
-                    .unwrap_or("No verified changes yet."));
-                event["detail"] = json!(changes
-                    .latest
-                    .as_deref()
-                    .unwrap_or("Watching this window locally"));
+                let latest = changes.recent.first().map(String::as_str);
+                event["lastChange"] = json!(latest.unwrap_or("No verified changes yet."));
+                event["detail"] = json!(latest.unwrap_or("Watching this window locally"));
+                if visual_time.is_some() {
+                    event["recentChanges"] = if latest.is_some() {
+                        json!(changes.recent.join("\n"))
+                    } else {
+                        event["lastChange"].clone()
+                    };
+                }
             }
         }
         self.engine.event("plan_progress", event);
@@ -302,7 +309,7 @@ impl Run<'_> {
                     .unwrap_or_default();
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
-                    changes.verify(scene.clone(), &regions);
+                    changes.verify(scene.clone(), &regions, visual);
                 }
                 if !published || tick || updated {
                     self.publish_scene(Some(&changes), follow, visual_time);

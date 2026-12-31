@@ -3211,7 +3211,13 @@ button:hover > .iris { transform: scale(1.06); }
 }
 #monitor .button-row { flex-wrap: wrap; gap: 5px; }
 #monitor button { height: 29px; padding: 0 8px; }
-#monitor-answer:not(:empty) { margin-top: 5px; }
+#monitor-answer:not(:empty) {
+  margin-top: 5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 8em;
+  overflow: auto;
+}
 .compact #monitor, .instrument:not(.expanded) #monitor .button-row,
 .instrument:not(.expanded) #monitor:has(#monitor-answer:empty) { display: none; }
 .instrument:not(.expanded):not(.compact) #monitor {

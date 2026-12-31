@@ -92,6 +92,7 @@ const monitorPanel = `<section id="monitor" aria-label="Local window watch" hidd
   <div class="button-row">
     <button type="button" class="soft" data-monitor="overview">What am I looking at?</button>
     <button type="button" class="soft" data-monitor="lastChange">What changed?</button>
+    <button type="button" class="soft" data-monitor="recentChanges" hidden>Recent changes</button>
   </div>
   <div id="follow-time" role="timer" hidden></div>
   <div id="monitor-answer" role="status" aria-atomic="true"></div>
