@@ -2610,6 +2610,7 @@ mod tests {
         #[derive(Default)]
         struct Menu {
             visible: bool,
+            button: Option<&'static str>,
             fail_after_click: bool,
             switch_after_click: bool,
             regional_tour: bool,
@@ -2653,7 +2654,7 @@ mod tests {
                 let label = if advanced || self.visible || self.clicks.load(SeqCst) > 0 {
                     "Preferences"
                 } else {
-                    "Tools"
+                    self.button.unwrap_or("Tools")
                 };
                 let mut frame = Frame {
                     window: WindowInfo {
@@ -2702,8 +2703,141 @@ mod tests {
             fn dispatch(&self, _: &WindowInfo, action: &Action, _: &Interlock, _: u64) -> Result<()> {
                 assert_eq!(self.clicks.fetch_add(1, SeqCst), 0);
                 assert_eq!(action.gesture, Gesture::Click);
-                assert_eq!(action.target.label, "Tools");
+                assert_eq!(action.target.label, self.button.unwrap_or("Tools"));
                 Ok(())
+            }
+        }
+
+        use crate::{
+            engine::{Brain, Session},
+            model::{Lane, Pick, Step},
+            workflow::PlanningContext,
+        };
+
+        #[async_trait::async_trait]
+        impl Brain for Menu {
+            async fn route(
+                &self,
+                _: &Session<'_>,
+                _: &str,
+                _: &PlanningContext,
+            ) -> Result<(Lane, bool)> {
+                unreachable!()
+            }
+            async fn plan(
+                &self,
+                _: &Session<'_>,
+                _: &str,
+                _: &Frame,
+                _: &PlanningContext,
+            ) -> Result<Vec<Step>> {
+                unreachable!()
+            }
+            async fn choose(
+                &self,
+                _: &Session<'_>,
+                frame: &Frame,
+                _: &Step,
+                _: Option<&str>,
+                _: bool,
+            ) -> Result<Pick> {
+                Ok(Pick {
+                    choice: frame.targets[0].id.clone(),
+                    confidence: 1.,
+                    external: 0.,
+                    injection: 0.,
+                    previous: 1.,
+                    clarity: 2.,
+                    usage: Default::default(),
+                    model: "fixture".into(),
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn phase145_widget_rejection_retires_console_retry() {
+            check_finish_retry(false, false, false).await;
+        }
+
+        #[tokio::test]
+        async fn phase145_voice_rejection_retires_call_retry() {
+            check_finish_retry(true, true, false).await;
+        }
+
+        #[tokio::test]
+        async fn phase145_busy_rejection_preserves_retry() {
+            check_finish_retry(false, false, true).await;
+            check_finish_retry(true, true, true).await;
+        }
+
+        #[tokio::test]
+        async fn phase145_rejection_preserves_other_chat() {
+            check_finish_retry(false, true, false).await;
+            check_finish_retry(true, false, false).await;
+        }
+
+        async fn check_finish_retry(voice: bool, via_call: bool, busy: bool) {
+            use crate::model::Origin;
+            let menu = Arc::new(Menu {
+                tour_reads: Some(AtomicUsize::new(0)),
+                advance_after: Some(usize::MAX),
+                button: Some("Refresh"),
+                ..Default::default()
+            });
+            let mut lab = lab_with(menu.clone(), true);
+            Arc::get_mut(&mut lab.rt).unwrap().brain = menu.clone();
+            let chat = phase57_chat(&lab);
+            let rt = &lab.rt;
+            *rt.mode.lock().unwrap() = Mode::Drive;
+            {
+                let mut prefs = rt.prefs.write().unwrap();
+                prefs.local_only = true;
+                prefs.vessel = crate::settings::Vessel::Local;
+                prefs.voice = Speech::Text;
+                prefs.reflex = false;
+            }
+            let run = |id: &str, goal: &'static str| {
+                let id = id.to_owned();
+                let chat = &chat;
+                async move {
+                    if voice {
+                        rt.voice_desktop(goal, chat).await
+                    } else {
+                        rt.run(id, goal.into(), Origin::Local).await
+                    }
+                }
+            };
+            let first = run("first", "Click the Refresh button").await.unwrap();
+            assert_eq!(first["verified"], true, "{first}");
+            assert_eq!(menu.clicks.swap(0, SeqCst), 1);
+            let reads = menu.tour_reads.as_ref().unwrap();
+            let before = reads.load(SeqCst);
+            let ticket = busy.then(|| rt.lock.begin().unwrap());
+            let goal = "Click Refresh, done when it says saved";
+            let rejected = if via_call {
+                rt.voice_desktop(goal, &chat).await
+            } else {
+                rt.run_widget("widget".into(), goal.into()).await
+            };
+            assert!(rejected.is_err());
+            assert_eq!(reads.load(SeqCst), before);
+            assert_eq!(menu.clicks.load(SeqCst), 0);
+            if let Some(ticket) = ticket {
+                assert!(rt.lock.belongs(ticket));
+                rt.lock.finish(ticket);
+            }
+            let retry = run("retry", "try again").await;
+            let preserved = busy || voice != via_call;
+            assert_eq!(
+                menu.clicks.load(SeqCst),
+                usize::from(preserved),
+                "{retry:?}"
+            );
+            if preserved {
+                assert_eq!(retry.unwrap()["verified"], true);
+            } else {
+                assert!(retry.unwrap_err().to_string().contains("remaining step"));
+                assert_eq!(reads.load(SeqCst), before);
             }
         }
 

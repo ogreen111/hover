@@ -1082,3 +1082,13 @@ On Mac, use **Device only** and **Safety** with screen access. Start a watch by 
 Try **What are you waiting for?**, **How long is left?**, **Watch for sync failure instead** or **Stop**. Reopen Local Voice for each turn. While a change is pending, voice commands including **Stop** are unavailable. Use the console **Stop** button to cancel immediately. Auto-send and follow-ups are off. Only the current verified goal and area accept the command. If either changes, reopen Local Voice. The original window and timer stay fixed.
 
 Local Voice works outside calls. Live calls require a network connection and are unavailable in Device only. Voice cannot start a screen state watch. The linked commands use no planner, provider, window images or desktop input.
+
+### Phase 145 — Check a finish condition
+
+In the Mac console, use **Device only**, a configured Local planner and **Safety** with screen access. In a native app with one visible button named Refresh Metrics, try **Click Refresh Metrics, done when it says synced**.
+
+Use **Click [name]** or **Click the [name] button**, optionally followed by **and report the result**, then a comma and **done when [state]**. A single named click with a missing comma or unsupported state stops without input. Other desktop actions with a comma and a supported finish state also stop. Ordinary text such as **Open Notes and write groceries, done when ready** keeps its usual route.
+
+Supported endings are **it says saved**, **it says saving**, **it says synced**, **it says syncing**, **a save failure appears**, **a sync failure appears**, **an error appears** and **the progress bar reaches 100%**. Browser pages, launches, multi-step requests, arbitrary text, images and disappearance checks are outside this scope.
+
+Hover checks the active window twice before asking the planner. If the state is already visible twice, it sends no input. Otherwise the planner can propose only the named button once or finish without clicking. After a click, Hover waits up to five seconds for two matching reads of the same window. Stop cancels the wait. If the planner finishes without clicking, Hover checks twice and rechecks once if needed. These checks add no planner turns or clicks. Check the window yourself before retrying an unverified result. A visible notice verifies only what the window showed.

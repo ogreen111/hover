@@ -87,6 +87,14 @@ fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Targ
 mod monitor;
 mod scene;
 pub(in crate::engine) use scene::Condition;
+
+impl Condition {
+    pub(in crate::engine) fn seen(self, frame: &Frame) -> Result<bool> {
+        let scene = scene::Scene::read(frame, "");
+        ensure!(!scene.dialog(), "Cannot verify a finish condition behind a dialog.");
+        Ok(self.matches(&scene, None))
+    }
+}
 mod visual;
 
 #[derive(Clone, Copy, PartialEq)]

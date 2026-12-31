@@ -4,6 +4,54 @@ use crate::{
     providers::AgentMove,
 };
 use std::collections::{HashMap, HashSet};
+use explicit::spatial::Condition;
+
+pub(super) fn finish_request(text: &str) -> Result<Option<(Step, Condition)>> {
+    static MARKER: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bdone\s+when\b").unwrap());
+    let Some(marker) = MARKER.find(text) else {
+        return Ok(None);
+    };
+    let prefix = text[..marker.start()].trim_end();
+    let action = crate::utterance::lead(prefix);
+    let clause = action.strip_suffix(',');
+    let request = clause.unwrap_or(action).trim().to_ascii_lowercase();
+    let request = request
+        .strip_suffix(" and report the result")
+        .unwrap_or(&request);
+    let button = request.strip_prefix("click ").and_then(|label| {
+        let label = label.strip_suffix(" button").unwrap_or(label);
+        named_button(&format!("click {label} button"))
+    });
+    let suffix = text[marker.end()..]
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .to_ascii_lowercase();
+    let goal = format!("tell me when {suffix}");
+    let condition = Condition::parse(&goal)
+        .filter(|(n, c)| *n == goal.len() && *c != Condition::LoadingStopped);
+    // A named click reserves even a malformed finish. For other actions,
+    // require an explicit delimiter and a complete supported screen state.
+    static ACTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:(?:double|right)[- ]?)?(?:click|tap|press|select|hit|push|launch|open|visit|navigate|go to|scroll|drag)\s").unwrap()
+    });
+    if button.is_none()
+        && (clause.is_none() || condition.is_none() || !ACTION.is_match(action))
+    {
+        return Ok(None);
+    }
+    clause.context("Use one comma before done when.")?;
+    ensure!(
+        !text.contains(char::is_control),
+        "Use one line for a finish condition."
+    );
+    let step = button
+        .filter(|s| !guard::danger(&s.goal) && !guard::injected(&s.goal))
+        .context("Use one safe, named button in the active window.")?;
+    let (_, condition) = condition
+        .context("Use one supported positive screen state after done when.")?;
+    Ok(Some((step, condition)))
+}
 
 #[derive(Default)]
 pub(super) struct ActionChecks {
@@ -1080,6 +1128,173 @@ impl Run<'_> {
         bail!("The app opened without a usable window. Open a document and repeat just the remaining step. No follow-up input sent.")
     }
 
+    pub(super) async fn finish_read(&mut self, pin: Option<&WindowInfo>) -> Result<Frame> {
+        let engine = self.engine;
+        let check = || -> Result<()> {
+            let prefs = engine.preferences();
+            prefs.validate()?;
+            ensure!(
+                engine.lock.live(self.ticket)
+                    && *engine.mode.lock().unwrap() == Mode::Drive
+                    && prefs.local_only
+                    && prefs.screen,
+                "Finish check stopped."
+            );
+            engine.device.require_control()
+        };
+        check()?;
+        let expected = pin
+            .map(|w| (w.pid, w.id))
+            .or_else(|| self.confirmed_window.as_ref().map(|w| (w.pid, w.id)));
+        let dev = engine.device.clone();
+        let start = Instant::now();
+        let sequence = engine.lock.sequence();
+        let mut frame = tokio::task::spawn_blocking(move || -> Result<_> {
+            let front = dev
+                .observe_front_window()
+                .filter(|&(pid, id)| pid != 0 && id != 0)
+                .context("Cannot pin the active window.")?;
+            ensure!(
+                expected.is_none_or(|w| w == front),
+                "Finish window changed."
+            );
+            let read = dev.observe_monitor(front);
+            dev.release_capture();
+            let frame = read?;
+            ensure!(
+                (frame.window.pid, frame.window.id) == front,
+                "Finish window changed."
+            );
+            dev.check_dialog(&frame.window)?;
+            ensure!(
+                dev.observe_front_window() == Some(front),
+                "Finish window changed."
+            );
+            Ok(frame)
+        })
+        .await??;
+        check()?;
+        ensure!(
+            sequence == engine.lock.sequence() && start.elapsed() < Duration::from_secs(5),
+            "Finish check interrupted or stale."
+        );
+        frame.index()?;
+        let frame = engine.check_observation(frame, start)?;
+        let frame = self.check_agent_frame(frame)?;
+        let keys = engine.secrets();
+        ensure!(
+            pin.is_none_or(|w| *w == frame.window)
+                && !navigation::is_browser(&frame.window.app)
+                && frame.document.is_none()
+                && frame.page_digest.is_empty()
+                && frame.x_page.url.is_empty()
+                && !frame.controls_capped
+                && !frame.browser_alert
+                && !frame.source.contains("(partial)")
+                && !guard::private_frame(&frame)
+                && !guard::sensitive_window(&frame.window)
+                && !keys.redactor.secret(&frame.all_text())
+                && !frame
+                    .targets
+                    .iter()
+                    .chain(&frame.scene_signals)
+                    .any(|t| t.protected
+                        || keys.redactor.secret(&t.label)
+                        || keys.redactor.secret(&t.context))
+                && !frame
+                    .scene_signals
+                    .iter()
+                    .any(|t| guard::injected(&t.label) || guard::injected(&t.context)),
+            "Cannot verify a complete safe native window."
+        );
+        Ok(frame)
+    }
+
+    async fn finish_pair(
+        &mut self,
+        condition: Condition,
+        pin: Option<&WindowInfo>,
+    ) -> Result<(Frame, bool)> {
+        let sequence = self.engine.lock.sequence();
+        let first = self.finish_read(pin).await?;
+        let before = condition.seen(&first)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let second = self.finish_read(Some(&first.window)).await?;
+        let after = condition.seen(&second)?;
+        ensure!(
+            first.source == second.source && self.engine.lock.sequence() == sequence,
+            "Finish evidence changed."
+        );
+        ensure!(
+            pin.is_some() || before == after,
+            "Finish state changed. No input sent."
+        );
+        Ok((second, before && after))
+    }
+
+    async fn finish_result(
+        &mut self,
+        condition: Condition,
+        window: &WindowInfo,
+        steps: usize,
+    ) -> Result<Value> {
+        // Never give the planner another turn to repeat the action. Only a
+        // dispatched click needs a settling window. Done gets one local recheck.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let sequence = self.engine.lock.sequence();
+        let mut warned = false;
+        let verified = loop {
+            let pair = self.finish_pair(condition, Some(window));
+            let matched = match tokio::time::timeout_at(deadline, pair).await {
+                Ok(read) => read?.1,
+                Err(_) => break false,
+            };
+            ensure!(
+                self.engine.lock.sequence() == sequence,
+                "Finish check interrupted."
+            );
+            if matched {
+                break tokio::time::Instant::now() < deadline;
+            }
+            if !warned {
+                self.log(
+                    "observed",
+                    "Incomplete: finish condition not seen",
+                    "Rechecking without input",
+                    None,
+                    None,
+                    None,
+                )?;
+                warned = true;
+            } else if steps == 0 {
+                break false;
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(200)),
+            )
+            .await;
+            if tokio::time::Instant::now() >= deadline {
+                break false;
+            }
+        };
+        ensure!(self.engine.lock.live(self.ticket), "Stopped");
+        let status = if verified {
+            "Finish condition observed twice"
+        } else {
+            "Finish condition not verified"
+        };
+        let answer = format!("{status}: {}.", condition.description());
+        self.log(
+            if verified { "verified" } else { "unverified" },
+            &answer,
+            "",
+            None,
+            None,
+            None,
+        )?;
+        Ok(json!({"answer":answer,"steps":steps,"verified":verified,"executed":steps != 0}))
+    }
+
     pub(super) async fn agent_loop(
         &mut self,
         c: &Session<'_>,
@@ -1109,7 +1324,7 @@ impl Run<'_> {
         let mut unresolved: Option<(u32, u64)> = None;
         let mut looked_up = false;
         let current_view = references_current_view(goal);
-        let navigation_first = initial_view.is_none() && wants_navigation(goal) && !current_view;
+        let navigation_first = self.finish.is_none() && initial_view.is_none() && wants_navigation(goal) && !current_view;
         let close_tab = chrome::current_tab_request(goal);
         let platform_name = engine.device.supports().platform;
         let mac = platform_name == "macos";
@@ -1130,6 +1345,30 @@ impl Run<'_> {
             }
         }
         let mut cached_after = initial_view;
+        let finish_step = self.finish.map(|_| Step {
+            click: Some(ClickBinding::NamedButton),
+            ..Step::new(goal)
+        });
+        if let (Some(condition), Some(step)) = (self.finish, &finish_step) {
+            let (frame, met) = self.finish_pair(condition, None).await?;
+            if met {
+                self.log(
+                    "verified",
+                    "Finish condition already visible twice",
+                    "No input sent",
+                    None,
+                    None,
+                    None,
+                )?;
+                return Ok(
+                    json!({"answer":format!("Already visible twice: {}. No input sent.", condition.description()),
+                "steps":0,"verified":true,"executed":false}),
+                );
+            }
+            step.click_candidates(&frame)?;
+            cached_after = Some(frame);
+        }
+
         for turn in 1..=12 {
             self.ready().await?;
             self.step = count + 1;
@@ -1343,6 +1582,17 @@ impl Run<'_> {
             };
             let plan_ms = elapsed(start);
             self.ready().await?;
+            if let (Some(condition), Some(step)) = (self.finish, &finish_step) {
+                let frame = observed.as_ref().context("No pinned finish window.")?;
+                match &mv {
+                    AgentMove::Done { .. } => return self.finish_result(condition, &frame.window, 0).await,
+                    AgentMove::Click { target: Some(id), double: false, .. } => {
+                        ensure!(matches!(step.click_candidates(frame)?.as_slice(), [t] if t.id == *id),
+                            "The requested button changed.");
+                    }
+                    _ => bail!("Only the requested single button may be clicked."),
+                }
+            }
             let (mut step, hint, choice) = match mv {
                 AgentMove::Clarify { question } => {
                     let question = short(&c.k.redactor.display(question.trim()), 320);
@@ -1671,13 +1921,16 @@ impl Run<'_> {
                     step.goal = format!("Click {}", step.goal);
                 }
             }
+            if let Some(requested) = &finish_step {
+                step = requested.clone();
+            }
             let prepared = self
                 .prepare_agent_action(c, view, &step, hint.as_deref(), choice, suggestion)
                 .await;
             let (pick, action) = match prepared {
                 // Nothing was sent. Say what was wrong and let the planner
                 // choose again after refreshing the same window.
-                Err(error) if replans < 2 && error.is::<Replan>() => {
+                Err(error) if self.finish.is_none() && replans < 2 && error.is::<Replan>() => {
                     replans += 1;
                     if let Some(note) = error.downcast_ref::<Replan>() {
                         self.log(
@@ -1804,7 +2057,7 @@ impl Run<'_> {
                 )
                 .await
             {
-                Err(error) if moved < 3 && error.is::<Moved>() => {
+                Err(error) if self.finish.is_none() && moved < 3 && error.is::<Moved>() => {
                     // Nothing was sent. Read the window again and choose again.
                     moved += 1;
                     if let Some(sent) = actions.get_mut(&key) {
@@ -1826,6 +2079,10 @@ impl Run<'_> {
             };
             if let Some(preview) = result {
                 return Ok(preview);
+            }
+            if let Some(condition) = self.finish {
+                return self.finish_result(condition, &f.window, 1).await
+                    .context("Clicked once. Finish condition not verified. Check the window before retrying.");
             }
             visits.push((view, key));
             let (verified_change, after_frame) = self
@@ -2152,6 +2409,7 @@ impl Run<'_> {
             && self.mode == Mode::Drive
             && self.confirmed_window.is_some()
             && matches!(&verdict, Verdict::Confirm(reason) if reason == guard::INSERT_TEXT);
+        let finish_bound = self.finish.is_some();
         let (latest, refresh) = self
             .before_input(
                 &f.window,
@@ -2167,6 +2425,11 @@ impl Run<'_> {
                                 && (transfer.is_none() || untitled_document(latest).is_some()),
                             "I could no longer verify the TextEdit document. No text sent."
                         );
+                    }
+                    if finish_bound {
+                        ensure!(latest.source == f.source && latest.targets == f.targets
+                            && latest.content_identity() == f.content_identity()
+                            && engine.preferences() == *c.p, "Finish window or settings changed. No input sent.");
                     }
                     let same = if direct_gesture {
                         latest.window == f.window
@@ -2500,6 +2763,18 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase145_literal_content_is_not_a_finish_request() {
+        for text in [
+            "Open Google and search for done when ready",
+            "Click the search field and enter done when ready",
+            r#"Open the note named "Done when ready""#,
+            "Open Messages and ask Sam if he'll be done when the build finishes",
+        ] {
+            assert!(matches!(finish_request(text), Ok(None)), "{text}");
+        }
+    }
 
     #[test]
     fn new_textedit_only_matches_a_short_explicit_literal() {

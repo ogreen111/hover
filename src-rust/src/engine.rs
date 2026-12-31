@@ -423,6 +423,7 @@ struct Run<'a> {
     confirmed_window: Option<ConfirmedWindow>,
     /// Windows that existed just before the last input.
     known_windows: Vec<u64>,
+    finish: Option<explicit::spatial::Condition>,
 }
 impl Drop for Run<'_> {
     fn drop(&mut self) {
@@ -2849,6 +2850,7 @@ impl Runtime {
             literal_shortcut: false,
             confirmed_window: None,
             known_windows: Vec::new(),
+            finish: None,
         };
         Ok((job, p))
     }
@@ -2938,6 +2940,62 @@ impl Runtime {
         // exists. Observe both stop paths across that gap.
         let mut stops = self.stop_events.subscribe();
         let emergency = self.lock.emergencies();
+        // Only the original command can set a finish condition. Direct tool
+        // payloads are data, even if they contain an entire click request.
+        let finish = if direct.is_none() {
+            agent::finish_request(&goal)
+        } else {
+            Ok(None)
+        };
+        if !matches!(finish, Ok(None)) {
+            let _session = self.session()?;
+            let keys = self.secrets();
+            let (mut job, prefs) =
+                self.begin_run(id, origin, chat, false, false, false, &stops, emergency)?;
+            if let Some(chat) = chat {
+                let mut chat = chat.lock().unwrap();
+                chat.asked = None;
+                chat.workflow_ready = false;
+                chat.last_goal = None;
+                // Even a verified finish must not be replayed by the normal planner.
+                chat.incomplete_sequence = true;
+            }
+            let trace = Arc::new(crate::trace::Trace::default());
+            let output = crate::trace::scope(trace.clone(), Box::pin(async {
+                ensure!(
+                    origin == Origin::Local && entry == Entry::Standard && call_chat.is_none(),
+                    "Type a finish condition in the Mac console."
+                );
+                let (step, condition) = finish?.context("Missing finish condition")?;
+                ensure!(self.device.supports().platform == "macos",
+                    "Type a finish condition in the Mac console.");
+                ensure!(!keys.redactor.secret(&goal), "Remove sensitive values from the task");
+                ensure!(job.mode == Mode::Drive && prefs.screen && prefs.local_only,
+                    "Finish conditions require Device only and Safety with screen access.");
+                prefs.validate()?;
+                job.bind_confirmed_window();
+                job.finish = Some(condition);
+                job.via = prefs.executor();
+                let ctx = Session { http: &self.http, k: &keys, p: &prefs, store: &self.store };
+                self.event("request", json!({"req_id":job.id,"goal":goal,"desktop":true,"widget":false}));
+                self.event("desktop", json!({"req_id":job.id,"mode":job.mode}));
+                tokio::select! { biased;
+                    _ = self.cancelled(job.ticket) => bail!("Stopped"),
+                    result = Box::pin(job.agent_loop(&ctx, &step.goal, None)) => result,
+                }
+            })).await;
+            let record = trace.summary();
+            let via = if record["executor_calls"].as_u64().unwrap_or(0) > 0 {
+                keys.redactor.display(&job.via)
+            } else {
+                "Direct · Hover".into()
+            };
+            self.event("trace", json!({"req_id":job.id,"route":"desktop.finish","via":via,"trace":record}));
+            if let Err(e) = &output {
+                job.log("stopped", &keys.redactor.display(&e.to_string()), "", None, None, None)?;
+            }
+            return output;
+        }
         let find_reply = match call_chat {
             Some(state) if origin == Origin::Voice && direct.is_none() => {
                 state.lock().unwrap().take_find_reply(&goal)?
@@ -4441,7 +4499,11 @@ impl Run<'_> {
                 self.focus_with_retry(window, approval_deadline.is_some())
                     .await?;
                 let visual = matches!(action.target.role.as_str(), "grid" | "ocr");
-                let latest = if accessibility_only {
+                let latest = if let Some(condition) = self.finish {
+                    let latest = self.finish_read(Some(window)).await?;
+                    ensure!(!condition.seen(&latest)?, "Finish state changed. No input sent.");
+                    latest
+                } else if accessibility_only {
                     let frame = self.gesture_observation().await?;
                     ensure!(frame.window == *window, "The reviewed window changed.");
                     frame
