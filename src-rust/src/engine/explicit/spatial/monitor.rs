@@ -346,8 +346,10 @@ impl Run<'_> {
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
                     changes.verify(scene.clone(), &regions, visual);
-                    if mode == MonitorMode::FirstChange && changes.updates > 0 {
-                        if !session.as_mut().unwrap().suspend() {
+                    if matches!(mode, MonitorMode::FirstChange | MonitorMode::FirstLayout)
+                        && changes.updates > 0
+                    {
+                        if session.as_mut().is_some_and(|s| !s.suspend()) {
                             continue;
                         }
                         ensure!(self.engine.lock.live(self.ticket), "Stopped");

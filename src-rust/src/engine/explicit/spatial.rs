@@ -84,6 +84,7 @@ enum MonitorMode {
     Follow,
     Visual,
     FirstChange,
+    FirstLayout,
 }
 
 impl MonitorMode {
@@ -209,6 +210,11 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
     if overview || following || request.starts_with("watch this window") {
         let (command, mode) = if following {
             ("follow windows in this app", MonitorMode::Follow)
+        } else if request.starts_with("watch this window for the first layout change") {
+            (
+                "watch this window for the first layout change",
+                MonitorMode::FirstLayout,
+            )
         } else if request.starts_with("watch this window for the first visual change") {
             (
                 "watch this window for the first visual change",
@@ -238,7 +244,8 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             tail = Some(rest);
         }
         let mut region = String::new();
-        if mode.visual() || label.is_some() {
+        let allows_area = mode.visual() || mode == MonitorMode::FirstLayout || label.is_some();
+        if allows_area {
             if let Some(area) = tail.and_then(|s| s.strip_prefix(" in the ")) {
                 let (name, duration) = area
                     .split_once(" for ")
@@ -259,7 +266,7 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
             Some(" for 4 minutes" | " for four minutes") => 4,
             Some(" for 5 minutes" | " for five minutes") => 5,
             _ if overview => 0,
-            _ if mode.visual() || label.is_some() => return Some(Task::Invalid(
+            _ if allows_area => return Some(Task::Invalid(
                 "Use one watch command. Put any area before the duration of 1 to 5 whole minutes.",
             )),
             _ if following => {
@@ -522,6 +529,17 @@ impl Run<'_> {
                 } else {
                     format!("Sample the whole window locally for {minutes} {unit}. Report changes only in the {}. Stop on focus change. No images saved or shared.", guide.region)
                 }
+            } else if mode == MonitorMode::FirstLayout {
+                ensure!(
+                    self.engine.device.supports().platform == "macos",
+                    "Layout monitoring without images requires Mac."
+                );
+                let scope = if guide.region.is_empty() {
+                    "this window".to_owned()
+                } else {
+                    format!("the {}", guide.region)
+                };
+                format!("Watch {scope} locally for up to {minutes} {unit}. Stop at the first verified layout change or on focus change. No images or input.")
             } else if mode == MonitorMode::Follow {
                 ensure!(
                     self.engine.device.supports().platform == "macos",

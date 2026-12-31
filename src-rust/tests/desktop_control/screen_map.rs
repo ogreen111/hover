@@ -1071,10 +1071,17 @@ async fn window_monitor_deadline_returns_counts() {
         .extend((0..160).map(|i| vec![if i < 5 { 0 } else { 200 }; 96 * 96 * 3]));
     let (rt, _, _dir) = runtime_with(d, ScriptedBrain::new(vec![]), Mode::Drive, true);
     rt.prefs.write().unwrap().pixels = true;
-    let (result, follow, visual) = tokio::join!(
-        inspect(vec![old.clone(), old, new], MONITOR),
-        inspect(shifting, FOLLOW),
-        rt.run("visual".into(), VISUAL_WATCH.into(), Origin::Local)
+    let (result, follow, visual, stable, unstable) = tokio::join!(
+        inspect(vec![old.clone(), old.clone(), new], MONITOR),
+        inspect(shifting.clone(), FOLLOW),
+        rt.run("visual".into(), VISUAL_WATCH.into(), Origin::Local),
+        inspect(vec![old], FIRST_LAYOUT_CHANGE),
+        inspect(shifting[2..].to_vec(), FIRST_LAYOUT_CHANGE)
+    );
+    assert_eq!(stable.unwrap()["changes"], 0);
+    assert_eq!(
+        unstable.unwrap_err().to_string(),
+        "Could not verify a stable layout."
     );
     let visual = visual.unwrap();
     assert_eq!(visual["changes"], 1);
@@ -3330,5 +3337,109 @@ async fn phase75_short_watch_changes_area_and_requires_two_fresh_matches() {
     assert_eq!(reply["executed"], false);
     assert!(d.observe_queue.lock().unwrap().is_empty());
     assert!(rt.steer_watch("short", goal).is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+const FIRST_LAYOUT_CHANGE: &str = "Watch this window for the first layout change";
+
+#[tokio::test]
+async fn window_monitor_phase77_stops_at_first_stable_layout_change_without_pixels() {
+    let base = ("AXButton", "PrivateDraft", 960., 40.);
+    let left = ("AXButton", "Other", 80., 620.);
+    let old = scene("Notes", &[base]);
+    let outside = scene("Notes", &[base, left]);
+    let both = scene("Notes", &[base, left, ("AXLink", "New", 960., 160.)]);
+    for (scope, expected, before, after) in [
+        (" in the top right", "top right", &outside, &both),
+        ("", "bottom left", &old, &outside),
+    ] {
+        let d = marker_driver(old.clone());
+        let mut frames = vec![old.clone(), old.clone()];
+        if !scope.is_empty() {
+            frames.extend([outside.clone(), outside.clone()]);
+        }
+        // One-frame flash, reversal, then two matching reads. Leave the sentinel unread.
+        frames.extend([after.clone(), before.clone(), after.clone(), after.clone()]);
+        d.observe_queue.lock().unwrap().extend(
+            frames
+                .into_iter()
+                .map(Ok)
+                .chain([Err(anyhow::anyhow!("Read past verified change"))]),
+        );
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .push_back(vec![0; 96 * 96 * 3]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = scope.is_empty();
+        let goal = format!("{FIRST_LAYOUT_CHANGE}{scope} for two minutes");
+        let reply = rt.run("layout".into(), goal, Origin::Local).await.unwrap();
+        assert_eq!(reply["verified"], true);
+        assert_eq!(reply["executed"], false);
+        assert_eq!(reply["changes"], 1);
+        assert_eq!(reply["added"], 1);
+        assert_eq!(reply["removed"], 0);
+        assert!(
+            reply["answer"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+        assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase77_rejects_voice_and_stops_on_dialog_or_window_change() {
+    let old = scene("Notes", &[("AXButton", "PrivateDraft", 960., 40.)]);
+    let mut changed = old.clone();
+    changed.window.title = "Other document".into();
+    let dialog = scene("Notes", &[("AXDialog", "Dialog", 80., 620.)]);
+    for (origin, frame, reason) in [
+        (Origin::Voice, dialog.clone(), None),
+        (Origin::Local, dialog, Some("dialog")),
+        (Origin::Local, changed, Some("Window changed")),
+    ] {
+        let d = marker_driver(old.clone());
+        d.observe_queue.lock().unwrap().extend([
+            Ok(old.clone()),
+            Ok(old.clone()),
+            Ok(frame),
+            Err(anyhow::anyhow!("Read past unsafe frame")),
+        ]);
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .push_back(vec![0; 96 * 96 * 3]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let goal = format!("{FIRST_LAYOUT_CHANGE} in the top right for two minutes");
+        let err = rt.run("layout".into(), goal, origin).await.unwrap_err();
+        if let Some(reason) = reason {
+            assert!(err.to_string().contains(reason), "{err}");
+        } else {
+            assert_eq!(d.focus_calls.load(SeqCst), 0);
+            assert_eq!(d.observe_queue.lock().unwrap().len(), 4);
+        }
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase77_non_mac_rejected_before_reading() {
+    let f = scene("Notes", &[]);
+    let d = ControlledDriver::new("windows", f.clone());
+    d.observe_queue.lock().unwrap().push_back(Ok(f));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let err = rt
+        .run("layout".into(), FIRST_LAYOUT_CHANGE.into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("requires Mac"), "{err}");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
     assert_marker_privacy(&d, &brain, &events);
 }

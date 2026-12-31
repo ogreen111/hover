@@ -801,3 +801,9 @@ Type **Find the Search button in Notes, then find the Downloads link in Safari.*
 
 In Safety mode on Mac, enable screen access and turn off Device only. Hover checks the full request before opening any app. Review each launch separately. Hover points to the specified type of control without clicking. A missing control, denied launch or change of focus at handoff stops the route. Apps already opened stay open. This shortcut accepts local typed requests only.
 Use separate requests for a web search and an app visit. Mixing them in a control route stops the whole request.
+
+### Phase 77 — Stop at the first layout change without images
+
+On Mac, type **Watch this window for the first layout change in the top right for two minutes** in Safety mode. Omit the area to watch the whole window. The default is one minute, with a five-minute maximum.
+
+Hover uses Accessibility with screen access enabled. It checks the entire window for safety and compares the selected area's controls and status changes locally, including menus, loading indicators and errors. Two matching reads establish a baseline and two matching reads confirm a change. Hover reports the first verified change and stops without clicking. Color-only changes require the visual watch.
