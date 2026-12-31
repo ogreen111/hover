@@ -3501,9 +3501,10 @@ async fn window_monitor_phase78_keeps_three_local_layout_changes_in_scope() {
         .filter(|(_, v)| v["layout"] == true)
         .map(|(_, v)| v)
         .collect::<Vec<_>>();
+    assert!(updates.iter().any(|v| v["areaRevision"].is_string()));
     assert!(updates.iter().all(|v| v["layoutRegion"] == "top right"
         && v["visual"].is_null()
-        && v["areaRevision"].is_null()));
+        && v["areaRevision"].is_string() == v["overview"].is_string()));
     let first = updates.first().unwrap();
     let last = updates.last().unwrap();
     assert!(
@@ -3530,6 +3531,181 @@ async fn window_monitor_phase78_non_mac_rejected_before_reading() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("requires Mac"), "{err}");
+    assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase79_steers_verified_layout_without_pixels_and_restarts_history() {
+    let right = ("AXButton", "PrivateDraft", 960., 40.);
+    let left = ("AXTab", "Other", 80., 620.);
+    let old = scene("Notes", &[right]);
+    let both = scene("Notes", &[right, left]);
+    let changed = scene("Notes", &[right, left, ("AXLink", "New", 80., 680.)]);
+    for first in [false, true] {
+        let d = marker_driver(old.clone());
+        let mut frames = vec![&old, &old];
+        if !first {
+            // Record a removal in the original whole-window history.
+            frames.splice(..0, [&both, &both]);
+        }
+        // Switching to an already populated area must not count as a change.
+        frames.extend([&both, &both, &changed, &changed]);
+        d.observe_queue.lock().unwrap().extend(
+            frames
+                .into_iter()
+                .cloned()
+                .map(Ok)
+                .chain([Err(anyhow::anyhow!("End fixture"))]),
+        );
+        d.visual_samples
+            .lock()
+            .unwrap()
+            .push_back(vec![0; 96 * 96 * 3]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = false;
+        let goal = if first { FIRST_LAYOUT_CHANGE } else { MONITOR };
+        let (result, ()) =
+            tokio::join!(rt.run("layout".into(), goal.into(), Origin::Local), async {
+                let mut prior = String::new();
+                for switched in [false, true] {
+                    let update = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                        loop {
+                            let found = events
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .rev()
+                                .find(|(_, v)| {
+                                    v["layout"] == true
+                                        && v["areaRevision"].is_string()
+                                        && (v["layoutRegion"] == "bottom left") == switched
+                                        && (first
+                                            || switched
+                                            || v["lastChange"]
+                                                .as_str()
+                                                .is_some_and(|s| s.starts_with("Change 1.")))
+                                })
+                                .map(|(_, v)| v.clone());
+                            if let Some(v) = found {
+                                break v;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert!(update["visual"].is_null());
+                    let revision = update["areaRevision"].as_str().unwrap();
+                    assert_ne!(revision, prior);
+                    if switched {
+                        assert_eq!(update["recentChanges"], "No verified changes yet.");
+                        assert_eq!(update["lastChange"], "No verified changes yet.");
+                        assert!(rt.steer_visual_area("layout", &prior, "center").is_err());
+                    } else {
+                        rt.steer_visual_area("layout", revision, "bottom left")
+                            .unwrap();
+                        assert!(rt.steer_visual_area("layout", revision, "center").is_err());
+                        prior = revision.to_owned();
+                    }
+                }
+            });
+        if first {
+            let reply = result.unwrap();
+            assert_eq!(reply["added"], 1);
+            assert_eq!(reply["removed"], 0);
+            assert!(reply["answer"].as_str().unwrap().contains("bottom left"));
+            assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "End fixture");
+            let log = events.lock().unwrap();
+            let history = log
+                .iter()
+                .rev()
+                .find_map(|(_, v)| v["recentChanges"].as_str())
+                .unwrap();
+            assert_eq!(history.lines().count(), 1);
+            assert!(history.contains("Total added 1, removed 0."));
+            assert!(history.starts_with("Change 1.") && history.contains("bottom left"));
+        }
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase79_windows_whole_layout_never_offers_steering() {
+    let f = scene("Notes", &[("AXButton", "PrivateDraft", 960., 40.)]);
+    let d = ControlledDriver::new("windows", f.clone());
+    *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+    d.observe_queue.lock().unwrap().extend([
+        Ok(f.clone()),
+        Ok(f),
+        Err(anyhow::anyhow!("End fixture")),
+    ]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let result = rt.run("layout".into(), MONITOR.into(), Origin::Local).await;
+    assert_eq!(result.unwrap_err().to_string(), "End fixture");
+    assert_marker_privacy(&d, &brain, &events);
+    let log = events.lock().unwrap();
+    assert!(log
+        .iter()
+        .any(|(_, v)| v["layout"] == true && v["overview"].is_string()));
+    assert!(log.iter().all(|(_, v)| v["areaRevision"].is_null()));
+}
+
+#[tokio::test]
+async fn window_monitor_phase79_switch_during_first_changed_read_retires_old_layout() {
+    let base = scene("Notes", &[]);
+    let left = scene("Notes", &[("AXButton", "Other", 80., 620.)]);
+    let right = scene("Notes", &[("AXLink", "New", 960., 40.)]);
+    let d = marker_driver(base.clone());
+    d.observe_queue.lock().unwrap().extend(
+        [
+            base.clone(),
+            base,
+            left.clone(),
+            left.clone(),
+            left,
+            right.clone(),
+            right,
+        ]
+        .into_iter()
+        .map(Ok)
+        .chain([Err(anyhow::anyhow!("Read after change"))]),
+    );
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = false;
+    let weak = Arc::downgrade(&rt);
+    let progress = events.clone();
+    let mut reads = 0;
+    // The first changed read retires the offer before the confirming read.
+    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+        reads += 1;
+        if reads == 3 {
+            let revision = progress
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|(_, v)| v["areaRevision"].as_str().map(str::to_owned))
+                .unwrap();
+            weak.upgrade()
+                .unwrap()
+                .steer_visual_area("race", &revision, "top right")
+                .unwrap();
+        }
+    }));
+    let reply = rt
+        .run("race".into(), FIRST_LAYOUT_CHANGE.into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(reply["answer"]
+        .as_str()
+        .unwrap()
+        .contains("link (top right) added"));
     assert_eq!(d.observe_queue.lock().unwrap().len(), 1);
     assert_marker_privacy(&d, &brain, &events);
 }

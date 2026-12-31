@@ -158,7 +158,11 @@ impl Run<'_> {
                 "Visual monitoring requires Screen Recording access."
             );
         }
-        let mut session = visual.then(|| self.visual_session(deadline));
+        let steerable = visual
+            || (!following
+                && minutes.is_some()
+                && self.engine.device.supports().platform == "macos");
+        let mut session = steerable.then(|| self.area_session(deadline));
         while Instant::now() < deadline {
             tokio::time::timeout_at(deadline.into(), self.ready())
                 .await
@@ -365,7 +369,7 @@ impl Run<'_> {
                 }
                 if !published || tick || updated {
                     let revision = session.as_ref().and_then(|s| s.offer(&self.id, region));
-                    if !visual || revision.is_some() {
+                    if !steerable || revision.is_some() {
                         self.publish_scene(Some(&changes), follow, watch_time, revision);
                     }
                     last_tick = Some(remaining);

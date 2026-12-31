@@ -893,3 +893,47 @@ test('a complete regional layout request retains its normal route during a watch
   await ui.submitComposer()
   assert.deepEqual(ui.calls, [goal])
 })
+
+test('verified layout watches steer locally and discard history across areas', async t => {
+  const ui = areaComposer(t)
+  const current = { ...layout, layoutRegion: 'bottom left', areaRevision: 'layout1' }
+  ui.updatePlan('plan_progress', current)
+  assert.equal(ui.picker.hidden, false)
+  ui.showMonitor('recentChanges')
+  ui.type('Watch the top right instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['steer_visual_area', { id: 'a', revision: 'layout1', area: 'top right' }]])
+  assert.equal(ui.answer.textContent, 'Updating watch area…')
+  ui.updatePlan('plan_progress', { ...layout, detail: 'Checking' })
+  assert.equal(ui.picker.hidden, true)
+  assert.equal(ui.answer.textContent, 'Updating watch area…')
+  ui.updatePlan('plan_progress', { ...current, layoutRegion: 'top right', areaRevision: 'layout2', lastChange: 'New area' })
+  ui.updatePlan('plan_progress', current)
+  assert.equal(ui.answer.textContent, 'New area')
+  assert.equal(ui.timer.textContent, 'Local layout watch · top right · 60s left')
+  await ui.steerVisualArea('whole window')
+  assert.deepEqual(ui.calls[1], ['steer_visual_area', { id: 'a', revision: 'layout2', area: 'whole window' }])
+})
+
+test('an edit after a same-area recheck uses the latest verified layout revision', async t => {
+  const ui = areaComposer(t)
+  const current = { ...layout, areaRevision: 'before' }
+  ui.updatePlan('plan_progress', current)
+  ui.type('Watch the top')
+  ui.updatePlan('plan_progress', { ...layout, detail: 'Checking' })
+  ui.updatePlan('plan_progress', { ...current, areaRevision: 'after' })
+  ui.type('Watch the top right instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['steer_visual_area', { id: 'a', revision: 'after', area: 'top right' }]])
+})
+
+test('a draft cannot follow a layout watch away and back to its previous area', async t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', { ...layout, areaRevision: 'one' })
+  ui.type('Watch the top')
+  ui.updatePlan('plan_progress', { ...layout, areaRevision: 'two', layoutRegion: 'center' })
+  ui.updatePlan('plan_progress', { ...layout, areaRevision: 'three' })
+  ui.type('Watch the top right instead')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
+})

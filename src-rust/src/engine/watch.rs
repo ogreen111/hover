@@ -107,7 +107,7 @@ impl Run<'_> {
     }
 }
 
-// Only verified visual reports offer area changes. The revision binds a click
+// Only verified layout and visual reports offer area changes. The revision binds a click
 // to one watch and one area, even if the client reuses a request ID.
 pub(super) struct AreaOffer {
     ticket: u64,
@@ -131,7 +131,9 @@ impl Runtime {
                 .context("Choose one window area.")?
         };
         let mut slot = self.pending_area.lock().unwrap();
-        let offer = slot.as_mut().context("Wait for a verified visual watch.")?;
+        let offer = slot
+            .as_mut()
+            .context("Wait for a verified layout or visual watch.")?;
         ensure!(
             offer.id == id
                 && offer.revision == revision
@@ -168,7 +170,7 @@ impl Drop for AreaSession<'_> {
 }
 
 impl<'a> Run<'a> {
-    pub(super) fn visual_session(&self, deadline: Instant) -> AreaSession<'a> {
+    pub(super) fn area_session(&self, deadline: Instant) -> AreaSession<'a> {
         AreaSession {
             engine: self.engine,
             ticket: self.ticket,

@@ -812,6 +812,10 @@ Hover uses Accessibility with screen access enabled. It checks the entire window
 
 Type **Watch this window for changes in the top right for two minutes** on Mac. Hover checks the whole window for safety and reports changes in the selected area. Leave out the area to follow the whole window.
 
-The countdown shows how long the watch has left. Choose **Recent changes** or type **What changed recently?** for up to three verified summaries, newest first. Hover clears the display when the watch ends or updates stop arriving. To change the area of a layout watch, start a new one.
+The countdown shows how long the watch has left. Choose **Recent changes** or type **What changed recently?** for up to three verified summaries, newest first. Hover clears the display when the watch ends or updates stop arriving.
 
 First layout change watches also show the countdown while waiting. They end as soon as the first change is verified, so the result appears directly in the final answer.
+
+### Phase 79 — Change the layout watch area
+
+On Mac, open the conversation and choose **Watch area** or type **Watch the top right instead**. To reset the scope, type **Watch the whole window instead**. This also works while waiting for the first layout change. Hover keeps the same window and deadline, clears the old history and verifies a fresh baseline before counting changes. Layout watches continue without images.
