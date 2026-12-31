@@ -3916,3 +3916,122 @@ async fn phase80_preview_device_only_and_non_mac_never_open_or_read() {
         assert_marker_privacy(&d, &brain, &events);
     }
 }
+
+#[tokio::test]
+async fn phase84_short_watch_widens_only_on_explicit_whole_window_correction() {
+    for duplicate in [false, true] {
+        let mut controls = vec![("AXButton", "Options", 80., 620.)];
+        if duplicate {
+            controls.push(("AXButton", "Options", 960., 620.));
+        }
+        let f = scene("Notes", &controls);
+        let d = marker_driver(f.clone());
+        // Count only reads after the correction, regardless of scheduling.
+        d.observe_queue
+            .lock()
+            .unwrap()
+            .extend((0..12).map(|_| Ok(f.clone())));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let run = rt.run(
+            "short".into(),
+            "Watch for the Options button in the top right".into(),
+            Origin::Local,
+        );
+        let correction = async {
+            while !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, v)| v["steerable"] == true)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            for bad in [
+                "Watch for the Options button in the top right in the whole window instead",
+                "Watch for the Options button in the whole window in the top right instead",
+            ] {
+                assert!(rt.steer_watch("short", bad).is_err(), "{bad}");
+            }
+            rt.steer_watch(
+                "short",
+                "Watch for the Options button in the whole window instead",
+            )
+            .unwrap();
+            d.observe_queue.lock().unwrap().len()
+        };
+        let (reply, remaining) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::pin!(run);
+            tokio::select! {
+                reply = &mut run => panic!("ended before widening: {reply:?}"),
+                remaining = correction => (run.await, remaining),
+            }
+        })
+        .await
+        .unwrap();
+        if duplicate {
+            assert!(reply
+                .unwrap_err()
+                .to_string()
+                .contains("More than one matching control"));
+            assert!(!events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, v)| v["phase"] == "point"));
+        } else {
+            let reply = reply.unwrap();
+            assert_eq!(reply["located"], true);
+            assert_eq!(reply["verified"], true);
+            assert_eq!(reply["area"], "bottom left");
+            assert_eq!(reply["executed"], false);
+            assert_eq!(d.observe_queue.lock().unwrap().len() + 3, remaining);
+        }
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase84_can_narrow_again_without_restarting_the_watch() {
+    for (platform, initial) in [
+        ("macos", "Watch for the Preview button in the top right"),
+        ("windows", "Watch for the Preview button in the top right"),
+        ("macos", UNTIL_REGION),
+    ] {
+        let f = scene("Notes", &[("AXButton", "Options", 80., 620.)]);
+        let d = ControlledDriver::new(platform, f.clone());
+        *d.front.lock().unwrap() = Some((f.window.pid, f.window.id));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let correction = async {
+            for (status, goal) in [
+                (
+                    "Watching the top right",
+                    "Watch for the Details link in the whole window instead",
+                ),
+                (
+                    "Checking the new control in this window · ",
+                    "Watch for the Options button in the bottom left instead",
+                ),
+            ] {
+                while !events.lock().unwrap().iter().any(|(_, v)| {
+                    v["steerable"] == true
+                        && v["detail"].as_str().is_some_and(|s| s.starts_with(status))
+                }) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                rt.steer_watch("again", goal).unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            tokio::join!(
+                rt.run("again".into(), initial.into(), Origin::Local),
+                correction
+            )
+        })
+        .await
+        .expect("watch could not be narrowed again");
+        assert_eq!(result.unwrap()["area"], "bottom left", "{platform}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}

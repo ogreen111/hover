@@ -6,7 +6,7 @@ pub(super) struct PendingWatch {
     ticket: u64,
     id: String,
     accepts_area: bool,
-    replacement: Option<(String, String)>,
+    replacement: Option<(String, Option<String>)>,
 }
 
 impl Runtime {
@@ -26,9 +26,14 @@ impl Runtime {
         watch
             .strip_prefix("watch for ")
             .context("Name one replacement control.")?;
-        let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(watch) else {
+        let whole = watch.strip_suffix(" in the whole window");
+        let Some(tasks::Task::Guide(guide)) = explicit::spatial::plan(whole.unwrap_or(watch)) else {
             anyhow::bail!("Use one safe control name.");
         };
+        ensure!(
+            whole.is_none() || guide.region.is_empty(),
+            "Choose one area or the whole window."
+        );
         let label = guide.label.context("Name one replacement control.")?;
         ensure!(
             !self.secrets().redactor.secret(&label),
@@ -43,6 +48,10 @@ impl Runtime {
             "This watch ended."
         );
         ensure!(
+            pending.accepts_area || whole.is_none(),
+            "Already watching the whole window. Leave out the area to change controls."
+        );
+        ensure!(
             pending.accepts_area || guide.region.is_empty(),
             "Start a new watch with an area before changing areas."
         );
@@ -50,7 +59,9 @@ impl Runtime {
             pending.replacement.is_none(),
             "A change is already pending."
         );
-        pending.replacement = Some((label, guide.region));
+        // No area keeps the current scope. Only an explicit whole-window request clears it.
+        let area = (whole.is_some() || !guide.region.is_empty()).then_some(guide.region);
+        pending.replacement = Some((label, area));
         Ok(())
     }
 
@@ -73,7 +84,7 @@ impl Runtime {
         Ok(json!({"answer":"Requested a new watch target. No input sent."}))
     }
 
-    pub(super) fn take_watch(&self, ticket: u64) -> Option<(String, String)> {
+    pub(super) fn take_watch(&self, ticket: u64) -> Option<(String, Option<String>)> {
         let mut slot = self.pending_watch.lock().unwrap();
         if slot.as_ref().is_some_and(|w| w.ticket == ticket) {
             return slot.take()?.replacement;

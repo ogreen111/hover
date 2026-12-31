@@ -2909,6 +2909,11 @@ async fn steer_watch_requires_active_id_and_two_new_matching_reads() {
                     ] {
                         assert!(rt.steer_watch("w", bad).is_err(), "{bad}");
                     }
+                    assert!(rt
+                        .steer_watch("w", "Watch for the Preview button in the whole window instead")
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Already watching"));
                     rt.steer_watch("w", goal).unwrap();
                     assert!(rt.steer_watch("w", goal).is_err());
                     return;

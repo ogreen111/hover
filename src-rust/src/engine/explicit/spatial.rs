@@ -697,6 +697,7 @@ impl Run<'_> {
         let timed_watch = matches!(guide.watch, Watch::Until(_));
         // A sparse window may lose its OCR supplement when a control appears.
         // Use one pinned native source throughout a scoped Mac watch.
+        let accepts_area = timed_watch || !guide.region.is_empty();
         let native_watch = timed_watch
             || (watching
                 && !guide.region.is_empty()
@@ -849,7 +850,7 @@ impl Run<'_> {
                 // This read may already have been underway when the correction arrived.
                 match_after = attempt + 2;
                 guide.label = Some(label);
-                if !area.is_empty() {
+                if let Some(area) = area {
                     guide.region = area;
                 }
                 guide.next.clear();
@@ -940,7 +941,7 @@ impl Run<'_> {
                             highlights += 1;
                             if let Some(next) = guide.next.pop_front() {
                                 guide.label = Some(next);
-                                self.offer_watch(timed_watch || !guide.region.is_empty());
+                                self.offer_watch(accepts_area);
                                 self.report(
                                     highlights + 1,
                                     total,
@@ -1018,7 +1019,7 @@ impl Run<'_> {
                 }
             }
             if watching {
-                self.offer_watch(timed_watch || !guide.region.is_empty());
+                self.offer_watch(accepts_area);
                 if redirected
                     || (native_watch && attempt + 1 == match_after)
                     || attempt % (4000 / interval_ms) == 0
@@ -1028,7 +1029,7 @@ impl Run<'_> {
                         highlights + 1,
                         total,
                         "watching",
-                        if timed_watch || !guide.region.is_empty() {
+                        if accepts_area {
                             let left = deadline
                                 .saturating_duration_since(std::time::Instant::now())
                                 .as_secs();

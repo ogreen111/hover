@@ -1422,7 +1422,7 @@ async function submitComposer() {
     return
   }
   if (
-    !/^watch for the [\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)(?: in the (?:center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)))? instead$/iu.test(goal) ||
+    !/^watch for the [\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (button|link|checkbox|switch|tab|menu item)(?: in the (?:whole window|center|(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)))? instead$/iu.test(goal) ||
     / then /i.test(goal)
   ) {
     notify('Name one control, like “Watch for the Preview button instead”. For timed or area watches, you can name a new area too.')

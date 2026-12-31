@@ -832,7 +832,7 @@ test('an unrelated draft can run after the monitor ends', async t => {
 })
 
 test('an active watch accepts a replacement control with one window area', async () => {
-  for (const area of ['top left', 'middle-right', 'center', 'bottom center']) {
+  for (const area of ['top left', 'middle-right', 'center', 'bottom center', 'whole window']) {
     const goal = 'Watch for the Preferences link in the ' + area + ' instead'
     const ui = watching(goal)
     await ui.submitComposer()

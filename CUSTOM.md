@@ -843,3 +843,7 @@ When the agent knows both Mac process and window IDs, it checks them before each
 Type **Watch this window until the Preview button appears**. While it runs, type **Watch for the Options button in the bottom left instead**. Hover keeps the same window, document and deadline. It needs two new matching reads in the chosen area before pointing. Later corrections keep that area unless you specify another.
 
 A short **Watch for** request that starts without an area can only change controls. Name an area at the start to change areas later.
+
+### Phase 84 — Return a control watch to the whole window
+
+During an area watch, type or say **Watch for the Preview button in the whole window instead**. Hover searches the same window and document without the area filter. Two matching controls stop the watch without pointing. Leaving out **in the whole window** keeps the current area. The original time limit still applies.
