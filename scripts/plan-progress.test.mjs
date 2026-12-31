@@ -1081,3 +1081,48 @@ test('text pairs can only switch to two different phrases', async () => {
     assert.ok(bad.input.value)
   }
 })
+
+test('timed monitor questions stay local and cannot extend or switch timers', async t => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  for (const progress of [visual, layout, { ...monitor, following: true, windowNumber: 1, remainingSeconds: 60 }]) {
+    const goal = 'How long is left?'
+    const ui = watching(goal, progress)
+    ui.run = () => assert.fail('timer query reached the planner')
+    const answers = []
+    ui.notify = message => answers.push(message)
+    now += 2500
+    ui.plan.update('plan_progress', progress)
+    await ui.submitComposer()
+    assert.deepEqual(answers, ['58 seconds left.'])
+    assert.equal(ui.input.value, '')
+    ui.input.value = goal
+    ui.trackWatchDraft()
+    ui.plan.start('b')
+    ui.currentReq = 'b'
+    ui.plan.update('plan_progress', { ...progress, req_id: 'b' })
+    await ui.submitComposer()
+    assert.match(answers[1], /no longer available/)
+    assert.equal(ui.input.value, goal)
+    await ui.submitComposer()
+    assert.equal(answers[2], '60 seconds left.')
+    assert.deepEqual(ui.calls, [])
+    ui.plan.finish('b')
+  }
+})
+
+test('recovering and untimed monitors retain time questions locally', async () => {
+  const goal = 'How long is left?'
+  const ui = watching(goal, layout)
+  ui.run = () => assert.fail('timer query reached the planner')
+  const answers = []
+  ui.notify = message => answers.push(message)
+  ui.plan.update('plan_progress', { ...layout, status: 'recovering' })
+  await ui.submitComposer()
+  assert.match(answers[0], /Rechecking/)
+  ui.plan.update('plan_progress', monitor)
+  await ui.submitComposer()
+  assert.equal(answers[1], 'Watch time is unavailable.')
+  assert.equal(ui.input.value, goal)
+  assert.deepEqual(ui.calls, [])
+})

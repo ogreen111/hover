@@ -961,3 +961,7 @@ Changing either target requires replacing the pair and cancels the Safari step. 
 ### Phase 104 — Ask about one part of the window
 
 In Safety mode on Mac, type **What am I looking at in the top right?**. Hover checks the foreground window twice using local Accessibility data. It reports control counts and status in that area without including labels or taking screenshots. A dialog anywhere in the window stops the check. It sends no input and ends after the overview. Use **What am I looking at?** for the whole window.
+
+### Phase 105 — Check the remaining watch time
+
+During a timed visual, layout or follow watch, type **How long is left?**. Hover answers locally from the latest countdown without interrupting the watch or extending its deadline. If the watch changes or stops while you type, Hover keeps your question for review.

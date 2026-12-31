@@ -58,7 +58,7 @@ export function planProgress(box, onExpiry) {
   }
 
   function watchSeconds() {
-    if (!watchId() || !validSeconds()) return null
+    if ((!watchId() && !timedMonitor()) || !validSeconds()) return null
     return Math.max(0, Math.ceil((watchDeadline - performance.now()) / 1000))
   }
 
@@ -136,7 +136,7 @@ export function planProgress(box, onExpiry) {
         return false
       clearTimeout(heartbeat)
       progress = event
-      if (watchId() && validSeconds()) {
+      if ((watchId() || timedMonitor()) && validSeconds()) {
         watchDeadline = Math.min(watchDeadline, performance.now() + progress.remainingSeconds * 1000)
       }
       if (monitor()) monitorId = id

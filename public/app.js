@@ -1370,10 +1370,16 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
-  if ((draftTimeWatch || activeWatch()) && /^how\s+(?:long|much\s+time)\s+is\s+left[?.!]*$/i.test(goal)) {
-    const id = activeWatch()
-    if (!id || (draftTimeWatch && draftTimeWatch !== id)) {
-      notify('That watch is no longer available.')
+  if ((draftTimeWatch || draftMonitor || activeWatch() || plan.monitorId()) && /^how\s+(?:long|much\s+time)\s+is\s+left[?.!]*$/i.test(goal)) {
+    const id = activeWatch() || activeMonitor()?.req_id
+    const original = draftTimeWatch || draftMonitor
+    if (!id && plan.monitorId() && (!original || original === plan.monitorId())) {
+      notify('Rechecking this window. Try again when the watch resumes.')
+      return
+    }
+    if (!id || (original && original !== id)) {
+      if (id) draftTimeWatch = draftMonitor = id
+      notify(id ? 'That watch is no longer available. Submit again to ask about the current watch.' : 'That watch is no longer available.')
       return
     }
     const seconds = plan.watchSeconds()
