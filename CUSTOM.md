@@ -973,3 +973,7 @@ In Safety mode on Mac, ask **What am I looking at in the top right?** during a c
 ### Phase 107 — Move a watch without repeating its targets
 
 During a timed or region-specific control or text watch, type **Watch the middle right instead**. Type **Watch the whole window instead** to widen the search. Hover keeps the original target or pair and deadline. It requires two fresh matching checks after the change. Changing the area cancels any planned follow-up in another app.
+
+### Phase 108 — Redirect a control watch by voice
+
+During a timed or region-specific control watch in a call, say **Actually, watch the top right instead** or **Watch the whole window instead**. This changes only the area. Hover keeps the same control or pair and the original deadline. The first reply confirms the request. Wait for a verified match before acting.

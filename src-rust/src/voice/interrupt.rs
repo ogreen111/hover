@@ -72,6 +72,11 @@ impl Interruption {
         if matches!(command, "stop speaking" | "stop talking" | "pause speaking") {
             return Some(Self::Silence);
         }
+        // A delayed region change must never start a new desktop task.
+        if let Some(area) = command.strip_prefix("watch the ").and_then(|s| s.strip_suffix(" instead")) {
+            Runtime::watch_area(area)?;
+            return Some(Self::Watch(command.to_owned()));
+        }
         // Outside a watch or review these may be ordinary search or travel requests.
         if active {
             if matches!(command, "how long is left" | "how much time is left") {

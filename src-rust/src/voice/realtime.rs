@@ -2895,9 +2895,38 @@ mod tests {
 
     #[tokio::test]
     async fn phase101_change_both_choices_in_the_same_call() {
+        change_voice_pair(
+            "Watch this window until the Ready button or the Retry link appears",
+            "Watch for the Done button or the Preview button instead",
+            "top left",
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn phase108_change_area_only_on_the_original_voice_watch() {
+        change_voice_pair(
+            "Watch this window until the Ready button or the Preview link appears in the bottom left",
+            "Actually, watch the top right instead.",
+            "top right",
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn phase108_late_area_request_never_starts_a_task() {
+        for goal in ["Watch the top right instead", "Actually, watch the whole-window instead."] {
+            assert!(crate::voice::is_correction(goal, false));
+            let lab = phase57_lab();
+            let chat = phase57_chat(&lab);
+            let error = lab.rt.voice_desktop(goal, &chat).await.unwrap_err();
+            assert!(error.to_string().contains("active watch"), "{error}");
+            let reply = phase61_find(lab, goal).await;
+            assert!(reply["error"].is_string(), "{reply}");
+        }
+    }
+
+    async fn change_voice_pair(goal: &str, correction: &str, area: &str) {
         let mut lab = phase57_lab();
         let chat = phase57_chat(&lab);
-        let goal = "Watch this window until the Ready button or the Retry link appears";
         let call = json!({"id":"pair","name":"run_desktop_task","args":{"goal":goal}});
         lab.owner.schedule(lab.rt.clone(), &lab.id, &[call]).unwrap();
         timeout(Duration::from_secs(6), async {
@@ -2906,16 +2935,28 @@ mod tests {
             }
             let ticket = lab.rt.voice_watch_ticket(&chat).unwrap();
             assert!(lab.rt.voice_watch_change(&chat, "Watch for the Preview button instead").is_err());
-            let correction = "Watch for the Done button or the Preview button instead";
-            let control = Interruption::parse(correction).unwrap();
+            let control = Interruption::parse_for(correction, true).unwrap();
+            if correction.starts_with("Actually") {
+                assert_eq!(Interruption::parse(correction), Some(Interruption::Watch("watch the top right instead".into())));
+                let stale = Interruption::parse_for(correction, true).unwrap();
+                let receipt = lab.owner.transcribed_control(
+                    &lab.rt, &lab.id, stale, &Steering::Watch(ticket.wrapping_add(1)),
+                ).unwrap();
+                assert!(receipt["error"].is_string());
+                assert!(lab.rt.voice_watch_change(&chat, "Watch the top right and click instead").is_err());
+            }
             let receipt = lab.owner.transcribed_control(
                 &lab.rt, &lab.id, control, &Steering::Watch(ticket),
             ).unwrap();
             assert!(receipt["answer"].is_string(), "{receipt}");
+            if correction.starts_with("Actually") {
+                assert!(receipt["answer"].as_str().unwrap().contains("area"));
+            }
             let response = lab.replies.recv().await.unwrap();
             let reply = &response["toolResponse"]["functionResponses"][0]["response"];
             assert_eq!(reply["outcome"], 2, "{reply}");
             assert_eq!(reply["executed"], false);
+            assert_eq!(reply["area"], area, "{reply}");
             assert!(lab.rt.voice_watch_time(ticket).is_err());
         }).await.unwrap();
     }

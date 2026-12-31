@@ -28,6 +28,14 @@ impl PendingWatch {
 }
 
 impl Runtime {
+    pub(crate) fn watch_area(area: &str) -> Option<&'static str> {
+        let area = area.replace('-', " ");
+        if area == "whole window" {
+            return Some("");
+        }
+        explicit::REGIONS.iter().flatten().copied().find(|&r| r == area)
+    }
+
     pub(crate) fn voice_watch_time(&self, ticket: u64) -> Result<Value> {
         let pending = self.pending_watch.lock().unwrap();
         let watch = pending
@@ -54,16 +62,10 @@ impl Runtime {
             .strip_suffix(" instead")
             .context("End the correction with instead.")?;
         if let Some(area) = watch.strip_prefix("watch the ") {
-            let area = area.replace('-', " ");
-            let region = if area == "whole window" {
-                String::new()
-            } else {
-                ensure!(explicit::REGIONS.iter().flatten().any(|&r| r == area), "Choose one watch area.");
-                area
-            };
+            let region = Self::watch_area(area).context("Choose one watch area.")?;
             return self.update_watch(matches, |pending| {
                 ensure!(pending.accepts_area, "Start a timed or scoped watch to change areas.");
-                Ok(Replacement { label: None, alternative: None, area: Some(region) })
+                Ok(Replacement { label: None, alternative: None, area: Some(region.to_owned()) })
             });
         }
         watch
@@ -176,6 +178,9 @@ impl Runtime {
 
     pub(crate) fn change_voice_watch_at(&self, ticket: Option<u64>, goal: &str) -> Result<Value> {
         self.queue_watch_change(goal, |watch| ticket == Some(watch.ticket))?;
+        if crate::utterance::core(goal).to_lowercase().starts_with("watch the ") {
+            return Ok(json!({"answer":"Requested a new watch area. The targets and deadline stay the same."}));
+        }
         Ok(json!({"answer":"Requested a new watch target. No input sent."}))
     }
 

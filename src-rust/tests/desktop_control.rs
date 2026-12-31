@@ -3151,6 +3151,7 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
         ),
         ("top right", "Watch for the text Finished instead"),
         ("bottom left", "Watch the whole window instead"),
+        ("bottom left", "Watch the whole-window instead"),
         ("bottom left", "Watch the top right instead"),
         ("bottom left", "Watch for the text Error or the text Finished in the top right instead"),
     ] {
