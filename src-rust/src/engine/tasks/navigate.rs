@@ -142,6 +142,14 @@ impl Route {
     }
 
     fn allows_voice(&self, mode: Mode) -> bool {
+        if self.verb == Verb::Expect {
+            return mode == Mode::Drive
+                && self.app.is_none()
+                && !self.adaptive
+                && self.via.len() == 1
+                && self.after_expect.is_none()
+                && !self.click_expected;
+        }
         if self.voice_locator() {
             // The parsed label is literal here, even for controls like “Open File”.
             return mode == Mode::Drive;

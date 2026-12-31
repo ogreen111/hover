@@ -933,3 +933,9 @@ Hover keeps the original window and deadline. It starts checking both new contro
 In Safety mode on Mac, type **Click Tools in this window and expect Preferences, then click Preferences and expect General**. Hover checks for Preferences before proposing Tools. After verifying Preferences twice, it checks for General before proposing Preferences. Each click gets its own review. If the result is already visible, Hover skips that click.
 
 The second button must match the first expected control. Hover checks the same window and page throughout and points to the final control after two matching reads. It never clicks the final control or retries an uncertain click. Declining a later step leaves earlier actions in place. Guide and Dry Run preview both steps without reading the window.
+
+### Phase 100 — Verify a single click during a call
+
+In Safety mode on Mac, say **Click Tools in this window and expect Preferences**. Hover skips Tools if Preferences is already visible. Otherwise, review Tools on screen and choose **Approve once** or cancel. Spoken approval cannot authorize the click.
+
+Hover verifies Preferences twice in the same window and points to it. If verification fails, check the window before asking again. Hover never repeats the click. Ask for this action by itself. Longer click sequences still require typed input.

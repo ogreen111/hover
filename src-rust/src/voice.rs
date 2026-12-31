@@ -42,6 +42,7 @@ pub(crate) fn instructions(native: bool) -> String {
         "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
     "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
     "For 'Find the Downloads button in Safari in the top right', 'Show me the Downloads button in Safari', 'Where is the Preview link in this window?' or 'Show me the Preview link in the middle right', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
+    "For 'Click [button] in this window and expect [control]', forward the exact single request once as the only run_desktop_task call. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
@@ -284,6 +285,9 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
         return None;
     }
     if name == "run_desktop_task" {
+        if message.starts_with("Clicked once. ") {
+            return Some(("click_unverified", "Clicked once. Check the window. Do not repeat the click."));
+        }
         if message.ends_with("without another search.") {
             if message.contains("Say “Use the reading list”") {
                 return Some(("research_titles", "Nothing was written. Ask the caller to say “Use the reading list” to review unranked source titles and domains."));
@@ -1218,14 +1222,17 @@ impl Voice {
         if calls.is_empty() {
             return Ok(());
         }
-        // Pointing and an action must never share a provider response.
-        let mixed_locator = calls.len() > 1
+        // Pointing and reviewed click checks each require a standalone call.
+        let mixed_navigation = calls.len() > 1
             && correction.is_none()
             && calls.iter().any(|call| {
                 call["name"] == "run_desktop_task"
-                    && call["args"]["goal"]
-                        .as_str()
-                        .is_some_and(crate::engine::is_voice_locator)
+                    && call["args"]["goal"].as_str().is_some_and(|goal| {
+                        let mut words = crate::utterance::core(goal).split_whitespace();
+                        crate::engine::is_voice_locator(goal)
+                            || (words.next().is_some_and(|w| w.eq_ignore_ascii_case("click"))
+                                && words.any(|w| w.eq_ignore_ascii_case("expect")))
+                    })
             });
         let work: Vec<_> = calls
             .iter()
@@ -1239,7 +1246,7 @@ impl Voice {
                 let permit = if stops
                     || stopped_response
                     || ambiguous
-                    || mixed_locator
+                    || mixed_navigation
                     || correction.is_some_and(|selected| selected != index)
                 {
                     None
@@ -1284,8 +1291,8 @@ impl Voice {
                         json!({"stopped":true})
                     }
                     None if correction.is_some() || stopped_response => cancelled(),
-                    None if mixed_locator => {
-                        json!({"error":"Ask to locate one control by itself. No action was taken."})
+                    None if mixed_navigation => {
+                        json!({"error":"Ask for one navigation task by itself. No action was taken."})
                     }
                     None => json!({"error":"This tool call was duplicate or invalid."}),
                 };

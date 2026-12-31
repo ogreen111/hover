@@ -79,6 +79,7 @@ const SPEAK: &str = concat!(
     "You are Hover, a warm, concise voice copilot. Use the conversation for follow-ups and honor the user's latest correction. ",
     "During manual navigation, wait for the user to select Resume navigation on the local review card. Never approve or resume on their behalf. ",
     "For 'Show me the Downloads button in Safari', 'Where is the Preview link in this window?' or 'Show me the Preview link in the middle right', pass the whole question verbatim as the sole run_desktop_task call. Never search, click, or approve for the caller. ",
+    "For 'Click [button] in this window and expect [control]', forward the exact single request once as the only run_desktop_task call. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
     "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
@@ -2428,6 +2429,221 @@ mod tests {
                 let lab = pending().await;
                 *lab.rt.mode.lock().unwrap() = mode;
                 refused(&lab, "the left one").await;
+            }
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    mod phase100 {
+        use super::*;
+        use crate::{
+            guard::Interlock,
+            model::{Action, Frame, Gesture, Mode, Permissions, Rect, Target, WindowInfo},
+            platform::{Capabilities, DesktopDriver},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        #[derive(Default)]
+        struct Menu {
+            visible: bool,
+            fail_after_click: bool,
+            clicks: AtomicUsize,
+        }
+
+        impl DesktopDriver for Menu {
+            fn supports(&self) -> Capabilities {
+                Capabilities {
+                    platform: "macos",
+                    ..Capabilities::everything()
+                }
+            }
+            fn permissions(&self) -> Permissions {
+                Permissions {
+                    accessibility: true,
+                    monitor: true,
+                    ..Default::default()
+                }
+            }
+            fn permissions_page(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+                Ok(())
+            }
+            fn observe_front_window(&self) -> Option<(u32, u64)> {
+                Some((50, 500))
+            }
+            fn observe(&self, _: bool) -> Result<Frame> {
+                if self.fail_after_click && self.clicks.load(SeqCst) > 0 {
+                    anyhow::bail!("Private fixture window title");
+                }
+                let label = if self.visible || self.clicks.load(SeqCst) > 0 {
+                    "Preferences"
+                } else {
+                    "Tools"
+                };
+                let mut frame = Frame {
+                    window: WindowInfo {
+                        pid: 50,
+                        id: 500,
+                        app: "Fixture".into(),
+                        bounds: Rect {
+                            x: 0.,
+                            y: 0.,
+                            w: 1200.,
+                            h: 800.,
+                        },
+                        ..Default::default()
+                    },
+                    source: "Accessibility".into(),
+                    targets: vec![Target {
+                        label: label.into(),
+                        role: "AXButton".into(),
+                        rect: Rect {
+                            x: 60.,
+                            y: 50.,
+                            w: 120.,
+                            h: 36.,
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                frame.index()?;
+                Ok(frame)
+            }
+            fn dispatch(&self, _: &WindowInfo, action: &Action, _: &Interlock, _: u64) -> Result<()> {
+                assert_eq!(self.clicks.fetch_add(1, SeqCst), 0);
+                assert_eq!(action.gesture, Gesture::Click);
+                assert_eq!(action.target.label, "Tools");
+                Ok(())
+            }
+        }
+
+        const GOAL: &str = "Click Tools in this window and expect Preferences";
+
+        fn task(id: &str, goal: &str) -> Value {
+            json!({"id":id,"name":"run_desktop_task","args":{"goal":goal}})
+        }
+
+        async fn request(
+            calls: &[Value],
+            mode: Mode,
+            visible: bool,
+            mut decision: Option<bool>,
+        ) -> Value {
+            let menu = Arc::new(Menu {
+                visible,
+                fail_after_click: calls[0]["id"] == "unverified",
+                ..Default::default()
+            });
+            let lab = lab_with(menu.clone(), true);
+            *lab.rt.mode.lock().unwrap() = mode;
+            let expected = usize::from(decision == Some(true));
+            lab.owner.schedule(lab.rt.clone(), &lab.id, calls).unwrap();
+            let mut replies = lab.replies;
+            let batch = timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        reply = replies.recv() => break reply.unwrap(),
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                            if let Some(card) = lab.rt.card() {
+                                let allow = decision.take().expect("Unexpected click review");
+                                assert_eq!(menu.clicks.load(SeqCst), 0);
+                                lab.rt.respond(&card.nonce, allow).unwrap();
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(decision.is_none(), "Missing review: {batch}");
+            assert!(lab.rt.card().is_none());
+            assert_eq!(menu.clicks.load(SeqCst), expected, "{batch}");
+            let results = &batch["toolResponse"]["functionResponses"];
+            assert_eq!(results.as_array().unwrap().len(), calls.len());
+            for (i, call) in calls.iter().enumerate() {
+                assert_eq!(results[i]["id"], call["id"]);
+                if expected == 0 && !visible {
+                    assert!(results[i]["response"]["error"].is_string(), "{batch}");
+                    assert_ne!(results[i]["response"]["verified"], true, "{batch}");
+                }
+            }
+            results[0]["response"].clone()
+        }
+
+        #[tokio::test]
+        async fn phase100_stop_revokes_the_pending_click() {
+            let menu = Arc::new(Menu::default());
+            let mut lab = lab_with(menu.clone(), true);
+            *lab.rt.mode.lock().unwrap() = Mode::Drive;
+            lab.owner.schedule(lab.rt.clone(), &lab.id, &[task("expect", GOAL)]).unwrap();
+            timeout(Duration::from_secs(4), async {
+                let card = loop {
+                    if let Some(card) = lab.rt.card() {
+                        break card;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                let stop = json!({"id":"stop","name":STOP});
+                lab.owner.schedule(lab.rt.clone(), &lab.id, &[stop]).unwrap();
+                for _ in 0..2 {
+                    let batch = lab.replies.recv().await.unwrap();
+                    let result = &batch["toolResponse"]["functionResponses"][0];
+                    if result["id"] == "stop" {
+                        assert_eq!(result["response"]["stopped"], true);
+                    } else {
+                        assert!(result["response"]["error"].is_string());
+                    }
+                }
+                assert!(lab.rt.respond(&card.nonce, true).is_err());
+                assert!(lab.rt.card().is_none());
+                assert_eq!(menu.clicks.load(SeqCst), 0);
+            }).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn phase100_review_once_or_skip_visible_destination() {
+            for visible in [false, true] {
+                let result = request(
+                    &[task("expect", GOAL)],
+                    Mode::Drive,
+                    visible,
+                    (!visible).then_some(true),
+                )
+                .await;
+                assert_eq!(result["verified"], true, "{result}");
+                assert_eq!(result["clicked"], !visible, "{result}");
+                assert_eq!(result["hops"], usize::from(!visible), "{result}");
+            }
+        }
+
+        #[tokio::test]
+        async fn phase100_failed_verification_is_private_and_never_retried() {
+            let reply = request(&[task("unverified", GOAL)], Mode::Drive, false, Some(true)).await;
+            assert_eq!(reply, json!({"error":"Clicked once. Check the window. Do not repeat the click."}));
+        }
+
+        #[tokio::test]
+        async fn phase100_denial_and_non_safety_never_dispatch() {
+            let calls = [task("expect", GOAL)];
+            request(&calls, Mode::Drive, false, Some(false)).await;
+            for mode in [Mode::Guide, Mode::DryRun, Mode::Background, Mode::Yolo] {
+                request(&calls, mode, false, None).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase100_mixed_batch_and_chained_goals_never_review_or_dispatch() {
+            for prefix in ["", "Please ", "Hey Hover, please "] {
+                let calls = [task("extra", "Open Notes"), task("expect", &format!("{prefix}{GOAL}"))];
+                let reply = request(&calls, Mode::Drive, false, None).await;
+                assert_eq!(reply["error"], "Ask for one navigation task by itself. No action was taken.");
+            }
+            for suffix in ["then click Preferences and expect General", "then find General"] {
+                let call = task("chain", &format!("{GOAL}, {suffix}"));
+                request(&[call], Mode::Drive, false, None).await;
             }
         }
     }

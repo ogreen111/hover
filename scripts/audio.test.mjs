@@ -1166,6 +1166,8 @@ test('Every stop code from voice.rs has a visible message', () => {
     assert.notEqual(line.text, 'Desktop task stopped', receipt)
     assert.equal(line.tone, 'stopped')
   }
+  const clicked = voiceLine({ type: 'tool', name: 'run_desktop_task', ok: false, receipt: 'click_unverified' })
+  assert.match(clicked.text, /Clicked once.*Do not repeat the click/)
   const other = voiceLine({ type: 'tool', name: 'generate_image', ok: false, receipt: 'task_timeout' })
   assert.match(other.text, /ran out of time/)
   assert.equal(voiceLine({ type: 'tool', name: 'x', ok: false, receipt: 'constructor' }).text, 'Tool stopped')
