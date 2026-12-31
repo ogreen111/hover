@@ -1243,7 +1243,7 @@ impl Run<'_> {
             );
             let (mut frame, target) = tokio::time::timeout(
                 Duration::from_secs(8),
-                self.wait_expected(pin, &route, anchor.take()),
+                self.wait_expected(pin, &route, anchor.take(), route.click_expected && second.is_none()),
             )
             .await
             .map_err(|_| {
@@ -1339,6 +1339,7 @@ impl Run<'_> {
         pin: &Pin,
         route: &Route,
         mut anchor: Option<Target>,
+        final_step: bool,
     ) -> Result<(Frame, Target)> {
         let mut previous = None;
         for delay in [100, 150, 250, 400, 600, 800, 800, 800, 300] {
@@ -1375,18 +1376,19 @@ impl Run<'_> {
             } else {
                 route.destination.as_str()
             };
+            let pointing = final_step || anchor.is_some();
             let mut matches = f.targets.iter().filter(|t| name(t) == destination);
             let target = matches.next();
             ensure!(
                 matches.next().is_none(),
-                if anchor.is_some() {
+                if pointing {
                     "More than one final control appeared."
                 } else {
                     "More than one expected control appeared."
                 }
             );
             if let Some(t) = target {
-                let final_tab = anchor.is_some()
+                let final_tab = pointing
                     && !t.editable
                     && matches!(
                         t.role.to_ascii_lowercase().as_str(),
@@ -1394,7 +1396,7 @@ impl Run<'_> {
                     );
                 ensure!(
                     (t.is_button_or_link() || final_tab) && visible(&f, t),
-                    if anchor.is_some() {
+                    if pointing {
                         "Final control is unclear."
                     } else {
                         "Expected control is unclear."
@@ -1416,7 +1418,7 @@ impl Run<'_> {
             }
             previous = target.cloned();
         }
-        ensure!(anchor.is_none(), "The final control did not stay visible.");
+        ensure!(!final_step && anchor.is_none(), "The final control did not stay visible.");
         bail!("The expected control did not stay visible.")
     }
 

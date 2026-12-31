@@ -3922,6 +3922,7 @@ async fn phase99_reviews_only_needed_clicks_and_verifies_each_result() {
                 "Preferences" => {
                     let mut general = view(&["Tools", "Preferences", "General"]);
                     general.targets[2].rect.x = 930.;
+                    general.targets[2].role = if case == "both" { "AXTab" } else { "AXTabButton" }.into();
                     general
                 }
                 _ => panic!("unexpected click"),
