@@ -11,7 +11,28 @@ pub(super) struct PendingWatch {
     replacement: Option<(String, Option<String>)>,
 }
 
+impl PendingWatch {
+    fn seconds_left(&self) -> u64 {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000_000) as u64
+    }
+}
+
 impl Runtime {
+    pub(crate) fn voice_watch_time(&self, ticket: u64) -> Result<Value> {
+        let pending = self.pending_watch.lock().unwrap();
+        let watch = pending
+            .as_ref()
+            .filter(|w| w.ticket == ticket && self.lock.live(ticket))
+            .context("Watch unavailable.")?;
+        let seconds = watch.seconds_left();
+        ensure!(seconds > 0, "Watch expired.");
+        let unit = if seconds == 1 { "second" } else { "seconds" };
+        Ok(json!({"remainingSeconds":seconds,"answer":format!("{seconds} {unit} left.")}))
+    }
+
     pub fn steer_watch(&self, id: &str, goal: &str) -> Result<()> {
         self.queue_watch_change(goal, |watch| watch.id == id)
     }
@@ -136,14 +157,15 @@ impl Run<'_> {
         });
     }
 
-    pub(super) fn active_text_watch(&self) -> Option<bool> {
+    pub(super) fn active_watch_status(&self) -> Option<(bool, u64)> {
         self.engine
             .pending_watch
             .lock()
             .unwrap()
             .as_ref()
             .filter(|w| w.ticket == self.ticket)
-            .map(|w| w.text)
+            .map(|w| (w.text, w.seconds_left()))
+            .filter(|(_, seconds)| *seconds > 0)
     }
 }
 

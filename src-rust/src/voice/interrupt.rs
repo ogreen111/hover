@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Interruption {
     Stop,
     Silence,
+    TimeLeft,
     Watch(String),
     Destination(String),
     Target(String),
@@ -73,6 +74,9 @@ impl Interruption {
         }
         // Outside a watch or review these may be ordinary search or travel requests.
         if active {
+            if matches!(command, "how long is left" | "how much time is left") {
+                return Some(Self::TimeLeft);
+            }
             let without_instead = command.strip_suffix(" instead").unwrap_or(command);
             if let Some(label) = without_instead
                 .strip_prefix("change the destination to ")
@@ -158,6 +162,7 @@ impl Interruption {
             (Self::Silence, _) => {
                 Ok(json!({"answer":"Speech interrupted. Keep listening without replying."}))
             }
+            (Self::TimeLeft, Steering::Watch(ticket)) => rt.voice_watch_time(*ticket),
             (Self::Watch(goal), Steering::Watch(ticket)) => {
                 rt.change_voice_watch_at(Some(*ticket), &goal)
             }
@@ -209,7 +214,9 @@ impl Voice {
         if control == Interruption::Stop {
             self.permit(id, "", STOP)?;
         }
+        let timing = control == Interruption::TimeLeft;
         let goal = match &control {
+            Interruption::TimeLeft => "how long is left".to_owned(),
             Interruption::Watch(goal) => goal.clone(),
             Interruption::Destination(label) | Interruption::Target(label) => {
                 format!("change the target to {label}")
@@ -221,17 +228,38 @@ impl Voice {
             .as_ref()
             .is_some_and(|check| !check("run_desktop_task", &json!({"goal":goal})))
         {
-            return Ok(json!({"error":"Corrections unavailable for this call."}));
+            return Ok(
+                json!({"error": if timing { "Watch timer unavailable for this call." } else { "Corrections unavailable for this call." }}),
+            );
         }
-        Ok(control.apply(rt, id, &chat, steering).unwrap_or_else(
-            |_| json!({"error":"Could not change this target. Check the current watch or review."}),
-        ))
+        Ok(control.apply(rt, id, &chat, steering).unwrap_or_else(|_| {
+            if timing {
+                json!({"error":"Watch expired or unavailable."})
+            } else {
+                json!({"error":"Could not change this target. Check the current watch or review."})
+            }
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase92_time_question_requires_an_active_turn_and_exact_words() {
+        for cue in ["How long is left?", "How much time is left?"] {
+            assert_eq!(Interruption::parse(cue), None);
+            assert_eq!(
+                Interruption::parse_for(cue, true),
+                Some(Interruption::TimeLeft)
+            );
+        }
+        assert_eq!(
+            Interruption::parse_for("How long is left then click Save", true),
+            None
+        );
+    }
+
     #[test]
     fn phase45_explicit_corrections_leave_ordinary_requests_alone() {
         for goal in [

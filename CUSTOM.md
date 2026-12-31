@@ -891,3 +891,7 @@ Hover keeps the window, deadline and image permissions. It discards any earlier 
 In Safety mode on Mac, type **Watch this window until the Ready button or the Retry link appears**. Use two different named controls with their roles. Add **in the middle right for two minutes** to limit both to the same area. The usual one to five minute limit applies.
 
 Hover reports which control appeared first or second in your request and points after two consistent reads of that control alone. If both appear together, Hover stops. This watch uses local accessibility data and stays in the active window. It cannot open another app, click, or change targets. Stop and start a new watch to change the pair.
+
+### Phase 92 — Ask about a watch timer
+
+During a control or text watch that accepts corrections, type **How long is left?** or **How much time is left?** for an estimate based on the last local update. When a voice watch accepts corrections, use the same question in that call. The voice shortcut is available between checks and can be unavailable during a recheck. Hover checks the original timer without extending it or changing the target. This shortcut does not apply to approval cards or two-outcome watches.

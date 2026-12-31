@@ -2207,6 +2207,20 @@ mod tests {
             })
             .await
             .unwrap();
+            let remaining = |ticket| {
+                voice
+                    .transcribed_control(
+                        &rt,
+                        &call,
+                        Interruption::parse_for("How long is left?", true).unwrap(),
+                        &Steering::Watch(ticket),
+                    )
+                    .unwrap()
+            };
+            assert!(remaining(original_ticket)["error"].is_string());
+            let status = remaining(rt.voice_watch_ticket(&chat).unwrap());
+            assert!((1..=20).contains(&status["remainingSeconds"].as_u64().unwrap()));
+            assert!(!status.to_string().contains("Options"));
             let redirect = |ticket: Option<u64>| {
                 voice
                     .transcribed_control(

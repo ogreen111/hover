@@ -1329,6 +1329,7 @@ function answer(payload) {
   }
 }
 let draftWatch = null
+let draftTimeWatch = null
 let draftMonitor = null
 let draftArea = null
 function monitorQuestion(goal) {
@@ -1353,6 +1354,8 @@ function trackWatchDraft() {
   if (!/^watch\s+the\b/i.test(goal)) draftArea = null
   // A fresh edit can follow a recheck within the same watch and area.
   else if (!draftArea || (areaWatch && draftArea.scope === areaWatch.scope && draftArea.retired === areaWatch.retired)) draftArea = areaWatch
+  if (!/^how\b/i.test(goal)) draftTimeWatch = null
+  else draftTimeWatch ??= activeWatch()
   if (!goal) draftMonitor = null
   else draftMonitor ??= plan.monitorId()
   if (!/^watch for /i.test(goal)) draftWatch = null
@@ -1362,6 +1365,24 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  if ((draftTimeWatch || activeWatch()) && /^how\s+(?:long|much\s+time)\s+is\s+left[?.!]*$/i.test(goal)) {
+    const id = activeWatch()
+    if (!id || (draftTimeWatch && draftTimeWatch !== id)) {
+      notify('That watch is no longer available.')
+      return
+    }
+    const seconds = plan.watchSeconds()
+    if (!seconds) {
+      notify(seconds === 0 ? 'Watch expired.' : 'Watch time is unavailable.')
+      return
+    }
+    notify(`${seconds} second${seconds === 1 ? '' : 's'} left.`)
+    input.value = ''
+    draftTimeWatch = draftMonitor = draftWatch = null
+    fitDraft()
+    return
+  }
+  draftTimeWatch = null
   if (/^watch\s+the\b.*\binstead\b/is.test(goal)) {
     const match = /^watch the ([a-z -]+) instead[?.!]*$/i.exec(goal.replace(/\s+/g, ' '))
     const area = match?.[1].toLowerCase().replaceAll('-', ' ')

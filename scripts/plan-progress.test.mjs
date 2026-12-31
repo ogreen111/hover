@@ -972,3 +972,67 @@ test('a draft cannot follow a layout watch away and back to its previous area', 
   await ui.submitComposer()
   assert.deepEqual(ui.calls, [])
 })
+
+test('typed control and text watch questions use elapsed time without extending the deadline', async t => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  for (const [progress, goal] of [[watch, 'How long is left?'], [textWatch, 'How much time is left?']]) {
+    const timed = { ...progress, remainingSeconds: 300 }
+    const ui = watching(goal, timed)
+    ui.run = () => assert.fail('time question started a request')
+    const answers = []
+    ui.notify = message => answers.push(message)
+    now += 2500
+    ui.plan.update('plan_progress', timed)
+    await ui.submitComposer()
+    assert.equal(ui.input.value, '')
+    ui.input.value = goal
+    ui.trackWatchDraft()
+    ui.plan.update('plan_progress', { ...timed, remainingSeconds: 1 })
+    await ui.submitComposer()
+    assert.deepEqual(answers, ['298 seconds left.', '1 second left.'])
+    now += 1000
+    assert.equal(ui.plan.watchSeconds(), 0)
+    assert.deepEqual(ui.calls, [])
+  }
+})
+
+test('unavailable, recovering and replaced watch timers stay local and retain the draft', async () => {
+  const goal = 'How long is left?'
+  const timed = { ...watch, remainingSeconds: 10 }
+  for (const change of [
+    ui => { ui.state.state = 'idle' },
+    ui => ui.plan.finish('a'),
+    ui => ui.plan.update('plan_progress', { ...timed, status: 'recovering' }),
+    ui => {
+      ui.currentReq = 'b'
+      ui.plan.start('b')
+      ui.plan.update('plan_progress', { ...timed, req_id: 'b' })
+    },
+    ...[undefined, '10', 0, -1, 1.5, 301].map(remainingSeconds =>
+      ui => ui.plan.update('plan_progress', { ...timed, remainingSeconds })),
+  ]) {
+    const ui = watching(goal, timed)
+    change(ui)
+    ui.run = () => assert.fail('unavailable timer started a request')
+    let message
+    ui.notify = value => { message = value }
+    await ui.submitComposer()
+    assert.match(message, /unavailable|no longer available/)
+    assert.equal(ui.input.value, goal)
+    assert.deepEqual(ui.calls, [])
+  }
+})
+
+test('unrelated time questions follow normal submission', async () => {
+  const idle = watching('')
+  idle.plan.finish('a')
+  idle.input.value = 'How long is left?'
+  idle.run = () => idle.calls.push('run')
+  await idle.submitComposer()
+  assert.deepEqual(idle.calls, ['run'])
+  const ui = watching('How much time is left in the game?')
+  ui.run = () => ui.calls.push('run')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, ['run'])
+})

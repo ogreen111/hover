@@ -3170,6 +3170,16 @@ async fn phase90_text_change_requires_fresh_reads_and_retires_with_the_watch() {
                     .iter()
                     .any(|(_, v)| v["textWatch"] == true && v["steerable"] == true)
                 {
+                    let seconds = events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(_, v)| v["textWatch"] == true)
+                        .unwrap()
+                        .1["remainingSeconds"]
+                        .as_u64()
+                        .unwrap();
+                    assert!((1..=60).contains(&seconds));
                     assert!(rt.steer_watch("expired", correction).is_err());
                     for invalid in [
                         "Watch for the Finished button instead",

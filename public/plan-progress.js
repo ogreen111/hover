@@ -13,6 +13,8 @@ export function planProgress(box, onExpiry) {
   const finished = new Set()
   let id, steps, progress, monitorId, heartbeat
 
+  let watchDeadline
+
   function render() {
     if (!box) return
     const rows = steps.map((step, i) => {
@@ -55,6 +57,16 @@ export function planProgress(box, onExpiry) {
     return progress?.steerable === true && progress.monitor !== true ? watchingId() : null
   }
 
+  function watchSeconds() {
+    if (!watchId() || !validSeconds()) return null
+    return Math.max(0, Math.ceil((watchDeadline - performance.now()) / 1000))
+  }
+
+  function validSeconds() {
+    const seconds = progress.remainingSeconds
+    return Number.isInteger(seconds) && seconds >= 1 && seconds <= 300
+  }
+
   function textWatch() {
     return !!watchId() && progress.textWatch === true
   }
@@ -95,6 +107,7 @@ export function planProgress(box, onExpiry) {
     id = requestId
     steps = []
     progress = null
+    watchDeadline = Infinity
     monitorId = null
     render()
   }
@@ -120,6 +133,9 @@ export function planProgress(box, onExpiry) {
         return false
       clearTimeout(heartbeat)
       progress = event
+      if (watchId() && validSeconds()) {
+        watchDeadline = Math.min(watchDeadline, performance.now() + progress.remainingSeconds * 1000)
+      }
       if (monitor()) monitorId = id
       if (timedMonitor()) {
         heartbeat = setTimeout(() => {
@@ -140,5 +156,5 @@ export function planProgress(box, onExpiry) {
     return true
   }
 
-  return { start, update, finish, summary, watchId, textWatch, watchDetail, monitor, monitorId: () => monitorId }
+  return { start, update, finish, summary, watchId, watchSeconds, textWatch, watchDetail, monitor, monitorId: () => monitorId }
 }
