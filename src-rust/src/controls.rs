@@ -265,6 +265,8 @@ pub(crate) fn image_instructions(input: &str) -> bool {
     });
     TEXT.is_match(input)
 }
+pub(crate) const GRADE_QUESTION: &str = "Do you mean the Studio image or the app in front? Please name the target.";
+
 impl Control {
     /// Opening a panel or generating an image is unambiguous. Every other
     /// control edits the current Studio image.
@@ -307,6 +309,24 @@ impl Control {
         }
         Ok(())
     }
+    // Return the unresolved grade separately so only that local edit can be resumed.
+    pub(crate) fn in_context(input: &str, recent_studio: bool) -> Result<Option<Self>, Self> {
+        let Some(control) = Self::from_request(input) else {
+            return Ok(None);
+        };
+        if recent_studio || !control.edits_image() || names_studio(input) {
+            return Ok(Some(control));
+        }
+        if matches!(control, Self::ColorGrade { .. })
+            && command(input).split_whitespace().any(|word| {
+                word.eq_ignore_ascii_case("it") || word.eq_ignore_ascii_case("that")
+            })
+        {
+            return Err(control);
+        }
+        Ok(None)
+    }
+
     pub fn from_request(input: &str) -> Option<Self> {
         let raw = command(input);
         let lower = raw.to_lowercase();
@@ -424,6 +444,13 @@ impl Control {
                 "cool" => "cooler",
                 "brighten" => "brighter",
                 _ => "darker",
+            })
+            .or_else(|| {
+                // Only restore a stripped "cool" for an anchored grade command.
+                let (lead, _) = input.rsplit_once(raw)?;
+                let word = lead.split_whitespace().next_back()?;
+                (word.eq_ignore_ascii_case("cool") && VERB.is_match(&format!("cool {q}")))
+                    .then_some("cooler")
             });
         if let Some((field, delta)) = match verb_form.unwrap_or_else(|| {
             ADJUST

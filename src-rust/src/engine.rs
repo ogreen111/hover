@@ -5609,17 +5609,31 @@ impl Run<'_> {
             // A Studio edit applies when the request names the Studio or an
             // image, or the conversation was just working on one. "Add a
             // title to this slide" is work for the app in front.
-            let on_studio = crate::controls::names_studio(goal)
-                || self
-                    .planning
-                    .prior_turns
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .any(|turn| turn["kind"] == "studio");
-            if let Some(control) = crate::controls::Control::from_request(goal)
-                .filter(|control| !control.edits_image() || on_studio)
-            {
+            let recent_studio = self.planning.prior_turns.iter().rev().take(3)
+                .any(|turn| turn["kind"] == "studio");
+            let control = match crate::controls::Control::in_context(goal, recent_studio) {
+                Ok(control) => control,
+                Err(grade) => {
+                    let question = crate::controls::GRADE_QUESTION;
+                    let answer = self.planning.prior_turns.last()
+                        .filter(|turn| turn["kind"] == "answer_to_question" && turn["reply"] == question)
+                        .and_then(|turn| turn["request"].as_str());
+                    let Some(answer) = answer else {
+                        self.log("complete", question, "Waiting for an image target", None, None, None)?;
+                        return Ok(json!({"answer":question,"clarification":true}));
+                    };
+                    let target = answer.trim().trim_end_matches(['.', '!']).to_ascii_lowercase();
+                    if !matches!(target.as_str(), "studio" | "in studio" | "the studio image"
+                        | "studio image" | "the image" | "image" | "the picture" | "the photo")
+                    {
+                        let notice = "No change made. Give the full command naming the app or the Studio image.";
+                        self.log("complete", notice, "No change made", None, None, None)?;
+                        return Ok(json!({"answer":notice}));
+                    }
+                    Some(grade)
+                }
+            };
+            if let Some(control) = control {
                 engine.lock.hands_off(self.ticket);
                 self.ready().await?;
                 if let crate::controls::Control::PrepareImage {
@@ -7142,6 +7156,90 @@ fn local_no_screen_runtime() -> (Runtime, tempfile::TempDir) {
     .unwrap();
     *rt.mode.lock().unwrap() = Mode::Drive;
     (rt, dir)
+}
+
+#[test]
+fn phase182_cool_is_an_image_verb_only_for_a_matching_grade() {
+    let route = |text| preview::preview(text, Default::default());
+    for text in ["can you cool the image down a touch", "Cool this photo.", "Cool the picture down"] {
+        let seen = route(text);
+        assert_eq!(seen.route, "studio.control", "{text}");
+        assert_eq!(seen.detail, "warmth -18");
+        assert!(!seen.reads_screen);
+    }
+    for text in ["cool the room down", "cool the image and open Safari",
+                 "make this slide warmer", "regenerate that response", "cool, the image down"] {
+        assert!(!route(text).route.starts_with("studio."), "{text}");
+    }
+    assert_eq!(route("Cool warm the image up"), route("warm the image up"));
+    assert_eq!(route("Cool, open Safari"), route("open Safari"));
+    assert_eq!(route("cool open Safari"), route("open Safari"));
+    for text in ["make it darker", "cool it down", "warm that up"] {
+        let seen = route(text);
+        assert_eq!(seen.route, "studio.clarify", "{text}");
+        assert!(seen.deterministic && !seen.reads_screen);
+    }
+}
+
+#[tokio::test]
+async fn phase182_ambiguous_grade_waits_for_image_context() -> Result<()> {
+    let (mut rt, _dir) = local_no_screen_runtime();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    rt.sink = Arc::new(move |kind, value| {
+        if kind == "ui_request" {
+            tx.send(value).unwrap();
+        }
+    });
+    let goal = "make it darker";
+    for (n, answer) in ["the Studio image", "Studio", "the image", "in Studio", goal].iter().enumerate() {
+        if *answer == goal {
+            rt.chat.lock().unwrap().remember("studio", "Image", "Loaded");
+        } else {
+            let result = rt.run(format!("ask{n}"), goal.into(), Origin::Local).await?;
+            assert_eq!(result["clarification"], true);
+            assert!(rx.try_recv().is_err());
+        }
+        let run = rt.run(format!("edit{n}"), answer.to_string(), Origin::Local);
+        let ack = async {
+            let event = rx.recv().await.unwrap();
+            assert_eq!(event["control"], json!({"action":"color_grade","field":"exposure","delta":-14}));
+            rt.ui.ack(event["reqId"].as_str().unwrap(), true).unwrap();
+        };
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("missing local edit for {answer}: {result:?}"),
+            _ = ack => assert_eq!(run.await?["acked"], true),
+        }
+        assert!(rt.chat.lock().unwrap().asked.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+    for _ in 0..3 {
+        rt.chat.lock().unwrap().remember("answer", "Question", "Answer");
+    }
+    let stale = rt.run("stale".into(), "cool it down".into(), Origin::Local).await?;
+    assert_eq!(stale["clarification"], true);
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase182_app_or_unclear_answer_ends_the_grade_question() -> Result<()> {
+    let (mut rt, _dir) = local_no_screen_runtime();
+    rt.sink = Arc::new(|kind, _| assert_ne!(kind, "ui_request"));
+    for (n, answer) in ["the app in front", "front window", "not the Studio image", "maybe"].iter().enumerate() {
+        let ask = rt.run(format!("ask{n}"), "cool it down".into(), Origin::Local).await?;
+        assert_eq!(ask["clarification"], true);
+        let reply = rt.run(format!("reply{n}"), answer.to_string(), Origin::Local).await?;
+        assert_ne!(reply["clarification"], true, "{answer}");
+        assert!(reply["answer"].as_str().unwrap().contains("full command"));
+        assert!(rt.chat.lock().unwrap().asked.is_none());
+    }
+    rt.chat.lock().unwrap().asked = Some(("make it darker".into(), "Which report?".into()));
+    let unrelated = rt.run("other".into(), "Studio".into(), Origin::Local).await?;
+    assert_eq!(unrelated["clarification"], true);
+    rt.clear_chat();
+    assert!(rt.chat.lock().unwrap().resume("Studio").is_none());
+    Ok(())
 }
 
 #[test]

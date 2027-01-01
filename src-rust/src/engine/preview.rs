@@ -220,9 +220,11 @@ pub fn preview(request: &str, context: Context) -> Preview {
         Err(error) => return fixed("display.error", error.to_string()),
         Ok(None) => {}
     }
-    if let Some(control) = crate::controls::Control::from_request(goal)
-        .filter(|control| !control.edits_image() || crate::controls::names_studio(goal))
-    {
+    let control = match crate::controls::Control::in_context(goal, false) {
+        Ok(control) => control,
+        Err(_) => return fixed("studio.clarify", crate::controls::GRADE_QUESTION),
+    };
+    if let Some(control) = control {
         use crate::controls::Control::*;
         return match control {
             Navigate { tab } => fixed("panel.navigate", tab),
