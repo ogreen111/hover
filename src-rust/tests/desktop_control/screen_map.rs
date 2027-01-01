@@ -5833,6 +5833,10 @@ async fn phase149_points_only_from_matching_local_reads() -> Result<()> {
 #[tokio::test]
 async fn phase221_natural_relative_points_use_fresh_local_reads() -> Result<()> {
     check_relative_points(&[
+        ("Where is the icon below \"In Progress\"?", "In Progress", 928., 150., "below"),
+        ("Find the icon above “On Hold” in this window in the top right", "On Hold", 928., 50., "above"),
+        ("Point at the icon above \"In Progress\" at top right in this window", "In Progress", 928., 50., "above"),
+        ("Point to the icon below “Status in the top right”", "Status in the top right", 928., 150., "below"),
         ("Where can I find the icon below Status?", "Status", 928., 150., "below"),
         ("Can you point out the icon right of Total?", "Total", 1000., 100., "right of"),
         ("Find the button left of Total", "Total", 850., 100., "left of"),
@@ -6017,6 +6021,19 @@ async fn phase149_bad_lookups_never_scan_or_dispatch() {
     for request in [
         "Where’s the icon under Status, then click Share?",
         "Highlight the icon above",
+        "Where is the icon below \"In Progress”",
+        "Find the icon below “On Hold",
+        "Point at the icon below On Hold”",
+        "Where is the icon below \"\"",
+        "Where is the icon below \"In\" \"Progress\"",
+        "Where is the icon below \"In Progress\" in Notes",
+        "Find the icon below “On Hold” in this window in Notes",
+        "Where is the icon below \"In Progress\" in this window in this window",
+        "Point at the icon below “On Hold” then click it",
+        "Where is the icon below \"In Progress\" launch Notes",
+        "Find the icon below “Click on Hold”",
+        "Where is the icon below \"Delete\"",
+        "Find the icon below \"4111111111111111\"",
         "Where can I find the icon below Status within Notes?",
         "Where can I find the icon below Status inside Notes?",
         "Where can I find the icon below Status using Notes?",

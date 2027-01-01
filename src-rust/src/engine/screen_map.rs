@@ -42,8 +42,9 @@ pub(super) fn relative_description(text: &str) -> bool {
 pub(super) fn relative(text: &str) -> Option<Result<Query, &'static str>> {
     static ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^([\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}?)",
-            r"(?: (?:in|at) (?:the )?((?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)|center))?$"
+            r#"^(?P<open>["“]?)(?P<label>[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79}?)(?P<close>["”]?)"#,
+            r"(?P<window> in this window)?",
+            r"(?: (?:in|at) (?:the )?(?P<area>(?:top|bottom)[ -](?:left|center|right)|middle[ -](?:left|right)|center))?$"
         )).unwrap()
     });
     let lower = text
@@ -78,17 +79,22 @@ pub(super) fn relative(text: &str) -> Option<Result<Query, &'static str>> {
     let Some(anchor) = ANCHOR.captures(local.unwrap_or(target)) else {
         return Some(Err("Specify one visible text label."));
     };
-    let mut label = &anchor[1];
-    if local.is_none() {
-        label = label.strip_suffix(" in this window").unwrap_or(label);
+    let quoted = match (&anchor["open"], &anchor["close"]) {
+        ("", "") => false,
+        ("\"", "\"") | ("“", "”") => true,
+        _ => return Some(Err("Specify one visible text label.")),
+    };
+    if local.is_some() && anchor.name("window").is_some() {
+        return Some(Err("Ask about one visible label in this window."));
     }
+    let label = &anchor["label"];
     // A final word such as "In" in "Sign In" has no scope after it.
-    if label.split_whitespace().rev().skip(1).any(|word| matches!(word,
+    if !quoted && label.split_whitespace().rev().skip(1).any(|word| matches!(word,
         "in" | "at" | "on" | "from" | "within" | "inside" | "using" | "via" | "across"
     )) {
         return Some(Err("Ask about one visible label in this window."));
     }
-    let extended = extended || m.name("immediate").is_some();
+    let extended = extended || quoted || m.name("immediate").is_some();
     if label.split_whitespace().any(|word| {
         matches!(word, "and" | "then" | "click" | "press" | "launch" | "tap")
             || extended && matches!(word, "or" | "open" | "type" | "drag")
@@ -105,7 +111,7 @@ pub(super) fn relative(text: &str) -> Option<Result<Query, &'static str>> {
             _ => "below",
         },
         region: anchor
-            .get(2)
+            .name("area")
             .map_or(String::new(), |v| v.as_str().replace('-', " ")),
         button: &m[1] == "button",
     }))
