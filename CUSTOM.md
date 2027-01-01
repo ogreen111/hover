@@ -1195,3 +1195,11 @@ When you choose **I’ll do this step** during typed Mac Safety navigation, the 
 Run `node scripts/vision-smoke.mjs "/Applications/Hover Local.app/Contents/MacOS/reflexdesk"` with a build that includes the probe. The executable draws “River Road” and a blue patch into a private AppKit bitmap. It checks Apple Vision text recognition, the indexed text box in the upper-left quadrant and the patch colour. The runner deletes its temporary offline profile and receipt on exit.
 
 A ready result covers synthetic recognition only. The probe opens no window, reads no desktop pixels and neither checks nor requests permissions. Screen capture, occlusion, Accessibility and input remain untested by this check.
+
+## Pausing a desktop task
+
+Type **pause the desktop task** in the composer or say that exact phrase in a call with finalized realtime transcription. Speech targets only the desktop task active when the utterance began. A provider tool call cannot pause a replacement task. The existing Resume button continues an eligible paused task. There is no spoken resume command.
+
+Bare **pause**, **stop** and **cancel** still stop the task. Double Escape still stops it too. MCP uses stop semantics. “Pause the guide” keeps its separate meaning. The pause itself leaves idle, already paused and pending approval states alone. It also skips hands-off work such as text answers and direct browser launches. Approval deadlines keep running. It cannot undo input already sent, and an interrupted gesture can end the task.
+
+In realtime calls, Hover holds a provider Stop for up to 500 ms while waiting for the matching transcript. A successful pause within that window handles the held Stop as part of the same request. If the deadline wins, Hover stops the task and ignores a late pause transcript. A failed pause shows a notice and leaves any provider Stop in force. A Stop arriving after the transcript also counts as part of that pause only while the original task is still paused and the event identifies the first active response to that utterance. An unidentified or different response, a new utterance, or a resumed or replacement task retains normal Stop behavior. Other actions proposed alongside the pause are discarded.

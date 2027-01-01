@@ -4,6 +4,7 @@ use super::*;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Interruption {
     Stop,
+    Pause,
     Silence,
     TimeLeft,
     WatchStatus,
@@ -18,20 +19,31 @@ pub(super) enum Interruption {
 pub(super) enum Steering {
     #[default]
     None,
+    Desktop(u64),
     Watch(u64),
     Route(String),
 }
 
 impl Steering {
+    pub(super) fn pause_ticket(&self) -> Option<u64> {
+        match self {
+            Self::Desktop(t) | Self::Watch(t) => Some(*t),
+            _ => None,
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
-        !matches!(self, Self::None)
+        matches!(self, Self::Watch(_) | Self::Route(_))
     }
 
     pub(super) fn capture(rt: &Runtime, chat: &Mutex<Chat>) -> Self {
         if let Some(ticket) = rt.voice_watch_ticket(chat) {
             Self::Watch(ticket)
         } else {
-            rt.voice_route_nonce(chat).map_or(Self::None, Self::Route)
+            rt.voice_route_nonce(chat).map_or_else(
+                || rt.lock.desktop_ticket().map_or(Self::None, Self::Desktop),
+                Self::Route,
+            )
         }
     }
 }
@@ -57,6 +69,9 @@ impl Interruption {
     pub(super) fn parse_for(text: &str, active: bool) -> Option<Self> {
         if text.len() > 4096 {
             return None;
+        }
+        if crate::engine::desktop_pause_request(text) {
+            return Some(Self::Pause);
         }
         let core = crate::utterance::core(text).to_lowercase();
         let command = core
@@ -238,6 +253,15 @@ impl Voice {
                 .context("Inactive session")?;
             call.chat.clone()
         };
+        if control == Interruption::Pause {
+            // Only a finalized transcript may pause. A provider tool call
+            // cannot take a fresh snapshot after the original task ends.
+            return Ok(if rt.lock.pause_desktop(steering.pause_ticket()) {
+                json!({"paused":true})
+            } else {
+                json!({"paused":false,"error":"Desktop pause did not take effect."})
+            });
+        }
         if control == Interruption::Stop {
             self.permit(id, "", STOP)?;
         }

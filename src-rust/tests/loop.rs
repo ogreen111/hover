@@ -937,6 +937,102 @@ async fn stop_during_network_prevents_late_click() {
     assert_eq!(lab.count(), 0)
 }
 #[tokio::test]
+async fn phase172_pause_waits_for_resume_or_hard_stop() {
+    for ending in ["resume", "pause", "cancel", "stop", "escape", "mcp"] {
+        let lab = Lab::new(TestWindow::default(), 100, false);
+        let pause = || {
+            lab.rt.run(
+                "control".into(),
+                "Pause the desktop task.".into(),
+                Origin::Local,
+            )
+        };
+        assert_eq!(pause().await.unwrap()["paused"], false);
+        assert_eq!(lab.rt.lock.state(), "idle");
+        assert_eq!(lab.b.calls.load(SeqCst), 0);
+        let job = lab.start(Origin::Local);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while lab.b.calls.load(SeqCst) == 0 {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(pause().await.unwrap()["paused"], true);
+        assert_eq!(lab.rt.lock.state(), "paused");
+        eprintln!("phase172 {ending} pause latency {:?}", start.elapsed());
+        assert_eq!(pause().await.unwrap()["paused"], false);
+        sleep(Duration::from_millis(130)).await;
+        assert!(!job.is_finished());
+        assert_eq!(lab.count(), 0);
+        let finish = std::time::Instant::now();
+        match ending {
+            "resume" => assert!(lab.rt.resume()),
+            "escape" => {
+                lab.rt.lock.input(true, 100);
+                lab.rt.lock.input(true, 220);
+            }
+            other => {
+                let (goal, origin) = if other == "mcp" {
+                    ("pause", Origin::Mcp)
+                } else {
+                    (other, Origin::Local)
+                };
+                lab.rt
+                    .run("stop".into(), goal.into(), origin)
+                    .await
+                    .unwrap();
+            }
+        }
+        if ending != "resume" {
+            assert!(!lab.rt.resume());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "phase172 {ending} completion latency {:?}",
+            finish.elapsed()
+        );
+        assert_eq!(result.is_ok(), ending == "resume");
+        assert_eq!(lab.count(), usize::from(ending == "resume"));
+    }
+}
+
+#[tokio::test]
+async fn phase172_review_keeps_its_nonce_and_deadline() {
+    let lab = Lab::new(
+        TestWindow {
+            external: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let job = lab.start(Origin::Local);
+    let card = lab.pending().await;
+    let result = lab
+        .rt
+        .run(
+            "pause".into(),
+            "pause the desktop task".into(),
+            Origin::Local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["paused"], false);
+    let after = lab.rt.card().unwrap();
+    assert_eq!((after.nonce, after.expires), (card.nonce, card.expires));
+    assert_eq!(lab.rt.lock.state(), "review");
+    assert!(!lab.rt.resume());
+    lab.rt.stop();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.count(), 0);
+}
+
+#[tokio::test]
 async fn takeover_waits_for_explicit_resume() {
     let lab = Lab::new(TestWindow::default(), 60, false);
     let job = lab.start(Origin::Local);

@@ -517,6 +517,33 @@ fn drag_once(
 }
 
 #[test]
+fn phase172_pause_before_drop_releases_only_at_the_start() {
+    let lock = Interlock::default();
+    let t = lock.begin().unwrap();
+    let mut releases = Vec::new();
+    let result = drag_once(
+        (10., 10.),
+        (110., 10.),
+        |_, _| Ok(()),
+        || {
+            assert!(lock.pause_desktop(Some(t)));
+            ensure!(lock.live(t), "Input stopped");
+            Ok(())
+        },
+        |kind, x, y| {
+            if kind == 1 {
+                releases.push((x, y));
+            } else {
+                ensure!(lock.live(t), "Input stopped");
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(releases, [(10., 10.)]);
+}
+
+#[test]
 fn phase48_drag_preflights_and_releases_only_at_an_endpoint() {
     for failure in ["blocked", "move", "drop", "before_drop", "none"] {
         let mut events = Vec::new();

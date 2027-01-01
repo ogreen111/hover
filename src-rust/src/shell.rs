@@ -1510,6 +1510,9 @@ impl Desktop {
                 let drops_steps = rt.steer_watch(arg(&data, "id")?, arg(&data, "goal")?)?;
                 return Ok(json!({"ok":true,"dropsSteps":drops_steps}));
             }
+            "pause_desktop" => {
+                return Ok(json!({"paused":rt.lock.pause_desktop(rt.lock.desktop_ticket())}));
+            }
             "stop" => rt.stop_task(),
             "resume" => {
                 ensure!(rt.resume(), "There is no paused run")

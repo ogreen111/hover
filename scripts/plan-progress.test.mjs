@@ -136,6 +136,13 @@ function watching(goal = 'Watch for the Preview button instead', progress = watc
   return ui
 }
 
+test('explicit desktop pause reaches the control before the busy check', async () => {
+  const ui = watching(' Pause the desktop task. ')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['pause_desktop', undefined, undefined]])
+  assert.equal(ui.input.value, '')
+})
+
 test('typed steering sends only the trimmed correction for each supported control', async () => {
   for (const role of ['button', 'link', 'checkbox', 'switch', 'tab', 'menu item']) {
     const goal = 'Watch for the Print Preview ' + role + ' instead'

@@ -868,6 +868,19 @@ impl Interlock {
         self.word.fetch_and(!3, Ordering::SeqCst);
         self.wake();
     }
+    pub(crate) fn desktop_ticket(&self) -> Option<u64> {
+        let t = self.word.load(Ordering::SeqCst);
+        (t & 3 == ACTIVE && t != self.no_pointer_input.load(Ordering::SeqCst)).then_some(t)
+    }
+    pub(crate) fn paused_ticket(&self, t: u64) -> bool {
+        t & 3 == ACTIVE && self.word.load(Ordering::SeqCst) == ((t & !3) | PAUSED)
+    }
+    // A delayed command must never retry against a replacement task.
+    pub(crate) fn pause_desktop(&self, ticket: Option<u64>) -> bool {
+        ticket.is_some_and(|t| {
+            self.desktop_ticket() == Some(t) && self.transition(t, (t & !3) | PAUSED)
+        })
+    }
     pub fn pause(&self) {
         if self
             .word
@@ -985,6 +998,23 @@ mod tests {
             (source, kind),
             ("Combined window text", "instruction override")
         );
+    }
+
+    #[test]
+    fn phase172_pause_wakes_once_and_cannot_cross_tickets() {
+        let lock = Interlock::default();
+        let first = lock.begin().unwrap();
+        let before = lock.sequence();
+        assert!(lock.pause_desktop(Some(first)));
+        assert!(!lock.pause_desktop(Some(first)));
+        assert_eq!(lock.sequence(), before + 1);
+        lock.stop();
+        let next = lock.begin().unwrap();
+        assert!(!lock.pause_desktop(Some(first)));
+        assert!(lock.live(next));
+        lock.hands_off(next);
+        assert!(!lock.pause_desktop(Some(next)));
+        assert!(lock.live(next));
     }
 
     #[test]

@@ -959,7 +959,7 @@ function renderStatus() {
   const monitor = compact && activeMonitor()
   statusLabel.setAttribute('aria-live', monitor?.following === true || monitor?.visual === true || monitor?.layout === true ? 'off' : 'polite')
   if (statusLabel.textContent !== line) statusLabel.textContent = line
-  statusLabel.title = status === 'paused' ? 'Desktop input paused this task. Resume to continue, or Stop to cancel.' : line
+  statusLabel.title = status === 'paused' ? 'Task paused. Resume to continue, or Stop to cancel.' : line
   $('.resume').title = 'Continue the paused task'
   const chatBusy = status !== 'idle' || !!preferenceChange
   const activeChat = chats?.chats.find((chat) => chat.id === chats.active)
@@ -1084,7 +1084,7 @@ function renderStatus() {
     const fish = ['fish', 'fish_realtime'].includes(state.prefs.voice)
     $('#mode-hint').textContent =
       status === 'paused'
-        ? 'Desktop input paused this task. Resume to continue, or Stop to cancel.'
+        ? 'Task paused. Resume to continue, or Stop to cancel.'
         : status === 'review'
           ? 'Review the highlighted action before it runs.'
           : status === 'running'
@@ -1478,6 +1478,15 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  if (/^pause the desktop task[?.!]*$/i.test(goal)) {
+    const result = await send('pause_desktop')
+    if (!result.paused) notify('No running desktop task to pause.')
+    if (input.value === draft) {
+      input.value = ''
+      fitDraft()
+    }
+    return
+  }
   if (/^(pause|resume) the guide(?:,? please)?[?.!]*$/i.test(goal)) {
     const id = activeWatch()
     if (!id || (draftWatch && draftWatch !== id) || !plan.guideStep() || plan.textWatch() ||

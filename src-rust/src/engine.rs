@@ -75,6 +75,12 @@ pub(crate) fn is_browser_link_batch(goal: &str) -> bool {
     post_tabs::requested(goal).is_some()
 }
 
+pub(crate) fn desktop_pause_request(goal: &str) -> bool {
+    goal.trim()
+        .trim_end_matches(['.', '!', '?'])
+        .eq_ignore_ascii_case("pause the desktop task")
+}
+
 /// A request to stop the current task. Exact after the conversational
 /// wrapping is removed, so "please stop" stops and "pause the music" does not.
 pub(crate) fn stop_request(goal: &str) -> bool {
@@ -3245,6 +3251,17 @@ impl Runtime {
             id.len() <= 100 && !id.is_empty() && goal.len() <= 4096 && !goal.trim().is_empty(),
             "Enter a short goal"
         );
+        if direct.is_none() && desktop_pause_request(&goal) {
+            if origin == Origin::Mcp {
+                self.stop();
+                return Ok(json!({"message":"Stopped"}));
+            }
+            ensure!(
+                origin == Origin::Local && !matches!(entry, Entry::ReviewedFinish(_)),
+                "Pause requires a local request or a matched voice turn"
+            );
+            return Ok(json!({"paused":self.lock.pause_desktop(self.lock.desktop_ticket())}));
+        }
         // Classification can take seconds and runs before a desktop ticket
         // exists. Observe both stop paths across that gap.
         let mut stops = self.stop_events.subscribe();

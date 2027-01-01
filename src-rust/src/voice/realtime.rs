@@ -419,6 +419,7 @@ struct Captions {
     interruption: Option<Value>,
     response_id: Option<String>,
     previous_response: Option<String>,
+    first_response: Option<String>,
     response_ended: bool,
     steering: Steering,
     transcribing: Option<String>,
@@ -476,10 +477,42 @@ impl Captions {
         owner: &Voice,
         rt: &Arc<Runtime>,
         id: &str,
+        calls: Vec<Value>,
+    ) -> Result<()> {
+        self.dispatch_batch(owner, rt, id, calls, false)
+    }
+    fn original_response(&self, id: Option<&str>) -> bool {
+        !self.response_ended && id.is_some_and(|r| {
+            !r.is_empty()
+                && Some(r) == self.first_response.as_deref()
+                && Some(r) == self.response_id.as_deref()
+                && Some(r) != self.previous_response.as_deref()
+        })
+    }
+    fn dispatch_batch(
+        &mut self,
+        owner: &Voice,
+        rt: &Arc<Runtime>,
+        id: &str,
         mut calls: Vec<Value>,
+        same_turn: bool,
     ) -> Result<()> {
         if calls.is_empty() {
             return Ok(());
+        }
+        // A provider Stop can race the transcript or its asynchronous cancel.
+        // Ambiguous replies and changed tasks retain normal stop semantics.
+        if let Some(paused) = self.interruption.as_ref().and_then(|v| v["paused"].as_bool()) {
+            let owned = paused && same_turn
+                && self.steering.pause_ticket().is_some_and(|t| rt.lock.paused_ticket(t));
+            if !owned
+                && calls.iter().any(|call| Interruption::from_call(call) == Some(Interruption::Stop))
+            {
+                owner.schedule_batch(rt.clone(), id, &calls, true, Some(&self.steering))?;
+                self.stopped_response = true;
+                self.interruption = Some(json!({"stopped":true}));
+                return Ok(());
+            }
         }
         if self.interruption.is_some()
             || self.voice_change.is_some()
@@ -555,6 +588,14 @@ impl Captions {
             .any(|call| Interruption::from_call(call) == Some(Interruption::Stop));
         self.delivery.started(&calls);
         self.follow_up |= std::mem::take(&mut self.receipt_sent);
+        Ok(())
+    }
+
+    fn expire_stop(&mut self, owner: &Voice, rt: &Arc<Runtime>, id: &str) -> Result<()> {
+        self.abandon_pending(owner, rt, id)?;
+        self.stopped_response = true;
+        self.transcribing = None;
+        self.workflow_input = None;
         Ok(())
     }
 
@@ -664,6 +705,7 @@ impl Captions {
                 if self.transcribing.as_deref() != Some(item) {
                     self.steering = owner.steering(rt, id);
                 }
+                self.first_response = None;
                 self.transcribing = Some(item.to_owned());
                 self.abandon_pending(owner, rt, id)?;
                 self.voice_change = None;
@@ -757,7 +799,7 @@ impl Captions {
                     self.stop_deadline = None;
                     self.held_deadline = None;
                     let held = std::mem::take(&mut self.held_desktop_calls);
-                    self.dispatch(owner, rt, id, held)?;
+                    self.dispatch_batch(owner, rt, id, held, true)?;
                     if self.response_ended {
                         self.interruption = None;
                     }
@@ -799,6 +841,10 @@ impl Captions {
                         .unwrap_or_default()
                         .to_owned(),
                 );
+                // Never rebind the pause to a follow-up response.
+                if self.first_response.is_none() {
+                    self.first_response = self.response_id.clone();
+                }
                 self.response_ended = false;
             }
             "response.output_item.added"
@@ -812,7 +858,8 @@ impl Captions {
                 if let Some(call) = addressable_call(&frame["item"]) {
                     if let Some(cid) = call["id"].as_str() {
                         if self.dispatched.insert(cid.to_owned()) {
-                            self.dispatch(owner, rt, id, vec![call])?;
+                            let same = self.original_response(frame["response_id"].as_str());
+                            self.dispatch_batch(owner, rt, id, vec![call], same)?;
                         }
                     }
                 }
@@ -837,6 +884,7 @@ impl Captions {
                 {
                     return Ok(cancel_filler);
                 }
+                let same = self.original_response(finished);
                 self.response_ended = true;
                 if self.rereading == Some(true) {
                     self.rereading = None;
@@ -872,7 +920,7 @@ impl Captions {
                         send(json!({"type":"turn"}));
                     }
                 } else {
-                    self.dispatch(owner, rt, id, calls)?;
+                    self.dispatch_batch(owner, rt, id, calls, same)?;
                 }
                 self.interruption = None;
                 self.stopped_response = false;
@@ -1061,10 +1109,7 @@ impl Voice {
                     tokio::select! {
                         biased;
                         _ = async { tokio::time::sleep_until(stop_deadline.unwrap()).await }, if stop_deadline.is_some() => {
-                            state.abandon_pending(&owner, &rt, &session)?;
-                            state.stopped_response = true;
-                            state.transcribing = None;
-                            state.workflow_input = None;
+                            state.expire_stop(&owner, &rt, &session)?;
                         }
                         _ = async { tokio::time::sleep_until(held_deadline.unwrap()).await }, if held_deadline.is_some() => {
                             state.release_held(&owner, &rt, &session)?;
@@ -1614,7 +1659,7 @@ mod tests {
                 },
                 Arc::new(Network),
                 Arc::new(move |kind, v| {
-                    if kind == "voice" || kind == "ui_request" {
+                    if kind == "voice" || kind == "ui_request" || kind == "notice" {
                         let _ = tx.send(v);
                     }
                 }),
@@ -4048,6 +4093,237 @@ mod tests {
         assert!(lab.rt.lock.belongs(ticket));
         assert!(state.captioned());
         assert!(state.held_desktop_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn phase172c_pause_only_owns_the_original_response_and_paused_ticket() {
+        for case in [
+            "item",
+            "completed",
+            "transcript_first",
+            "missing",
+            "previous",
+            "no_response",
+            "new_response",
+            "done",
+            "new_speech",
+            "failed",
+            "resumed",
+            "replaced",
+        ] {
+            let mut lab = lab();
+            let mut state = Captions::default();
+            let ticket = lab.rt.lock.begin().unwrap();
+            let start = |id: &str| json!({"type":"input_audio_buffer.speech_started","item_id":id});
+            let created = |id: &str| json!({"type":"response.created","response":{"id":id}});
+            let transcript = |id: &str, words: &str| json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":words});
+            let stop = json!({"type":"function_call","call_id":"stop","name":STOP,"arguments":"{}","status":"completed"});
+            let done = |output: Value| json!({"type":"response.done","response":{"id":"r","status":"completed","output":output}});
+            lab.feed(&mut state, created("old")).unwrap();
+            lab.feed(&mut state, start("p")).unwrap();
+            if !matches!(case, "transcript_first" | "no_response") {
+                lab.feed(&mut state, created("r")).unwrap();
+            }
+            if case == "failed" {
+                assert!(lab.rt.lock.reviewing(ticket));
+            }
+            lab.feed(&mut state, transcript("p", "Pause the desktop task."))
+                .unwrap();
+            assert_eq!(
+                lab.rt.lock.state(),
+                if case == "failed" { "review" } else { "paused" }
+            );
+            match case {
+                "transcript_first" => {
+                    lab.feed(&mut state, created("r")).unwrap();
+                }
+                "new_response" => {
+                    lab.feed(&mut state, created("next")).unwrap();
+                }
+                "resumed" => assert!(lab.rt.lock.resume(ticket)),
+                "replaced" => {
+                    lab.rt.lock.stop();
+                    lab.rt.lock.begin().unwrap();
+                    lab.rt.lock.pause();
+                }
+                "done" => {
+                    lab.feed(&mut state, done(json!([]))).unwrap();
+                }
+                "new_speech" => {
+                    lab.feed(&mut state, start("next")).unwrap();
+                }
+                _ => {}
+            }
+            if case == "completed" {
+                lab.feed(&mut state, done(json!([stop]))).unwrap();
+            } else {
+                let mut frame = json!({"type":"response.output_item.done","item":stop});
+                if case != "missing" {
+                    frame["response_id"] = json!(match case {
+                        "previous" | "no_response" => "old",
+                        "new_response" => "next",
+                        _ => "r",
+                    });
+                }
+                lab.feed(&mut state, frame).unwrap();
+            }
+            if case == "new_speech" {
+                lab.feed(&mut state, transcript("next", "Stop")).unwrap();
+            }
+            let reply = timeout(Duration::from_secs(2), lab.replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let result = &reply["toolResponse"]["functionResponses"][0]["response"];
+            if matches!(case, "item" | "completed" | "transcript_first") {
+                assert_eq!(result["paused"], true, "{case}");
+                assert!(lab.rt.lock.resume(ticket));
+            } else {
+                assert_eq!(result["stopped"], true, "{case}");
+                assert_eq!(lab.rt.lock.state(), "idle", "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phase172b_provider_stop_timing_and_failed_pause() {
+        for case in [
+            "late",
+            "success",
+            "review",
+            "hands_off",
+            "replaced",
+            "failed_later",
+            "failed_only",
+        ] {
+            let mut lab = lab();
+            let mut state = Captions::default();
+            let ticket = lab.rt.lock.begin().unwrap();
+            lab.feed(
+                &mut state,
+                json!({"type":"input_audio_buffer.speech_started","item_id":"p"}),
+            )
+            .unwrap();
+            match case {
+                "review" | "failed_later" | "failed_only" => assert!(lab.rt.lock.reviewing(ticket)),
+                "hands_off" => lab.rt.lock.hands_off(ticket),
+                "replaced" => {
+                    lab.rt.lock.stop();
+                    lab.rt.lock.begin().unwrap();
+                }
+                _ => {}
+            }
+            let write =
+                |id: &str| json!({"name":"save_memory","id":id,"args":{"fact":"forbidden kumquat"}});
+            let mut held = vec![write("held")];
+            let held_stop = !matches!(case, "failed_later" | "failed_only");
+            if held_stop {
+                held.push(json!({"name":STOP,"id":"early"}));
+            }
+            let before = tokio::time::Instant::now();
+            state.dispatch(&lab.owner, &lab.rt, &lab.id, held).unwrap();
+            assert_eq!(state.stop_deadline.is_some(), held_stop);
+            if case == "late" {
+                let deadline = state.stop_deadline.unwrap();
+                assert!(deadline >= before + Duration::from_millis(500));
+                assert!(deadline <= tokio::time::Instant::now() + Duration::from_millis(500));
+                tokio::time::sleep_until(deadline).await;
+                state.expire_stop(&lab.owner, &lab.rt, &lab.id).unwrap();
+                assert_eq!(lab.rt.lock.state(), "idle");
+            }
+            lab.feed(&mut state, json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"p","transcript":"Pause the desktop task."})).unwrap();
+            assert!(state.stop_deadline.is_none() && state.held_desktop_calls.is_empty());
+            let first = timeout(Duration::from_secs(2), lab.replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let replies = &first["toolResponse"]["functionResponses"];
+            if case == "late" {
+                assert!(state.interruption.is_none());
+            } else if case == "success" {
+                assert_eq!(lab.rt.lock.state(), "paused");
+                assert_eq!(replies[1]["response"]["paused"], true);
+            } else {
+                assert!(lab
+                    .events
+                    .try_iter()
+                    .any(|e| e["message"] == "Desktop pause did not take effect."));
+            }
+            if held_stop && case != "success" {
+                assert_eq!(replies[1]["response"]["stopped"], true);
+                assert_eq!(lab.rt.lock.state(), "idle");
+            }
+            if !held_stop {
+                assert_eq!(lab.rt.lock.state(), "review");
+                assert_eq!(replies[0]["response"]["paused"], false);
+            }
+            if matches!(case, "success" | "failed_later") {
+                state
+                    .dispatch(
+                        &lab.owner,
+                        &lab.rt,
+                        &lab.id,
+                        vec![
+                            write("later"),
+                            json!({"name":"run_desktop_task","args":{"goal":"stop"},"id":"distinct"}),
+                        ],
+                    )
+                    .unwrap();
+                assert_eq!(lab.rt.lock.state(), "idle");
+                let reply = timeout(Duration::from_secs(2), lab.replies.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    reply["toolResponse"]["functionResponses"][1]["response"]["stopped"],
+                    true
+                );
+            }
+            assert!(lab.rt.store.recall("kumquat", &[]).unwrap().is_empty());
+            assert!(lab.owner.permit(&lab.id, "held", "save_memory").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase172_final_pause_is_bound_to_speech_start() {
+        for change in ["same", "replaced", "review", "idle"] {
+            let lab = lab();
+            let mut state = Captions::default();
+            let ticket = (change != "idle").then(|| lab.rt.lock.begin().unwrap());
+            lab.feed(
+                &mut state,
+                json!({"type":"input_audio_buffer.speech_started","item_id":"p"}),
+            )
+            .unwrap();
+            if change == "replaced" {
+                lab.rt.lock.stop();
+                lab.rt.lock.begin().unwrap();
+            } else if change == "review" {
+                assert!(lab.rt.lock.reviewing(ticket.unwrap()));
+            }
+            let transcript = |item: &str| json!({"type":"conversation.item.input_audio_transcription.completed","item_id":item,"transcript":"Pause the desktop task."});
+            lab.feed(&mut state, transcript("old")).unwrap();
+            assert_ne!(lab.rt.lock.state(), "paused");
+            lab.feed(&mut state, transcript("p")).unwrap();
+            assert_eq!(state.interruption.unwrap()["paused"], change == "same");
+            assert_eq!(
+                lab.rt.lock.state(),
+                match change {
+                    "same" => "paused",
+                    "replaced" => "running",
+                    other => other,
+                }
+            );
+        }
+        for phrase in [
+            "pause the music",
+            "pause the guide",
+            "pause the desktop task then click",
+            "resume the desktop task",
+        ] {
+            assert_ne!(Interruption::parse(phrase), Some(Interruption::Pause));
+        }
+        assert_eq!(Interruption::parse("pause"), Some(Interruption::Stop));
     }
 
     #[tokio::test]
