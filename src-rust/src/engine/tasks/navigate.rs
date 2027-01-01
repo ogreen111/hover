@@ -1596,6 +1596,126 @@ pub(in crate::engine) struct StalledRoute {
     remaining: Vec<Route>,
 }
 
+pub(in crate::engine) const RESUME: &str = "Resume app route";
+
+pub(in crate::engine) fn resume_request(goal: &str) -> bool {
+    static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bresume[\W_]+(?:the[\W_]+)?app[\W_]+routes?\b").unwrap()
+    });
+    REQUEST.is_match(goal)
+}
+
+#[derive(Default)]
+pub(in crate::engine) struct RouteSlot {
+    pub(in crate::engine) generation: u64,
+    offer: Option<RemainingRoute>,
+}
+
+impl RouteSlot {
+    pub(in crate::engine) fn take(&mut self) -> (u64, Option<RemainingRoute>) {
+        self.generation = self.generation.wrapping_add(1);
+        (self.generation, self.offer.take().filter(|r| Instant::now() < r.until))
+    }
+}
+
+pub(in crate::engine) struct RemainingRoute {
+    until: Instant,
+    sequence: u64,
+    settings: String,
+    window: WindowInfo,
+    app: &'static str,
+    hops: usize,
+    legs: Vec<Route>,
+}
+
+pub(in crate::engine) struct LocalRoute {
+    pub(in crate::engine) generation: u64,
+    settings: String,
+    pub(in crate::engine) until: Option<Instant>,
+}
+
+impl LocalRoute {
+    pub(in crate::engine) fn start(routes: &[Route], generation: u64, p: &Prefs, permissions: Permissions) -> Option<Self> {
+        // Plain, typed native routes only. The redirect happens at a navigation
+        // review, so routes without an intermediate step cannot create an offer.
+        (routes.len() >= 2 && routes.iter().any(|r| !r.via.is_empty())
+            && routes.iter().all(|r| r.verb == Verb::Find && !r.recheck && !r.adaptive
+                && r.app.is_some_and(|app| !navigation::is_browser(app))
+                && r.role.is_none() && r.after_expect.is_none() && !r.click_expected
+                && r.follow_up.is_none()))
+            .then(|| Self { generation, settings: signature((p, permissions)), until: None })
+    }
+
+    pub(in crate::engine) fn current(&self, run: &Run<'_>, sequence: u64) -> bool {
+        let e = run.engine;
+        self.until.is_none_or(|until| Instant::now() < until)
+            && self.generation == e.remaining_route.lock().unwrap().generation
+            && e.lock.live(run.ticket) && e.lock.sequence() == sequence
+            && *e.mode.lock().unwrap() == Mode::Drive && e.device.drive_ready()
+            && signature((e.preferences(), e.device.permissions())) == self.settings
+            && std::env::var_os("REFLEXDESK_TARGET_PID").is_none()
+    }
+}
+
+impl Run<'_> {
+    fn offer_route(&self, app: &'static str, window: WindowInfo, hops: usize, legs: Vec<Route>) -> bool {
+        let Some(local) = &self.local_route else { return false };
+        // Count each approved click and the skipped review. A pause/resume,
+        // takeover or Stop adds transitions and invalidates this handoff.
+        let sequence = self.start_sequence.wrapping_add(2 * (hops as u64 + 1));
+        if legs.is_empty() || legs.iter().any(|r| !r.via.is_empty())
+            || !local.current(self, sequence)
+            || self.engine.device.observe_front_window() != Some((window.pid, window.id))
+        {
+            return false;
+        }
+        let slot = self.engine.remaining_route.clone();
+        let until = Instant::now() + Duration::from_secs(120);
+        {
+            let mut pending = slot.lock().unwrap();
+            if pending.generation != local.generation || !self.engine.lock.live(self.ticket)
+                || self.engine.lock.sequence() != sequence {
+                return false;
+            }
+            pending.offer = Some(RemainingRoute {
+                until, sequence: sequence.wrapping_add(2), settings: local.settings.clone(),
+                app, window, hops, legs,
+            });
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until.into()).await;
+            slot.lock().unwrap().offer.take_if(|r| r.until == until);
+        });
+        true
+    }
+
+    pub(in crate::engine) async fn resume_route(
+        &mut self, c: &Session<'_>, saved: RemainingRoute, generation: u64,
+    ) -> Result<Value> {
+        let local = LocalRoute { generation, settings: saved.settings, until: Some(saved.until) };
+        ensure!(self.mode == Mode::Drive && c.p.local_only && c.p.screen
+            && c.p.vessel == crate::settings::Vessel::Local && local.current(self, saved.sequence)
+            && self.engine.device.observe_front_window() == Some((saved.window.pid, saved.window.id)),
+            STALE_ROUTE);
+        self.local_route = Some(local);
+        let source = tokio::time::timeout_at(saved.until.into(),
+            self.agent_observation(false, Some((saved.window.pid, saved.window.id))))
+            .await.context(STALE_ROUTE)??;
+        ensure!(source.window == saved.window && recovery_safe(&source), STALE_ROUTE);
+        let handoff = Handoff::Next {
+            until: Some(saved.until), find: false, editable: false, app: saved.app,
+            pid: saved.window.pid, window: saved.window.id,
+        };
+        self.resume_source = Some(saved.window);
+        let progress = Progress { hops: saved.hops, ..Default::default() };
+        let result = tokio::time::timeout_at(saved.until.into(),
+            Box::pin(self.visit_apps(c, saved.legs, handoff, false, progress)))
+            .await.context(STALE_ROUTE)??;
+        self.update_progress("complete", "Remaining destinations located");
+        Ok(result)
+    }
+}
+
 fn recovery_safe(f: &Frame) -> bool {
     f.source == "Accessibility" && !f.restricted
         && !f.browser_alert && !f.controls_capped && !guard::private_frame(f)
@@ -2126,7 +2246,8 @@ impl Run<'_> {
         let Progress { mut areas, mut hops, mut replans, skipped } = progress;
         let offset = areas.len() + usize::from(skipped.is_some());
         let total = offset + routes.len();
-        let across = total > 1;
+        let resuming = self.local_route.as_ref().and_then(|local| local.until);
+        let across = total > 1 || resuming.is_some();
         let adaptive = routes.iter().any(|r| r.adaptive);
         let expect = routes[0].verb == Verb::Expect;
         let chained = routes[0].after_expect.is_some();
@@ -2141,6 +2262,9 @@ impl Run<'_> {
         while let Some((index, mut route)) = legs.next() {
             let i = offset + index;
             self.ready().await?;
+            if let Some(local) = self.local_route.as_ref().filter(|r| r.until.is_some()) {
+                ensure!(local.current(self, self.start_sequence.wrapping_add(2 * index as u64)), STALE_ROUTE);
+            }
             if recheck {
                 ensure!(self.engine.preferences() == *c.p, "Route settings changed.");
             }
@@ -2195,11 +2319,14 @@ impl Run<'_> {
                     navigation::same_app(app, &frame.window.app),
                     "The launched app changed."
                 );
+                if resuming.is_some() {
+                    ensure!(recovery_safe(&frame), STALE_ROUTE);
+                }
                 if self.resume_source.is_some() {
                     self.resume_source = Some(frame.window.clone());
                 }
                 handoff = Handoff::Next {
-                    until: None,
+                    until: resuming,
                     find: reviewed_apps,
                     editable: reviewed_apps,
                     app,
@@ -2212,6 +2339,8 @@ impl Run<'_> {
             };
             // Keep the nested review and verification state off the voice worker's stack.
             let current_app = route.app;
+            let source = self.local_route.as_ref().filter(|r| r.until.is_none() && recovery_safe(&f))
+                .map(|_| f.window.clone());
             let target = (across && route.role.is_none()).then(|| signature(&route.destination));
             let locating = self.locate_control(c, route, f, hops + manual_steps, across, &mut replans);
             let (area, redirected, steps, manual, skipped_first) = match Box::pin(locating).await? {
@@ -2258,6 +2387,9 @@ impl Run<'_> {
                     (area, redirected, steps, manual, skipped_first)
                 }
             };
+            if let Some(local) = self.local_route.as_ref().filter(|r| r.until.is_some()) {
+                ensure!(local.current(self, self.start_sequence.wrapping_add(2 * (index as u64 + 1))), STALE_ROUTE);
+            }
             hops += steps - manual;
             manual_steps += manual;
             let completed = if redirected { i } else { i + 1 };
@@ -2367,6 +2499,14 @@ impl Run<'_> {
                 answer.push_str(" The last app was checked on arrival only.");
                 result["verified"] = json!(states.len() == total - 1 && states.iter().all(|s| *s == "held"));
                 result["finalCheck"] = json!(states);
+            }
+            if redirected && manual_steps == 0 {
+                if let (Some(app), Some(window)) = (current_app, source) {
+                    if self.offer_route(app, window, hops, legs.map(|(_, leg)| leg).collect()) {
+                        self.route_offered = true;
+                        answer.push_str(" Within 120 seconds, type “Resume app route” to review each unvisited app. I’ll only look for visible controls.");
+                    }
+                }
             }
             result["answer"] = json!(answer);
             return Ok(result);
@@ -2881,6 +3021,8 @@ impl Run<'_> {
                     skipped_first: false,
                 });
             }
+            ensure!(!self.local_route.as_ref().is_some_and(|r| r.until.is_some()),
+                "Destination not visible. Resumed routes never click.");
             ensure!(!self.pause_after_click,
                 "The new target is not visible after the approved click. No further clicks.");
             ensure!(
@@ -3715,4 +3857,39 @@ fn phase167_rechecks_append_to_the_existing_receipt() {
     let mut answer = receipt.to_owned();
     append_recheck(&mut answer, "Notes", "changed");
     assert_eq!(answer, format!("{receipt} Notes changed since arrival."));
+}
+
+#[test]
+fn phase190_expired_offer_and_reserved_resume_grammar() {
+    let mut slot = RouteSlot {
+        generation: 7,
+        offer: Some(RemainingRoute {
+            until: Instant::now(), sequence: 5, settings: String::new(),
+            app: "Notes", window: WindowInfo::default(), hops: LIMIT, legs: Vec::new(),
+        }),
+    };
+    assert!(slot.take().1.is_none());
+    assert!(slot.offer.is_none());
+    assert_eq!(slot.generation, 8);
+    for text in [RESUME, "resume app route.", "Resume the app route", "Resume app routes",
+        "then resume-app-route and click", "Resume\napp route", "RESUME APP ROUTE, then open Notes"] {
+        assert!(resume_request(text), "{text}");
+    }
+    for text in ["Resume app plan", "Resume", "Resume interrupted navigation",
+        "Point to resources for visually impaired users", "Explain how the app routes requests"] {
+        assert!(!resume_request(text), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn phase190_direct_research_consumes_offer_but_keeps_query_as_data() {
+    let (rt, _dir) = crate::engine::local_no_screen_runtime();
+    rt.remaining_route.lock().unwrap().offer = Some(RemainingRoute {
+        until: Instant::now() + Duration::from_secs(120), sequence: 5, settings: String::new(),
+        app: "Notes", window: WindowInfo::default(), hops: 0, legs: Vec::new(),
+    });
+    let offline = rt.preferences().require_network().unwrap_err().to_string();
+    let result = rt.voice_research("how do I resume app routes in Remix", "search", None).await;
+    assert!(rt.remaining_route.lock().unwrap().offer.is_none());
+    assert_eq!(result.unwrap_err().to_string(), offline);
 }

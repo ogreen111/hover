@@ -6090,6 +6090,17 @@ const FOUR_APPS: &str = "Open Calculator, then open Notes, then open Calendar, t
 const RESUME_APPS: &str = "Resume app plan";
 
 #[tokio::test]
+async fn phase190_route_request_leaves_paused_launch_plan_untouched() {
+    let lab = ordered_apps(Device { interrupt_check: Some(3), ..Default::default() });
+    assert!(lab.run(FOUR_APPS).await.is_err());
+    assert!(lab.rt.run("wrong".into(), "Resume app route".into(), Origin::Local).await.is_err());
+    assert_eq!(lab.launches(), 2);
+    let done = lab.rt.run("resume".into(), RESUME_APPS.into(), Origin::Local).await.unwrap();
+    assert_eq!(done["opened"], serde_json::json!(["Calendar", "Preview"]));
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
 async fn phase8_resume_runs_only_the_unstarted_tail() {
     let lab = ordered_apps(Device {
         interrupt_check: Some(3),

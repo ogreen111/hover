@@ -6158,3 +6158,285 @@ async fn expired_skipped_app_check_never_observes() {
     assert!(d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+const REDIRECT_PAIR: &str = "Navigate across apps: find Search in Notes via Tools then find Today in Calendar";
+const RESUME_ROUTE: &str = "Resume app route";
+
+async fn redirect_pair(rt: &Runtime, goal: &str) -> Result<Value> {
+    let (result, ()) = tokio::join!(rt.run("route".into(), goal.into(), Origin::Local), async {
+        let card = pending_review(rt).await;
+        rt.redirect_navigation(&card.nonce, "Help").unwrap();
+        assert!(rt.respond(&card.nonce, true).is_err());
+    });
+    result
+}
+
+#[tokio::test]
+async fn phase190_redirect_offers_only_unvisited_apps_and_reviews_each_once() -> Result<()> {
+    resume_two_apps(false).await
+}
+
+#[tokio::test]
+async fn phase190_missing_second_destination_reports_partial_progress_without_clicks() -> Result<()> {
+    resume_two_apps(true).await
+}
+
+async fn resume_two_apps(missing: bool) -> Result<()> {
+    let notes = app_view("Notes", &["Tools", "Help"]);
+    let d = ControlledDriver::new("macos", notes.clone());
+    *d.front.lock().unwrap() = Some((50, 500));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    device_only_route(&rt);
+    let goal = format!("{REDIRECT_PAIR} then find Zoom in Preview");
+    let result = redirect_pair(&rt, &goal).await?;
+    assert!(result["answer"].as_str().unwrap().contains(RESUME_ROUTE), "{result}");
+    assert_eq!(d.launches(), ["Notes"]);
+    let (value, ()) = tokio::join!(rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local), async {
+        for (index, (app, label)) in [("Calendar", "Today"), ("Preview", "Zoom")].iter().enumerate() {
+            let card = pending_review(&rt).await;
+            assert_eq!(d.launches().len(), index + 1);
+            assert!(card.label.contains(app));
+            assert!(!card.label.contains(label));
+            assert!(d.actions().is_empty());
+            let source = d.steady_frame.lock().unwrap().window.clone();
+            d.launch_queue.lock().unwrap().push_back(LaunchInfo {
+                app: source.app, pid: source.pid, window: source.id as u32, ..Default::default()
+            });
+            let mut frame = if missing && index == 1 {
+                app_view(app, &["Tools", "More", "Show Sidebar"])
+            } else {
+                app_view(app, &[label])
+            };
+            frame.window = sample_window(app, "Fixture", 60 + index as u32, 600 + index as u64);
+            d.front_queue.lock().unwrap().push_back((source.pid, source.id));
+            *d.front.lock().unwrap() = Some((frame.window.pid, frame.window.id));
+            *d.steady_frame.lock().unwrap() = frame;
+            rt.respond(&card.nonce, true).unwrap();
+            assert!(rt.respond(&card.nonce, true).is_err());
+        }
+    });
+    if missing {
+        let error = value.unwrap_err().to_string();
+        assert_eq!(error, "Located 1 of 2 remaining destinations. Apps opened so far stay open. Destination not visible. Resumed routes never click.");
+    } else {
+        let done = value?;
+        assert_eq!(done["appsCompleted"], 2);
+        assert_eq!(done["hops"], 0);
+    }
+    assert!(rt.run("again".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err());
+    assert_eq!(d.launches(), ["Notes", "Calendar", "Preview"]);
+    assert!(d.actions().is_empty());
+    let history = rt.store.history()?;
+    assert!(history.iter().all(|r| r.req_id == "route"));
+    assert!(history.iter().any(|r| r.phase == "review" && r.rect.is_some()));
+    assert!(history.iter().any(|r| r.phase == "point" && r.rect.is_some()));
+    let saved = serde_json::to_string(&history)?.to_lowercase();
+    assert!(!saved.contains("today") && !saved.contains("zoom"));
+    let events = events.lock().unwrap();
+    let markers = |id: &str, phase: &str| events.iter().filter(|(name, v)| {
+        name == "step" && v["req_id"] == id && v["phase"] == phase && v["rect"].is_object()
+    }).count();
+    assert_eq!(markers("route", "review"), 1);
+    assert_eq!(markers("route", "point"), 1);
+    assert_eq!(markers("resume", "point"), if missing { 1 } else { 2 });
+    assert!(rt.store.conversation()?.is_empty());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase190_no_offer_after_interruption_or_unverified_redirect() {
+    for case in ["stop", "deny", "missing", "premature", "tail click", "focus", "permission"] {
+        let d = ControlledDriver::new("macos", app_view("Notes", &["Tools", "Help"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        let mut goal = REDIRECT_PAIR.to_owned();
+        if case == "tail click" { goal.push_str(" via View"); }
+        let (result, ()) = tokio::join!(rt.run("route".into(), goal, Origin::Local), async {
+            let card = pending_review(&rt).await;
+            match case {
+                "stop" => return rt.stop(),
+                "deny" => return rt.respond(&card.nonce, false).unwrap(),
+                "premature" => assert!(rt.run("early".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err()),
+                "focus" => *d.front.lock().unwrap() = Some((51, 501)),
+                "permission" => d.capture_revoked.store(true, SeqCst),
+                _ => {}
+            }
+            rt.redirect_navigation(&card.nonce, if case == "missing" { "Absent" } else { "Help" }).unwrap();
+        });
+        if matches!(case, "stop" | "deny" | "missing") {
+            assert!(result.is_err());
+            let history = rt.store.history().unwrap();
+            assert!(history.iter().any(|r| r.phase == "review" && r.rect.is_some()));
+            assert!(history.iter().any(|r| r.phase == "stopped"));
+        }
+        assert!(!result.is_ok_and(|v| v.to_string().contains(RESUME_ROUTE)), "{case}");
+        *d.front.lock().unwrap() = Some((50, 500));
+        d.capture_revoked.store(false, SeqCst);
+        assert!(rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err(), "{case}");
+        assert_eq!(d.launches(), ["Notes"]);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase190_invalid_or_stale_resume_consumes_the_offer_without_fallback() -> Result<()> {
+    for case in ["stop", "other chat", "escape", "task", "focus", "settings", "permission",
+        "voice", "dictation", "mcp", "question", "mixed", "suffix", "wrong mode", "duplicate id", "edit", "window", "retry"] {
+        let d = ControlledDriver::new("macos", app_view("Notes", &["Tools", "Help"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        assert!(redirect_pair(&rt, REDIRECT_PAIR).await?.to_string().contains(RESUME_ROUTE));
+        let id = if case == "duplicate id" { "route" } else { "resume" }.to_owned();
+        let mut goal = RESUME_ROUTE;
+        let mut origin = Origin::Local;
+        match case {
+            "stop" => rt.stop(),
+            "other chat" => rt.clear_chat(),
+            "window" => d.steady_frame.lock().unwrap().window.title = "Other".into(),
+            "edit" => drop(rt.edit()?),
+            "escape" => { rt.lock.input(true, 100); rt.lock.input(true, 200); }
+            "task" => { let _ = rt.run("other".into(), "Find Help in this window".into(), Origin::Local).await; }
+            "focus" => *d.front.lock().unwrap() = Some((50, 501)),
+            "settings" => rt.prefs.write().unwrap().local_only = false,
+            "permission" => d.capture_revoked.store(true, SeqCst),
+            "voice" => origin = Origin::Voice,
+            "mcp" => origin = Origin::Mcp,
+            "retry" => goal = "Again",
+            "mixed" => goal = "Open Notes then RESUME app route",
+            "suffix" => goal = "Resume app route, then click Help",
+            "wrong mode" => *rt.mode.lock().unwrap() = Mode::DryRun,
+            _ => {}
+        }
+        let result = match case {
+            "dictation" => rt.run_local_voice(id, goal.into()).await,
+            "question" => rt.local_question(id, goal, "", "").await,
+            _ => rt.run(id, goal.into(), origin).await,
+        };
+        assert!(result.is_err(), "{case}: {result:?}");
+        *rt.mode.lock().unwrap() = Mode::Drive;
+        *d.front.lock().unwrap() = Some((50, 500));
+        device_only_route(&rt);
+        d.capture_revoked.store(false, SeqCst);
+        assert!(rt.run("retry".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err());
+        assert_eq!(d.launches(), ["Notes"]);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase190_review_cannot_survive_changes_or_be_reused() -> Result<()> {
+    for case in ["stop", "deny", "focus", "settings", "permission", "dialog", "duplicate", "takeover"] {
+        let d = ControlledDriver::new("macos", app_view("Notes", &["Tools", "Help"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        assert!(redirect_pair(&rt, REDIRECT_PAIR).await?.to_string().contains(RESUME_ROUTE));
+        let (result, ()) = tokio::join!(rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local), async {
+            let card = pending_review(&rt).await;
+            assert!(rt.redirect_navigation(&card.nonce, "Help").is_err());
+            match case {
+                "stop" => return rt.stop(),
+                "focus" => *d.front.lock().unwrap() = Some((51, 501)),
+                "settings" => rt.prefs.write().unwrap().local_only = false,
+                "permission" => d.ax_revoked.store(true, SeqCst),
+                "dialog" => d.dialog.store(true, SeqCst),
+                "duplicate" => assert!(rt.run("other".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err()),
+                "takeover" => {
+                    let runtime = Arc::downgrade(&rt);
+                    *d.on_front.lock().unwrap() = Some(Box::new(move || {
+                        let rt = runtime.upgrade().unwrap();
+                        rt.lock.input(false, 1234);
+                        assert!(rt.resume());
+                    }));
+                }
+                _ => {}
+            }
+            rt.respond(&card.nonce, case != "deny").unwrap();
+        });
+        assert!(result.is_err(), "{case}");
+        assert!(rt.run("retry".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err());
+        assert_eq!(d.launches(), ["Notes"]);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase190_completed_and_redirected_legs_never_replay() -> Result<()> {
+    let d = ControlledDriver::new("macos", app_view("Finder", &["Tools"]));
+    queue_notes(&d);
+    *d.front.lock().unwrap() = Some((50, 500));
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|action, frame| {
+        assert_eq!(action.target.label, "Tools");
+        *frame = app_view("Finder", &["More", "Help"]);
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    device_only_route(&rt);
+    let goal = "Navigate across apps: find Search in Notes then find Downloads in Finder via Tools then More then find Today in Calendar";
+    let (result, ()) = tokio::join!(rt.run("route".into(), goal.into(), Origin::Local), async {
+        let click = pending_review(&rt).await;
+        rt.respond(&click.nonce, true).unwrap();
+        let card = pending_review(&rt).await;
+        rt.redirect_navigation(&card.nonce, "Help").unwrap();
+    });
+    let value = result?;
+    assert_eq!(value["appsCompleted"], 1);
+    assert_eq!(value["hops"], 1);
+    assert!(value.to_string().contains(RESUME_ROUTE), "{value}");
+    let (result, ()) = tokio::join!(rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local), async {
+        let card = pending_review(&rt).await;
+        assert_eq!(card.context, "Calendar");
+        assert_eq!(d.launches(), ["Notes", "Finder"]);
+        assert_eq!(d.actions().len(), 1);
+        d.launch_queue.lock().unwrap().push_back(LaunchInfo {
+            app: "Finder".into(), pid: 50, window: 500, ..Default::default()
+        });
+        *d.steady_frame.lock().unwrap() = app_view("Calendar", &["Today"]);
+        rt.respond(&card.nonce, true).unwrap();
+    });
+    let done = result?;
+    assert_eq!(done["appsCompleted"], 1);
+    assert_eq!(done["hops"], 1);
+    assert_eq!(d.launches(), ["Notes", "Finder", "Calendar"]);
+    assert_eq!(d.actions().len(), 1);
+    let history = rt.store.history()?;
+    assert!(history.iter().any(|r| r.phase == "verified" && r.rect.is_some()
+        && r.message.contains("Tools")));
+    assert!(history.iter().all(|r| r.req_id == "route"));
+    assert!(!serde_json::to_string(&history)?.to_lowercase().contains("today"));
+    assert!(rt.store.conversation()?.is_empty());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase190_no_redirect_preserves_ordinary_task_receipts_and_retry_rules() -> Result<()> {
+    let d = local_pair_driver();
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    device_only_route(&rt);
+    // Search is already visible, so the named intermediate button is unnecessary.
+    let result = rt.run("route".into(), REDIRECT_PAIR.into(), Origin::Local).await?;
+    assert_eq!(result["appsCompleted"], 2);
+    assert!(!result.to_string().contains(RESUME_ROUTE));
+    let history = rt.store.history()?;
+    assert_eq!(history.iter().filter(|r| r.phase == "point" && r.rect.is_some()).count(), 2);
+    assert!(rt.store.conversation()?.is_empty());
+    let retry = rt.run("repeat".into(), "Again".into(), Origin::Local).await;
+    assert!(!retry.is_err_and(|err| err.to_string().contains("already sent input")));
+    assert_eq!(d.launches(), ["Notes", "Calendar"]);
+    assert!(d.actions().is_empty());
+    Ok(())
+}

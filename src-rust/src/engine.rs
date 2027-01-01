@@ -572,6 +572,8 @@ struct Run<'a> {
     typed_local: bool,
     typed_console: bool,
     local_total: bool,
+    local_route: Option<tasks::navigate::LocalRoute>,
+    route_offered: bool,
     pause_after_click: bool,
     resume_source: Option<WindowInfo>,
     skipped_app: Option<&'static str>,
@@ -2011,6 +2013,7 @@ pub struct Runtime {
     pub(crate) answer_health: answers::Health,
     finish_receipt: Mutex<Option<FinishReceipt>>,
     stalled: Mutex<Option<tasks::navigate::RecoveryOffer>>,
+    remaining_route: Arc<Mutex<tasks::navigate::RouteSlot>>,
     interrupted: Arc<Mutex<Option<tasks::navigate::InterruptedRoute>>>,
     chat: Mutex<Chat>,
     pub changed: Notify,
@@ -2061,6 +2064,7 @@ impl Runtime {
             answer_health: Default::default(),
             finish_receipt: Mutex::default(),
             stalled: Mutex::default(),
+            remaining_route: Arc::default(),
             interrupted: Arc::default(),
             chat: Mutex::default(),
             changed: Notify::new(),
@@ -2131,10 +2135,12 @@ impl Runtime {
             .context("Finish the connection change first")
     }
     pub fn edit(&self) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> {
-        self.connection
+        let guard = self.connection
             .clone()
             .try_write_owned()
-            .context("Finish the current task or voice call before switching connections")
+            .context("Finish the current task or voice call before switching connections")?;
+        self.remaining_route.lock().unwrap().take();
+        Ok(guard)
     }
     /// The UI is the only caller. Keep changing modes independent of a live
     /// call, but serialize the decision with the start of each desktop task.
@@ -2172,6 +2178,7 @@ impl Runtime {
         }
         self.interrupted.lock().unwrap().take();
         self.stalled.lock().unwrap().take();
+        self.remaining_route.lock().unwrap().take();
         self.finish_receipt.lock().unwrap().take();
         self.clear_markers();
         self.event("settings", self.snapshot());
@@ -2180,6 +2187,7 @@ impl Runtime {
     pub fn clear_chat(&self) {
         self.interrupted.lock().unwrap().take();
         self.stalled.lock().unwrap().take();
+        self.remaining_route.lock().unwrap().take();
         self.finish_receipt.lock().unwrap().take();
         *self.chat.lock().unwrap() = Chat::default();
     }
@@ -2234,6 +2242,7 @@ impl Runtime {
         self.close_route(None);
         self.interrupted.lock().unwrap().take();
         self.stalled.lock().unwrap().take();
+        self.remaining_route.lock().unwrap().take();
         self.clear_markers();
         self.stop_events.send_replace(());
         self.ui.stop();
@@ -3242,6 +3251,8 @@ impl Runtime {
             typed_local: false,
             typed_console: false,
             local_total: false,
+            local_route: None,
+            route_offered: false,
             pause_after_click: false,
             resume_source: None,
             skipped_app: None,
@@ -3263,6 +3274,8 @@ impl Runtime {
         previous: &str,
         settings: &str,
     ) -> Result<Value> {
+        self.remaining_route.lock().unwrap().take();
+        ensure!(!tasks::navigate::resume_request(question), "Type Resume app route in Hover.");
         ensure!(
             !(receipt_question(question) || finish_continuation(question))
                 || self.finish_receipt.lock().unwrap().is_none(),
@@ -3332,6 +3345,9 @@ impl Runtime {
         entry: Entry,
         call_chat: Option<&Mutex<Chat>>,
     ) -> Result<Value> {
+        // Take before validation so rejected, unrelated and overlapping requests
+        // cannot leave an earlier route available for a later turn.
+        let (generation, remaining) = self.remaining_route.lock().unwrap().take();
         let widget = entry == Entry::Widget;
         let local_voice = matches!(entry, Entry::LocalVoice | Entry::ReviewedFinish(_));
         let chat = if local_voice {
@@ -3345,6 +3361,30 @@ impl Runtime {
             id.len() <= 100 && !id.is_empty() && goal.len() <= 4096 && !goal.trim().is_empty(),
             "Enter a short goal"
         );
+        if direct.is_none() && tasks::navigate::resume_request(&goal) {
+            ensure!(origin == Origin::Local && call_chat.is_none()
+                && entry == Entry::Standard && goal.eq_ignore_ascii_case(tasks::navigate::RESUME),
+                "Type Resume app route by itself in Hover.");
+            let saved = remaining.context("No remaining app route.")?;
+            let stops = self.stop_events.subscribe();
+            let emergency = self.lock.emergencies();
+            let _session = self.session()?;
+            let (mut job, prefs) = self.begin_run(id, origin, None, false, false, false, &stops, emergency)?;
+            let keys = self.secrets();
+            let ctx = Session { http: &self.http, k: &keys, p: &prefs, store: &self.store };
+            self.event("request", json!({"req_id":job.id,"controlTicket":job.ticket.to_string(),
+                "goal":tasks::navigate::RESUME,"desktop":true,"widget":false}));
+            let result = tokio::select! { biased;
+                _ = self.cancelled(job.ticket) => Err(anyhow::anyhow!("Stopped")),
+                result = Box::pin(job.resume_route(&ctx, saved, generation)) => result,
+            };
+            return result.map_err(|err| {
+                let Some((done, total)) = job.progress else { return err };
+                let message = format!("Located {done} of {total} remaining destinations. Apps opened so far stay open. {err}");
+                err.context(message)
+            });
+        }
+        drop(remaining);
         ensure!(!total_comparison(&goal), "In the local console, type “Compare window totals in <App> and <App>”.");
         if direct.is_none() && desktop_pause_request(&goal) {
             self.stalled.lock().unwrap().take_if(|offer| {
@@ -4046,6 +4086,13 @@ impl Runtime {
             && origin != Origin::Mcp;
         job.typed_console = console && !reviewed && typed == goal
             && resumed.is_none() && selected_workflow.is_none();
+        if job.typed_console && !resolved_reply && job.mode == Mode::Drive
+            && p.local_only && p.vessel == crate::settings::Vessel::Local
+        {
+            if let Some(tasks::Task::Navigate(routes)) = &task {
+                job.local_route = tasks::navigate::LocalRoute::start(routes, generation, &p, self.device.permissions());
+            }
+        }
         job.literal_shortcut = first_look.route == "shortcut"
             && typed == goal
             && resumed.is_none()
@@ -4382,6 +4429,15 @@ impl Runtime {
                 }
                 self.event("voice_result", result);
             }
+        }
+        // Only a published continuation owns the remaining labels. Never replay
+        // the interrupted sequence or put its pending legs in chat or workflows.
+        if job.route_offered {
+            let mut chat = self.chat.lock().unwrap();
+            chat.last_goal = None;
+            chat.workflow_ready = false;
+            chat.incomplete_sequence = true;
+            return output;
         }
         if let Some(chat) = chat.filter(|_| !workflow_control) {
             let mut chat = chat.lock().unwrap();
@@ -4779,7 +4835,8 @@ impl Run<'_> {
         if matches!(phase, "changed" | "unverified" | "dispatched") {
             self.workflow_uncertain = true;
         }
-        if !self.local_total {
+        // Keep the original action journal. Resumed legs only publish live markers.
+        if !self.local_total && !self.local_route.as_ref().is_some_and(|r| r.until.is_some()) {
             if let Err(error) = self.engine.store.log(&entry) {
                 // Preserve the sent-input receipt and replay guard even if History is unavailable.
                 if !self.verifying_click || !matches!(phase, "unverified" | "stopped") {

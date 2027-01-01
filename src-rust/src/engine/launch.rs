@@ -330,7 +330,9 @@ impl Run<'_> {
         let review_app = recovery.is_some() || handoff.app_find()
             || matches!(handoff, Handoff::AppWatch(..) | Handoff::LayoutWatch(_));
         if review_app && verdict == Verdict::Allow {
-            verdict = Verdict::Confirm(if recovery.is_some() {
+            verdict = Verdict::Confirm(if recovery.is_some() && self.local_route.is_some() {
+                "Review opening this app to locate a visible control without clicking.".into()
+            } else if recovery.is_some() {
                 "Review opening the next app. Any navigation click needs a separate review.".into()
             } else if matches!(handoff, Handoff::LayoutWatch(_)) {
                 "Review opening the app and watching its layout locally.".into()
@@ -542,11 +544,21 @@ impl Run<'_> {
             ensure!(engine.preferences() == *c.p && engine.lock.sequence() == recovery_sequence,
                 "The resumed route changed.");
         }
+        let local_resume = self.local_route.as_ref().filter(|r| r.until.is_some());
+        let continuation = local_resume.map(|route| {
+            (engine.remaining_route.clone(), route.generation, engine.device.permissions())
+        });
+        if let Some(route) = local_resume {
+            let (done, _) = self.progress.context("Missing resumed route progress.")?;
+            ensure!(recovery.is_some() && !web && until == route.until && c.p.local_only
+                && recovery_sequence == self.start_sequence.wrapping_add(2 * (done as u64 + 1))
+                && route.current(self, recovery_sequence), "The resumed route changed.");
+        }
         if review_app {
             self.check_drive_mode()?;
             let prefs = engine.prefs.read().unwrap();
             ensure!(
-                reviewed && prefs.screen && !prefs.local_only,
+                reviewed && prefs.screen && (!prefs.local_only || local_resume.is_some()),
                 "App navigation stopped."
             );
         }
@@ -579,6 +591,13 @@ impl Run<'_> {
             }
             if let Some(deadline) = until {
                 ensure!(Instant::now() < deadline, "Watch expired before launch.");
+            }
+            if let Some((slot, generation, expected)) = continuation {
+                ensure!(dev.drive_ready() && dev.permissions() == expected
+                    && slot.lock().unwrap().generation == generation
+                    && lock.live(ticket) && lock.sequence() == recovery_sequence
+                    && until.is_some_and(|deadline| Instant::now() < deadline),
+                    "The resumed route changed.");
             }
             match destination {
                 Destination::Url(url) if post_browser.is_some() => dev.open_post(&url, browser),
