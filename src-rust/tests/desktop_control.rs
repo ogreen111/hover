@@ -1028,6 +1028,78 @@ async fn phase4_visual_pointing_requires_two_matching_safe_ocr_observations() {
 }
 
 #[tokio::test]
+async fn phase217_plain_point_requires_a_fresh_unique_native_pair() {
+    for case in [
+        "settled", "stable", "moving", "duplicate", "late duplicate", "role",
+        "document", "source", "window", "protected", "partial", "alert", "stop", "pid zero",
+        "offscreen", "vanished", "editable", "restricted",
+    ] {
+        let mut first = Frame {
+            window: sample_window("Notes", "Report", 91, 910),
+            targets: vec![button("el_001", "Export", 100., 100.)],
+            source: "Accessibility".into(),
+            ..Default::default()
+        };
+        if case == "pid zero" {
+            first.window.pid = 0;
+        }
+        let mut last = first.clone();
+        let mut frames = VecDeque::from([Ok(first)]);
+        if matches!(case, "settled" | "moving" | "late duplicate") {
+            last.targets[0].rect.x = 900.;
+            frames.push_back(Ok(last.clone()));
+        }
+        match case {
+            "moving" => last.targets[0].rect.x = 500.,
+            "duplicate" | "late duplicate" => last.targets.push(button("el_002", "Export", 400., 100.)),
+            "role" => last.targets[0].role = "AXLink".into(),
+            "offscreen" => last.targets[0].rect.x = 1300.,
+            "vanished" => last.targets.clear(),
+            "editable" => last.targets[0].editable = true,
+            "restricted" => last.restricted = true,
+            "document" => last.document = Some(last.window.bounds),
+            "source" => last.source = "Accessibility + Vision".into(),
+            "window" => last.window.id += 1,
+            "protected" => last.targets[0].protected = true,
+            "partial" => last.controls_capped = true,
+            "alert" => last.browser_alert = true,
+            _ => {}
+        }
+        let driver = ControlledDriver::new("macos", last);
+        *driver.observe_queue.lock().unwrap() = frames;
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let weak = Arc::downgrade(&rt);
+        *driver.on_read.lock().unwrap() = Some(Box::new(move || {
+            if count.fetch_add(1, SeqCst) == 1 && case == "stop" {
+                weak.upgrade().unwrap().stop();
+            }
+        }));
+        let result = rt.run(case.into(), "Point to Export".into(), Origin::Local).await;
+        let points: Vec<_> = events.lock().unwrap().iter()
+            .filter(|(kind, v)| kind == "step" && v["phase"] == "point")
+            .map(|(_, v)| v["rect"]["x"].as_f64().unwrap())
+            .collect();
+        if matches!(case, "settled" | "stable" | "pid zero") {
+            assert_eq!(result.unwrap()["verified"], true, "{case}");
+            assert_eq!(points, [if case == "settled" { 900. } else { 100. }], "{case}");
+        } else {
+            assert!(result.is_err() && points.is_empty(), "{case}: {result:?}");
+        }
+        let expected = match case {
+            "pid zero" => 1,
+            "settled" | "moving" | "late duplicate" => 3,
+            _ => 2,
+        };
+        assert_eq!(reads.load(SeqCst), expected, "{case}");
+        assert!(driver.actions().is_empty() && driver.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn exact_local_pointing_refuses_ambiguous_truncated_private_injected_and_mcp() {
     let mut dup = Frame {
         window: sample_window("Google Chrome", "List", 93, 930),
@@ -1663,7 +1735,14 @@ async fn recovery_memory_is_opt_in_local_and_uses_only_confirmed_visual_matches(
     );
     let mut native = frame.clone();
     native.targets[0].role = "AXButton".into();
-    driver.observe_queue.lock().unwrap().push_back(Ok(native));
+    // A single native read followed by OCR must not teach a native success.
+    driver.observe_queue.lock().unwrap().push_back(Ok(native.clone()));
+    assert!(run("Point to Export", Origin::Local).await.is_err());
+    assert_eq!(
+        run("/recovery", Origin::Local).await.unwrap()["scores"],
+        serde_json::json!([])
+    );
+    driver.observe_queue.lock().unwrap().extend([Ok(native.clone()), Ok(native)]);
     assert_eq!(
         run("Point to Export", Origin::Local).await.unwrap()["verified"],
         true

@@ -951,16 +951,18 @@ impl Run<'_> {
                 synonym.is_none() || (first.is_none() && pieces.is_none()),
                 "The matching control changed. Nothing clicked."
             );
-            if let Some((rect, ref role)) = confirming {
+            if let Some((rect, role, source, document)) = &mut confirming {
                 let candidates = step.click_candidates(&f)?;
                 let [target] = candidates.as_slice() else {
                     bail!("The control changed during verification. Nothing clicked.");
                 };
                 ensure!(
-                    &target.role == role && target.is_button_or_link(),
+                    target.role == *role
+                        && target.is_button_or_link()
+                        && (direction.is_some() || (f.source == *source && f.document == *document)),
                     "The control changed during verification. Nothing clicked."
                 );
-                if target.rect == rect {
+                if target.rect == *rect {
                     break f;
                 }
                 ensure!(
@@ -968,7 +970,7 @@ impl Run<'_> {
                     "The control is still moving. Nothing clicked."
                 );
                 repositioned = true;
-                confirming = Some((target.rect, target.role.clone()));
+                *rect = target.rect;
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -1015,7 +1017,7 @@ impl Run<'_> {
             }
             // An existing label always goes through the ordinary control checks.
             if first.is_some() || f.window.pid == 0 {
-                if direction.is_some() {
+                if f.window.pid != 0 {
                     let candidates = step.click_candidates(&f)?;
                     let [target] = candidates.as_slice() else {
                         bail!("The label is ambiguous. Nothing clicked.")
@@ -1024,7 +1026,9 @@ impl Run<'_> {
                         target.is_button_or_link(),
                         "The label isn't a control. Nothing clicked."
                     );
-                    confirming = Some((target.rect, target.role.clone()));
+                    confirming = Some((
+                        target.rect, target.role.clone(), f.source.clone(), f.document,
+                    ));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
