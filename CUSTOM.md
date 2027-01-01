@@ -1185,3 +1185,7 @@ In Mac Safety mode with Device only and the local planner enabled, type **Naviga
 After finding the last destination, Hover asks separately before reading each eligible earlier window once through Accessibility. Rechecks never switch apps, click, capture images or use a provider. Cancel to stop. Each earlier app needs one visible window that still matches the original window. The last destination is checked on arrival only.
 
 The receipt lists earlier apps in route order. **Held** means the indexed view stayed identical and the control was unique. **Changed** includes a missing, moved or duplicated control and other content changes. **Unavailable** means Hover lacked safe evidence, including a restricted or incomplete view or a read taking longer than 300 ms. Only a full set of held results verifies the route. Checks happen in sequence, so an app can still change after its check. Voice, browsers, skip and recovery are outside this mode.
+
+### Phase 168 — Your turn
+
+When you choose **I’ll do this step** during typed Mac Safety navigation, the card can show where Hover last saw the control. Check its position in the original window before acting because the layout may have changed. After **Resume navigation**, Hover compares its usual observations and reports whether a new control stayed visible, the view stayed the same or it couldn’t verify a change. Neither the location nor the progress note confirms your click or the app’s response.

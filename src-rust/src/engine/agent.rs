@@ -3209,7 +3209,11 @@ impl Run<'_> {
                 ensure!(self.pause_after_click || matches!(reply, ReviewReply::Approve), "Approval required");
                 deadline
             } else {
-                self.review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)))
+                let area = (steerable && self.typed_console && self.mode == Mode::Drive
+                    && !c.p.local_only && self.engine.device.supports().platform == "macos"
+                    && f.source == "Accessibility" && rect.valid() && f.window.bounds.contains(rect.center()))
+                    .then(|| explicit::position(f.window.bounds, rect));
+                self.review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)), area)
                     .await?
             };
             if let Some(peer) = &mut self.peer {

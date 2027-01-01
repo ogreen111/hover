@@ -5853,3 +5853,108 @@ async fn phase167_standard_arrival_and_text_only_peer_compare_equivalent_ax_cont
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn phase168_takeover_uses_only_historical_guidance_and_no_new_read() {
+    for case in ["stable", "device", "transient", "cancel", "stop"] {
+        let d = ControlledDriver::new("macos", view(&["More"]));
+        *d.front.lock().unwrap() = Some((50,500));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        if case == "device" { device_only_route(&rt); }
+        let (result, ()) = tokio::join!(rt.run("manual".into(), GOAL.into(), Origin::Local), async {
+            let original = pending_review(&rt).await;
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counter = reads.clone();
+            *d.on_read.lock().unwrap() = Some(Box::new(move || { counter.fetch_add(1, SeqCst); }));
+            let at = events.lock().unwrap().len();
+            rt.take_over_navigation(&original.nonce).unwrap();
+            let manual = rt.card().unwrap();
+            assert_eq!(manual.reason.contains("Last seen in the top left"), case != "device");
+            assert_ne!(manual.nonce, original.nonce);
+            assert_eq!(manual.expires, original.expires);
+            assert!(rt.respond(&original.nonce, true).is_err());
+            assert!(rt.respond(&manual.nonce, true).is_err());
+            assert!(rt.resume_navigation(&original.nonce).is_err());
+            {
+                let log = events.lock().unwrap();
+                let handoff = &log[at..];
+                assert_eq!(handoff[0].0, "dismiss");
+                assert_eq!(handoff[0].1["nonce"], original.nonce);
+                assert_eq!(handoff.last().unwrap().1["nonce"], manual.nonce);
+                assert!(handoff.iter().all(|(kind, _)| matches!(kind.as_str(), "dismiss" | "plan_progress" | "review")));
+            }
+            assert_eq!(reads.load(SeqCst), 0);
+            match case {
+                "cancel" => rt.respond(&manual.nonce, false).unwrap(),
+                "stop" => rt.stop(),
+                _ => {
+                    if case == "transient" {
+                        d.observe_queue.lock().unwrap().push_back(Ok(view(&["Temporary"])));
+                    }
+                    *d.steady_frame.lock().unwrap() = view(&["Preferences"]);
+                    rt.resume_navigation(&manual.nonce).unwrap();
+                }
+            }
+            assert!(rt.resume_navigation(&manual.nonce).is_err());
+        });
+        if matches!(case, "cancel" | "stop") {
+            assert!(result.is_err());
+        } else {
+            let v = result.unwrap();
+            let answer = v["answer"].as_str().unwrap();
+            assert!(answer.contains(if case == "transient" { "couldn't verify" } else { "visible in two checks" }), "{answer}");
+            assert_eq!(v["manualSteps"], 1);
+            assert_eq!(v["hops"], 0);
+        }
+        assert!(rt.card().is_none() && d.actions().is_empty());
+        assert_eq!(d.pixel_reads.load(SeqCst), 0);
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase168_unchanged_stops_and_new_disclosure_needs_separate_approval() {
+    let error = manual_navigation("unchanged").await.unwrap_err().to_string();
+    assert!(error.starts_with("No change seen"));
+    assert!(error.ends_with("Navigation limit or repeated view. No further clicks."));
+    let v = manual_navigation("next").await.unwrap();
+    assert_eq!(v["manualSteps"], 1);
+    assert_eq!(v["hops"], 1);
+    assert!(v["answer"].as_str().unwrap().contains("visible in two checks"));
+}
+
+#[tokio::test]
+async fn phase168_later_hover_stop_keeps_the_repeat_and_limit_reason() {
+    for clicks in [4, 1] {
+        let d = ControlledDriver::new("macos", view(&["More"]));
+        *d.front.lock().unwrap() = Some((50,500));
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+            *f = match a.target.label.as_str() {
+                "Show sidebar" if clicks == 1 => view(&["More"]),
+                "Show sidebar" => view(&["Show more"]),
+                "Show more" => view(&["Open menu"]),
+                "Open menu" => view(&["All tools"]),
+                "All tools" => view(&["More options"]),
+                _ => panic!("unexpected click"),
+            };
+        }));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let (result, ()) = tokio::join!(rt.run("manual".into(), GOAL.into(), Origin::Local), async {
+            let first = pending_review(&rt).await;
+            rt.take_over_navigation(&first.nonce).unwrap();
+            let manual = rt.card().unwrap();
+            d.observe_queue.lock().unwrap().push_back(Ok(view(&["Temporary"])));
+            *d.steady_frame.lock().unwrap() = view(&["Show sidebar"]);
+            rt.resume_navigation(&manual.nonce).unwrap();
+            for _ in 0..clicks {
+                let next = pending_review(&rt).await;
+                rt.respond(&next.nonce, true).unwrap();
+            }
+        });
+        assert_eq!(d.actions().len(), clicks);
+        assert_eq!(brain.call_count(), 0);
+        assert_eq!(result.unwrap_err().to_string(), "Navigation limit or repeated view. No further clicks.");
+    }
+}

@@ -1670,6 +1670,15 @@ fn append_recheck(answer: &mut String, app: &str, state: &str) {
     answer.push_str(&format!(" {app} {detail}."));
 }
 
+const MANUAL_UNKNOWN: &str = "I couldn't verify a change after your step.";
+const MANUAL_UNCHANGED: &str = "No change seen after your step. No click sent.";
+const MANUAL_NEW: &str = "A new control was visible in two checks after your step.";
+
+// This evidence is descriptive only. The normal route still chooses and reviews the next step.
+fn manual_observation(f: &Frame) -> Option<String> {
+    (checkable(f) && !loading(f)).then(|| signature((f.identity(), &f.scene_signals)))
+}
+
 enum Outcome {
     Stalled(WindowInfo, Stall),
     Located {
@@ -1677,6 +1686,7 @@ enum Outcome {
         redirected: bool,
         steps: usize,
         manual: usize,
+        manual_note: Option<&'static str>,
         skipped_first: bool,
         proof: Option<LegProof>,
     },
@@ -1970,6 +1980,7 @@ impl Run<'_> {
         let two_clicks = routes[0].click_expected;
         let discover = routes[0].verb == Verb::Discover;
         let mut manual_steps = 0;
+        let mut last_manual_note = None;
         let apps: Vec<_> = routes.iter().filter_map(|route| route.app).collect();
         let recheck = routes[0].recheck;
         let mut proofs = Vec::new();
@@ -2083,9 +2094,11 @@ impl Run<'_> {
                     redirected,
                     steps,
                     manual,
+                    manual_note,
                     skipped_first,
                     proof,
                 } => {
+                    if manual_note.is_some() { last_manual_note = manual_note; }
                     if recheck { proofs.push(proof); }
                     (area, redirected, steps, manual, skipped_first)
                 }
@@ -2177,6 +2190,10 @@ impl Run<'_> {
                 result["manualSteps"] = json!(manual_steps);
                 let noun = if manual_steps == 1 { "step" } else { "steps" };
                 answer.push_str(&format!(" You took over {manual_steps} {noun}."));
+                if let Some(note) = last_manual_note {
+                    answer.push(' ');
+                    answer.push_str(note);
+                }
             }
             if recheck && !redirected {
                 let mut sequence = self.engine.lock.sequence();
@@ -2282,6 +2299,7 @@ impl Run<'_> {
                 proof: None,
                 steps: clicks,
                 manual: 0,
+                manual_note: None,
                 skipped_first,
             });
         }
@@ -2426,6 +2444,8 @@ impl Run<'_> {
         let mut redirected = false;
         let mut used = Vec::new();
         let mut manual = 0;
+        let mut manual_before = None;
+        let mut manual_note = None;
         let mut next_named = 0;
         let mut visited = Vec::new();
         let mut prior_labels = Vec::new();
@@ -2437,6 +2457,7 @@ impl Run<'_> {
             );
             check(&f, &pin)?;
             let mut stable = false;
+            let mut manual_pair = manual_before.as_ref().and_then(|_| manual_observation(&f));
             // Only the destination can finish early. A partially loaded list of
             // intermediate buttons must not trigger an earlier click review.
             let is_destination = |t: &Target| {
@@ -2496,6 +2517,9 @@ impl Run<'_> {
                         destination_only = true;
                     }
                     check(&fresh, &pin)?;
+                    if manual_pair.is_some() && manual_pair != manual_observation(&fresh) {
+                        manual_pair = None;
+                    }
                     let pending = loading(&fresh);
                     // Use only the existing bounded reads. One interruption
                     // or changing scene rules out the skip-only offer.
@@ -2530,6 +2554,9 @@ impl Run<'_> {
                     self.report(used.len(), LIMIT + 1, "recovering", message);
                 }
             }
+            if manual_before.is_some() && !stable {
+                self.update_progress("stopped", MANUAL_UNKNOWN);
+            }
             ensure!(stable || skip_loading, CHANGING);
             ensure!(
                 !destination_only || has_destination(&f),
@@ -2546,6 +2573,21 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            let just_resumed = manual_before.is_some();
+            if let Some(before) = manual_before.take() {
+                let note = if manual_pair.is_none() {
+                    MANUAL_UNKNOWN
+                } else if Some(before) == manual_pair {
+                    MANUAL_UNCHANGED
+                } else if f.targets.iter().any(|t| t.is_button_or_link()
+                    && visible(&f, t) && !prior_labels.contains(&name(t))) {
+                    MANUAL_NEW
+                } else {
+                    MANUAL_UNKNOWN
+                };
+                self.update_progress("running", note);
+                manual_note = Some(note);
+            }
             if !stable {
                 return Ok(Outcome::Stalled(f.window, Stall::Loading));
             }
@@ -2680,6 +2722,7 @@ impl Run<'_> {
                         && self.safe_finish_frame(&f).is_ok()).then(|| LegProof::new(&f, target)),
                     steps: used.len(),
                     manual,
+                    manual_note,
                     skipped_first: false,
                 });
             }
@@ -2711,10 +2754,16 @@ impl Run<'_> {
                 !across || prior + used.len() < LIMIT,
                 "Reached the shared five-click limit across apps."
             );
-            ensure!(
-                used.len() < LIMIT && !visited.contains(&f.content_identity()),
-                "Navigation limit or repeated view. No further clicks."
-            );
+            if used.len() >= LIMIT || visited.contains(&f.content_identity()) {
+                const STOP: &str = "Navigation limit or repeated view. No further clicks.";
+                // Keep the last manual note for the receipt, but never attach it to a later click.
+                if just_resumed {
+                    if let Some(note @ (MANUAL_UNCHANGED | MANUAL_UNKNOWN)) = manual_note {
+                        bail!("{note} {STOP}");
+                    }
+                }
+                bail!(STOP);
+            }
             visited.push(f.content_identity());
             // An extra disclosure consumes a click, never a named waypoint.
             // Even an unusable exact match must go through the strict checks below.
@@ -2916,6 +2965,8 @@ impl Run<'_> {
             used.push(label);
             let after = if taken_over {
                 manual += 1;
+                manual_before = manual_observation(&f);
+                manual_note = Some(MANUAL_UNKNOWN);
                 self.update_progress("running", "Checking what changed after your step");
                 self.check_drive_mode()?;
                 ensure!(

@@ -578,3 +578,14 @@ test('Phase 162 console sends once and retires the pinned offer on teardown', as
     assert.deepEqual(calls.splice(0), [['steer_route', { id: 'a', revision: 'r', settings: 'local', goal: 'General' }]])
   }
 })
+
+test('Manual guidance stays on the replacement card and cannot approve a step', () => {
+  const ui = reviewUI()
+  const reason = 'Your turn. Last seen in the top left. Check the same window before you act, then select Resume navigation.'
+  ui.displayReview({ ...manual, reason })
+  assert.equal(ui.$('#reason').textContent, reason)
+  assert.equal(ui.$('[data-action="approve"]').hidden, true)
+  assert.equal(ui.$('[data-action="resume-navigation"]').hidden, false)
+  ui.displayReview({ ...navigation, nonce: 'next' })
+  assert.equal(ui.$('#reason').textContent, navigation.reason)
+})

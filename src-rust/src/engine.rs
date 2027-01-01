@@ -407,7 +407,7 @@ enum ReviewKind {
     Standard,
     VoiceNavigation,
     FindLaunch,
-    Navigation,
+    Navigation(Option<&'static str>),
     PausableNavigation,
     Manual,
 }
@@ -430,7 +430,7 @@ impl Pending {
         }
         if matches!(
             self.kind,
-            ReviewKind::Navigation | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
+            ReviewKind::Navigation(_) | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
         ) {
             payload["steerable"] = Value::Bool(true);
             if self.kind == ReviewKind::PausableNavigation {
@@ -2228,7 +2228,7 @@ impl Runtime {
             ensure!(
                 matches!(
                     item.kind,
-                    ReviewKind::Navigation | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
+                    ReviewKind::Navigation(_) | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
                 ) && item.card.nonce == nonce
                     && Instant::now() < item.deadline
                     && self.lock.belongs(item.ticket)
@@ -2236,6 +2236,13 @@ impl Runtime {
                     && !item.answer.is_closed(),
                 "This navigation step is no longer available."
             );
+            // The review may be 45 seconds old. Never redraw its outline as a live target.
+            item.card.reason = match item.kind {
+                ReviewKind::Navigation(Some(area)) => format!(
+                    "Your turn. Last seen in the {area}. Check the same window before you act, then select Resume navigation."
+                ),
+                _ => "Do this step in the same window, then select Resume navigation.".into(),
+            };
             item.kind = ReviewKind::Manual;
             item.card.nonce = Uuid::new_v4().to_string();
             (item.payload(), item.progress)
@@ -2409,7 +2416,7 @@ impl Runtime {
             ReviewReply::Redirect(_) => ensure!(
                 matches!(
                     item.kind,
-                    ReviewKind::Navigation | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
+                    ReviewKind::Navigation(_) | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
                 ),
                 "This action cannot be redirected."
             ),
@@ -5071,15 +5078,16 @@ impl Run<'_> {
         }
     }
     async fn review(&self, card: Review) -> Result<Instant> {
-        self.review_with_redirect(card, None).await
+        self.review_with_redirect(card, None, None).await
     }
     async fn review_with_redirect(
         &self,
         card: Review,
         navigation_window: Option<(u32, u64)>,
+        area: Option<&'static str>,
     ) -> Result<Instant> {
         let kind = match (navigation_window.is_some(), self.origin) {
-            (true, Origin::Local) => ReviewKind::Navigation,
+            (true, Origin::Local) => ReviewKind::Navigation(area),
             (true, Origin::Voice) => ReviewKind::VoiceNavigation,
             _ => ReviewKind::Standard,
         };

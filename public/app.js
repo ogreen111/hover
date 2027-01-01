@@ -1909,7 +1909,7 @@ function displayReview(card) {
     /^(Type in |Drag |Create item · |Open results · )/.test(card.details)
   expand(!!card.details && showDetails)
   $('#reason').textContent = manual
-    ? 'Do this step in the same window, then select Resume navigation.'
+    ? plain(card.reason || 'Do this step in the same window, then select Resume navigation.')
     : plain(card.reason)
   const score = $('#risk-score')
   if (manual) score.textContent = ''
