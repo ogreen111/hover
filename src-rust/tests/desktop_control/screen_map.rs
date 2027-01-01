@@ -6439,21 +6439,24 @@ async fn phase153_stop_or_focus_loss_during_warmup_never_captures() {
         let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
         watch_voice_settings(&rt);
         rt.prefs.write().unwrap().pixels = true;
-        let (result, ()) = tokio::join!(
-            rt.run("warmup".into(), POINT_VISUALLY.into(), Origin::Local),
-            async {
-                tokio::time::timeout(std::time::Duration::from_secs(3), warming)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                if stop {
-                    rt.stop();
-                } else {
-                    *d.front.lock().unwrap() = Some((50, 501));
-                }
-                release.send(()).unwrap();
-            }
-        );
+        let run = rt.run("warmup".into(), POINT_VISUALLY.into(), Origin::Local);
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("finished before preparation {result:?}"),
+            ready = tokio::time::timeout(std::time::Duration::from_secs(3), warming) => ready.unwrap().unwrap(),
+        }
+        let result = if stop {
+            rt.stop();
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+            stopped
+        } else {
+            *d.front.lock().unwrap() = Some((50, 501));
+            release.send(()).unwrap();
+            run.await
+        };
         let error = result.unwrap_err().to_string();
         assert!(
             error.contains(if stop { "Stopped" } else { "window changed" }),
@@ -7060,4 +7063,164 @@ async fn phase159_stale_second_native_read_cannot_point() {
         .iter()
         .any(|(k, _)| k == "icon_point"));
     assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn phase160_opt_in_primes_once_and_stop_releases_waiter() -> Result<()> {
+    let d = marker_driver(scene("Fixture", &[("AXButton", "Refresh", 200., 120.)]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    watch_voice_settings(&rt);
+    let conn = reflexdesk::connections::Connections::new(false);
+    let save = |pixels| {
+        let mut p = rt.preferences();
+        let expected = reflexdesk::model::signature(&p);
+        p.pixels = pixels;
+        conn.handle(
+            &rt,
+            "prefs",
+            serde_json::json!({"expected":expected,"draft":p}),
+        )
+    };
+    let (started, mut warming) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    *d.on_warmup.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        let _ = blocked.recv_timeout(std::time::Duration::from_secs(5));
+    }));
+    save(false).await?;
+    *rt.mode.lock().unwrap() = Mode::Guide;
+    save(true).await?;
+    save(false).await?;
+    *rt.mode.lock().unwrap() = Mode::Drive;
+    d.capture_revoked.store(true, SeqCst);
+    save(true).await?;
+    save(false).await?;
+    assert!(warming.try_recv().is_err());
+    assert_eq!(d.warmups.load(SeqCst), 0);
+    d.capture_revoked.store(false, SeqCst);
+    save(true).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), warming).await??;
+    assert!(d.hit_checks.lock().unwrap().is_empty());
+    d.button_reads
+        .lock()
+        .unwrap()
+        .extend([vec![visual_button(200.)], vec![visual_button(200.)]]);
+    let run = rt.run("cold".into(), POINT_VISUALLY.into(), Origin::Local);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("finished before preparation {result:?}"),
+        _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while d.focus_calls.load(SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }) => {}
+    }
+    assert_eq!(d.focus_calls.load(SeqCst), 1);
+    rt.stop();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), run).await?;
+    assert!(result.unwrap_err().to_string().contains("Stopped"));
+    assert_eq!(d.button_reads.lock().unwrap().len(), 2);
+    assert!(d.hit_checks.lock().unwrap().is_empty());
+    release.send(())?;
+    rt.run("retry".into(), POINT_VISUALLY.into(), Origin::Local)
+        .await?;
+    assert_eq!(d.hit_checks.lock().unwrap().len(), 2);
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == "icon_point")
+            .count(),
+        1
+    );
+    assert_eq!(d.warmups.load(SeqCst), 1);
+    assert_marker_privacy(&d, &brain, &events);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase160_prime_on_last_setting_drive_or_interactive_reveal() -> Result<()> {
+    for case in ["drive", "local only", "restart", "grant"] {
+        let d = marker_driver(scene("Fixture", &[]));
+        let brain = ScriptedBrain::new(vec![]);
+        let dir = tempfile::tempdir()?;
+        let p = Prefs {
+            onboarded: true,
+            screen: true,
+            pixels: true,
+            local_only: case != "local only",
+            vessel: Vessel::Local,
+            voice: reflexdesk::settings::Speech::Text,
+            control_mode: Mode::Drive,
+            reflex: false,
+            ..Default::default()
+        };
+        let keys = Keys::default();
+        reflexdesk::settings::save_prefs(dir.path(), &p, &keys)?;
+        let saved = reflexdesk::settings::load_prefs(dir.path(), &keys);
+        let events = EventLog::default();
+        let sink = events.clone();
+        let rt = Runtime::new(
+            dir.path().to_owned(),
+            d.clone(),
+            keys,
+            saved,
+            brain.clone(),
+            Arc::new(move |k, v| sink.lock().unwrap().push((k.to_owned(), v))),
+        )?;
+        *rt.mode.lock().unwrap() = rt.preferences().control_mode;
+        let (started, warming) = tokio::sync::oneshot::channel();
+        *d.on_warmup.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+        }));
+        let conn = reflexdesk::connections::Connections::new(false);
+        let save = |p: Prefs| {
+            let expected = reflexdesk::model::signature(&rt.preferences());
+            conn.handle(
+                &rt,
+                "prefs",
+                serde_json::json!({"expected":expected,"draft":p}),
+            )
+        };
+        // An unrelated save with previously enabled pixels is not an opt-in.
+        save(rt.preferences()).await?;
+        assert_eq!(d.warmups.load(SeqCst), 0);
+        match case {
+            "drive" => {
+                rt.select_mode(Mode::Guide, false)?;
+                rt.prime_button_vision();
+                assert_eq!(d.warmups.load(SeqCst), 0);
+                rt.select_mode(Mode::Drive, false)?;
+            }
+            "local only" => {
+                rt.prime_button_vision();
+                assert_eq!(d.warmups.load(SeqCst), 0);
+                let mut p = rt.preferences();
+                p.local_only = true;
+                save(p).await?;
+            }
+            _ => {
+                if case == "grant" {
+                    d.capture_revoked.store(true, SeqCst);
+                    rt.prime_button_vision();
+                    d.capture_revoked.store(false, SeqCst);
+                }
+                let ticket = rt.lock.begin().unwrap();
+                rt.prime_button_vision();
+                rt.lock.finish(ticket);
+                assert_eq!(d.warmups.load(SeqCst), 0);
+                rt.prime_button_vision();
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), warming).await??;
+        rt.prime_button_vision();
+        assert_eq!(d.warmups.load(SeqCst), 1);
+        assert_eq!(d.focus_calls.load(SeqCst), 0);
+        assert_eq!(d.pixel_reads.load(SeqCst), 0);
+        assert!(d.hit_checks.lock().unwrap().is_empty());
+        assert_marker_privacy(&d, &brain, &events);
+    }
+    Ok(())
 }

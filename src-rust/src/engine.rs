@@ -1946,6 +1946,7 @@ pub struct Runtime {
     chat: Mutex<Chat>,
     pub changed: Notify,
     active: Mutex<Option<u64>>,
+    button_vision: std::sync::OnceLock<tokio::sync::watch::Receiver<()>>,
     stop_events: tokio::sync::watch::Sender<()>,
     pub web_alert: Mutex<Option<(Instant, String)>>,
     pub results: Mutex<crate::research::Results>,
@@ -1993,6 +1994,7 @@ impl Runtime {
             chat: Mutex::default(),
             changed: Notify::new(),
             active: Mutex::new(None),
+            button_vision: Default::default(),
             stop_events: tokio::sync::watch::channel(()).0,
             web_alert: Mutex::new(None),
             results: Mutex::default(),
@@ -2071,6 +2073,7 @@ impl Runtime {
             .clone()
             .try_read_owned()
             .context("Finish the connection change first")?;
+        let entered_drive;
         {
             let mut active_mode = self.mode.lock().unwrap();
             ensure!(
@@ -2090,7 +2093,11 @@ impl Runtime {
                 crate::settings::save_prefs(&self.dir, &next, &self.secrets())?;
                 *saved = next;
             }
+            entered_drive = *active_mode != Mode::Drive && mode == Mode::Drive;
             *active_mode = mode;
+        }
+        if entered_drive {
+            self.prime_button_vision();
         }
         self.interrupted.lock().unwrap().take();
         self.finish_receipt.lock().unwrap().take();
@@ -6942,6 +6949,80 @@ fn local_no_screen_runtime() -> (Runtime, tempfile::TempDir) {
     .unwrap();
     *rt.mode.lock().unwrap() = Mode::Drive;
     (rt, dir)
+}
+
+#[test]
+fn phase160_only_eligible_events_schedule_button_vision() -> Result<()> {
+    struct Fixture(bool);
+    impl DesktopDriver for Fixture {
+        fn supports(&self) -> platform::Capabilities {
+            platform::Capabilities {
+                platform: "macos",
+                ..platform::Capabilities::everything()
+            }
+        }
+        fn permissions(&self) -> Permissions {
+            Permissions {
+                capture: self.0,
+                ..Default::default()
+            }
+        }
+        fn permissions_page(&self, _: &str) -> Result<()> {
+            panic!("unexpected grant")
+        }
+        fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+            panic!("unexpected monitor")
+        }
+        fn observe(&self, _: bool) -> Result<Frame> {
+            panic!("unexpected capture")
+        }
+        fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+            panic!("unexpected input")
+        }
+    }
+
+    // The slot is published synchronously. A worker counter could still be
+    // zero after an unintended submission if the worker hasn't run yet.
+    let executor = tokio::runtime::Builder::new_current_thread().build()?;
+    for trigger in ["reveal", "drive", "settings"] {
+        let (mut rt, _dir) = local_no_screen_runtime();
+        rt.device = Arc::new(Fixture(true));
+        rt.prefs.write().unwrap().pixels = true;
+        rt.prime_button_vision();
+        assert!(rt.button_vision.get().is_none(), "no runtime");
+        let _entered = executor.enter();
+        let connections = crate::connections::Connections::new(false);
+        connections.write(&rt, rt.preferences())?;
+        assert!(rt.button_vision.get().is_none(), "unchanged save");
+        let ticket = rt.lock.begin().unwrap();
+        rt.prime_button_vision();
+        rt.lock.finish(ticket);
+        assert!(rt.button_vision.get().is_none(), "active");
+        rt.device = Arc::new(Fixture(false));
+        rt.prime_button_vision();
+        assert!(rt.button_vision.get().is_none(), "capture denied");
+        rt.device = Arc::new(Fixture(true));
+        match trigger {
+            "drive" => {
+                rt.select_mode(Mode::Guide, false)?;
+                rt.prime_button_vision();
+                assert!(rt.button_vision.get().is_none(), "guide");
+                rt.select_mode(Mode::Drive, false)?;
+            }
+            "settings" => {
+                let enabled = rt.preferences();
+                let mut disabled = enabled.clone();
+                disabled.pixels = false;
+                connections.write(&rt, disabled)?;
+                rt.prime_button_vision();
+                assert!(rt.button_vision.get().is_none(), "pixels off");
+                connections.write(&rt, enabled)?;
+            }
+            _ => rt.prime_button_vision(),
+        }
+        assert!(rt.button_vision.get().is_some(), "{trigger}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

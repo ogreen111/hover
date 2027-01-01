@@ -165,7 +165,7 @@ fn toggle_tile(app: &AppHandle) {
         .try_state::<Desktop>()
         .is_some_and(|s| s.rt.lock.state() != "idle" || s.voice.busy());
     if active {
-        reveal_widget(app);
+        reveal_widget(app, false);
         return;
     }
     let collapsed = w
@@ -180,7 +180,7 @@ fn toggle_tile(app: &AppHandle) {
         let _ = w.hide();
         dock_control(false);
     } else {
-        reveal_widget(app);
+        reveal_widget(app, true);
     }
 }
 
@@ -260,7 +260,7 @@ fn hide(app: &AppHandle, name: &str) {
         let _ = w.hide();
     }
 }
-fn reveal_widget(app: &AppHandle) {
+fn reveal_widget(app: &AppHandle, interactive: bool) {
     // A status-item click always returns to the bar on the current display.
     // Keep the stop target available during an in-flight action.
     let view = match app.try_state::<Desktop>() {
@@ -271,6 +271,18 @@ fn reveal_widget(app: &AppHandle) {
     let _ = resize_widget(app, view, None, None, true);
     show(app, "widget", true);
     send(app, "widget", "focus", &json!({"view":view}));
+    // Only hotkey and tray opens qualify. Startup and passive reveals also
+    // show the compose view, so the view alone is not evidence of interaction.
+    if interactive && view == "compose" {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(state) = app.try_state::<Desktop>() {
+                if !state.voice.busy() && state.rt.preferences().onboarded {
+                    state.rt.prime_button_vision();
+                }
+            }
+        });
+    }
 }
 fn toggle(app: &AppHandle) {
     let can_hide = app
@@ -285,7 +297,7 @@ fn toggle(app: &AppHandle) {
         if !compact && can_hide && widget_in_front(&w, true) {
             hide(app, "widget");
         } else {
-            reveal_widget(app);
+            reveal_widget(app, true);
         }
     }
 }
@@ -1424,7 +1436,7 @@ impl Desktop {
                 let surface = arg(&data, "surface")?;
                 ensure!(matches!(surface, "widget" | "console"), "Invalid surface");
                 if surface == "widget" {
-                    reveal_widget(app);
+                    reveal_widget(app, false);
                 } else {
                     show(app, surface, true);
                 }
@@ -2460,13 +2472,13 @@ fn startup(app: &AppHandle) -> Result<()> {
                     if bar {
                         toggle_tile(app)
                     } else {
-                        reveal_widget(app)
+                        reveal_widget(app, true)
                     }
                 }
             })
             .on_menu_event(|app, e| match e.id.as_ref() {
                 "console" => show(app, "console", true),
-                "widget" => reveal_widget(app),
+                "widget" => reveal_widget(app, true),
                 "reset_place" => {
                     if let Some(state) = app.try_state::<Desktop>() {
                         let mut p = state.place.lock().unwrap();
@@ -2478,7 +2490,7 @@ fn startup(app: &AppHandle) -> Result<()> {
                         });
                         state.rt.event("settings", state.rt.snapshot());
                     }
-                    reveal_widget(app);
+                    reveal_widget(app, false);
                 }
                 "stop" => {
                     let state = app.state::<Desktop>();
@@ -2496,7 +2508,7 @@ fn startup(app: &AppHandle) -> Result<()> {
     {
         show(app, "console", true);
     } else {
-        reveal_widget(app);
+        reveal_widget(app, false);
     }
     Ok(())
 }
@@ -2540,7 +2552,7 @@ pub fn run() {
             |app, args, _| match args.get(1).map(String::as_str) {
                 Some("--toggle") => toggle(app),
                 Some("--console") => show(app, "console", true),
-                _ => reveal_widget(app),
+                _ => reveal_widget(app, false),
             },
         ));
     }
@@ -2622,7 +2634,7 @@ pub fn run() {
             } else {
                 // Opening Hover again always brings the bar back, as a second
                 // launch does on Windows. It never hides a bar already open.
-                reveal_widget(app);
+                reveal_widget(app, false);
             }
         }
         tauri::RunEvent::Exit => {

@@ -149,6 +149,8 @@ impl Connections {
         if let Some(next) = next {
             rt.replace_keys(next);
         }
+        let enabled_vision = !Runtime::button_vision_preferences(&previous)
+            && Runtime::button_vision_preferences(&p);
         if p != (Prefs {
             theme: p.theme,
             fish_voice: p.fish_voice.clone(),
@@ -159,6 +161,9 @@ impl Connections {
             rt.clear_chat();
         }
         *rt.prefs.write().unwrap() = p;
+        if enabled_vision {
+            rt.prime_button_vision();
+        }
         self.invalidate_caches();
         rt.event("settings", rt.snapshot());
         Ok(())

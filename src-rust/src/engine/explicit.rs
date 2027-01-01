@@ -332,6 +332,47 @@ fn phase153_decorated_duplicates_block_but_never_select() {
     }
 }
 
+impl Runtime {
+    // Only explicit settings changes and interactive reveals can get a head
+    // start. A synchronous caller without a runtime leaves this to the request.
+    pub fn prime_button_vision(&self) {
+        if self.button_vision.get().is_none()
+            && tokio::runtime::Handle::try_current().is_ok()
+            && self.lock.state() == "idle"
+            && self.button_vision_allowed(&self.preferences())
+        {
+            self.button_vision_ready();
+        }
+    }
+
+    pub(crate) fn button_vision_preferences(p: &Prefs) -> bool {
+        p.local_only && p.vessel == Vessel::Local && p.screen && p.pixels
+    }
+
+    fn button_vision_allowed(&self, p: &Prefs) -> bool {
+        Self::button_vision_preferences(p)
+            && *self.mode.lock().unwrap() == Mode::Drive
+            && self.device.supports().platform == "macos"
+            && self.device.permissions().capture
+    }
+
+    // Keep the original receiver unread. Each waiter sees the single completion,
+    // even if Stop detached an earlier waiter while Vision compiled its model.
+    fn button_vision_ready(&self) -> tokio::sync::watch::Receiver<()> {
+        self.button_vision
+            .get_or_init(|| {
+                let device = self.device.clone();
+                let (done, ready) = tokio::sync::watch::channel(());
+                tokio::task::spawn_blocking(move || {
+                    device.prepare_button_vision();
+                    done.send_replace(());
+                });
+                ready
+            })
+            .clone()
+    }
+}
+
 impl Run<'_> {
     pub(super) async fn visual_point(&mut self, label: &str, prefs: &Prefs) -> Result<Value> {
         let engine = self.engine;
@@ -345,14 +386,8 @@ impl Run<'_> {
             );
             ensure!(
                 mode == Mode::Drive
-                    && *engine.mode.lock().unwrap() == Mode::Drive
-                    && prefs.local_only
-                    && prefs.vessel == Vessel::Local
-                    && prefs.screen
-                    && prefs.pixels
                     && signature(engine.preferences()) == signature(prefs)
-                    && engine.device.supports().platform == "macos"
-                    && engine.device.permissions().capture,
+                    && engine.button_vision_allowed(prefs),
                 "Use Device only and Safety with window images enabled on Mac."
             );
             Ok(())
@@ -374,10 +409,19 @@ impl Run<'_> {
             ensure!(lock.live(ticket) && lock.sequence() == seq, "Stopped");
             device.focus(&target)?;
             ensure!(lock.live(ticket) && lock.sequence() == seq, "Stopped");
-            device.prepare_button_vision();
             Ok(())
         })
         .await??;
+        engine
+            .interruptible(async {
+                check()?;
+                engine
+                    .button_vision_ready()
+                    .changed()
+                    .await
+                    .context(POINT_BLOCK)
+            })
+            .await?;
         let mut first = None;
         for pass in 0..2 {
             if pass == 1 {
