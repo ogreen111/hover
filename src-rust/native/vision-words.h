@@ -58,7 +58,35 @@ static CGRect buttonBorder(const uint8_t *gray, int w, int h, CGRect text) {
     return ink >= 20 ? rect : CGRectZero;
 }
 
-static NSArray *buttonWords(CGImageRef image, CGRect bounds) {
+// Require an isolated filled square on an otherwise flat strip. Inspect the
+// whole search area so a clipped edge, second mark or intervening ink vetoes it.
+static CGRect rightSquare(const uint8_t *gray, int w, int h, CGRect text) {
+    int x = ceil(CGRectGetMaxX(text)) + 1, y = floor(CGRectGetMidY(text));
+    if (x < 2 || x + 126 >= w || y < 44 || y + 44 >= h ||
+        text.size.height < 10 || text.size.height > 32) return CGRectZero;
+    int bg = gray[(y-42)*w+x], left = x+126, right = x, top = y+42, bottom = y-42;
+    int ink = 0, fill = 0;
+    for (int j = y-42; j <= y+42; j++) {
+        for (int i = x; i < x+126; i++) {
+            int pixel = gray[j*w+i];
+            if (abs(pixel-bg) <= 8) continue;
+            if (!ink) fill = pixel;
+            if (abs(pixel-bg) < 80 || abs(pixel-fill) > 8) return CGRectZero;
+            ink++;
+            left = MIN(left, i);
+            right = MAX(right, i);
+            top = MIN(top, j);
+            bottom = MAX(bottom, j);
+        }
+    }
+    int side = right-left+1;
+    if (side < 20 || side > 40 || side != bottom-top+1 || ink != side*side ||
+        left-x < 6 || left-CGRectGetMaxX(text) > 80 ||
+        fabs((top+bottom+1)*.5-CGRectGetMidY(text)) > 4) return CGRectZero;
+    return CGRectMake(left, top, side, side);
+}
+
+static NSArray *pointWords(CGImageRef image, CGRect bounds, BOOL square) {
     int w = (int)CGImageGetWidth(image), h = (int)CGImageGetHeight(image);
     if (w < 44 || h < 22 || w > 4096 || h > 4096 || w != bounds.size.width || h != bounds.size.height)
         return nil;
@@ -74,13 +102,17 @@ static NSArray *buttonWords(CGImageRef image, CGRect bounds) {
     req.usesLanguageCorrection = NO;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     if (![handler performRequests:@[req] error:NULL] || req.results.count > 256) return nil;
+    if (square && req.results.count > 64) return nil;
     NSMutableArray *out = [NSMutableArray new];
     for (VNRecognizedTextObservation *v in req.results) {
         VNRecognizedText *text = [v topCandidates:1].firstObject;
         if (!text.string.length) return nil;
         CGRect b = v.boundingBox;
         CGRect label = CGRectMake(b.origin.x*w, (1-CGRectGetMaxY(b))*h, b.size.width*w, b.size.height*h);
-        CGRect rect = text.confidence >= .8 ? buttonBorder(gray.bytes, w, h, label) : CGRectZero;
+        CGRect rect = CGRectZero;
+        if (text.confidence >= .8 && (!square ||
+            [text.string rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet.invertedSet].location == NSNotFound))
+            rect = square ? rightSquare(gray.bytes, w, h, label) : buttonBorder(gray.bytes, w, h, label);
         // A missing border may still be corroborated by a native button.
         // Preserve low-confidence words for duplicate and safety checks only.
         NSDictionary *word = @{@"label":text.string, @"role":@"ocr",
@@ -90,6 +122,10 @@ static NSArray *buttonWords(CGImageRef image, CGRect bounds) {
             box(CGRectOffset(rect, bounds.origin.x, bounds.origin.y))]];
     }
     return out;
+}
+
+static NSArray *buttonWords(CGImageRef image, CGRect bounds) {
+    return pointWords(image, bounds, NO);
 }
 
 // Cold Vision model initialization can outlast the freshness budget. Do it

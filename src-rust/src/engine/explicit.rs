@@ -146,6 +146,60 @@ fn inside(inner: Rect, outer: Rect) -> bool {
         && inner.y + inner.h <= outer.y + outer.h
 }
 
+const SQUARE_BLOCK: &str = "Could not confirm a single solid square beside that text. Nothing clicked.";
+
+fn square_match(
+    frame: &Frame,
+    words: &[(Target, Option<Rect>)],
+    label: &str,
+    redactor: &guard::Redactor,
+) -> Result<(Rect, Rect, Rect)> {
+    let bounds = frame.window.bounds;
+    let wanted = visual_phrase::normalized(label);
+    ensure!(!wanted.is_empty() && words.len() <= 64, SQUARE_BLOCK);
+    let mentions = |s: &str| visual_phrase::normalized(s).contains(&wanted);
+    let mut matches = words.iter().filter(|(t, _)| mentions(&t.label));
+    let (word, mark) = matches.next().context(SQUARE_BLOCK)?;
+    let square = mark.context(SQUARE_BLOCK)?;
+    let anchor = word.rect;
+    let top = anchor.y.min(square.y);
+    let pair = Rect {
+        x: anchor.x, y: top, w: square.x + square.w - anchor.x,
+        h: (anchor.y + anchor.h).max(square.y + square.h) - top,
+    };
+    ensure!(
+        matches.next().is_none() && word.context.is_empty()
+            && visual_phrase::normalized(&word.label) == wanted
+            && square.valid() && square.w == square.h && (20.0..=40.0).contains(&square.w)
+            && square.x >= anchor.x + anchor.w + 6.
+            && screen_map::adjacent(anchor, square, "right of")
+            && inside(pair, bounds) && pair.x > bounds.x && pair.y > bounds.y
+            && pair.x + pair.w < bounds.x + bounds.w && pair.y + pair.h < bounds.y + bounds.h,
+        SQUARE_BLOCK
+    );
+    let overlaps = |r| platform::covers(r, pair, true, false, false);
+    let mut text = String::new();
+    for (t, other) in words {
+        ensure!(t.role == "ocr" && !t.editable && !t.protected && inside(t.rect, bounds)
+            && !t.label.trim().is_empty()
+            && (std::ptr::eq(t, word) || (!overlaps(t.rect) && !other.is_some_and(overlaps))),
+            SQUARE_BLOCK);
+        text.push_str(&t.label);
+        text.push(' ');
+    }
+    ensure!(!guard::danger(&text) && !guard::injected(&text) && !redactor.secret(&text)
+        && guard::injection_region(frame).is_none(), SQUARE_BLOCK);
+    for t in frame.targets.iter().chain(&frame.scene_signals).chain(&frame.icon_evidence) {
+        ensure!(!mentions(&t.label) && !overlaps(t.rect), SQUARE_BLOCK);
+    }
+    for span in &frame.spans {
+        // The AX window title itself spans the entire window.
+        ensure!(!mentions(&span.text) && (!overlaps(span.rect)
+            || (span.rect == bounds && span.text == frame.window.title)), SQUARE_BLOCK);
+    }
+    Ok((anchor, pair, square))
+}
+
 fn button_match(
     frame: &Frame,
     words: &[(Target, Option<Rect>)],
@@ -395,7 +449,19 @@ impl Run<'_> {
         check()?;
         let keys = engine.secrets();
         ensure!(!keys.redactor.secret(label), POINT_BLOCK);
-        engine.event("request", json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":"Point to a visible button","pointOnly":true,"desktop":true,"widget":false}));
+        let lower = label.to_ascii_lowercase();
+        let anchor = lower.strip_prefix("solid square right of ");
+        let square = anchor.is_some();
+        let label = if let Some(anchor) = anchor {
+            ensure!(anchor.len() >= 3 && anchor.bytes().all(|b| b.is_ascii_alphanumeric())
+                && !keys.redactor.secret(anchor) && !guard::danger(anchor), SQUARE_BLOCK);
+            anchor
+        } else {
+            label
+        };
+        let blocked = if square { SQUARE_BLOCK } else { POINT_BLOCK };
+        let goal = if square { "Point to a visible square" } else { "Point to a visible button" };
+        engine.event("request", json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":goal,"pointOnly":true,"desktop":true,"widget":false}));
         engine.event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         // Pin before the cold start. Return command-bar activation once and
         // revalidate the window after warming Vision on synthetic pixels.
@@ -419,7 +485,7 @@ impl Run<'_> {
                     .button_vision_ready()
                     .changed()
                     .await
-                    .context(POINT_BLOCK)
+                    .context(blocked)
             })
             .await?;
         let mut first = None;
@@ -437,53 +503,65 @@ impl Run<'_> {
                     && !frame.scene_signals.iter().any(|t| guard::danger(&t.label)
                         || guard::danger(&t.context)
                         || matches!(t.role.as_str(), "AXSheet" | "AXDialog" | "AXMenu")),
-                POINT_BLOCK
+                blocked
             );
             let window = pin.clone();
             let device = engine.device.clone();
             let lock = engine.lock.clone();
             let words = tokio::task::spawn_blocking(move || {
                 ensure!(lock.live(ticket) && lock.sequence() == seq, "Stopped");
-                device.button_words(&window)
+                if square { device.square_words(&window) } else { device.button_words(&window) }
             })
             .await??;
             check()?;
-            let evidence = button_match(&frame, &words, label, &keys.redactor)?;
-            let rect = evidence.2.rect;
+            let (evidence, visible, rect) = if square {
+                let (anchor, pair, rect) = square_match(&frame, &words, label, &keys.redactor)?;
+                ((anchor, Some(rect), None), pair, rect)
+            } else {
+                let (word, border, button) = button_match(&frame, &words, label, &keys.redactor)?;
+                let rect = button.rect;
+                ((word, border, Some(button)), rect, rect)
+            };
             let device = engine.device.clone();
             let window = frame.window.clone();
             let target = evidence.2.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 device.check_dialog(&window)?;
-                device
-                    .check_gesture_target(&window, &target)
-                    .map_err(|_| anyhow::anyhow!(POINT_BLOCK))?;
+                if let Some(target) = target {
+                    device.check_gesture_target(&window, &target)
+                        .map_err(|_| anyhow::anyhow!(blocked))?;
+                }
                 ensure!(
                     device.observe_front_window() == Some((window.pid, window.id))
-                        && device.point_visible(&window, rect),
-                    POINT_BLOCK
+                        && device.point_visible(&window, visible),
+                    blocked
                 );
                 Ok(())
             })
             .await??;
             check()?;
-            ensure!(start.elapsed() <= Duration::from_secs(5), POINT_BLOCK);
+            ensure!(start.elapsed() <= Duration::from_secs(5), blocked);
             if let Some(before) = &first {
-                ensure!(before == &evidence, POINT_BLOCK);
+                ensure!(before == &evidence, blocked);
                 let area = position(frame.window.bounds, rect);
                 engine.event(
                     "icon_point",
                     json!({"req_id":self.id,"phase":"point","rect":rect}),
                 );
+                if square {
+                    return Ok(json!({"located":true,"executed":false,"verified":false,"pointOnly":true,
+                        "visual":true,"evidence":"visual","area":area,
+                        "answer":format!("I see a solid square to the right of the text in the {area}. Nothing clicked.")}));
+                }
                 return Ok(
                     json!({"located":true,"executed":false,"pointOnly":true,"visual":false,
                     "area":area,"answer":format!("Look in the {area} of the window. No input sent.")}),
                 );
             }
-            self.report(1, 2, "running", "Checking the same button again");
+            self.report(1, 2, "running", if square { "Checking the same square again" } else { "Checking the same button again" });
             first = Some(evidence);
         }
-        bail!(POINT_BLOCK)
+        bail!(blocked)
     }
 }
 

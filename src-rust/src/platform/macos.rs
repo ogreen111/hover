@@ -63,6 +63,7 @@ extern "C" {
         rgb: *mut u8,
         len: usize,
         words: *mut *mut c_char,
+        square: bool,
     ) -> bool;
     fn rd_gesture_target(
         pid: i32,
@@ -665,7 +666,7 @@ fn calibrated_scroll_pixels(lines: i32, viewport_h: f64) -> i32 {
 #[derive(Default)]
 pub struct Native;
 impl Native {
-    fn window_sample(window: &WindowInfo, rgb: &mut [u8], words: *mut *mut c_char) -> Result<()> {
+    fn window_sample(window: &WindowInfo, rgb: &mut [u8], words: *mut *mut c_char, square: bool) -> Result<()> {
         const BLOCKED: &str = "Visual watch stopped. Keep one standard window in front, close dialogs and move focus away from protected fields.";
         let pid = i32::try_from(window.pid).context(BLOCKED)?;
         let wid = u32::try_from(window.id).context(BLOCKED)?;
@@ -695,6 +696,7 @@ impl Native {
                     rgb.as_mut_ptr(),
                     rgb.len(),
                     words,
+                    square,
                 )
             },
             BLOCKED
@@ -1779,15 +1781,20 @@ impl DesktopDriver for Native {
     }
     fn visual_sample(&self, window: &WindowInfo) -> Result<Vec<u8>> {
         let mut rgb = vec![0; 96 * 96 * 3];
-        Self::window_sample(window, &mut rgb, std::ptr::null_mut())?;
+        Self::window_sample(window, &mut rgb, std::ptr::null_mut(), false)?;
         Ok(rgb)
     }
     fn prepare_button_vision(&self) {
         unsafe { rd_prepare_button_vision() }
     }
+    fn square_words(&self, window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
+        let mut words = std::ptr::null_mut();
+        Self::window_sample(window, &mut [], &mut words, true)?;
+        decode(words).context("Could not verify the square.")
+    }
     fn button_words(&self, window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
         let mut words = std::ptr::null_mut();
-        Self::window_sample(window, &mut [], &mut words)?;
+        Self::window_sample(window, &mut [], &mut words, false)?;
         decode(words).context("Could not verify the button.")
     }
     fn point_visible(&self, window: &WindowInfo, r: Rect) -> bool {

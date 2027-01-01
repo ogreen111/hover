@@ -118,6 +118,7 @@ struct ControlledDriver {
     visual_samples: Mutex<VecDeque<Vec<u8>>>,
     warmups: AtomicUsize,
     on_warmup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    square_reads: AtomicUsize,
     button_reads: Mutex<VecDeque<Vec<(Target, Option<Rect>)>>>,
     hit_checks: Mutex<Vec<Target>>,
     monitor_frame: Mutex<Option<Frame>>,
@@ -153,6 +154,7 @@ impl ControlledDriver {
             visual_samples: Mutex::default(),
             warmups: AtomicUsize::new(0),
             on_warmup: Mutex::default(),
+            square_reads: AtomicUsize::new(0),
             button_reads: Mutex::default(),
             hit_checks: Mutex::default(),
             monitor_frame: Mutex::default(),
@@ -265,6 +267,10 @@ impl DesktopDriver for ControlledDriver {
         if let Some(hook) = self.on_warmup.lock().unwrap().take() {
             hook();
         }
+    }
+    fn square_words(&self, window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
+        self.square_reads.fetch_add(1, SeqCst);
+        self.button_words(window)
     }
     fn button_words(&self, window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
         assert_eq!(window, &self.steady_frame.lock().unwrap().window);

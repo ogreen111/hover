@@ -6236,6 +6236,7 @@ async fn phase153_highlights_only_one_stable_button() -> Result<()> {
             .await?;
         assert!(start.elapsed() >= std::time::Duration::from_millis(300));
         assert!(d.button_reads.lock().unwrap().is_empty());
+        assert_eq!(d.square_reads.load(SeqCst), 0);
         assert_eq!(reply["executed"], false);
         assert_eq!(reply["located"], true);
         assert_eq!(reply["visual"], false);
@@ -7622,5 +7623,59 @@ async fn window_monitor_phase186_layout_stop_is_bound_to_one_ticket() {
         assert!(result.is_err());
         assert!(say(&retired, "Stop").is_err());
         assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn phase188_square_needs_two_matching_local_reads_and_no_ax_conflict() {
+    for case in ["stable", "pixels", "moved", "anchor", "duplicate", "ax", "edge", "between",
+                 "partial", "uncertain", "covered", "too many", "missing", "unsafe"] {
+        let mut frame = scene("Fixture", &[]);
+        if case == "ax" {
+            frame = scene("Fixture", &[("AXButton", "Refresh", 290., 120.)]);
+        }
+        if case == "partial" { frame.source.push_str(" (partial)"); }
+        let d = marker_driver(frame);
+        if case == "covered" { *d.covered.lock().unwrap() = Some("overlay".into()); }
+        let (mut word, _) = visual_button(200.);
+        let mut square = Rect { x: 300., y: 124., w: 28., h: 28. };
+        if case == "edge" { word.rect.x = 1100.; square.x = 1172.; }
+        if case == "uncertain" { word.context = "uncertain".into(); }
+        let mut words = vec![(word, (case != "missing").then_some(square))];
+        match case {
+            "duplicate" => words.push(visual_button(500.)),
+            "between" | "unsafe" | "too many" => {
+                let mut extra = visual_button(500.).0;
+                extra.label = if case == "unsafe" { "Delete".into() } else { "More".into() };
+                if case == "between" { extra.rect.x = 280.; }
+                words.extend(vec![(extra, None); if case == "too many" { 64 } else { 1 }]);
+            }
+            _ => {}
+        }
+        d.button_reads.lock().unwrap().push_back(words.clone());
+        if case == "moved" { words[0].1.as_mut().unwrap().x += 1.; }
+        if case == "anchor" { words[0].0.rect.w += 1.; }
+        d.button_reads.lock().unwrap().push_back(words);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = case != "pixels";
+        let result = rt.run("shape".into(), "Point to the solid square right of Refresh visually".into(), Origin::Local).await;
+        assert_marker_privacy(&d, &brain, &events);
+        assert!(d.hit_checks.lock().unwrap().is_empty());
+        let events = events.lock().unwrap();
+        let points: Vec<_> = events.iter().filter(|(name, _)| name == "icon_point").collect();
+        assert!(!format!("{events:?}").contains("Refresh"));
+        if case == "stable" {
+            let reply = result.unwrap();
+            assert_eq!(reply["executed"], false);
+            assert_eq!(reply["evidence"], "visual");
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].1["rect"], serde_json::to_value(square).unwrap());
+            assert_eq!(d.square_reads.load(SeqCst), 2);
+        } else {
+            assert!(result.is_err() && points.is_empty(), "{case}: {result:?}");
+            if case == "pixels" { assert_eq!(d.square_reads.load(SeqCst), 0); }
+        }
     }
 }

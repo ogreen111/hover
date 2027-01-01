@@ -184,7 +184,7 @@ fn anchor(f: &Frame, t: &Target, wanted: &str) -> Option<Rect> {
         .then_some(span.rect)
 }
 
-fn adjacent(anchor: Rect, icon: Rect, side: &str) -> bool {
+pub(super) fn adjacent(anchor: Rect, icon: Rect, side: &str) -> bool {
     let (x, y) = anchor.center();
     let (ix, iy) = icon.center();
     let (gap, aligned) = match side {
