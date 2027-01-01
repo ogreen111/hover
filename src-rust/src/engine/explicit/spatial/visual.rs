@@ -220,6 +220,16 @@ impl Visual {
             }
             for (part, moving) in motion.iter_mut().enumerate() {
                 for row in rows(part) {
+                    // An unchanged pair can still be settling against an older baseline.
+                    // Skip only exact three-way matches, resetting persistence as below.
+                    if self.previous[row.clone()] == last[row.clone()]
+                        && self.previous[row.clone()] == self.baseline[row.clone()]
+                    {
+                        if first_change {
+                            self.streak[row.start / 3..row.end / 3].fill(0);
+                        }
+                        continue;
+                    }
                     for offset in row.step_by(3) {
                         let pixel = offset..offset + 3;
                         let now = &self.previous[pixel.clone()];
@@ -356,6 +366,34 @@ mod tests {
                 }
             }
             assert_eq!(watch.observe(sample, false).unwrap().len(), usize::from(i == 3));
+        }
+    }
+
+    #[test]
+    fn phase169_quiet_rows_reset_streaks_and_keep_neighboring_updates() {
+        for first in [false, true] {
+            let mut watch = Visual::default();
+            let mut frame = vec![64; SIDE * SIDE * 3];
+            for _ in 0..2 {
+                assert!(watch.observe(frame.clone(), first).unwrap().is_empty());
+            }
+            // Two rows at the far edge of the last tile, right at the RGB threshold.
+            let start = SIDE * SIDE - 16;
+            for change in [92, 64] {
+                for offset in [start - SIDE, start] {
+                    frame[offset * 3..(offset + 16) * 3].fill(change);
+                }
+                for _ in 0..if first { 7 } else { 1 } {
+                    assert!(watch.observe(frame.clone(), first).unwrap().is_empty());
+                }
+                assert_eq!(watch.observe(frame.clone(), first).unwrap(), ["bottom right"]);
+                let points = watch.changed_points("bottom right");
+                assert_eq!(points.len(), 32);
+                assert_eq!(points[31] as usize, SIDE * SIDE - 1);
+                assert!(watch.observe(frame.clone(), first).unwrap().is_empty());
+                assert!(watch.changed_points("bottom right").is_empty());
+                assert!(watch.streak.iter().all(|&count| count == 0));
+            }
         }
     }
 
