@@ -148,7 +148,7 @@ fn inside(inner: Rect, outer: Rect) -> bool {
 
 const SQUARE_BLOCK: &str = "Could not confirm a single solid square beside that text. Nothing clicked.";
 
-fn square_match(
+pub(crate) fn square_match(
     frame: &Frame,
     words: &[(Target, Option<Rect>)],
     label: &str,

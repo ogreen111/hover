@@ -713,6 +713,29 @@ impl Run<'_> {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+pub(crate) fn layout_self_check() -> bool {
+    let mut changes = Changes::default();
+    let marker = "FixtureCaption";
+    for role in ["AXButton", "AXLink"] {
+        let mut frame = Frame { source: "Accessibility".into(), ..Frame::default() };
+        frame.window.bounds = Rect { x: 0., y: 0., w: 400., h: 300. };
+        frame.targets.push(Target {
+            role: role.into(), label: marker.into(),
+            rect: Rect { x: 310., y: 20., w: 60., h: 30. },
+            ..Default::default()
+        });
+        changes.verify_layout(Scene::read(&frame, ""), visual::clear_layout(&frame), Duration::ZERO);
+    }
+    let Some(report) = changes.layout else { return false };
+    changes.updates == 1 && ["what disappeared", "what was replaced"].iter().all(|question| {
+        report.answer(question).is_ok_and(|answer| {
+            answer.contains("One fewer button and one more link in the top right.") && !answer.contains(marker)
+        })
+    }) && report.answer("what came back").is_ok_and(|s| s.starts_with("No matching") && !s.contains(marker))
+        && report.answer("unknown").is_err()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

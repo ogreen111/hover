@@ -67,11 +67,32 @@ fn check(words: Vec<Target>) -> (bool, bool) {
     )
 }
 
-fn report(id: &str, (text, quadrant): (bool, bool), blue: bool) -> Value {
+fn check_squares(samples: &[Vec<(Target, Option<Rect>)>]) -> bool {
+    let mut frame = Frame::default();
+    frame.window.bounds = Rect { x: 0., y: 0., w: 960., h: 600. };
+    let expected = Rect { x: 200., y: 186., w: 28., h: 28. };
+    let redactor = crate::guard::Redactor::default();
+    samples.len() == 4 && samples.iter().enumerate().all(|(i, words)| {
+        // An empty or failed OCR pass cannot prove rejection of a distractor.
+        if !words.iter().any(|(word, _)| word.role == "ocr" && word.label == "Layers"
+            && word.context.is_empty() && word.rect.valid()) {
+            return false;
+        }
+        let found = crate::engine::square_match(&frame, words, "Layers", &redactor);
+        if i == 0 {
+            found.is_ok_and(|(_, _, square)| expected.contains(square.center()) && square == expected)
+        } else {
+            found.is_err() && words.iter().all(|(_, mark)| mark.is_none())
+        }
+    })
+}
+
+fn report(id: &str, (text, quadrant): (bool, bool), blue: bool, squares: bool, counts: bool) -> Value {
     json!({
         "id":id, "surface":"offscreen-vision",
-        "status":if text && quadrant && blue { "ready" } else { "unavailable" },
+        "status":if text && quadrant && blue && squares && counts { "ready" } else { "unavailable" },
         "text_matched":text, "box_in_expected_quadrant":quadrant, "colour_ok":blue,
+        "square_ok":squares, "layout_counts_ok":counts,
         "window_onscreen":false, "elapsed_ms":STARTED.elapsed().as_millis() as u64,
     })
 }
@@ -91,8 +112,8 @@ pub(super) fn run() -> Result<()> {
         std::env::var("HOVER_SMOKE_EXIT").ok().as_deref(),
     )?;
     profile_lock(&dir)?;
-    let (words, blue) = synthetic_vision().unwrap_or_default();
-    let receipt = report(&id, check(words), blue);
+    let (words, blue, samples) = synthetic_vision().unwrap_or_default();
+    let receipt = report(&id, check(words), blue, check_squares(&samples), crate::engine::layout_self_check());
     let tmp = tempfile::NamedTempFile::new_in(path.parent().context("Missing directory")?)?;
     std::fs::write(tmp.path(), receipt.to_string())?;
     tmp.persist_noclobber(path)?;
@@ -155,6 +176,25 @@ mod tests {
     }
 
     #[test]
+    fn phase189_offscreen_shape_and_layout_evidence() {
+        assert!(crate::engine::layout_self_check());
+        assert!(!check_squares(&[]));
+        let word = Target {
+            role: "ocr".into(), label: "Layers".into(),
+            rect: Rect { x: 80., y: 190., w: 65., h: 20. },
+            ..Default::default()
+        };
+        let mut samples = vec![vec![(word, None)]; 4];
+        let square = Rect { x: 200., y: 186., w: 28., h: 28. };
+        samples[0][0].1 = Some(square);
+        assert!(check_squares(&samples));
+        samples[1][0].1 = Some(square);
+        assert!(!check_squares(&samples));
+        samples[1].clear();
+        assert!(!check_squares(&samples));
+    }
+
+    #[test]
     fn phase171_checks_the_full_box_and_keeps_text_out_of_receipts() {
         let mut target = Target {
             role: "ocr".into(),
@@ -169,13 +209,16 @@ mod tests {
         };
         let good = check(vec![target.clone()]);
         assert_eq!(good, (true, true));
-        assert_eq!(report("id", good, false)["status"], "unavailable");
-        let receipt = report("id", good, true);
+        assert_eq!(report("id", good, false, true, true)["status"], "unavailable");
+        assert_eq!(report("id", good, true, false, true)["status"], "unavailable");
+        assert_eq!(report("id", good, true, true, false)["status"], "unavailable");
+        let receipt = report("id", good, true, true, true);
         assert_eq!(
             receipt,
             json!({
                 "id":"id", "surface":"offscreen-vision", "status":"ready",
                 "text_matched":true, "box_in_expected_quadrant":true, "colour_ok":true,
+                "square_ok":true, "layout_counts_ok":true,
                 "window_onscreen":false, "elapsed_ms":receipt["elapsed_ms"],
             })
         );

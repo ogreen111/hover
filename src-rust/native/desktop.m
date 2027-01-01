@@ -289,7 +289,47 @@ char *rd_self_vision_probe(void) {
         if (!words) return NULL;
         NSColor *patch = [[bitmap colorAtX:800 y:300] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
         BOOL blue = patch && patch.blueComponent > .9 && patch.greenComponent < .1 && patch.redComponent < .1;
-        return encoded(@[words, @(blue)]);
+
+        // Fixed positive, two squares, outline and clipped square.
+        // Use a fresh bitmap per case so cached CGImages cannot repeat a prior case.
+        NSMutableArray *samples = [NSMutableArray new];
+        NSDictionary *style = @{NSFontAttributeName:[NSFont boldSystemFontOfSize:20],
+                                NSForegroundColorAttributeName:NSColor.blackColor};
+        NSSize size = [@"Layers" sizeWithAttributes:style];
+        for (int i = 0; i < 4; i++) {
+            NSBitmapImageRep *canvas = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL pixelsWide:960 pixelsHigh:600
+                bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+            if (!canvas) return NULL;
+            NSGraphicsContext *drawing = [NSGraphicsContext graphicsContextWithBitmapImageRep:canvas];
+            if (!drawing) return NULL;
+            [NSGraphicsContext saveGraphicsState];
+            NSGraphicsContext.currentContext = drawing;
+            [NSColor.whiteColor setFill];
+            NSRectFill(NSMakeRect(0, 0, 960, 600));
+            CGFloat x = i == 3 ? 820 : 80;
+            [@"Layers" drawAtPoint:NSMakePoint(x, 400-size.height/2) withAttributes:style];
+            [NSColor.blackColor setFill];
+            NSRect square = NSMakeRect(x+120, 386, 28, 28);
+            if (i == 2) NSFrameRect(square);
+            else NSRectFill(square);
+            if (i == 1) NSRectFill(NSMakeRect(x+85, 386, 28, 28));
+            [NSGraphicsContext restoreGraphicsState];
+            // A blank distractor must not count as a successful rejection.
+            BOOL (^dark)(NSInteger) = ^BOOL(NSInteger column) {
+                NSColor *pixel = [[canvas colorAtX:column y:200] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+                return pixel && pixel.redComponent < .1;
+            };
+            if (!dark(x+120) || dark(x+134) != (i != 2) || dark(x+99) != (i == 1) ||
+                (i == 3 && !dark(959))) return NULL;
+            CGImageRef sample = canvas.CGImage;
+            if (!sample) return NULL;
+            NSArray *result = pointWords(sample, CGRectMake(0, 0, 960, 600), YES);
+            if (!result) return NULL;
+            [samples addObject:result];
+        }
+        return encoded(@[words, @(blue), samples]);
     }
 }
 

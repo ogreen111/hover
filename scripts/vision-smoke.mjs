@@ -14,6 +14,7 @@ export function outcome(run, receipt, id) {
   return isDeepStrictEqual(receipt, {
     id, surface: 'offscreen-vision', status: 'ready', elapsed_ms: receipt.elapsed_ms,
     text_matched: true, box_in_expected_quadrant: true, colour_ok: true, window_onscreen: false,
+    square_ok: true, layout_counts_ok: true,
   }) ? 'ready' : 'failed'
 }
 

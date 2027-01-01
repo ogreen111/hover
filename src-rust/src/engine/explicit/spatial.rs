@@ -85,6 +85,8 @@ fn locate<'a>(f: &'a Frame, label: &str, region: &str) -> Result<Option<&'a Targ
 }
 
 mod monitor;
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+pub(crate) use monitor::layout_self_check;
 mod scene;
 pub(in crate::engine) use scene::Condition;
 

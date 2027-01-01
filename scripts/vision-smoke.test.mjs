@@ -8,6 +8,7 @@ test('offscreen Vision requires a complete, fresh receipt and clean exit', () =>
   const receipt = {
     id: 'fresh', surface: 'offscreen-vision', status: 'ready', elapsed_ms: 50,
     text_matched: true, box_in_expected_quadrant: true, colour_ok: true, window_onscreen: false,
+    square_ok: true, layout_counts_ok: true,
   }
   assert.equal(outcome(run, receipt, 'fresh'), 'ready')
   for (const key of Object.keys(receipt)) {
@@ -16,7 +17,7 @@ test('offscreen Vision requires a complete, fresh receipt and clean exit', () =>
     assert.equal(outcome(run, incomplete, 'fresh'), 'failed')
   }
   for (const change of [{ id: 'old' }, { text: 'extra' }, { elapsed_ms: -1 }, { window_onscreen: true },
-    { text_matched: false }, { colour_ok: false }, { box_in_expected_quadrant: false }]) {
+    { square_ok: false }, { layout_counts_ok: false }, { text_matched: false }, { colour_ok: false }, { box_in_expected_quadrant: false }]) {
     assert.equal(outcome(run, { ...receipt, ...change }, 'fresh'), 'failed')
   }
   assert.equal(outcome(run, undefined, 'fresh'), 'failed')
@@ -29,6 +30,7 @@ test('Vision fixture uses only offscreen drawing and exits before desktop startu
   const source = path => readFileSync(new URL('../src-rust/' + path, import.meta.url), 'utf8')
   const native = source('native/desktop.m').match(/char \*rd_self_vision_probe\(void\) \{[^]*?\n\}/)[0]
   assert.match(native, /NSBitmapImageRep/)
+  assert.match(native, /pointWords\(sample,/)
   assert.match(native, /visionWords\(image,/)
   assert.doesNotMatch(native, /SCShareable|SCScreenshot|CGWindow|CGDisplay|CGRequest|CGPreflight|CGEvent|AXIs|AXUI|NSWorkspace|NSWindow|NSPanel|NSApp|activate|rd_capture/)
   const probe = source('src/shell/vision_probe.rs')

@@ -53,6 +53,8 @@ mod brief;
 mod brief_goal;
 pub mod displays;
 mod explicit;
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+pub(crate) use explicit::{spatial::layout_self_check, square_match};
 mod grok;
 mod launch;
 #[cfg(target_os = "macos")]

@@ -400,7 +400,7 @@ impl CountChange {
 }
 
 impl LayoutReport {
-    fn answer(self, command: &str) -> Result<String> {
+    pub(super) fn answer(self, command: &str) -> Result<String> {
         use CountChange::*;
         let found = match command {
             "what disappeared" => matches!(self.fact, Some(Fewer(..))),

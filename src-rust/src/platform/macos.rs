@@ -148,7 +148,7 @@ fn decode<T: DeserializeOwned>(raw: *mut c_char) -> Option<T> {
     }
 }
 #[cfg(feature = "desktop")]
-pub(crate) fn synthetic_vision() -> Option<(Vec<Target>, bool)> {
+pub(crate) fn synthetic_vision() -> Option<(Vec<Target>, bool, Vec<Vec<(Target, Option<Rect>)>>)> {
     extern "C" {
         fn rd_self_vision_probe() -> *mut c_char;
     }
