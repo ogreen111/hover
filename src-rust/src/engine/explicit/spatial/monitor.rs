@@ -661,8 +661,11 @@ impl Run<'_> {
                     }
                 }
 
+                // Do not commit the restored layout (including for finish at expiry)
+                // or offer its revision until pixels can detect a subsequent change.
+                let warming = region.is_empty() && restore.is_some() && !detector.has_baseline();
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
-                if updated {
+                if !warming && updated {
                     let first = matches!(mode, MonitorMode::FirstChange | MonitorMode::FirstLayout);
                     if quiet {
                         changes.baseline = Some(scene.clone());
@@ -691,7 +694,7 @@ impl Run<'_> {
                             "answer":format!("{} Watch ended. No input sent.", changes.recent[0])}));
                     }
                 }
-                if !published || tick || updated {
+                if !warming && (!published || tick || updated) {
                     visual_access()?;
                     if region.is_empty() {
                         if let Some(binding) = &restore {
@@ -699,6 +702,9 @@ impl Run<'_> {
                                 pending = None;
                                 previous = None;
                                 continue;
+                            }
+                            if Instant::now() >= deadline {
+                                break;
                             }
                         }
                         restore = None;
@@ -812,7 +818,8 @@ impl Run<'_> {
             // A switch can arrive during the last sample or sleep. The deadline
             // has passed, so the queue cannot accept another change after this.
             let pending_switch = session.as_mut().and_then(|s| s.take()).is_some();
-            changes.finish(ever_verified, pending_switch)?
+            let pending_restore = region.is_empty() && restore.is_some();
+            changes.finish(ever_verified, pending_switch || pending_restore)?
         };
         self.report(2, 2, "running", "Watch ended");
         Ok(result)

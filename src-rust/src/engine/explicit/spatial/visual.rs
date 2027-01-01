@@ -209,6 +209,13 @@ impl Appearance {
 }
 
 impl Visual {
+    // A part becomes ready only after two validated samples. Motion elsewhere
+    // (for example a spinner) must not hold back the settled parts.
+    pub(super) fn has_baseline(&self) -> bool {
+        self.ready.iter().flatten().any(|&ready| ready)
+    }
+
+
     // Retain only a fixed description of a compact change in one quarter of
     // one area. No sample coordinates or control labels enter the reply.
     pub(super) fn locate(&mut self, window: Rect, covers: &[Cover], area: &'static str, number: usize, at: Instant) {
@@ -402,6 +409,18 @@ impl Visual {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase226_restore_needs_a_pair_but_not_a_motionless_window() {
+        let mut detector = Visual::default();
+        let mut sample = vec![0; SIDE * SIDE * 3];
+        detector.observe(sample.clone(), false).unwrap();
+        assert!(!detector.has_baseline());
+        sample[..48 * 3].fill(200);
+        detector.observe(sample, false).unwrap();
+        assert!(!detector.ready[0][0]);
+        assert!(detector.has_baseline());
+    }
 
     #[test]
     fn phase44_confirms_each_region_and_ignores_noise_and_flashes() {

@@ -8098,7 +8098,19 @@ async fn location_question(case: &str, focus: bool) {
         }
     }
     let brain = ScriptedBrain::new(vec![]);
-    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let returning = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = returning.clone();
+    let driver = d.clone();
+    let (rt, events, _dir) = runtime_with_observer(d.clone(), brain.clone(), Mode::Drive, true, move |event| {
+        if event["areaRevision"].is_string() && event["visualRegion"].is_null() && armed.swap(false, SeqCst) {
+            // Change the scene at the restore announcement, before the next capture.
+            for sample in driver.visual_samples.lock().unwrap().iter_mut() {
+                for row in 80..88 {
+                    sample[row * 288 + 240..row * 288 + 258].fill(200);
+                }
+            }
+        }
+    });
     watch_voice_settings(&rt);
     rt.prefs.write().unwrap().pixels = true;
     let settings = reflexdesk::model::signature(rt.preferences());
@@ -8240,6 +8252,7 @@ async fn location_question(case: &str, focus: bool) {
                         return;
                     }
                     let before = d.visual_samples.lock().unwrap().len();
+                    returning.store(case == "restore", SeqCst);
                     restore("watch", &next).unwrap();
                     assert!(restore("watch", &next).is_err());
                     assert!(rt.steer_visual_area("watch", &next, "center").is_err());
@@ -8261,12 +8274,7 @@ async fn location_question(case: &str, focus: bool) {
                     assert!(d.visual_samples.lock().unwrap().len() < before);
                     assert_eq!(d.focus_calls.load(SeqCst), 1);
                     assert!(restore("watch", &next).is_err());
-                    // A new change outside the old focus must be counted from one.
-                    for sample in d.visual_samples.lock().unwrap().iter_mut() {
-                        for row in 80..88 {
-                            sample[row * 288 + 240..row * 288 + 258].fill(200);
-                        }
-                    }
+                    assert!(!returning.load(SeqCst));
                     tokio::time::timeout(std::time::Duration::from_secs(5), async {
                         loop {
                             if events.lock().unwrap().iter().any(|(_, v)| v["areaRevision"] == whole["areaRevision"]

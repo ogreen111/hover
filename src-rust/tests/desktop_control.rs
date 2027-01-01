@@ -394,6 +394,16 @@ fn runtime_with(
     mode: Mode,
     screen: bool,
 ) -> (Arc<Runtime>, EventLog, tempfile::TempDir) {
+    runtime_with_observer(driver, brain, mode, screen, |_| {})
+}
+
+fn runtime_with_observer(
+    driver: Arc<dyn DesktopDriver>,
+    brain: Arc<ScriptedBrain>,
+    mode: Mode,
+    screen: bool,
+    observe: impl Fn(&Value) + Send + Sync + 'static,
+) -> (Arc<Runtime>, EventLog, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let sink_events = events.clone();
@@ -412,6 +422,7 @@ fn runtime_with(
             prefs,
             brain,
             Arc::new(move |kind, payload| {
+                observe(&payload);
                 sink_events.lock().unwrap().push((kind.to_owned(), payload));
             }),
         )
