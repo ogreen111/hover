@@ -2381,10 +2381,21 @@ impl Run<'_> {
                     );
                     let needed = required_actions_for(goal, submissions, launched_app);
                     if count < needed
+                        && (unconfirmed > 0 || last_scroll.is_some() || !last_verified || unresolved.is_some())
+                    {
+                        bail!("Task unfinished. I sent {count} of an estimated minimum of {needed} actions. An outcome is unconfirmed. Check the current window. Do not repeat the input.");
+                    }
+                    if count < needed
                         && turn < 12
                         && !history.last().is_some_and(|s| s.starts_with("Incomplete:"))
                     {
-                        history.push("Incomplete: a launch alone does not complete the requested steps. Use the observed window to continue, never repeat the launch.".into());
+                        let actions = if count == 1 { "action" } else { "actions" };
+                        let launch = if launches.is_empty() { "" } else {
+                            " A launch alone does not complete the requested steps. Never repeat the launch."
+                        };
+                        history.push(format!(
+                            "Incomplete: {count} {actions} sent, estimated minimum of {needed}. The last action was confirmed.{launch} Check the observed window for remaining requested work. Never repeat sent input or act just to reach the estimate."
+                        ));
                         if let Some(f) = &observed {
                             expected = Some((f.window.pid, f.window.id));
                         }
@@ -2401,7 +2412,7 @@ impl Run<'_> {
                             "Task unfinished. Only the app launch was confirmed. No follow-up input was sent. Check the active window before asking for the remaining step.");
                     }
                     ensure!(count >= needed,
-                        "The execution model stopped before completing all requested steps. Check the current window. {said}");
+                        "The execution model stopped before completing all requested steps. Check the current window.");
                     if let Some(review) = &self.reviewed_area {
                         return Ok(json!({"answer":review.feedback,"steps":count,"verified":false}));
                     }

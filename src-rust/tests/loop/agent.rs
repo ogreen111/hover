@@ -1396,6 +1396,16 @@ impl Brain for Script {
             assert!(f.jpeg.is_empty() && f.field_values.is_empty());
         }
         screens.push(frame.is_some());
+        if goal == LATTICE_GOAL && history.len() == 2 {
+            let hint = &history[1];
+            if hint.contains("1 action sent") && hint.contains("estimated minimum of 2")
+                && hint.contains("last action was confirmed") && !hint.contains("launch")
+                && hint.contains("Never repeat sent input")
+                && frame.is_some_and(|f| f.targets.iter().any(|t| t.label == "Prism"))
+            {
+                return Ok(click("Prism"));
+            }
+        }
         self.queue
             .lock()
             .unwrap()
@@ -3596,6 +3606,62 @@ async fn history_survives_reopening_and_respects_clear_and_origin() {
     assert_eq!(saved.len(), 30);
     assert_eq!(saved[0]["id"], "q2");
     assert!(!saved[0]["goal"].as_str().unwrap().contains("example.com"));
+}
+
+const LATTICE_GOAL: &str = "Please click Lattice and click Prism and report the result";
+
+#[tokio::test]
+async fn phase206_planner_uses_progress_and_the_new_control() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow { stale: true, ..Default::default() },
+            planner_labels: vec!["Lattice", "Prism", "Spectrum"],
+            ..Default::default()
+        },
+        vec![click("Lattice"), done(), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab.run(LATTICE_GOAL).await.unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["steps"], 2);
+    assert_eq!((lab.launches(), lab.clicks()), (0, 2));
+    assert_eq!(lab.screens(), [true; 4]);
+}
+
+#[tokio::test]
+async fn phase206_repeated_done_cannot_claim_completion() {
+    let lab = Scenario::steps(TestWindow::default(), vec![click("Refresh Metrics"), done(), done()]);
+    let error = lab.run("Please click Refresh Metrics and click Prism and report the result").await.unwrap_err().to_string();
+    assert!(error.contains("before completing") && !error.contains("Refreshed"), "{error}");
+    assert_eq!((lab.screens().len(), lab.clicks(), lab.launches()), (3, 1, 0));
+}
+
+#[tokio::test]
+async fn phase206_uncertain_input_never_invites_another_action() {
+    let lab = Scenario::steps(TestWindow::default(), vec![
+        click("Refresh Metrics"),
+        AgentMove::Scroll { direction: "down".into(), amount: None, reason: String::new() },
+        done(), done(),
+    ]);
+    let error = lab.run("Please click Refresh Metrics and scroll down and press Tab and click Prism and report the result").await.unwrap_err().to_string();
+    assert!(error.contains("unconfirmed") && error.contains("I sent 2"), "{error}");
+    assert_eq!((lab.screens().len(), lab.clicks(), lab.launches()), (3, 2, 0));
+}
+
+#[tokio::test]
+async fn phase206_confirmed_click_does_not_erase_earlier_scroll_uncertainty() {
+    let lab = Scenario::steps(
+        TestWindow { followup: Some("Pricing"), ..Default::default() },
+        vec![
+            AgentMove::Scroll { direction: "down".into(), amount: None, reason: String::new() },
+            click("Pricing"), done(), done(),
+        ],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let error = lab.run("Scroll down and click Pricing and press Tab and click Prism").await.unwrap_err().to_string();
+    assert!(error.contains("unconfirmed"), "{error}");
+    assert_eq!((lab.screens().len(), lab.clicks(), lab.launches()), (3, 2, 0));
 }
 
 #[tokio::test]
