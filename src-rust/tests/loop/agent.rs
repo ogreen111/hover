@@ -12,6 +12,7 @@ use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Default)]
 struct Device {
+    planner_labels: Vec<&'static str>,
     keep_first_control: bool,
     visual_case: &'static str,
     area_reads: AtomicUsize,
@@ -470,6 +471,9 @@ impl DesktopDriver for Device {
             self.window.moved.store(true, SeqCst);
         }
         let mut f = self.window.observe(pixels)?;
+        if let Some(label) = self.planner_labels.get(self.window.writes.load(SeqCst)) {
+            f.targets[0].label = (*label).into();
+        }
         if self.keep_first_control && self.window.writes.load(SeqCst) == 1 {
             // The view changes, but the original control is still present.
             let mut original = f.targets[0].clone();
@@ -10731,7 +10735,7 @@ async fn phase176_scroll_preserves_only_the_verified_final_effect() {
             lab.d.scroll_input.lock().unwrap().len(),
             usize::from(scrolling)
         );
-        assert_eq!(result["verified"], scrolling, "{result}");
+        assert_eq!(result["verified"], false, "{result}");
         assert!(!result["answer"].as_str().unwrap().contains("All done"));
         if scrolling {
             assert_eq!(result["final_effect_only"], true);
@@ -10824,4 +10828,190 @@ async fn phase176_final_scroll_blocks_sequence_replay_but_allows_single_retry() 
         assert_eq!(lab.clicks(), 2);
         assert_eq!(lab.d.scroll_input.lock().unwrap().len(), if multiple { 1 } else { 2 });
     }
+}
+
+async fn phase177_refuse_replay(lab: &Scenario, launches: usize, clicks: usize) {
+    assert_eq!((lab.launches(), lab.clicks()), (launches, clicks));
+    lab.plan.screens.lock().unwrap().clear();
+    lab.plan.queue.lock().unwrap().push_back(click("Details"));
+    let err = lab
+        .rt
+        .run("retry".into(), "try again".into(), Origin::Local)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("request just the remaining step"),
+        "{err}"
+    );
+    assert!(lab.screens().is_empty());
+    assert_eq!((lab.launches(), lab.clicks()), (launches, clicks));
+}
+
+#[tokio::test]
+async fn phase177_failed_third_click_cannot_replay_the_first_two() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow {
+                stale: true,
+                ..Default::default()
+            },
+            planner_labels: vec!["Overview", "Summary", "Details", "Details"],
+            ..Default::default()
+        },
+        vec![click("Overview"), click("Summary"), click("Details")],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let err = lab.run("Find the metrics legend").await.unwrap_err();
+    assert!(
+        err.to_string().contains("couldn’t confirm a change"),
+        "{err}"
+    );
+    phase177_refuse_replay(&lab, 0, 3).await;
+}
+
+#[tokio::test]
+async fn phase177_cancel_after_launch_and_click_cannot_replay() {
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        vec![launch(), click("Refresh Metrics"), done()],
+    );
+    lab.plan.pause_turn.store(3, SeqCst);
+    let task = lab.start(
+        "Please open Notes then click Refresh Metrics",
+        Origin::Local,
+    );
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while lab.plan.histories.lock().unwrap().len() < 3 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    lab.rt.stop();
+    assert!(task
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("Stopped"));
+    phase177_refuse_replay(&lab, 1, 1).await;
+}
+
+#[tokio::test]
+async fn phase177_launch_after_click_also_guards_planner_failure() {
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        vec![click("Refresh Metrics"), launch()],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let err = lab
+        .run("Find the metrics legend in Notes")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Unexpected planner turn"), "{err}");
+    phase177_refuse_replay(&lab, 1, 1).await;
+}
+
+#[tokio::test]
+async fn phase177_waits_and_one_input_still_allow_an_explicit_retry() {
+    for sent in [false, true] {
+        let mut moves = vec![wait(1), wait(1)];
+        if sent {
+            moves.push(click("Refresh Metrics"));
+        }
+        let lab = Scenario::steps(
+            TestWindow {
+                followup: Some("More details"),
+                ..Default::default()
+            },
+            moves,
+        );
+        let goal = "Find the metrics legend";
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let err = lab.run(goal).await.unwrap_err();
+        assert!(err.to_string().contains("Unexpected planner turn"), "{err}");
+        assert_eq!(lab.clicks(), usize::from(sent));
+        lab.plan.screens.lock().unwrap().clear();
+        lab.plan.queue.lock().unwrap().extend([
+            click(if sent {
+                "More details"
+            } else {
+                "Refresh Metrics"
+            }),
+            done(),
+        ]);
+        let result = lab
+            .rt
+            .run("retry".into(), "try again".into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(lab.plan.prior.lock().unwrap().last().unwrap().0, goal);
+        assert_eq!(lab.clicks(), usize::from(sent) + 1);
+    }
+}
+
+#[tokio::test]
+async fn phase177_partial_effect_neither_promotes_nor_pauses_a_matched_workflow() {
+    use reflexdesk::workflow::{Workflow, WorkflowStep};
+    let goal = "Scroll down and click Pricing";
+    let lab = Scenario::steps(
+        TestWindow {
+            followup: Some("Pricing"),
+            ..Default::default()
+        },
+        vec![],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    lab.rt
+        .store
+        .save_workflow(&Workflow {
+            name: "Show prices".into(),
+            request: goal.into(),
+            steps: vec![WorkflowStep::new(
+                "click",
+                "Click Pricing",
+                "Control changed",
+            )],
+            follow_up: vec![],
+        })
+        .unwrap();
+    let run = |goal: &str| {
+        lab.rt.run(
+            uuid::Uuid::new_v4().to_string(),
+            goal.to_owned(),
+            Origin::Local,
+        )
+    };
+    assert_eq!(run("/recovery on").await.unwrap()["enabled"], true);
+    // The third automatic match checks eligibility after two partial results.
+    for attempt in 1..=3 {
+        lab.d.window.writes.store(0, SeqCst);
+        lab.plan.screens.lock().unwrap().clear();
+        lab.plan.queue.lock().unwrap().extend([
+            AgentMove::Scroll {
+                direction: "down".into(),
+                amount: None,
+                reason: String::new(),
+            },
+            click("Pricing"),
+            done(),
+        ]);
+        let result = run(goal).await.unwrap();
+        assert_eq!(result["workflow"], "Show prices");
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["final_effect_only"], true);
+        assert_eq!(lab.clicks(), 2);
+        if attempt == 2 {
+            assert_eq!(
+                run("/recovery").await.unwrap()["workflows"],
+                serde_json::json!([])
+            );
+        }
+    }
+    assert_eq!(
+        run("/recovery").await.unwrap()["workflows"],
+        serde_json::json!([])
+    );
 }

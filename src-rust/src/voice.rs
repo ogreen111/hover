@@ -1838,6 +1838,7 @@ mod tests {
         for v in [
             json!({"steps":1}),
             json!({"steps":1,"verified":false}),
+            json!({"steps":2,"verified":false,"final_effect_only":true}),
             json!({"steps":2,"verified":true,"final_effect_only":true}),
         ] {
             assert_eq!(receipt("run_desktop_task", &Ok(v)), "unconfirmed");

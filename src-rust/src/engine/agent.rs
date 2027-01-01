@@ -134,6 +134,7 @@ enum FinderMove {
 
 #[derive(Default)]
 pub(super) struct ActionChecks {
+    prior_input: bool,
     finder: Option<FinderMove>,
     pub(super) seek: bool,
     pub(super) steerable: bool,
@@ -2325,8 +2326,6 @@ impl Run<'_> {
                     return Ok(json!({"answer":question,"steps":count,"clarification":true}));
                 }
                 AgentMove::Done { answer } => {
-                    // An uncertain multi-step result must not replay all prior input on “try again”.
-                    self.sequence_started |= count > 1;
                     ensure!(
                         !answer.trim().is_empty(),
                         "The model returned an empty reply"
@@ -2410,7 +2409,7 @@ impl Run<'_> {
                         self.log("verified", "Final action only", "Earlier scrolling unconfirmed", None, None, None)?;
                         return Ok(json!({
                             "answer":"I verified the final action on screen. I couldn’t confirm the earlier scrolling.",
-                            "steps":count,"verified":true,"final_effect_only":true
+                            "steps":count,"verified":false,"final_effect_only":true
                         }));
                     }
                     self.log("complete", "Model replied", "", None, None, None)?;
@@ -2485,6 +2484,7 @@ impl Run<'_> {
                             "Stopped before switching to an unrequested application."
                         );
                     }
+                    self.sequence_started |= count > 0;
                     let receipt = self
                         .launch(c, nav.clone(), observed.as_ref(), plan_ms, explicit)
                         .await?;
@@ -2825,6 +2825,7 @@ impl Run<'_> {
                     &pick,
                     &action,
                     ActionChecks {
+                        prior_input: count > 0,
                         finder: forward.then_some(FinderMove::Forward),
                         joined,
                         tabs: before_tabs.clone(),
@@ -3100,6 +3101,7 @@ impl Run<'_> {
         pick: &Pick,
         action: &Action,
         ActionChecks {
+            prior_input,
             finder,
             joined,
             tabs,
@@ -3554,6 +3556,8 @@ impl Run<'_> {
         let expires = self.prior_finish.as_ref().map(|r| r.until);
         let settings_sequence = (settings_route || pause_after_click)
             .then_some(self.start_sequence.wrapping_add(2));
+        // Cancellation can drop this future while the second dispatch is in flight.
+        self.sequence_started |= prior_input;
         tokio::task::spawn_blocking(move || {
             // Recheck selection and press only the reviewed tab's own AX button.
             if let Some(expected) = tabs {
