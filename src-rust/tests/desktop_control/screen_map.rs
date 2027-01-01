@@ -6155,7 +6155,14 @@ async fn quiet_after_relayout(interrupt: &str) {
                 .iter()
                 .any(|(_, e)| e["lastChange"] == "Movement in the top left."));
             match interrupt {
-                "title" => d.steady_frame.lock().unwrap().window.title = "Other".into(),
+                "title" => {
+                    // The revision is published before its visual sample finishes.
+                    // Change the title at the next observation so that sample keeps its pin.
+                    let driver = Arc::downgrade(&d);
+                    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+                        driver.upgrade().unwrap().steady_frame.lock().unwrap().window.title = "Other".into();
+                    }));
+                }
                 "dialog" => d.dialog.store(true, SeqCst),
                 "focus" => *d.front.lock().unwrap() = Some((50, 501)),
                 "stop" => rt.stop(),

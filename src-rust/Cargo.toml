@@ -16,6 +16,9 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = {version="2",optional=true}
 cc = "1"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [dependencies]
 aho-corasick = "1"
 anyhow = "1"

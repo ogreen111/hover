@@ -414,11 +414,12 @@ struct Captions {
     delivery: Delivery,
     item: String,
     text: String,
-    dispatched: std::collections::HashSet<String>,
+    seen_calls: std::collections::HashSet<String>,
+    dispatched: bool,
     stopped_response: bool,
     interruption: Option<Value>,
     response_id: Option<String>,
-    previous_response: Option<String>,
+    retired: std::collections::HashSet<String>,
     first_response: Option<String>,
     response_ended: bool,
     steering: Steering,
@@ -481,12 +482,17 @@ impl Captions {
     ) -> Result<()> {
         self.dispatch_batch(owner, rt, id, calls, false)
     }
+    // An item and the final response can report the same call on opposite
+    // sides of a speech boundary. Retire the ID for the entire session.
+    fn first_call(&mut self, call: &Value) -> bool {
+        call["id"].as_str().is_some_and(|cid| self.seen_calls.insert(cid.to_owned()))
+    }
     fn original_response(&self, id: Option<&str>) -> bool {
         !self.response_ended && id.is_some_and(|r| {
             !r.is_empty()
                 && Some(r) == self.first_response.as_deref()
                 && Some(r) == self.response_id.as_deref()
-                && Some(r) != self.previous_response.as_deref()
+                && !self.retired.contains(r)
         })
     }
     fn dispatch_batch(
@@ -679,6 +685,32 @@ impl Captions {
         id: &str,
         frame: &Value,
     ) -> Result<bool> {
+        // Check ownership before even delivery.accepts: a late response.done
+        // must not unmute the new reply or change its transcript deadlines.
+        let kind = frame["type"].as_str().unwrap_or("");
+        let response = &frame["response"];
+        let source = match kind {
+            "response.output_item.done" => frame["response_id"].as_str(),
+            "response.done" | "response.created" => response["id"].as_str(),
+            _ => None,
+        }.filter(|r| !r.is_empty());
+        if let Some(r) = source {
+            let mismatch = kind != "response.created"
+                && self.response_id.as_deref().is_some_and(|active| !active.is_empty() && active != r);
+            if self.retired.contains(r) || mismatch {
+                let mut calls = match kind {
+                    "response.output_item.done" => addressable_call(&frame["item"]).into_iter().collect(),
+                    "response.done" => committed(response),
+                    _ => vec![],
+                };
+                calls.retain(|call| self.first_call(call));
+                if !calls.is_empty() {
+                    // Stop still preempts work. Other IDs receive cancellation only.
+                    owner.schedule_batch(rt.clone(), id, &calls, true, Some(&self.steering))?;
+                }
+                return Ok(false);
+            }
+        }
         let was_quiet = self.delivery.quiet.is_some();
         if !self.delivery.accepts(frame) {
             return Ok(false);
@@ -688,7 +720,6 @@ impl Captions {
             event["id"] = json!(id);
             rt.event("voice", event)
         };
-        let kind = frame["type"].as_str().unwrap_or("");
         let item = frame["item_id"].as_str().unwrap_or("");
         let caption = |role: &str, text: &str, complete: bool| {
             let text = rt.secrets().redactor.display(&short(text, 4000));
@@ -711,12 +742,12 @@ impl Captions {
                 self.voice_change = None;
                 self.interruption = None;
                 if let Some(id) = self.response_id.take() {
-                    self.previous_response = Some(id);
+                    self.retired.insert(id);
                 }
                 self.response_ended = false;
                 self.local_task = None;
                 self.spoken_image_ratio = None;
-                self.dispatched.clear();
+                self.dispatched = false;
                 self.stopped_response = false;
                 self.workflow_input = None;
                 self.workflow_saved = false;
@@ -835,12 +866,10 @@ impl Captions {
                 send(json!({"type":"audio","data":speech_packet(frame)?,"follow":self.follow_up}));
             }
             "response.created" => {
-                self.response_id = Some(
-                    frame["response"]["id"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
+                if let Some(old) = self.response_id.take().filter(|old| Some(old.as_str()) != source) {
+                    self.retired.insert(old);
+                }
+                self.response_id = Some(source.unwrap_or_default().to_owned());
                 // Never rebind the pause to a follow-up response.
                 if self.first_response.is_none() {
                     self.first_response = self.response_id.clone();
@@ -855,42 +884,30 @@ impl Captions {
             "response.output_item.done" => {
                 // Dispatch completed function_call items immediately instead of
                 // waiting for the spoken acknowledgement to finish at response.done.
-                if let Some(call) = addressable_call(&frame["item"]) {
-                    if let Some(cid) = call["id"].as_str() {
-                        if self.dispatched.insert(cid.to_owned()) {
-                            let same = self.original_response(frame["response_id"].as_str());
-                            self.dispatch_batch(owner, rt, id, vec![call], same)?;
-                        }
-                    }
+                if let Some(call) = addressable_call(&frame["item"]).filter(|c| self.first_call(c)) {
+                    self.dispatched = true;
+                    let same = self.original_response(source);
+                    self.dispatch_batch(owner, rt, id, vec![call], same)?;
                 }
             }
             "response.done" => {
                 let response = &frame["response"];
                 // A cancelled reply from before barge-in may end after the
                 // new utterance starts, even after its reply has been created.
-                let finished = response["id"].as_str().filter(|s| !s.is_empty());
-                if finished.is_some() && finished == self.previous_response.as_deref() {
-                    return Ok(cancel_filler);
-                }
-                if let (Some(active), Some(done)) = (self.response_id.as_deref(), finished) {
-                    if !active.is_empty() && active != done {
-                        return Ok(cancel_filler);
-                    }
-                }
                 if self.response_id.is_none()
                     && (self.transcribing.is_some()
-                        || (self.previous_response.is_some() && self.interruption.is_some()))
+                        || (!self.retired.is_empty() && self.interruption.is_some()))
                     && response["status"] == "cancelled"
                 {
                     return Ok(cancel_filler);
                 }
-                let same = self.original_response(finished);
+                let same = self.original_response(source);
                 self.response_ended = true;
                 if self.rereading == Some(true) {
                     self.rereading = None;
                 }
                 if response["status"] == "failed" {
-                    self.dispatched.clear();
+                    self.dispatched = false;
                     self.interruption = None;
                     self.stopped_response = false;
                     self.failed()?;
@@ -904,13 +921,8 @@ impl Captions {
                     self.failures = 0;
                 }
                 let mut calls = committed(response);
-                let had_dispatched = !self.dispatched.is_empty();
-                calls.retain(|c| {
-                    c["id"]
-                        .as_str()
-                        .is_none_or(|cid| !self.dispatched.contains(cid))
-                });
-                self.dispatched.clear();
+                let had_dispatched = std::mem::take(&mut self.dispatched);
+                calls.retain(|call| self.first_call(call));
                 if calls.is_empty() {
                     if !had_dispatched
                         && self.local_task.is_none()
@@ -4539,6 +4551,112 @@ mod tests {
         lab.feed(&mut state, failed()).unwrap();
         let end = lab.feed(&mut state, failed()).map(|_| ());
         assert_eq!(end_message(&end, "Disconnected"), FISH_TROUBLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase208_late_tools_never_join_the_next_turn() {
+        for timing in ["before", "after", "missing", "rapid"] {
+            let mut lab = navigation_lab();
+            let mut state = Captions::default();
+            let created = |r: &str| json!({"type":"response.created","response":{"id":r}});
+            let start = |r: &str| json!({"type":"input_audio_buffer.speech_started","item_id":r});
+            let transcript = json!({"type":"conversation.item.input_audio_transcription.completed",
+                "item_id":"fresh","transcript":"What is new?"});
+            let tool = |cid: &str| json!({"type":"function_call","status":"completed",
+                "call_id":cid,"name":"run_desktop_task",
+                "arguments":json!({"goal":"Find Preview in this window"}).to_string()});
+            let item = |r: &str| json!({"type":"response.output_item.done","response_id":r,"item":tool(r)});
+            let done = |r: &str| json!({"type":"response.done","response":{
+                "id":r,"status":"completed","output":[tool(r)]}});
+            lab.feed(&mut state, created("a")).unwrap();
+            if timing == "rapid" {
+                lab.feed(&mut state, start("b")).unwrap();
+                lab.feed(&mut state, created("b")).unwrap();
+            }
+            lab.feed(&mut state, start("fresh")).unwrap();
+            if timing == "after" {
+                lab.feed(&mut state, transcript.clone()).unwrap();
+            }
+            if timing != "rapid" {
+                lab.feed(&mut state, created("fresh")).unwrap();
+            }
+            let now = tokio::time::Instant::now();
+            lab.feed(&mut state, item("a")).unwrap();
+            lab.feed(&mut state, done("a")).unwrap();
+            if timing == "rapid" {
+                lab.feed(&mut state, created("fresh")).unwrap();
+                lab.feed(&mut state, done("b")).unwrap();
+                lab.feed(&mut state, item("b")).unwrap();
+            }
+            tokio::task::yield_now().await;
+            for old in if timing == "rapid" { &["a", "b"][..] } else { &["a"][..] } {
+                let batch = lab.replies.try_recv().expect("immediate cancellation");
+                let reply = &batch["toolResponse"]["functionResponses"][0];
+                assert_eq!(reply["id"], *old);
+                assert_eq!(reply["response"]["error"], "The user cancelled this action.");
+            }
+            let elapsed = now.elapsed();
+            assert_eq!(elapsed, Duration::ZERO);
+            println!("{timing} cancellation {elapsed:?}");
+            if timing == "missing" {
+                tokio::time::advance(TRANSCRIPT_WAIT + Duration::from_millis(1)).await;
+                state.release_held(&lab.owner, &lab.rt, &lab.id).unwrap();
+            } else if timing != "after" {
+                lab.feed(&mut state, transcript.clone()).unwrap();
+            }
+            assert!(state.delivery.waiting.is_empty() && !state.dispatched, "{timing}");
+            assert!(!state.response_ended && !state.stopped_response);
+            assert!(lab.rt.card().is_none() && !lab.kinds().contains(&"tool".into()));
+            lab.feed(&mut state, item("fresh")).unwrap();
+            lab.feed(&mut state, done("fresh")).unwrap();
+            let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+            let reply = &batch["toolResponse"]["functionResponses"][0];
+            assert_eq!(reply["id"], "fresh");
+            assert_eq!(reply["response"]["verified"], true, "{reply}");
+            tokio::task::yield_now().await;
+            assert!(lab.replies.try_recv().is_err());
+            assert!(lab.rt.card().is_none() && no_input(lab.tabs.as_ref().unwrap(), "observed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase208_stale_stop_preempts_without_replaying_abandoned_work() {
+        let mut lab = navigation_lab();
+        let mut state = Captions::default();
+        let ticket = lab.rt.lock.begin().unwrap();
+        let work = json!({"type":"function_call","call_id":"work","name":"run_desktop_task",
+            "arguments":"{}","status":"completed"});
+        let stop = json!({"type":"function_call","call_id":"stop","name":STOP,
+            "arguments":"{}","status":"completed"});
+        let start = |item: &str| json!({"type":"input_audio_buffer.speech_started","item_id":item});
+        lab.feed(&mut state, start("a")).unwrap();
+        lab.feed(&mut state, json!({"type":"response.created","response":{"id":"a"}})).unwrap();
+        lab.feed(&mut state, json!({"type":"response.output_item.done","response_id":"a","item":work})).unwrap();
+        assert_eq!(state.held_desktop_calls.len(), 1);
+        lab.feed(&mut state, start("b")).unwrap();
+        assert!(lab.rt.lock.belongs(ticket));
+        state.delivery.quiet = Some("new".into());
+        lab.feed(&mut state, json!({"type":"response.done","response":{
+            "id":"a","status":"completed","output":[work, stop]}})).unwrap();
+        lab.feed(&mut state, json!({"type":"response.output_item.done","response_id":"a","item":stop})).unwrap();
+        assert_eq!(lab.rt.lock.state(), "idle");
+        assert_eq!(state.delivery.quiet.as_deref(), Some("new"));
+        assert_eq!(state.transcribing.as_deref(), Some("b"));
+        assert!(!state.stopped_response && !state.response_ended);
+        tokio::task::yield_now().await;
+        for cid in ["work", "stop"] {
+            let batch = lab.replies.try_recv().unwrap();
+            let replies = batch["toolResponse"]["functionResponses"].as_array().unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], cid);
+            if cid == "stop" {
+                assert_eq!(replies[0]["response"]["stopped"], true);
+            } else {
+                assert_eq!(replies[0]["response"]["error"], "The user cancelled this action.");
+            }
+        }
+        assert!(lab.replies.try_recv().is_err());
+        assert!(lab.rt.card().is_none() && no_input(lab.tabs.as_ref().unwrap(), "withheld"));
     }
 
     #[tokio::test]
