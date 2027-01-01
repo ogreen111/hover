@@ -27,6 +27,76 @@ static void symbol(int x, int y, NSString *kind) {
     if (![kind isEqual:@"minus"]) NSRectFill(NSMakeRect(x-1, y-7, 2, 14));
 }
 
+// Compare ordinary centered labels with fractional and biased OCR boxes.
+// Move only the symbols, independently of the label and its box.
+static BOOL alignmentSamples(void) {
+    int errors = 0;
+    for (int dark = 0; dark < 2; dark++) {
+        NSColor *fg = dark ? NSColor.whiteColor : NSColor.blackColor;
+        NSColor *bg = dark ? NSColor.blackColor : NSColor.whiteColor;
+        for (NSNumber *weight in @[@(NSFontWeightBold), @(NSFontWeightRegular), @(NSFontWeightLight), @(NSFontWeightThin)]) {
+            NSDictionary *style = @{NSFontAttributeName:[NSFont systemFontOfSize:20 weight:weight.doubleValue],
+                                    NSForegroundColorAttributeName:fg};
+            for (NSString *word in @[@"Layers", @"Apply", @"Notes", @"Query", @"Edit", @"Text", @"File",
+                                     @"Tags", @"Export", @"ADD", @"NEW", @"view", @"Accounts"]) {
+                NSSize size = [word sizeWithAttributes:style];
+                for (int offset = -8; offset <= 8; offset++) @autoreleasepool {
+                    NSBitmapImageRep *canvas = [[NSBitmapImageRep alloc]
+                        initWithBitmapDataPlanes:NULL pixelsWide:360 pixelsHigh:360
+                        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+                    [NSGraphicsContext saveGraphicsState];
+                    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:canvas];
+                    [bg setFill];
+                    NSRectFill(NSMakeRect(0, 0, 360, 360));
+                    [word drawAtPoint:NSMakePoint(180-size.width/2, 180-size.height/2) withAttributes:style];
+                    [fg set];
+                    for (int side = -1; side <= 1; side += 2) {
+                        symbol(180+side*96, 180-offset, @"ringPlus");
+                        symbol(180+offset, 180+side*96, @"ringPlus");
+                    }
+                    [NSGraphicsContext restoreGraphicsState];
+                    NSMutableData *gray = [NSMutableData dataWithLength:360*360];
+                    CGColorSpaceRef space = CGColorSpaceCreateDeviceGray();
+                    CGContextRef ctx = CGBitmapContextCreate(gray.mutableBytes, 360, 360, 8, 360, space,
+                                                             (CGBitmapInfo)kCGImageAlphaNone);
+                    CGColorSpaceRelease(space);
+                    if (!ctx) return NO;
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, 360, 360), canvas.CGImage);
+                    CGContextRelease(ctx);
+                    CGRect label = CGRectMake(180-size.width/2, 169, size.width, 22);
+                    for (int mode = PlusRight; mode <= PlusLeft; mode++) {
+                        for (int quarter = -20; quarter <= 20; quarter++) {
+                            CGFloat bias = quarter*.25;
+                            CGRect text = CGRectOffset(label, 0, bias);
+                            BOOL found = !CGRectIsEmpty(circledPlus(gray.bytes, 360, 360, text, mode));
+                            BOOL base = fabs(bias-offset) <= 4;
+                            if (base && !found) errors++;
+                            if (found && !base && (bias-offset <= 4 || bias-offset >= 5 || abs(offset) > 2)) errors++;
+                            if (bias == 4.5 && !offset && [word isEqual:@"Layers"] &&
+                                weight.doubleValue == NSFontWeightBold && !found) errors++;
+                        }
+                    }
+                    if (offset) continue;
+                    CGRect text = CGRectOffset(label, 0, 4.5);
+                    uint8_t *pixels = gray.mutableBytes;
+                    NSData *original = [gray copy];
+                    for (int variant = 0; variant < 3; variant++) {
+                        memcpy(pixels, original.bytes, gray.length);
+                        for (int j = 168; j < 198; j++)
+                            for (int i = 140; i < 220; i++)
+                                if (!variant || pixels[j*360+i] == pixels[0])
+                                    pixels[j*360+i] = variant == 0 ? pixels[0] : variant == 1 ? 128 : i;
+                        if (!CGRectIsEmpty(circledPlus(pixels, 360, 360, text, PlusRight))) errors++;
+                    }
+                }
+            }
+        }
+    }
+    fprintf(stderr, "alignment errors %d\n", errors);
+    return errors == 0;
+}
+
 // Render installed symbols at their natural size. Select by actual ink bounds,
 // since a font point size does not specify the diameter of its visible ring.
 static NSArray *systemSamples(void) {
@@ -101,6 +171,7 @@ static NSArray *systemSamples(void) {
 
 int main(void) {
     @autoreleasepool {
+        if (!alignmentSamples()) return 7;
         NSMutableData *blank = [NSMutableData dataWithLength:960*600];
         double start = NSProcessInfo.processInfo.systemUptime;
         for (int i = 0; i < 64; i++) {

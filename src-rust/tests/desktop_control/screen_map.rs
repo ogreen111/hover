@@ -7818,7 +7818,7 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
     eprintln!("{} drawn cases and {} native symbols including startup: {:?}", scans.len(), symbols.len(), start.elapsed());
     for dark in [false, true] {
         let (mut total, mut direct, mut negatives) = (0, 0, 0);
-        let (mut anchors, mut aligned, mut marked, mut located) = (0, 0, 0, 0);
+        let (mut anchors, mut aligned, mut ocr_aligned, mut marked, mut located) = (0, 0, 0, 0, 0);
         for (name, _, bounds, detected, first, second) in symbols.iter().filter(|s| s.1 == dark) {
             if name != "plus.circle" {
                 negatives += 1;
@@ -7831,6 +7831,9 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
             let clear = eligible(first) && eligible(second);
             anchors += usize::from(clear);
             if clear && (first[0].0.rect.center().1 - bounds.center().1).abs() <= 4. {
+                ocr_aligned += 1;
+            }
+            if clear && (300. - bounds.center().1).abs() <= 4. {
                 aligned += 1;
             }
             marked += usize::from(first.iter().any(|(_, mark)| mark.is_some()));
@@ -7847,8 +7850,10 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
             assert_marker_privacy(&d, &brain, &events);
             let events = events.lock().unwrap();
             let points: Vec<_> = events.iter().filter(|(name, _)| name == "icon_point").collect();
+            assert!(d.hit_checks.lock().unwrap().is_empty());
             if let Ok(reply) = result {
                 assert!(clear);
+                assert_eq!(reply["verified"], false);
                 assert_eq!(reply["executed"], false);
                 assert_eq!(reply["pointOnly"], true);
                 assert_eq!(*d.plus_reads.lock().unwrap(), ["right of", "right of"]);
@@ -7857,11 +7862,15 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
                 located += 1;
             } else {
                 assert!(points.is_empty());
+                assert_eq!(result.unwrap_err().to_string(), "Could not confirm one circled plus beside that text. Nothing clicked.");
             }
         }
-        eprintln!("dark={dark} total={total} direct={direct} anchors={anchors} aligned={aligned} marked={marked} located={located} negatives={negatives}");
-        assert!(direct*5 >= total*4 && anchors >= 4 && aligned >= 4 && negatives >= 35);
-        assert!(located*5 >= aligned*4 && located*3 >= anchors*2);
+        eprintln!("dark={dark} total={total} direct={direct} anchors={anchors} ocr_aligned={ocr_aligned} aligned={aligned} marked={marked} located={located} negatives={negatives}");
+        assert!(total >= 11 && negatives >= 75);
+        assert_eq!(direct, total);
+        assert!(anchors >= if dark { 6 } else { 11 });
+        assert_eq!(located, anchors);
+        assert_eq!(located, aligned);
     }
     let rect = |x, y| Rect { x, y, w: 28., h: 28. };
     assert_eq!(scans["moved"][0].1, Some(rect(490., 286.)));

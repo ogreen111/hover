@@ -89,6 +89,45 @@ static CGRect rightSquare(const uint8_t *gray, int w, int h, CGRect text) {
 // Values cross the rd_visual_sample ABI. Keep NO/YES for button/square probes.
 enum { PointButton, PointSquare, PlusRight, PlusLeft, PlusAbove, PlusBelow };
 
+// Vision may include descenders and extra space below the label. Measure from
+// the cap top to the last dense row, excluding a sparse descender tail.
+static BOOL confirmsLowLabel(const uint8_t *gray, int w, int h, CGRect text, int bg, CGFloat center) {
+    int left = MAX(0, (int)floor(CGRectGetMinX(text))-2);
+    int right = MIN(w, (int)ceil(CGRectGetMaxX(text))+2);
+    int top = MAX(0, (int)floor(CGRectGetMinY(text))-2);
+    int bottom = MIN(h, (int)ceil(CGRectGetMaxY(text))+2);
+    int rows[37] = {0}; // At most 32 pixels plus rounding and two on each side.
+    if (right <= left || bottom <= top || bottom-top > 37) return NO;
+    // A different background behind the text can look like a solid label.
+    // Require some background in each row, including inside the OCR box.
+    int peak = 0, first = bottom;
+    for (int j = top; j < bottom; j++) {
+        int count = 0;
+        int background = 0;
+        for (int i = left; i < right; i++) {
+            int contrast = abs(gray[j*w+i]-bg);
+            count += contrast >= 80;
+            background += contrast <= 8;
+        }
+        if (background <= 4 || ((j == top || j == bottom-1) && background != right-left)) return NO;
+        rows[j-top] = count;
+        if (count) first = MIN(first,j);
+        peak = MAX(peak,count);
+    }
+    if (peak < 3) return NO;
+    int last = bottom-1;
+    while (rows[last-top]*2 < peak) last--;
+    int dense = last;
+    while (dense > top && rows[dense-1-top]*2 >= peak) dense--;
+    if (last-dense+1 < 6) return NO;
+    // An isolated speck or a second dense band cannot establish a cap top.
+    for (int j = first; j < dense; j++)
+        if (rows[j-top] < 2 || rows[j-top]*2 >= peak) return NO;
+    CGFloat mid = (first+last+1)*.5;
+    CGFloat bias = CGRectGetMidY(text)-mid;
+    return bias > 2 && bias <= 5 && fabs(center-mid) <= 1;
+}
+
 // Expect an outlined ring and a separate centered plus on a flat background.
 // Inspect the whole strip, including intervening ink and competing candidates.
 static CGRect circledPlus(const uint8_t *gray, int w, int h, CGRect text, uint8_t mode) {
@@ -114,8 +153,11 @@ static CGRect circledPlus(const uint8_t *gray, int w, int h, CGRect text, uint8_
         }
     }
     int side = r-l+1;
+    // Preserve the usual four-pixel alignment. Only a slightly low OCR box
+    // beside the symbol can be reconsidered, never a full five-pixel miss.
+    CGFloat delta = mid-((horizontal ? t : l)+side*.5);
     if (side < 24 || side > 36 || b-t+1 != side || l == x || t == y ||
-        r == endX-1 || b == endY-1 || fabs((horizontal ? t : l)+side*.5-mid) > 4)
+        r == endX-1 || b == endY-1 || delta < -4 || delta >= 5 || (!horizontal && delta > 4))
         return CGRectZero;
     CGFloat gap = mode == PlusRight ? l-CGRectGetMaxX(text) :
                   mode == PlusLeft ? CGRectGetMinX(text)-r-1 :
@@ -141,6 +183,7 @@ static CGRect circledPlus(const uint8_t *gray, int w, int h, CGRect text, uint8_
             }
         }
     }
+    if (delta > 4 && !confirmsLowLabel(gray, w, h, text, bg, t+radius)) return CGRectZero;
     return CGRectMake(l,t,side,side);
 }
 
