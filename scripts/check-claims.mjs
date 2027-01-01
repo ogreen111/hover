@@ -2,11 +2,12 @@
 //
 //   node scripts/check-claims.mjs
 //
-// Three rules:
+// Four rules:
 // 1. Every evidence mark in the README (`V12`) names a row in docs/VERIFICATION.md.
 // 2. The README never says an untested platform was tested or works, unless
 //    the same sentence says it was not.
 // 3. Every local link and image in the README and docs points at a file that exists.
+// 4. Live capability claims cite passing manual evidence for that capability.
 import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 
@@ -26,8 +27,25 @@ const overclaims = [
   /\bfaster than skydive\b/i,
   /\bworks on every (?:site|website|app)\b/i,
 ]
+const capabilities = {
+  'visual-context': /\bvisual[ -]context\b/i,
+  'steer-while-talking': /\bsteer(?:ing)?[ -]while[ -]talking\b/i,
+  takeover: /\btake[ -]?over\b/i,
+  pointing: /\bpointing\b/i,
+  'multi-app': /\b(?:multi|cross)[ -]app\b/i,
+  'error-recovery': /\berror[ -]recovery\b/i,
+}
+const live = new Map([...record.matchAll(/^\| (V\d+) \| live-e2e \| ([a-z-]+) \| pass \| [^|\n]+ \|$/gm)]
+  .map(([, id, name]) => [id, name]))
 const denies = /\b(?:not|never|no one|nobody|without|un(?:verified|tested)|experimental|preview|expected)\b/i
 for (const sentence of readme.replace(/\n(?!\n)/g, ' ').split(/(?<=[.!?])\s+|\n\n/)) {
+  // A denial in a second clause cannot excuse an unsupported live claim.
+  if (/\blive\b/i.test(sentence)) {
+    const cited = [...sentence.matchAll(/`(V\d+)`/g)].map((m) => live.get(m[1]))
+    for (const [name, pattern] of Object.entries(capabilities))
+      if (pattern.test(sentence) && !cited.includes(name))
+        faults.push(`Live ${name} needs a matching passing live-e2e citation`)
+  }
   for (const pattern of overclaims)
     if (pattern.test(sentence) && !denies.test(sentence))
       faults.push(`README overclaims: "${sentence.trim().slice(0, 140)}"`)

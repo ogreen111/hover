@@ -1586,6 +1586,7 @@ mod tests {
     }
 
     struct Lab {
+        tabs: Option<Arc<crate::voice::tests::desktop_fixture::Tabs>>,
         _dir: tempfile::TempDir,
         rt: Arc<Runtime>,
         owner: Voice,
@@ -1635,6 +1636,7 @@ mod tests {
         opening.connected = true;
         drop(opening);
         Lab {
+            tabs: None,
             _dir: dir,
             rt,
             owner,
@@ -1694,15 +1696,15 @@ mod tests {
             ..Default::default()
         };
         frame.index().unwrap();
-        let lab = lab_with(
-            Arc::new(Tabs {
-                frame: Some(frame),
-                ids: Mutex::new(vec![]),
-                background: false.into(),
-                widget_on_browser: true.into(),
-            }),
-            true,
-        );
+        let tabs = Arc::new(Tabs {
+            frame: Some(frame),
+            ids: Mutex::new(vec![]),
+            background: false.into(),
+            widget_on_browser: true.into(),
+            inputs: Default::default(),
+        });
+        let mut lab = lab_with(tabs.clone(), true);
+        lab.tabs = Some(tabs);
         *lab.rt.mode.lock().unwrap() = Mode::Drive;
         lab
     }
@@ -1710,6 +1712,12 @@ mod tests {
     fn phase57_chat(lab: &Lab) -> Arc<Mutex<Chat>> {
         let active = lab.owner.call.lock().unwrap();
         active.as_ref().unwrap().chat.clone()
+    }
+
+    fn no_input(tabs: &crate::voice::tests::desktop_fixture::Tabs, outcome: &str) -> bool {
+        let count = tabs.inputs.load(std::sync::atomic::Ordering::SeqCst);
+        println!("CAPABILITY {outcome} {count}");
+        count == 0
     }
 
     fn phase57_lab() -> Lab {
@@ -3593,7 +3601,9 @@ mod tests {
             let chat = phase57_chat(&lab);
             let error = lab.rt.voice_desktop(goal, &chat).await.unwrap_err();
             assert!(error.to_string().contains("active watch"), "{error}");
+            let tabs = lab.tabs.clone().unwrap();
             let reply = phase61_find(lab, goal).await;
+            assert!(no_input(&tabs, "stopped"));
             assert!(reply["error"].is_string(), "{reply}");
         }
     }
@@ -3658,6 +3668,7 @@ mod tests {
             assert_eq!(reply["executed"], false);
             assert_eq!(reply["area"], area, "{reply}");
             assert!(lab.rt.voice_watch_time(ticket).is_err());
+            assert!(no_input(lab.tabs.as_ref().unwrap(), "redirected"));
         }).await.unwrap();
     }
 

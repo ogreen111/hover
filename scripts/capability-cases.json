@@ -1,0 +1,18 @@
+[
+  {"id":"role-change","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase164_first_change_reports_only_stable_safe_geometry","expect":"observed","negative":false},
+  {"id":"dialog","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase59_dialog_outside_region_stops_before_next_sample","expect":"stopped","negative":true},
+  {"id":"change-area","capability":"steer-while-talking","tier":"mock","harness":"voice::realtime::tests::phase108_change_area_only_on_the_original_voice_watch","expect":"redirected","negative":false},
+  {"id":"late-area","capability":"steer-while-talking","tier":"mock","harness":"voice::realtime::tests::phase108_late_area_request_never_starts_a_task","expect":"stopped","negative":true},
+  {"id":"resume","capability":"takeover","tier":"mock","harness":"navigate::phase69_manual_resume_rechecks_the_original_window_without_input","expect":"resumed","negative":false},
+  {"id":"lost-focus","capability":"takeover","tier":"mock","harness":"navigate::phase50_unchanged_unsafe_wrong_window_or_cancel_stops_navigation","expect":"stopped","negative":true},
+  {"id":"icon","capability":"pointing","tier":"mock","harness":"screen_map::phase149_points_only_from_matching_local_reads","expect":"pointed","negative":false},
+  {"id":"ambiguous-icon","capability":"pointing","tier":"mock","harness":"screen_map::phase149_rejects_cross_pane_ambiguity_and_unstable_evidence","expect":"stopped","negative":true},
+  {"id":"two-apps","capability":"multi-app","tier":"mock","harness":"navigate::phase46_locates_in_order_and_reports_last_area","expect":"located","negative":false},
+  {"id":"handoff-focus","capability":"multi-app","tier":"mock","harness":"navigate::phase46_focus_loss_before_handoff_blocks_next_launch","expect":"stopped","negative":true},
+  {"id":"skip-once","capability":"error-recovery","tier":"mock","harness":"navigate::phase163_skip_alias_consumes_only_the_matching_app","expect":"skipped-app","negative":false},
+  {"id":"missing-route","capability":"error-recovery","tier":"mock","harness":"navigate::phase163_absent_corrections_never_reach_planning","expect":"stopped","negative":true},
+  {"id":"unlinked","capability":"steer-while-talking","tier":"unsupported","harness":"screen_map::phase144_unlinked_voice_cannot_start_a_state_watch","expect":"declined","negative":true},
+  {"id":"icons","capability":"pointing","tier":"native","harness":"icons","expect":"pointed","negative":false},
+  {"id":"peer","capability":"multi-app","tier":"native","harness":"peer-source","expect":"synced","negative":false},
+  {"id":"widget","capability":"startup","tier":"installed-startup","harness":"widget-smoke","expect":"ready","negative":false}
+]

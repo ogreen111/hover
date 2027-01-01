@@ -727,7 +727,7 @@ async fn phase46_locates_in_order_and_reports_last_area() {
     assert_eq!(r["hops"], 0);
     assert_eq!(r["redirected"], false);
     assert_eq!(r["area"], "top right");
-    assert!(d.actions().is_empty());
+    assert!(d.no_input("located"));
 }
 
 #[tokio::test]
@@ -769,7 +769,7 @@ async fn phase46_focus_loss_before_handoff_blocks_next_launch() {
                 .is_err(),
             "{case}"
         );
-        assert!(d.actions().is_empty());
+        assert!(d.no_input("stopped"));
     }
 }
 
@@ -1524,6 +1524,11 @@ async fn manual_navigation(case: &str) -> Result<Value> {
     assert_eq!(brain.call_count(), 0);
     assert!(d.launches().is_empty());
     assert_eq!(d.actions().len(), usize::from(case == "next"));
+    if case == "recover" {
+        assert!(d.no_input("resumed"));
+    } else if case == "focus" {
+        assert!(d.no_input("stopped"));
+    }
     result
 }
 
@@ -5269,7 +5274,7 @@ async fn phase163_absent_corrections_never_reach_planning() {
         assert!(error.to_string().contains("No active route"), "{goal}: {error}");
     }
     assert_eq!(brain.call_count(), 0);
-    assert!(d.launches().is_empty() && d.actions().is_empty());
+    assert!(d.launches().is_empty() && d.no_input("stopped"));
 }
 
 #[tokio::test]
@@ -5349,7 +5354,7 @@ async fn phase163_skip_alias_consumes_only_the_matching_app() {
     assert_eq!(skip["appsCompleted"], 1);
     assert!(rt.run("again".into(), "Skip Google Chrome.".into(), Origin::Local).await.is_err());
     assert_eq!(d.launches(), ["Notes", "Google Chrome"]);
-    assert!(d.actions().is_empty());
+    assert!(d.no_input("skipped-app"));
     assert_eq!(brain.call_count(), 0);
 }
 

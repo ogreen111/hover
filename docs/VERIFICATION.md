@@ -112,3 +112,27 @@ scripts/linux-container-check.sh                                     # needs Doc
 ```
 
 With a Google key, see [DECISION-2.md](DECISION-2.md) for the measurement commands.
+
+## Capability cases
+
+On 31 December 2026, the Mac run used the [case manifest](../scripts/capability-cases.json) and [capability runner](../scripts/phase170-capability.py). Each mock pair covers a result and a safe stop. The runner checks the named test and every expected desktop dispatch count. A safe stop here means the expected refusal with zero dispatch calls. These counts do not measure all operating system events, app launches or physical input. Cases are independent of the number of phase tests.
+
+| ID | Tier | Capability | Result | Evidence |
+| --- | --- | --- | --- | --- |
+| V53 | mock | visual-context | 2/2 | Stable change and dialog interruption |
+| V54 | mock | steer-while-talking | 2/2 | Simulated voice watch correction and stale request |
+| V55 | mock | takeover | 2/2 | Manual resume and loss of focus |
+| V56 | mock | pointing | 2/2 | Icon geometry and ambiguous or unstable evidence |
+| V57 | mock | multi-app | 2/2 | Two ordered destinations and a failed handoff |
+| V58 | mock | error-recovery | 2/2 | One matching skip and a missing route |
+| V59 | unsupported | steer-while-talking | declined | Unlinked voice watch declined with zero dispatches |
+| V60 | native | pointing | blocked | No authorized native icon harness |
+| V61 | native | multi-app | blocked | No authorized native peer harness |
+| V62 | installed-startup | startup | 1/1 | Installed Mac widget ready on first launch and restart in a disposable offline profile |
+| V63 | live-e2e | all | untested | No manual trials submitted |
+
+Run `python3 scripts/phase170-capability.py` from the project root. Add `--installed` to test the installed Hover Local widget when idle. Blocked cases stay visible and earn no passes. A missing test, ignored test, failed assertion or missing input receipt fails the run.
+
+Native pointing and peer cases remain blocked. The runner cannot authenticate imported fixture records and accepts no native imports. Requesting an unavailable installed check, missing Cargo or supplying an unreadable or invalid trial file returns a nonzero exit status.
+
+Optional `--trials FILE` reads a local, headerless TSV of manual observations. Each row gives the capability name, typed or spoken, positive or negative, success or safe-stop or failure or wrong-action, and the number of input events. A negative case requires a safe stop with zero input. The runner labels these reports unverified and never counts them as passes or starts a live trial. Unexpected reported outcomes return a nonzero exit status. The README check conservatively requires a matching passing live-e2e citation for each named capability in a sentence containing the word live, even in mixed or negative sentences.

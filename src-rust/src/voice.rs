@@ -1876,6 +1876,7 @@ mod tests {
             pub ids: Mutex<Vec<u64>>,
             pub background: AtomicBool,
             pub widget_on_browser: AtomicBool,
+            pub inputs: std::sync::atomic::AtomicUsize,
         }
         impl DesktopDriver for Tabs {
             fn observe_monitor(&self, front: (u32, u64)) -> Result<Frame> {
@@ -1914,6 +1915,7 @@ mod tests {
                 Ok(())
             }
             fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+                self.inputs.fetch_add(1, Ordering::SeqCst);
                 bail!("Unexpected desktop input")
             }
             fn browser_page(&self, read: bool) -> Result<Option<BrowserPage>> {
@@ -2118,6 +2120,7 @@ mod tests {
                 ids: Mutex::new(vec![1, 2]),
                 background: AtomicBool::new(false),
                 widget_on_browser: AtomicBool::new(true),
+                inputs: Default::default(),
             }),
             Keys::default(),
             Prefs {
@@ -2332,6 +2335,7 @@ mod tests {
                 ids: Mutex::new(vec![]),
                 background: AtomicBool::new(false),
                 widget_on_browser: AtomicBool::new(false),
+                inputs: Default::default(),
             }),
             Keys::default(),
             Prefs {
@@ -2390,6 +2394,7 @@ mod tests {
                 ids: Mutex::new(vec![]),
                 background: AtomicBool::new(false),
                 widget_on_browser: AtomicBool::new(false),
+                inputs: Default::default(),
             }),
             Keys::default(),
             Prefs {
@@ -2458,6 +2463,7 @@ mod tests {
             ids: Mutex::new(vec![1, 2]),
             background: AtomicBool::new(true),
             widget_on_browser: AtomicBool::new(true),
+            inputs: Default::default(),
         });
         let picker_nonce = Arc::new(Mutex::new(None::<Uuid>));
         let observed = picker_nonce.clone();

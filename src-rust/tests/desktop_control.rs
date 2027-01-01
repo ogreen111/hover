@@ -173,6 +173,13 @@ impl ControlledDriver {
     fn actions(&self) -> Vec<Action> {
         self.dispatched.lock().unwrap().clone()
     }
+
+    // The exact-case runner requires this assertion's receipt as well as a passing test.
+    fn no_input(&self, outcome: &str) -> bool {
+        let count = self.actions().len();
+        println!("CAPABILITY {outcome} {count}");
+        count == 0
+    }
     fn launches(&self) -> Vec<String> {
         self.opened_apps.lock().unwrap().clone()
     }

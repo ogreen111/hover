@@ -34,6 +34,7 @@ async fn inspect(frames: Vec<Frame>, goal: &str) -> Result<Value> {
     assert_eq!(brain.call_count(), 0);
     assert!(!format!("{:?}", events.lock().unwrap()).contains("PrivateDraft"));
     if result.is_err() {
+        assert!(driver.no_input("stopped"));
         assert!(!events
             .lock()
             .unwrap()
@@ -2221,6 +2222,7 @@ async fn window_monitor_phase59_dialog_outside_region_stops_before_next_sample()
     let err = result.unwrap_err();
     assert!(err.to_string().contains("dialog"), "{err}");
     assert_eq!(d.visual_samples.lock().unwrap().len(), 1);
+    assert!(d.no_input("stopped"));
     assert_marker_privacy(&d, &brain, &events);
 }
 
@@ -5706,6 +5708,7 @@ async fn phase144_unlinked_voice_cannot_start_a_state_watch() {
         .unwrap()
         .iter()
         .any(|(_, v)| v["areaRevision"].is_string()));
+    assert!(d.no_input("declined"));
     assert_marker_privacy(&d, &brain, &events);
 }
 
@@ -5824,7 +5827,7 @@ async fn phase149_points_only_from_matching_local_reads() -> Result<()> {
         assert_eq!(reply["area"], "top right");
         assert!(reply["answer"].as_str().unwrap().contains(side));
         assert!(!reply.to_string().contains(label));
-        assert!(driver.actions().is_empty() && driver.launches().is_empty());
+        assert!(driver.no_input("pointed") && driver.launches().is_empty());
         assert_eq!(brain.call_count(), 0);
         assert!(driver.observe_queue.lock().unwrap().is_empty());
         let events = events.lock().unwrap();
@@ -7319,6 +7322,7 @@ async fn window_monitor_phase164_first_change_reports_only_stable_safe_geometry(
         let goal = format!("{FIRST_VISUAL_CHANGE} in the top left");
         let result = rt.run("watch".into(), goal, Origin::Local).await.unwrap();
         assert_eq!(result["answer"], format!("Change 1. Visual change in top left{suffix}. Total added 0, removed 0. Watch ended. No input sent."), "{case}");
+        assert!(d.no_input("observed"));
         assert_marker_privacy(&d, &brain, &events);
     }
     tokio::join!(
