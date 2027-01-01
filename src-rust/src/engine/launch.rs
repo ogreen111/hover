@@ -496,7 +496,11 @@ impl Run<'_> {
             );
             if web {
                 let dev = engine.device.clone();
+                let lock = engine.lock.clone();
+                let ticket = self.ticket;
+                let sequence = lock.sequence();
                 previous_windows = tokio::task::spawn_blocking(move || {
+                    ensure!(lock.live(ticket) && lock.sequence() == sequence, "Display check interrupted.");
                     Ok::<_, anyhow::Error>(
                         dev.displays(true)?
                             .into_iter()
@@ -689,12 +693,20 @@ impl Run<'_> {
                     .map(|i: &crate::platform::LaunchInfo| i.pid)
             });
             let sequence = engine.lock.sequence();
-            let result = tokio::time::timeout(
-                Duration::from_millis(750),
-                tokio::task::spawn_blocking(move || match post_browser {
-                    Some(pid) => dev.post_info(pid),
-                    None if auto_first => dev.launch_info_auto(),
-                    None => dev.launch_info(read),
+            // Dropping a blocking task's handle does not remove it from the queue.
+            // Check the original budget and generation before starting any OS read.
+            let lock = engine.lock.clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+            let result = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || {
+                    ensure!(lock.live(ticket) && lock.sequence() == sequence
+                        && tokio::time::Instant::now() < deadline, "Launch observation interrupted.");
+                    match post_browser {
+                        Some(pid) => dev.post_info(pid),
+                        None if auto_first => dev.launch_info_auto(),
+                        None => dev.launch_info(read),
+                    }
                 }),
             )
             .await;
@@ -723,10 +735,12 @@ impl Run<'_> {
                 let sequence = engine.lock.sequence();
                 let dev = engine.device.clone();
                 let lock = engine.lock.clone();
-                let fresh = tokio::time::timeout(
-                    Duration::from_millis(750),
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+                let fresh = tokio::time::timeout_at(
+                    deadline,
                     tokio::task::spawn_blocking(move || {
-                        ensure!(lock.live(ticket), "Stopped before verification");
+                        ensure!(lock.live(ticket) && lock.sequence() == sequence
+                            && tokio::time::Instant::now() < deadline, "Stopped before verification");
                         dev.launch_info(None)
                     }),
                 )
@@ -944,7 +958,10 @@ impl Run<'_> {
                     self.ready().await?;
                     let dev = engine.device.clone();
                     let pid = observed.as_ref().map(|w| w.pid);
+                    let lock = engine.lock.clone();
+                    let sequence = lock.sequence();
                     let current = tokio::task::spawn_blocking(move || {
+                        ensure!(lock.live(ticket) && lock.sequence() == sequence, "Page check interrupted.");
                         dev.launch_info(pid.filter(|_| can_read))
                     })
                     .await?

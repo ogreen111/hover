@@ -4005,6 +4005,98 @@ async fn phase128_rejects_malformed_conditions_and_voice_before_reading() {
     }
 }
 
+#[test]
+fn phase223_queued_launch_reads_expire_before_the_driver_runs() {
+    use std::time::Duration;
+    use tokio::{task::spawn_blocking, time};
+
+    // Wait for the timer wheel to process the slot before polling the run again.
+    async fn cross_slot(ms: u64) {
+        let duration = Duration::from_millis(ms);
+        let marker = time::sleep(duration);
+        tokio::pin!(marker);
+        assert!(futures_util::poll!(&mut marker).is_pending());
+        time::advance(duration + Duration::from_millis(1)).await;
+        marker.await;
+    }
+
+    let mut counts = Vec::new();
+    for case in ["normal", "stop", "pause", "resume", "timeout"] {
+        let pool = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build().unwrap();
+        pool.block_on(async {
+            let driver = ControlledDriver::new("macos", Frame::default());
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let count = reads.clone();
+            let (started, blocked) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let mut first = Some((started, gate));
+            *driver.launch_sample.lock().unwrap() = Some(Box::new(move || {
+                count.fetch_add(1, SeqCst);
+                if let Some((started, gate)) = first.take() {
+                    // The sole worker can take this gate only after returning the cold sample.
+                    spawn_blocking(move || {
+                        let _ = started.send(());
+                        let _ = gate.recv();
+                    });
+                    return LaunchInfo::default();
+                }
+                LaunchInfo { app: "Calculator".into(), pid: 17, window: 170, ..Default::default() }
+            }));
+            let run = rt.run("queued".into(), "Open Calculator".into(), Origin::Local);
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => panic!("missing cold sample: {result:?}"),
+                ready = blocked => ready.unwrap(),
+            }
+            time::pause();
+            assert!(futures_util::poll!(&mut run).is_pending());
+            // Cross the 60 ms retry slot, leaving the 750 ms observation budget intact.
+            cross_slot(60).await;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            match case {
+                "stop" => rt.stop(),
+                "pause" => rt.lock.pause(),
+                "resume" => { rt.lock.pause(); assert!(rt.resume()); }
+                "timeout" => {
+                    cross_slot(750).await;
+                    assert!(futures_util::poll!(&mut run).is_pending());
+                }
+                _ => {}
+            }
+            let stopped = if case == "stop" {
+                time::resume();
+                Some(time::timeout(Duration::from_secs(8), &mut run).await
+                    .expect("Stop waited for the blocked worker"))
+            } else {
+                None
+            };
+            release.send(()).unwrap();
+            spawn_blocking(|| ()).await.unwrap();
+            let drained = reads.load(SeqCst) - 1;
+            if stopped.is_none() { time::resume(); }
+            if case == "pause" { assert!(rt.resume()); }
+            let result = match stopped { Some(r) => r, None => run.await };
+            let verified = events.lock().unwrap().iter()
+                .filter(|(kind, data)| kind == "step" && data["phase"] == "verified").count();
+            counts.push((case, drained, reads.load(SeqCst), verified));
+            assert_eq!(driver.launches(), ["Calculator"]);
+            assert!(driver.actions().is_empty());
+            assert_eq!(brain.call_count(), 0);
+            if case == "stop" { assert!(result.is_err()); }
+            else { assert_eq!(result.unwrap()["verified"], true); }
+        });
+    }
+    assert_eq!(counts, [
+        ("normal", 1, 2, 1), ("stop", 0, 1, 0), ("pause", 0, 2, 1),
+        ("resume", 0, 2, 1), ("timeout", 0, 2, 1),
+    ]);
+}
+
 #[tokio::test]
 async fn phase218_interrupted_app_plan_rechecks_before_launch_and_verification() {
     // Reads 1 and 3 verify arrivals. Read 2 checks Calculator before opening Notes.
