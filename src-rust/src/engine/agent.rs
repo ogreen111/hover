@@ -1910,6 +1910,9 @@ impl Run<'_> {
         let mut count = 0;
         let mut submissions = 0;
         let mut last_verified = false;
+        // A later confirmed action cannot verify an earlier one.
+        let mut unconfirmed = 0usize;
+        let mut last_scroll = None;
         let mut area_pending = false;
         let mut reviewed_clicks = Vec::<(u32, u64, Rect)>::new();
         if let Some(last) = &self.prior_finish {
@@ -2322,6 +2325,8 @@ impl Run<'_> {
                     return Ok(json!({"answer":question,"steps":count,"clarification":true}));
                 }
                 AgentMove::Done { answer } => {
+                    // An uncertain multi-step result must not replay all prior input on “try again”.
+                    self.sequence_started |= count > 1;
                     ensure!(
                         !answer.trim().is_empty(),
                         "The model returned an empty reply"
@@ -2379,7 +2384,7 @@ impl Run<'_> {
                     if let Some(review) = &self.reviewed_area {
                         return Ok(json!({"answer":review.feedback,"steps":count,"verified":false}));
                     }
-                    if !last_verified || unresolved.is_some() {
+                    if unconfirmed > 0 || last_scroll == Some(count) || !last_verified || unresolved.is_some() {
                         self.log(
                             "unverified",
                             "Result unconfirmed",
@@ -2388,9 +2393,25 @@ impl Run<'_> {
                             None,
                             None,
                         )?;
+                        if last_scroll == Some(count) {
+                            return Ok(json!({"answer":"I couldn’t verify the final scroll. Check the active window.","steps":count,"verified":false}));
+                        }
+                        if last_verified && unconfirmed > 0 {
+                            let steps = if unconfirmed == 1 { "step" } else { "steps" };
+                            let answer = format!("I couldn’t confirm {unconfirmed} earlier {steps} on screen. Check the active window before retrying. I won’t repeat any step.");
+                            return Ok(json!({"answer":answer,"steps":count,"verified":false}));
+                        }
                         return Ok(
                             json!({"answer":format!("{said}\n\nI couldn’t verify the last action on screen, so check the active window."),"steps":count,"verified":false}),
                         );
+                    }
+                    if last_scroll.is_some() {
+                        self.workflow_uncertain = true;
+                        self.log("verified", "Final action only", "Earlier scrolling unconfirmed", None, None, None)?;
+                        return Ok(json!({
+                            "answer":"I verified the final action on screen. I couldn’t confirm the earlier scrolling.",
+                            "steps":count,"verified":true,"final_effect_only":true
+                        }));
                     }
                     self.log("complete", "Model replied", "", None, None, None)?;
                     return Ok(json!({"answer":said,"steps":count,"verified":true}));
@@ -2910,6 +2931,13 @@ impl Run<'_> {
                 submissions += 1;
             }
             last_verified = verified_change && !area_pending;
+            // Planner scrolls use lines. Pixel scrolling is a separate local page command.
+            // Even a newly opened window cannot establish how far a scroll moved.
+            if matches!(action.gesture, Gesture::Scroll { .. }) {
+                last_scroll = Some(count + 1);
+            } else if !last_verified {
+                unconfirmed += 1;
+            }
             looked_up = types && guard::looks_up(&action.target);
             // Landing on another page is also an answer.
             if commits && !last_verified && guard::same_page(&f, &after_frame) {

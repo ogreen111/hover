@@ -33,7 +33,7 @@ CASES = {
     ("native", "multi-app", False, "peer-source"): ("synced", 1),
     ("installed-startup", "startup", False, "widget-smoke"): ("ready", 2),
     ("mock", "visual-context", False, "screen_map::window_monitor_phase175_reports_return_to_earlier_appearance"): ("observed", 1),
-    ("mock", "visual-context", True, "screen_map::window_monitor_phase175_partial_return_stays_unlinked"): ("stopped", 1),
+    ("mock", "visual-context", False, "screen_map::window_monitor_phase175_partial_return_stays_unlinked"): ("unlinked", 1),
 }
 for name, (expect, positive, n, negative, m) in MOCK.items():
     CASES["mock", name, False, positive] = expect, n

@@ -1933,3 +1933,21 @@ test('phase158 only reviewed Stop keeps the original watch revision through a ch
   await submit('Stop')
   assert.equal(calls.length, 0)
 })
+
+test('phase176 learning requires more than a verified final effect', async () => {
+  const goal = 'Scroll down and click Pricing'
+  for (const partial of [true, false]) {
+    const learned = []
+    const input = { value: goal }
+    const ui = {
+      $: () => input, state: { state: 'idle', mode: 'drive' }, crypto: { randomUUID: () => 'task' },
+      pendingPreview: null, learningSession: 0, learnedDraft: null, preferenceChange: null,
+      currentReq: '', submitted: null, dictation: null, main: false, floating: false, fitDraft() {},
+      answer() {}, failed: (_, err) => assert.fail(String(err)), lessons: { observe: text => learned.push(text) },
+      send: async () => ({ answer: 'Result', verified: true, ...(partial && { final_effect_only: true }) }),
+    }
+    runInNewContext(app.slice(app.indexOf('async function run('), app.indexOf('function renderClocks(')), ui)
+    await ui.run()
+    assert.deepEqual(learned, partial ? [] : [goal])
+  }
+})

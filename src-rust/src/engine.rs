@@ -4160,6 +4160,8 @@ impl Runtime {
                 "{receipt} Check the window before retrying. {err}"
             ));
         }
+        // A confirmed final effect after uncertain scrolling does not verify the whole request.
+        let final_effect_only = output.as_ref().is_ok_and(|v| v["final_effect_only"] == true);
         if let Some((done, total)) = job.progress {
             // Refusing a card can cancel the task future before it sees the refusal.
             // The first completed step checks the group. Each subsequent step verifies one write.
@@ -4172,7 +4174,7 @@ impl Runtime {
                     )
                 });
             }
-            let complete = done == total && output.as_ref().is_ok_and(|v| v["verified"] == true);
+            let complete = !final_effect_only && done == total && output.as_ref().is_ok_and(|v| v["verified"] == true);
             job.report(
                 done,
                 total,
@@ -4269,8 +4271,8 @@ impl Runtime {
             }
             chat.paused_apps = job.paused_apps.take();
             chat.paused_site = job.paused_site.take();
-            chat.incomplete_sequence = job.sequence_started
-                && !output.as_ref().is_ok_and(|value| value["verified"] == true);
+            chat.incomplete_sequence = final_effect_only || (job.sequence_started
+                && !output.as_ref().is_ok_and(|value| value["verified"] == true));
             chat.last_goal = (!chat.incomplete_sequence
                 && !resume_apps
                 && brief_request.is_none()
@@ -4319,7 +4321,7 @@ impl Runtime {
                     job.capture_workflow_result(completed_goal, value, &mut chat, &k.redactor);
                 }
 
-                let verified = value["verified"] == true;
+                let verified = !final_effect_only && value["verified"] == true;
                 if value["image"] == true && value["loaded"] == true {
                     chat.remember(
                         "studio",

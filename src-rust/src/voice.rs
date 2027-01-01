@@ -505,6 +505,7 @@ fn receipt(name: &str, result: &Result<Value>) -> &'static str {
         "run_desktop_task" if v["store_unavailable"] == true => "blocked",
         "run_desktop_task" if v.get("proposed").is_some() => "preview",
         "run_desktop_task" if v["located"] == true => "located",
+        "run_desktop_task" if v["final_effect_only"] == true => "unconfirmed",
         "run_desktop_task" if v["verified"] == true => "checked",
         "run_desktop_task" if v["workflow_saved"].is_string() => "saved",
         "run_desktop_task" if v["steps"].as_u64().is_some_and(|n| n > 0) => "unconfirmed",
@@ -1834,7 +1835,11 @@ mod tests {
             receipt("run_desktop_task", &Ok(json!({"steps":2,"verified":true}))),
             "checked"
         );
-        for v in [json!({"steps":1}), json!({"steps":1,"verified":false})] {
+        for v in [
+            json!({"steps":1}),
+            json!({"steps":1,"verified":false}),
+            json!({"steps":2,"verified":true,"final_effect_only":true}),
+        ] {
             assert_eq!(receipt("run_desktop_task", &Ok(v)), "unconfirmed");
         }
         assert_eq!(

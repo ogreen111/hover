@@ -12,6 +12,7 @@ use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Default)]
 struct Device {
+    keep_first_control: bool,
     visual_case: &'static str,
     area_reads: AtomicUsize,
     area_seen: tokio::sync::Notify,
@@ -469,6 +470,13 @@ impl DesktopDriver for Device {
             self.window.moved.store(true, SeqCst);
         }
         let mut f = self.window.observe(pixels)?;
+        if self.keep_first_control && self.window.writes.load(SeqCst) == 1 {
+            // The view changes, but the original control is still present.
+            let mut original = f.targets[0].clone();
+            original.label = "Refresh Metrics".into();
+            f.targets[0].rect.y += 60.;
+            f.targets.insert(0, original);
+        }
         if !self.finder.is_empty() {
             let sent = self.window.writes.load(SeqCst);
             let after = sent == 1;
@@ -9724,7 +9732,7 @@ async fn phase147_refused_while_unresolved() {
     let task = lab.start("Please click Send Email", Origin::Local);
     let card = lab.review().await;
     lab.rt.respond(&card.nonce, true).unwrap();
-    let _ = task.await.unwrap();
+    assert_eq!(task.await.unwrap().unwrap()["verified"], false);
     assert_eq!(lab.clicks(), 1);
     assert_eq!(lab.screens().len(), 2);
     assert_eq!(lab.d.checkpoints.lock().unwrap().len(), 1);
@@ -10562,4 +10570,258 @@ async fn phase151_export_rechecks_surrounding_risk_after_approval() {
     lab.rt.respond(&review.nonce, true).unwrap();
     assert!(task.await.unwrap().is_err());
     assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn phase176_done_requires_every_step_to_be_confirmed() {
+    for (keep, answer) in [
+        (true, "Refreshed"),
+        (true, "All done, verified"),
+        (false, "Refreshed"),
+    ] {
+        let mut second = click("More details");
+        if let AgentMove::Click { target, .. } = &mut second {
+            *target = Some(if keep { "el_002" } else { "el_001" }.into());
+        }
+        let lab = Scenario::new(
+            Device {
+                keep_first_control: keep,
+                window: TestWindow {
+                    followup: Some("More details"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            vec![
+                launch(),
+                click("Refresh Metrics"),
+                second,
+                AgentMove::Done {
+                    answer: answer.into(),
+                },
+            ],
+            screen(),
+        );
+        let result = lab
+            .run("Please open Notes then click Refresh Metrics then click More details")
+            .await
+            .unwrap();
+        assert_eq!((lab.launches(), lab.clicks()), (1, 2));
+        assert_eq!(result["steps"], 3);
+        let history = lab.plan.histories.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            history[1].contains("Window changed. Check the result"),
+            keep
+        );
+        assert!(history[2].contains("Control changed."));
+        assert_eq!(result["verified"], !keep, "{result}");
+        if keep {
+            assert_eq!(result["answer"], "I couldn’t confirm 1 earlier step on screen. Check the active window before retrying. I won’t repeat any step.");
+            assert!(result["workflow_suggestion"].is_null());
+            assert!(!lab
+                .d
+                .progress
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v["status"] == "complete"));
+            if answer == "All done, verified" {
+                lab.plan.screens.lock().unwrap().clear();
+                lab.plan.queue.lock().unwrap().push_back(launch());
+                let err = lab.rt.run("retry".into(), "try again".into(), Origin::Local).await.unwrap_err();
+                assert_eq!((lab.launches(), lab.clicks()), (1, 2), "{err}");
+                assert!(err.to_string().contains("request just the remaining step"), "{err}");
+                assert!(lab.screens().is_empty());
+                lab.plan.queue.lock().unwrap().clear();
+            }
+            if answer == "Refreshed" {
+                let save = lab
+                    .rt
+                    .run(
+                        "save".into(),
+                        "Remember how you did that as Metrics refresh".into(),
+                        Origin::Local,
+                    )
+                    .await;
+                assert!(save
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Complete a verified task"));
+                assert!(lab.rt.store.workflows().unwrap().is_empty());
+                continue;
+            }
+        } else {
+            assert_eq!(result["answer"], answer);
+        }
+        lab.plan.screens.lock().unwrap().clear();
+        lab.plan.queue.lock().unwrap().push_back(done());
+        lab.rt
+            .run(
+                "next".into(),
+                "What should I check next?".into(),
+                Origin::Local,
+            )
+            .await
+            .unwrap();
+        let prior = lab.plan.prior.lock().unwrap();
+        let turns = &prior.last().unwrap().1.prior_turns;
+        assert_eq!(turns.iter().any(|v| v["kind"] == "verified_action"), !keep);
+    }
+}
+
+#[tokio::test]
+async fn phase176_unconfirmed_launch_blocks_the_queued_click() {
+    let lab = Scenario::new(
+        Device {
+            no_foreground: true,
+            ..Default::default()
+        },
+        vec![launch(), click("Refresh Metrics"), done()],
+        screen(),
+    );
+    let error = lab
+        .run("Please open Notes then click Refresh Metrics")
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Bring the intended window forward"),
+        "{error}"
+    );
+    assert_eq!((lab.launches(), lab.clicks()), (1, 0));
+    assert_eq!(lab.screens(), [false]);
+}
+
+#[tokio::test]
+async fn phase176_scroll_preserves_only_the_verified_final_effect() {
+    let scroll = || AgentMove::Scroll {
+        direction: "down".into(),
+        amount: None,
+        reason: String::new(),
+    };
+    for (label, first) in [
+        ("Pricing", scroll()),
+        ("Refresh Metrics", scroll()),
+        ("Pricing", hotkey("tab")),
+    ] {
+        let scrolling = matches!(first, AgentMove::Scroll { .. });
+        let lab = Scenario::steps(
+            TestWindow {
+                followup: Some(label),
+                ..Default::default()
+            },
+            vec![
+                first,
+                click(label),
+                AgentMove::Done {
+                    answer: "All done, verified".into(),
+                },
+            ],
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let goal = if scrolling {
+            format!("Scroll down and click {label}")
+        } else {
+            format!("Press Tab and click {label}")
+        };
+        let result = lab.run(&goal).await.unwrap();
+        assert_eq!(lab.clicks(), 2);
+        assert_eq!(
+            lab.d.scroll_input.lock().unwrap().len(),
+            usize::from(scrolling)
+        );
+        assert_eq!(result["verified"], scrolling, "{result}");
+        assert!(!result["answer"].as_str().unwrap().contains("All done"));
+        if scrolling {
+            assert_eq!(result["final_effect_only"], true);
+            assert_eq!(
+                result["answer"],
+                "I verified the final action on screen. I couldn’t confirm the earlier scrolling."
+            );
+        }
+        if scrolling && label == "Pricing" {
+            let err = lab
+                .rt
+                .run("retry".into(), "try again".into(), Origin::Local)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("request just the remaining step"),
+                "{err}"
+            );
+            assert_eq!(lab.clicks(), 2);
+        }
+        if label == "Pricing" {
+            let save = lab
+                .rt
+                .run(
+                    "save".into(),
+                    "Remember how you did that as Show pricing".into(),
+                    Origin::Local,
+                )
+                .await;
+            assert!(save
+                .unwrap_err()
+                .to_string()
+                .contains("Complete a verified task"));
+            assert!(lab.rt.store.workflows().unwrap().is_empty());
+        } else {
+            lab.plan.screens.lock().unwrap().clear();
+            lab.plan.queue.lock().unwrap().push_back(done());
+            lab.rt
+                .run(
+                    "next".into(),
+                    "What should I check next?".into(),
+                    Origin::Local,
+                )
+                .await
+                .unwrap();
+            assert!(lab
+                .plan
+                .prior
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .1
+                .prior_turns
+                .is_empty());
+        }
+    }
+    let lab = returning_view(vec![scroll(), done()]);
+    let result = lab.run("Find the metrics legend").await.unwrap();
+    assert_eq!(result["verified"], false);
+    assert_eq!(result["answer"], "I couldn’t verify the final scroll. Check the active window.");
+    assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn phase176_final_scroll_blocks_sequence_replay_but_allows_single_retry() {
+    let scroll = || AgentMove::Scroll {
+        direction: "down".into(),
+        amount: None,
+        reason: String::new(),
+    };
+    for multiple in [false, true] {
+        let mut moves = vec![scroll(), done()];
+        if multiple {
+            moves.insert(0, hotkey("tab"));
+        }
+        let lab = returning_view(moves);
+        let goal = "Find the metrics legend";
+        assert_eq!(lab.run(goal).await.unwrap()["verified"], false);
+        lab.plan.screens.lock().unwrap().clear();
+        lab.plan.queue.lock().unwrap().extend([scroll(), done()]);
+        let retry = lab.rt.run("retry".into(), "try again".into(), Origin::Local).await;
+        if multiple {
+            assert!(retry.unwrap_err().to_string().contains("request just the remaining step"));
+            assert!(lab.screens().is_empty());
+        } else {
+            assert_eq!(retry.unwrap()["verified"], false);
+            assert_eq!(lab.plan.prior.lock().unwrap().last().unwrap().0, goal);
+        }
+        assert_eq!(lab.clicks(), 2);
+        assert_eq!(lab.d.scroll_input.lock().unwrap().len(), if multiple { 1 } else { 2 });
+    }
 }

@@ -115,11 +115,11 @@ With a Google key, see [DECISION-2.md](DECISION-2.md) for the measurement comman
 
 ## Capability cases
 
-On 31 December 2026, the Mac run used the [case manifest](../scripts/capability-cases.json) and [capability runner](../scripts/phase170-capability.py). Each mock pair covers a result and a safe stop. The runner checks the named test and every expected desktop dispatch count. A safe stop here means the expected refusal with zero dispatch calls. These counts do not measure all operating system events, app launches or physical input. Cases are independent of the number of phase tests.
+On 31 December 2026, the Mac run used the [case manifest](../scripts/capability-cases.json) and [capability runner](../scripts/phase170-capability.py). Each mock capability covers at least one result and one safe stop. The runner checks the named test and every expected desktop dispatch count. A safe stop here means the expected refusal with zero dispatch calls. These counts do not measure all operating system events, app launches or physical input. Cases are independent of the number of phase tests.
 
 | ID | Tier | Capability | Result | Evidence |
 | --- | --- | --- | --- | --- |
-| V53 | mock | visual-context | 2/2 | Stable change and dialog interruption |
+| V53 | mock | visual-context | 4/4 | Stable change, matching return, partial return reported without a link, and one safe stop for a dialog |
 | V54 | mock | steer-while-talking | 2/2 | Simulated voice watch correction and stale request |
 | V55 | mock | takeover | 2/2 | Manual resume and loss of focus |
 | V56 | mock | pointing | 2/2 | Icon geometry and ambiguous or unstable evidence |

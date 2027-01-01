@@ -7394,7 +7394,7 @@ async fn phase175_history(partial: bool) {
     drop(log);
     assert_marker_privacy(&d, &brain, &events);
     assert_eq!(d.pixel_reads.load(SeqCst), 0);
-    assert!(d.no_input(if partial { "stopped" } else { "observed" }));
+    assert!(d.no_input(if partial { "unlinked" } else { "observed" }));
 }
 
 #[tokio::test]

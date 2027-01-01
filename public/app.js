@@ -1767,7 +1767,7 @@ async function run(previewId = '', listing = '', spoken = null) {
     if (spoken && typeof result.answer === 'string' && result.answer_only === true)
       dictation.remember(goal, result.answer, spoken.settings)
     if (!result.pointOnly && !result.receipt_only && !fromLibrary && !previewId && !listing && !retry && !spoken?.automatic && !spoken?.previous &&
-        !result.proposed && !result.needs_drive && result.verified !== false &&
+        !result.proposed && !result.needs_drive && !result.final_effect_only && result.verified !== false &&
         (result.verified === true || result.answer || result.saved)) lessons?.observe(goal)
     if (spoken?.aloud && !connected) dictation.speak(result.answer || result.message)
   } catch (err) {
