@@ -1,3 +1,4 @@
+import { probeWidget } from './startup-probe.js'
 import { learning } from './learning.js'
 import { localVoice, finishDestination } from './local-voice.js'
 import { holdToTalk } from './hold-to-talk.js'
@@ -39,7 +40,8 @@ const rawSurface =
   window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label ||
   new URLSearchParams(location.search).get('surface') ||
   'console'
-const surface = Object.hasOwn(surfaces, rawSurface) ? rawSurface : 'console'
+const probing = rawSurface === 'widget-probe'
+const surface = probing ? 'widget' : Object.hasOwn(surfaces, rawSurface) ? rawSurface : 'console'
 const main = surface === 'console',
   floating = surface === 'widget'
 startTheme()
@@ -2361,6 +2363,14 @@ function event(kind, payload) {
   }
 }
 async function init() {
+  if (probing) {
+    // Render the bundled widget and settings without attaching any live
+    // actions, input handlers, history, voice services or event listeners.
+    if (window.__HOVER_PROBE_BLOCKED__ !== true) throw Error('Missing input guard')
+    await refresh()
+    await document.fonts.ready
+    return
+  }
   if (main) ui = consoleUI({ send, notify, protect, ask, refresh, save, current: () => state })
   if (floating)
     voice = new Conversation(send, (msg, t) => {
@@ -2798,6 +2808,14 @@ const reportReady = (ready, error) => {
     const id = (node.getAttribute('href') || '').slice(1)
     return !id || !document.getElementById(id)
   }).length
+  if (state.widget_probe) {
+    if (!floating) return
+    const id = state.widget_probe
+    const ping = async () => (await send('smoke_ready', { id, ping: true })).front
+    const result = ready && !missing ? probeWidget(document, ping) : Promise.resolve('failed')
+    result.catch(() => 'failed').then(status => send('smoke_ready', { id, status })).catch(() => {})
+    return
+  }
   send('smoke_ready', { ready, missing_icons: missing, error: error ? String(error.message || error) : '' }).catch(() => {})
 }
 init()

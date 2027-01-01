@@ -1,3 +1,4 @@
+mod widget_probe;
 use crate::{
     bridge,
     connections::Connections,
@@ -232,7 +233,7 @@ fn show(app: &AppHandle, name: &str, focus: bool) {
             let _ = w.set_focus();
         }
         #[cfg(target_os = "macos")]
-        if name == "widget" {
+        if matches!(name, "widget" | "widget-probe") {
             extern "C" {
                 fn rd_reveal_widget(window: *mut std::ffi::c_void, focus: bool);
             }
@@ -2143,7 +2144,10 @@ fn floating_window(
     .inner_size(w, h)
     .content_protected(protect_capture)
     .on_navigation(internal)
-    .on_permission_request(|view, kind| {
+    .on_permission_request(move |view, kind| {
+        if id == "widget-probe" {
+            return PermissionResponse::Deny;
+        }
         let local = view.url().ok().as_ref().is_some_and(internal);
         if view.label() == "widget"
             && local
@@ -2154,6 +2158,13 @@ fn floating_window(
             PermissionResponse::Default
         }
     });
+    if id == "widget-probe" {
+        return Ok(builder
+            .incognito(true)
+            .disable_drag_drop_handler()
+            .initialization_script(include_str!("shell/widget_probe.js"))
+            .build()?);
+    }
     #[cfg(target_os = "macos")]
     let builder = {
         let builder = builder.accept_first_mouse(true);
@@ -2536,8 +2547,18 @@ fn profile_lock(dir: &std::path::Path) -> Result<()> {
     LOCKS.lock().unwrap().push(file);
     Ok(())
 }
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 pub fn run() {
     let _ = *STARTED;
+    if std::env::var_os("HOVER_SMOKE_WIDGET").is_some() {
+        if widget_probe::run().is_err() {
+            std::process::exit(3);
+        }
+        return;
+    }
     // The single-instance plugin is keyed by application identifier, so it
     // would hand an isolated profile's launch to the running default copy.
     // An isolated profile takes a lock inside its own folder instead.
@@ -2621,7 +2642,7 @@ pub fn run() {
                 let _ = win.hide();
             }
         })
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("Failed to start desktop");
     app.run(|app, event| match event {
         #[cfg(target_os = "macos")]
