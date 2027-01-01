@@ -44,6 +44,10 @@ pub(super) struct Cover {
     role: Option<&'static str>,
 }
 
+pub(super) fn clear_layout(frame: &Frame) -> bool {
+    frame.field_values.is_empty() && covers(frame, "").iter().all(|c| c.role.is_some())
+}
+
 pub(super) fn covers(f: &Frame, region: &str) -> Vec<Cover> {
     let window = f.window.bounds;
     if f.source != "Accessibility" || f.restricted {

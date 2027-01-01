@@ -7477,3 +7477,150 @@ async fn window_monitor_phase175_layout_and_area_reset_drop_the_link() {
     }
     tokio::join!(check(true), check(false));
 }
+
+#[tokio::test]
+async fn window_monitor_phase186_count_questions_require_the_current_verified_scope() {
+    let old = scene("Fixture", &[("AXButton", "PrivateDraft", 960., 40.)]);
+    let new = scene("Fixture", &[("AXLink", "PrivateDraft", 960., 40.)]);
+    let d = marker_driver(new.clone());
+    d.observe_queue.lock().unwrap().extend(
+        [old.clone(), old, new.clone(), new.clone(), new.clone(), new].into_iter().map(Ok),
+    );
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let settings = watch_voice_settings(&rt);
+    let ask = |rev: &str, goal: &str| rt.local_voice_watch("counts", rev, &settings, goal);
+    let question = "What disappeared?";
+    let (result, ()) = tokio::join!(
+        rt.run("counts".into(), MONITOR.into(), Origin::Local),
+        async {
+            let first = monitor_offer(&events, "").await;
+            assert_eq!(first["watchMode"], "Layout changes");
+            let old = first["areaRevision"].as_str().unwrap();
+            assert!(ask(old, question).unwrap()["answer"].as_str().unwrap().contains("No matching"));
+            let update = monitor_offer(&events, old).await;
+            let rev = update["areaRevision"].as_str().unwrap();
+            let fact = "One fewer button and one more link in the top right.";
+            assert!(update["lastChange"].as_str().unwrap().contains(fact), "{update}");
+            assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
+            for goal in [question, "What was replaced?"] {
+                let reply = ask(rev, goal).unwrap();
+                assert_eq!(reply["executed"], false);
+                assert_eq!(reply["queued"], false);
+                let answer = reply["answer"].as_str().unwrap();
+                assert!(answer.starts_with("Change 1. Verified 0:") && answer.contains(fact));
+                assert!(!answer.contains("PrivateDraft"));
+            }
+            assert!(ask(old, question).is_err());
+            assert!(ask(rev, "What disappeared? password=example").is_err());
+            assert!(ask(rev, "What disappeared? Click it").is_err());
+            assert_eq!(d.observe_queue.lock().unwrap().len(), 2);
+            rt.steer_visual_area("counts", rev, "center").unwrap();
+            assert!(ask(rev, question).is_err());
+            let reset = monitor_offer(&events, rev).await;
+            let current = reset["areaRevision"].as_str().unwrap();
+            assert!(ask(current, question).unwrap()["answer"].as_str().unwrap().contains("No matching"));
+            assert!(ask(rev, question).is_err());
+            rt.stop();
+            assert!(ask(current, question).is_err());
+        }
+    );
+    assert!(result.is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase186_retry_discards_the_previous_count_report() {
+    for changed_across_gap in [false, true] {
+        let old = scene("Fixture", &[("AXButton", "PrivateDraft", 960., 40.)]);
+        let new = scene("Fixture", &[]);
+        let recovered = if changed_across_gap { old.clone() } else { new.clone() };
+        let later = if changed_across_gap {
+            new.clone()
+        } else {
+            // A fresh addition cannot prove a return across the gap.
+            old.clone()
+        };
+        let d = marker_driver(later.clone());
+        d.observe_queue.lock().unwrap().extend([
+            Ok(old.clone()), Ok(old.clone()), Ok(new.clone()), Ok(new.clone()),
+            Err(anyhow::anyhow!("Accessibility could not read this window. Nothing shared.")),
+            Ok(recovered.clone()), Ok(recovered), Ok(later.clone()), Ok(later),
+        ]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let settings = watch_voice_settings(&rt);
+        let ask = |rev: &str| rt.local_voice_watch("retry", rev, &settings, "What disappeared?");
+        let (result, ()) = tokio::join!(
+            rt.run("retry".into(), MONITOR.into(), Origin::Local),
+            async {
+                let first = monitor_offer(&events, "").await;
+                let changed = monitor_offer(&events, first["areaRevision"].as_str().unwrap()).await;
+                let rev = changed["areaRevision"].as_str().unwrap();
+                assert!(ask(rev).unwrap()["answer"].as_str().unwrap().contains("One fewer button"));
+                let reset = monitor_offer(&events, rev).await;
+                assert!(ask(rev).is_err());
+                assert!(ask(reset["areaRevision"].as_str().unwrap()).unwrap()["answer"]
+                    .as_str().unwrap().contains("No matching"));
+                assert!(reset["recentChanges"].as_str().unwrap().contains("Change 1. "));
+                let current = reset["areaRevision"].as_str().unwrap();
+                if changed_across_gap {
+                    assert!(reset["lastChange"].as_str().unwrap().starts_with("Change 2. "));
+                    assert!(!reset["lastChange"].as_str().unwrap().contains("previous level"));
+                    assert!(reset["lastChange"].as_str().unwrap().contains("Total added 1, removed 1."));
+                } else {
+                    assert_eq!(reset["lastChange"], changed["lastChange"]);
+                }
+                let next = monitor_offer(&events, current).await;
+                let fresh = next["areaRevision"].as_str().unwrap();
+                if changed_across_gap {
+                    let reply = ask(fresh).unwrap();
+                    assert!(reply["answer"].as_str().unwrap().starts_with("Change 3. Verified"));
+                    assert!(next["lastChange"].as_str().unwrap().contains("Total added 1, removed 2."));
+                } else {
+                    let reply = rt.local_voice_watch("retry", fresh, &settings, "What came back?").unwrap();
+                    assert!(reply["answer"].as_str().unwrap().contains("No matching"));
+                }
+                rt.stop();
+            }
+        );
+        assert!(result.is_err());
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase186_layout_stop_is_bound_to_one_ticket() {
+    let d = marker_driver(scene("Fixture", &[("AXButton", "PrivateDraft", 960., 40.)]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let settings = watch_voice_settings(&rt);
+    let mut retired = String::new();
+    for (id, previous_generation) in [("initial", false), ("replacement", true)] {
+        let say = |rev: &str, goal: &str| rt.local_voice_watch(id, rev, &settings, goal);
+        events.lock().unwrap().clear();
+        let (result, ()) = tokio::join!(
+            rt.run(id.into(), MONITOR.into(), Origin::Local),
+            async {
+                let first = monitor_offer(&events, "").await;
+                let rev = first["areaRevision"].as_str().unwrap();
+                if previous_generation {
+                    assert!(say(&retired, "Stop").is_err());
+                    assert!(say(rev, "What disappeared?").is_ok());
+                    rt.steer_visual_area(id, rev, "center").unwrap();
+                    let next = monitor_offer(&events, rev).await;
+                    let latest = next["areaRevision"].as_str().unwrap();
+                    assert!(say(rev, "What disappeared?").is_err());
+                    assert!(say(latest, "What disappeared?").is_ok());
+                }
+                assert!(rt.local_voice_watch(id, rev, "wrong", "Stop").is_err());
+                assert!(say(rev, "Stop then click").is_err());
+                assert_eq!(say(rev, "Stop").unwrap()["answer"], "Watch stopped.");
+                retired = rev.into();
+            }
+        );
+        assert!(result.is_err());
+        assert!(say(&retired, "Stop").is_err());
+        assert_marker_privacy(&d, &brain, &events);
+    }
+}

@@ -710,7 +710,8 @@ function localVoiceWatch(allowPending = false) {
   const pending = allowPending && areaWatch?.pending && areaWatch.id === currentReq
   const visual = monitor?.visual === true && state.prefs.pixels &&
     ['Visual changes', 'First visual change', 'Quiet'].includes(monitor.watchMode || (pending && areaWatch.watchMode))
-  if (!(visual || (monitor?.layout === true && monitor.watchState)) ||
+  const layout = monitor?.layout === true && monitor.watchMode === 'Layout changes' && !pending
+  if (!(visual || layout || (monitor?.layout === true && monitor.watchState)) ||
       monitor.req_id !== currentReq || connected || voiceStarting || preferenceChange ||
       state.mode !== 'drive' || !state.prefs.local_only || !state.prefs.screen || !plan.watchSeconds()) return null
   if (pending && (!monitor.areaRevision || areaWatch.revision === monitor.areaRevision)) return areaWatch
@@ -1429,6 +1430,9 @@ let draftWatch = null
 let draftTimeWatch = null
 let draftMonitor = null
 let draftArea = null
+function layoutQuestion(goal) {
+  return /^what (?:disappeared|was replaced|came back)[?.!]*$/i.test(goal)
+}
 function monitorQuestion(goal) {
   if (/^what\s+am\s+i\s+looking\s+at[?.!]*$/i.test(goal)) return 'overview'
   if (/^what\s+changed[?.!]*$/i.test(goal)) return 'lastChange'
@@ -1536,7 +1540,7 @@ function trackWatchDraft(event) {
     monitorSelection = null
     renderMonitor()
   }
-  if (!/^(?:watch\s+(?:the|for)|actually)\b/i.test(goal)) draftArea = null
+  if (!layoutQuestion(goal) && !/^(?:watch\s+(?:the|for)|actually)\b/i.test(goal)) draftArea = null
   // A fresh edit can follow a recheck within the same watch and area.
   else if (!draftArea || (areaWatch && draftArea.scope === areaWatch.scope && draftArea.retired === areaWatch.retired)) draftArea = areaWatch
   if (!/^(?:how|what|where)\b/i.test(goal)) draftTimeWatch = null
@@ -1552,6 +1556,21 @@ async function submitComposer() {
   const goal = draft.trim()
   if (main && goal && (controlDraft || (consoleTask && !plan.monitorId() && !plan.watchId()))) {
     return submitControl(input, draft)
+  }
+  if (layoutQuestion(goal) && (draftMonitor || plan.monitorId())) {
+    const watch = main && localVoiceWatch()
+    if (!watch || watch.watchMode !== 'Layout changes' || draftArea !== watch || draftMonitor !== watch.id) {
+      notify('Ask during a verified layout watch in the local console.')
+      return
+    }
+    const settings = state.settings_id
+    const reply = await send('local_voice_watch', { id: watch.id, revision: watch.revision, settings, goal })
+    if (localVoiceWatch() !== watch || settings !== state.settings_id || input.value !== draft) return
+    notify(reply.answer)
+    input.value = ''
+    draftArea = draftMonitor = draftWatch = null
+    fitDraft()
+    return
   }
   if (main && /^compare window totals in /i.test(goal)) {
     if (currentReq || state?.state !== 'idle' || learnedDraft === draft || preferenceChange) {
@@ -2621,6 +2640,8 @@ async function init() {
             label: routeOffer.pending ? 'This route only · Say Stop' :
               'This route only · Say “Find General instead” or “Stop”. No more clicks.' }
         const watch = localVoiceWatch(true)
+        if (watch?.watchMode === 'Layout changes') return { mic: state.prefs.mic, settings: state.settings_id, watch,
+          label: 'Layout counts · Ask what disappeared, what was replaced or what came back, or say Stop.' }
         if (watch?.pending) return { mic: state.prefs.mic, settings: state.settings_id, watch,
           label: 'Updating this watch · Say Stop only, or use the console Stop button immediately.' }
         if (watch) return { mic: state.prefs.mic, settings: state.settings_id, watch,

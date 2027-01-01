@@ -1,5 +1,5 @@
 use super::{scene::Scene, *};
-use crate::engine::watch::MonitorChange;
+use crate::engine::watch::{CountChange, LayoutReport, MonitorChange};
 use std::time::Instant;
 
 // Keep the usual 400 ms average sleep, but vary the gaps so that
@@ -13,9 +13,53 @@ struct Changes {
     updates: usize,
     added: usize,
     removed: usize,
+    layout: Option<LayoutReport>,
+    clean_baseline: bool,
+}
+
+// Only a single loss and an optional same-area gain qualify. A return must
+// immediately reverse a single loss, with no intervening verified update.
+fn count_change(before: &Scene, after: &Scene, last: Option<CountChange>) -> Option<CountChange> {
+    use CountChange::*;
+    if after.delta(before).is_some() {
+        return None;
+    }
+    let mut loss = None;
+    let mut gain = None;
+    for (from, to, slot) in [
+        (&before.controls, &after.controls, &mut loss),
+        (&after.controls, &before.controls, &mut gain),
+    ] {
+        for (&key, &count) in from {
+            match count.saturating_sub(*to.get(&key).unwrap_or(&0)) {
+                0 => (),
+                1 if slot.is_none() => *slot = Some(key),
+                _ => return None,
+            }
+        }
+    }
+    match (loss, gain) {
+        (Some((role, area)), None) => Some(Fewer(role, area, None)),
+        (Some((role, area)), Some((other, here))) if area == here => Some(Fewer(role, area, Some(other))),
+        (None, Some((role, area))) if matches!(last, Some(Fewer(r, a, None)) if (r, a) == (role, area)) =>
+            Some(Returned(role, area)),
+        _ => None,
+    }
 }
 
 impl Changes {
+    fn verify_layout(&mut self, next: Scene, clean: bool, at: Duration) {
+        let fact = self.baseline.as_ref().filter(|_| clean && self.clean_baseline)
+            .and_then(|before| count_change(before, &next, self.layout.and_then(|r| r.fact)));
+        self.verify(next, &[], true, Some(at));
+        self.clean_baseline = clean;
+        self.layout = Some(LayoutReport { change: self.updates, seconds: at.as_secs(), fact });
+        if let Some(fact) = fact {
+            self.recent[0].push(' ');
+            self.recent[0].push_str(&fact.summary());
+        }
+    }
+
     fn verify(&mut self, next: Scene, regions: &[String], history: bool, at: Option<Duration>) {
         let Some(previous) = self.baseline.replace(next) else {
             return;
@@ -136,6 +180,9 @@ impl Run<'_> {
             }
             if let Some(revision) = revision {
                 event["areaRevision"] = json!(revision);
+                if verified.is_some_and(|c| c.layout.is_some()) {
+                    event["watchMode"] = json!("Layout changes");
+                }
                 if let Some(label) = mode.visual_description().filter(|_| self.typed_console) {
                     event["watchMode"] = json!(label);
                 }
@@ -211,6 +258,8 @@ impl Run<'_> {
             || (!following
                 && minutes.is_some()
                 && self.engine.device.supports().platform == "macos");
+        let layout_questions = mode == MonitorMode::Pinned && self.typed_console && steerable && launched.is_none();
+        let mut previous_clean = false;
         let mut session = steerable.then(|| self.area_session(deadline));
         while Instant::now() < deadline {
             match tokio::time::timeout_at(deadline.into(), self.ready()).await {
@@ -333,6 +382,10 @@ impl Run<'_> {
                     failures += 1;
                     if state.is_some() {
                         changes = Changes::default();
+                    } else if layout_questions {
+                        // Same scope. Keep numbered history, but never infer a fact across a gap.
+                        changes.layout = Some(LayoutReport::default());
+                        changes.clean_baseline = false;
                     }
                     pending = None;
                     detector = visual::Visual::default();
@@ -357,6 +410,9 @@ impl Run<'_> {
             } else {
                 Vec::new()
             };
+            // Veto a whole observation if any cover is untrusted, even outside the chosen area.
+            let clean = layout_questions && visual::clear_layout(&frame)
+                && !self.engine.secrets().redactor.secret(&frame.all_text());
             frame.index()?;
             let frame = self.engine.check_observation(frame, start)?;
             let f = self.check_agent_frame(frame)?;
@@ -436,7 +492,14 @@ impl Run<'_> {
             if Instant::now() >= deadline {
                 break;
             }
-            if previous.as_ref() == Some(&scene) {
+            if previous.as_ref() == Some(&scene) && previous_clean == clean {
+                if layout_questions && !clean {
+                    changes.layout = Some(LayoutReport::default());
+                    changes.clean_baseline = false;
+                } else if layout_questions && changes.baseline.as_ref() == Some(&scene) {
+                    // Two clean reads re-establish an unchanged baseline after a retry.
+                    changes.clean_baseline = true;
+                }
                 failures = 0;
                 if minutes.is_none() {
                     let mut answer = scene.overview();
@@ -518,6 +581,8 @@ impl Run<'_> {
                             changes.recent.truncate(2);
                             changes.recent.insert(0, format!("Movement in the {area}."));
                         }
+                    } else if layout_questions {
+                        changes.verify_layout(scene.clone(), clean, watch_started.elapsed());
                     } else {
                         changes.verify(
                             scene.clone(),
@@ -539,7 +604,7 @@ impl Run<'_> {
                 }
                 if !published || tick || updated {
                     let visual_mode = mode.visual_description().filter(|_| self.typed_console);
-                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region, state, visual_mode));
+                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region, state, visual_mode, changes.layout));
                     if !steerable || revision.is_some() {
                         self.publish_scene(Some(&changes), follow, watch_time, revision);
                     }
@@ -608,6 +673,7 @@ impl Run<'_> {
                 let prefs = self.engine.prefs.read().unwrap();
                 ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
             }
+            previous_clean = clean;
             previous = Some(scene);
             let delay = if quiet || mode == MonitorMode::FirstChange {
                 delays.next().unwrap()
@@ -650,6 +716,82 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "compiles the offscreen AppKit fixture"]
+    fn appkit_layout_count_fixture() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("layout");
+        assert!(Command::new("/usr/bin/clang")
+            .args(["-fobjc-arc", "-framework", "Cocoa", "-DHOVER_TEST_LAYOUT", "../scripts/fixture-window.m", "-o"])
+            .arg(&bin).status().unwrap().success());
+        let output = Command::new(bin).output().unwrap();
+        assert!(output.status.success());
+        let mut changes = Changes::default();
+        for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+            let mut fields = line.split_whitespace();
+            let role = fields.next().unwrap().into();
+            let mut number = || fields.next().unwrap().parse().unwrap();
+            let rect = Rect { x: number(), y: number(), w: number(), h: number() };
+            let mut frame = Frame { source: "Accessibility".into(), ..Frame::default() };
+            frame.window.bounds = Rect { x: 0., y: 0., w: 400., h: 300. };
+            frame.targets.push(Target { role, rect, ..Default::default() });
+            changes.verify_layout(Scene::read(&frame, ""), visual::clear_layout(&frame), Duration::ZERO);
+        }
+        assert_eq!(changes.updates, 1);
+        assert!(changes.recent[0].contains("One fewer button and one more link in the top right."));
+    }
+
+    #[test]
+    fn phase186_counts_are_isolated_label_free_and_only_the_latest_update() {
+        let empty = Scene::read(&Frame::default(), "");
+        let mut button = empty.clone();
+        button.controls.insert(("button", "top right"), 1);
+        let mut link = empty.clone();
+        link.controls.insert(("link", "top right"), 1);
+        let mut changes = Changes::default();
+        let at = Duration::from_secs(80);
+        changes.verify_layout(button.clone(), true, at);
+        changes.verify_layout(empty.clone(), true, at);
+        assert!(changes.recent[0].contains("One fewer button in the top right."));
+        changes.verify_layout(button.clone(), true, at);
+        assert!(changes.recent[0].contains("returned to its previous level"));
+        changes.verify_layout(link.clone(), true, at);
+        assert!(changes.recent[0].contains("One fewer button and one more link"));
+        changes.verify_layout(button.clone(), false, at);
+        assert!(changes.layout.unwrap().fact.is_none());
+        changes.verify_layout(empty.clone(), true, at);
+        assert!(changes.layout.unwrap().fact.is_none());
+        assert_eq!(changes.recent.len(), 3);
+        assert!(Changes::default().layout.is_none());
+
+        let mut elsewhere = empty.clone();
+        elsewhere.controls.insert(("link", "bottom left"), 1);
+        let mut loading = empty.clone();
+        loading.loading = true;
+        let mut two = button.clone();
+        two.controls.insert(("button", "top right"), 2);
+        for (before, after) in [
+            (&button, &button), (&button, &elsewhere), (&button, &loading), (&two, &empty), (&empty, &button),
+        ] {
+            assert!(count_change(before, after, None).is_none());
+        }
+    }
+
+    #[test]
+    fn phase186_protected_or_editable_covers_veto_a_count() {
+        let mut f = Frame { source: "Accessibility".into(), ..Frame::default() };
+        f.window.bounds = Rect { x: 0., y: 0., w: 100., h: 100. };
+        f.targets.push(Target { role: "AXButton".into(), rect: f.window.bounds, ..Default::default() });
+        assert!(visual::clear_layout(&f));
+        f.targets[0].protected = true;
+        assert!(!visual::clear_layout(&f));
+        f.targets[0].protected = false;
+        f.targets[0].editable = true;
+        assert!(!visual::clear_layout(&f));
+    }
 
     #[test]
     fn phase179_verified_times_stay_with_each_change() {

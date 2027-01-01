@@ -373,6 +373,49 @@ pub(super) enum MonitorChange {
     State(Condition),
 }
 
+// A count change cannot establish control identity or exact position.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LayoutReport {
+    pub change: usize,
+    pub seconds: u64,
+    pub fact: Option<CountChange>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CountChange {
+    Fewer(&'static str, &'static str, Option<&'static str>),
+    Returned(&'static str, &'static str),
+}
+
+impl CountChange {
+    pub(super) fn summary(self) -> String {
+        match self {
+            Self::Fewer(role, area, None) => format!("One fewer {role} in the {area}."),
+            Self::Fewer(role, area, Some(other)) =>
+                format!("One fewer {role} and one more {other} in the {area}."),
+            Self::Returned(role, area) =>
+                format!("The {role} count in the {area} returned to its previous level."),
+        }
+    }
+}
+
+impl LayoutReport {
+    fn answer(self, command: &str) -> Result<String> {
+        use CountChange::*;
+        let found = match command {
+            "what disappeared" => matches!(self.fact, Some(Fewer(..))),
+            "what was replaced" => matches!(self.fact, Some(Fewer(_, _, Some(_)))),
+            "what came back" => matches!(self.fact, Some(Returned(..))),
+            _ => bail!("Ask what disappeared, what was replaced or what came back."),
+        };
+        if !found {
+            return Ok("No matching count change in the latest verified layout update. No input sent.".into());
+        }
+        Ok(format!("Change {}. Verified {}:{:02} into the watch. {} Counts alone cannot identify controls. No input sent.",
+            self.change, self.seconds / 60, self.seconds % 60, self.fact.unwrap().summary()))
+    }
+}
+
 pub(super) struct AreaOffer {
     ticket: u64,
     id: String,
@@ -382,6 +425,7 @@ pub(super) struct AreaOffer {
     deadline: Instant,
     state: Option<Condition>,
     visual_mode: Option<&'static str>,
+    layout: Option<LayoutReport>,
     replacement: Option<MonitorChange>,
 }
 
@@ -445,6 +489,7 @@ impl Runtime {
         let mode = match (offer.state, offer.visual_mode) {
             (Some(state), None) => state.description(),
             (None, Some(mode)) if prefs.pixels && grants.capture => mode,
+            (None, None) if offer.layout.is_some() => "Layout changes",
             _ => bail!("Use a verified state or visual watch."),
         };
         let seconds = offer
@@ -457,6 +502,10 @@ impl Runtime {
             // Finish only this ticket, never a newer task or a queued edit.
             self.lock.finish(offer.ticket);
             return Ok(json!({"answer":"Watch stopped.","executed":false,"queued":false,"areaChanged":false}));
+        }
+        if let Some(layout) = offer.layout {
+            let answer = layout.answer(&command)?;
+            return Ok(json!({"answer":answer,"executed":false,"queued":false,"areaChanged":false}));
         }
         let answer = match command.as_str() {
             "what are you waiting for" | "what are you watching" => {
@@ -613,12 +662,14 @@ impl AreaSession<'_> {
         region: &str,
         state: Option<Condition>,
         visual_mode: Option<&'static str>,
+        layout: Option<LayoutReport>,
     ) -> Option<String> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         if !self.engine.lock.live(self.ticket) || Instant::now() >= self.deadline {
             return None;
         }
-        if let Some(current) = slot.as_ref().filter(|o| o.ticket == self.ticket && !o.updating) {
+        if let Some(current) = slot.as_mut().filter(|o| o.ticket == self.ticket && !o.updating) {
+            current.layout = layout;
             return current
                 .replacement
                 .is_none()
@@ -633,6 +684,7 @@ impl AreaSession<'_> {
             current: region.to_owned(),
             state,
             visual_mode,
+            layout,
             deadline: self.deadline,
             replacement: None,
         });
@@ -650,7 +702,7 @@ fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
         generation: 0,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
-    let rev = session.offer("id", "", None, Some("Quiet")).unwrap();
+    let rev = session.offer("id", "", None, Some("Quiet"), None).unwrap();
     rt.steer_visual_area("id", &rev, "center").unwrap();
     assert!(session.take().is_some());
     assert!(session.take().is_none());
@@ -660,6 +712,7 @@ fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
         let mut slot = rt.pending_area.lock().unwrap();
         assert!(rt.monitor_offer(&mut slot, "id", &rev, true).is_ok());
         slot.as_mut().unwrap().deadline = Instant::now();
+        assert!(rt.monitor_offer(&mut slot, "id", &rev, false).is_err());
         assert!(rt.monitor_offer(&mut slot, "id", &rev, true).is_err());
     }
     drop(session);
@@ -670,7 +723,7 @@ fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
         generation: 0,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
-    next.offer("id", "", None, Some("Quiet")).unwrap();
+    next.offer("id", "", None, Some("Quiet"), None).unwrap();
     assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, true).is_err());
     assert!(rt.lock.live(next.ticket));
     rt.lock.finish(next.ticket);

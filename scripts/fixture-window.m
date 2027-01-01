@@ -196,6 +196,23 @@ int main(int argc, const char *argv[]) {
             if (*end || !isfinite(seconds) || seconds <= 0 || seconds > 60) return 2;
             board.driftDelay = seconds;
         }
+#ifdef HOVER_TEST_LAYOUT
+        // Read local AppKit roles without ordering a window or querying another process.
+        NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+        NSButton *first = [NSButton buttonWithTitle:@"Fixture" target:nil action:nil];
+        NSButton *second = [NSButton buttonWithTitle:@"Fixture" target:nil action:nil];
+        first.accessibilityRole = NSAccessibilityButtonRole;
+        second.accessibilityRole = NSAccessibilityLinkRole;
+        for (NSButton *control in @[first, second]) {
+            control.frame = NSMakeRect(300, 250, 70, 22);
+            [root addSubview:control];
+            NSRect r = control.frame;
+            printf("%s %.0f %.0f %.0f %.0f\n", control.accessibilityRole.UTF8String,
+                   r.origin.x, NSHeight(root.bounds) - NSMaxY(r), r.size.width, r.size.height);
+            [control removeFromSuperview];
+        }
+        return 0;
+#endif
 #ifdef HOVER_TEST_DRIFT
         // Exercise the real argument parser, controls and delegate without opening a window.
         NSView *root = [NSView new];

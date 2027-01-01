@@ -2162,6 +2162,27 @@ test('phase158 only reviewed Stop keeps the original watch revision through a ch
   open()
   offer('13-0')
   await submit('Stop')
+  assert.equal(calls.length, 0)
+  const layout = areaRevision => ui.updatePlan('plan_progress', {
+    ...stateWatch, watchState: undefined, watchMode: 'Layout changes', areaRevision,
+  })
+  layout('14-0')
+  open()
+  await submit('Stop')
+  assert.deepEqual(calls.pop(), ['local_voice_watch', { id: stateWatch.req_id, revision: '14-0', settings, goal: 'Stop' }])
+  open()
+  layout('14-1')
+  await submit('What disappeared?')
+  assert.equal(calls.length, 0)
+  await submit('Stop watching')
+  assert.deepEqual(calls.pop(), ['local_voice_watch', { id: stateWatch.req_id, revision: '14-0', settings, goal: 'Stop watching' }])
+  open()
+  ui.markMonitorPending(ui.localVoiceWatch(), 'area')
+  assert.equal(ui.localVoiceWatch(true), null)
+  await submit('Stop')
+  assert.equal(calls.length, 0)
+  layout('14-2')
+  open()
   ui.plan.watchSeconds = () => 0
   await submit('Stop')
   assert.equal(calls.length, 0)
@@ -2203,4 +2224,32 @@ test('phase185 comparisons only use the idle typed console operation', async () 
   ui.notify = message => ui.calls.push(message)
   await ui.submitComposer()
   assert.deepEqual(ui.calls, [['compare_totals', goal], 'Comparison unavailable.'])
+})
+
+test('phase186 typed count questions stay bound to the verified layout revision', async t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true } })
+  const offer = { ...verified, visual: false, layout: true, watchMode: 'Layout changes' }
+  ui.updatePlan('plan_progress', offer)
+  const notices = []
+  ui.notify = text => notices.push(text)
+  ui.send = (op, data) => {
+    ui.calls.push([op, data.revision, data.goal])
+    return { answer: 'One fewer button.' }
+  }
+  for (const goal of ['What disappeared?', 'What was replaced?', 'What came back?']) {
+    ui.type(goal)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls.at(-1), ['local_voice_watch', offer.areaRevision, goal])
+    assert.equal(notices.at(-1), 'One fewer button.')
+  }
+  ui.type('What disappeared?')
+  const pending = ui.submitComposer()
+  ui.updatePlan('plan_progress', { ...offer, areaRevision: 'new', layoutRegion: 'center' })
+  await pending
+  assert.equal(notices.length, 3)
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, 4)
+  assert.match(notices.at(-1), /verified layout watch/)
 })
