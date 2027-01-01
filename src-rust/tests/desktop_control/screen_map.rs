@@ -7929,7 +7929,7 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
     Ok(())
 }
 
-async fn location_question(case: &str) {
+async fn location_question(case: &str, focus: bool) {
     let mut frame = scene("Fixture", &[("AXButton", "PrivateDraft", 0., 0.)]);
     frame.targets[0].rect.h = 80.;
     frame.targets[0].editable = case == "editable";
@@ -7967,6 +7967,50 @@ async fn location_question(case: &str) {
             for sample in d.visual_samples.lock().unwrap().iter_mut() { sample.fill(0); }
         }
         let before = d.visual_samples.lock().unwrap().len();
+        if focus {
+            assert_eq!(update["focusable"], !matches!(case, "multiple" | "editable"));
+            assert!(rt.local_voice_watch("watch", rev, &settings, "just watch there").is_err());
+            assert!(rt.steer_route("watch", rev, &settings, "just watch there", true).is_err());
+            assert!(rt.watch_focus_latest("watch", rev, "stale", 1).await.is_err());
+            assert!(rt.watch_focus_latest("watch", rev, &settings, 0).await.is_err());
+            assert!(rt.watch_focus_latest("watch", rev, &settings, 2).await.is_err());
+            d.capture_revoked.store(true, SeqCst);
+            assert!(rt.watch_focus_latest("watch", rev, &settings, 1).await.is_err());
+            d.capture_revoked.store(false, SeqCst);
+            let reply = rt.watch_focus_latest("watch", rev, &settings, 1).await.unwrap();
+            assert_eq!(reply["executed"], false);
+            let queued = matches!(case, "compact" | "stop updating");
+            assert_eq!(reply["queued"], queued);
+            assert_eq!(reply["areaChanged"], queued);
+            assert!(d.visual_samples.lock().unwrap().len() < before);
+            if queued {
+                assert!(reply["answer"].as_str().unwrap().contains("top left"));
+                assert!(!reply.to_string().contains("quarter"));
+                assert!(rt.watch_focus_latest("watch", rev, &settings, 1).await.is_err());
+                if case == "stop updating" {
+                    assert!(rt.local_voice_watch("watch", rev, &settings, "What are you watching?").is_err());
+                    rt.local_voice_watch("watch", rev, &settings, "Stop").unwrap();
+                    return;
+                }
+                let (ticket, generation) = rev.split_once('-').unwrap();
+                let next = format!("{ticket}-{}", generation.parse::<u64>().unwrap() + 1);
+                tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                    loop {
+                        if events.lock().unwrap().iter().any(|(_, v)| v["areaRevision"] == next &&
+                            v["visualRegion"] == "top left" && v["focusable"] == false) { break; }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                let scope = rt.local_voice_watch("watch", &next, &settings, "What are you watching?").unwrap();
+                assert!(scope["answer"].as_str().unwrap().contains("Visual changes · top left"));
+                assert!(rt.watch_focus_latest("watch", rev, &settings, 1).await.is_err());
+            } else {
+                assert!(reply["answer"].as_str().unwrap().contains("Choose one area"));
+                assert!(rt.local_voice_watch("watch", rev, &settings, "What are you watching?").is_ok());
+            }
+            rt.local_voice_watch("watch", rev, &settings, "Stop").unwrap();
+            return;
+        }
         let reply = rt.watch_location("watch", rev, &settings, 1).await.unwrap();
         assert!(d.visual_samples.lock().unwrap().len() < before);
         assert_eq!(reply["executed"], false);
@@ -7991,12 +8035,29 @@ async fn location_question(case: &str) {
 
 #[tokio::test]
 async fn window_monitor_phase199_location_answers_after_a_fresh_read() {
-    location_question("compact").await;
+    location_question("compact", false).await;
 }
 
 #[tokio::test]
 async fn window_monitor_phase199_location_withholds_ambiguous_sensitive_and_stale_changes() {
     for case in ["multiple", "editable", "newer"] {
-        location_question(case).await;
+        location_question(case, false).await;
     }
+}
+
+#[tokio::test]
+async fn window_monitor_phase202_focus_narrows_to_latest_single_area() {
+    location_question("compact", true).await;
+}
+
+#[tokio::test]
+async fn window_monitor_phase202_focus_withholds_multi_area_stale_and_sensitive() {
+    for case in ["multiple", "editable", "newer"] {
+        location_question(case, true).await;
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase202_stop_during_focus_keeps_the_original_ticket() {
+    location_question("stop updating", true).await;
 }

@@ -156,7 +156,7 @@ impl Run<'_> {
         verified: Option<&Changes>,
         follow: Option<(usize, u64)>,
         watch_time: Option<(u64, &str, MonitorMode)>,
-        offer: Option<(String, bool)>,
+        offer: Option<(String, bool, bool)>,
     ) {
         self.progress = Some((1, 2));
         let mut event = json!({"req_id":self.id,"completed":1,"total":2,
@@ -178,9 +178,10 @@ impl Run<'_> {
                     "layoutRegion"
                 }] = json!(region);
             }
-            if let Some((revision, location_questions)) = offer {
+            if let Some((revision, location_questions, focusable)) = offer {
                 if location_questions {
                     event["canLocateChange"] = json!(true);
+                    event["focusable"] = json!(focusable);
                 }
                 event["areaRevision"] = json!(revision);
                 if verified.is_some_and(|c| c.layout.is_some()) {
@@ -280,6 +281,13 @@ impl Run<'_> {
                 // Keep the original deadline, window pin and failure budget.
                 // No sample or history from the old area or goal can verify the new one.
                 match next {
+                    MonitorChange::Focus { area, number, settings } => {
+                        ensure!(location_questions && region.is_empty() && changes.updates == number
+                            && detector.location(number).is_some() && self.engine.local_watch_access(&settings)?
+                            && self.engine.lock.live(self.ticket) && Instant::now() < deadline,
+                            "This watch changed or ended.");
+                        region = area;
+                    }
                     MonitorChange::Area(area) => region = area,
                     MonitorChange::State(goal) => state = Some(goal),
                 }
@@ -568,10 +576,15 @@ impl Run<'_> {
                         if let Some(session) = &session {
                             // Answer only from a capture begun after the request and
                             // checked against a subsequent safe, unchanged AX read.
-                            session.answer_location(started, |n| {
-                                (changed.is_empty() && n == changes.updates)
-                                    .then(|| detector.location(n)).flatten()
-                            });
+                            if session.answer_location(started, |n| {
+                                if !changed.is_empty() || n != changes.updates || changes.baseline.as_ref() != Some(&scene) {
+                                    return (None, None);
+                                }
+                                (detector.location(n), detector.focus_area(n, original.0.bounds, &covers))
+                            }) {
+                                // Apply before any later sample or publication can change this binding.
+                                continue;
+                            }
                             if let [area] = changed.as_slice() {
                                 if (region.is_empty() || region == *area) && changes.baseline.as_ref() == Some(&scene) {
                                     detector.locate(original.0.bounds, &covers, area, changes.updates + 1, at);
@@ -627,7 +640,9 @@ impl Run<'_> {
                         &self.id, region, state, visual_mode, changes.layout, location_questions.then_some(changes.updates),
                     ));
                     if !steerable || revision.is_some() {
-                        self.publish_scene(Some(&changes), follow, watch_time, revision.map(|r| (r, location_questions)));
+                        let focusable = location_questions && region.is_empty()
+                            && detector.focus_area(changes.updates, original.0.bounds, &covers).is_some();
+                        self.publish_scene(Some(&changes), follow, watch_time, revision.map(|r| (r, location_questions, focusable)));
                     }
                     last_tick = Some(remaining);
                     published = true;

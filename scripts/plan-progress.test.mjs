@@ -2552,3 +2552,128 @@ test('phase199 rechecking waits and duplicate Enter sends one question until the
   assert.deepEqual(ui.calls, ['watch_location', 'watch_location'])
   assert.equal(notices.pop(), 'Current location')
 })
+
+test('phase202 narrowing binds the typed draft to the latest whole-window change', async t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true, pixels: true } })
+  const offer = { ...verified, canLocateChange: true, focusable: true, watchMode: 'Visual changes', lastChange: 'Change 3. Visual change in top right.' }
+  const notices = []
+  ui.notify = text => notices.push(text)
+  ui.send = (op, data) => {
+    ui.calls.push([op, { ...data }])
+    return { answer: 'Queued', queued: true, areaChanged: true }
+  }
+  ui.updatePlan('plan_progress', offer)
+  assert.match(ui.monitorHelp(true), /Watch only there/)
+  for (const goal of ['Watch there instead of the top left', 'Watch there and click', 'Just watch there for step 2']) {
+    ui.type(goal)
+    await ui.submitComposer()
+    assert.match(notices.at(-1), /by itself/)
+    ui.type('')
+  }
+  ui.type('Just watch there')
+  const next = { ...offer, lastChange: 'Change 4. Visual change in center.' }
+  ui.updatePlan('plan_progress', next)
+  await ui.submitComposer()
+  assert.match(notices.at(-1), /Clear the question and retype/)
+  assert.equal(ui.calls.length, 0)
+  ui.type('')
+  ui.type('Watch only that area.')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['watch_focus_latest', { id: 'a', revision: offer.areaRevision, settings: 'device', change: 4 }]])
+  assert.equal(ui.input.value, '')
+  assert.ok(ui.areas.every(b => b.disabled))
+  ui.updatePlan('plan_progress', { ...next, focusable: false, visualRegion: 'center', areaRevision: 'narrowed' })
+  assert.doesNotMatch(ui.monitorHelp(true), /Watch only there/)
+  ui.type('only watch there')
+  await ui.submitComposer()
+  assert.match(notices.at(-1), /whole-window/)
+  ui.type('')
+  ui.updatePlan('plan_progress', { ...stateWatch, areaRevision: 'state' })
+  ui.type('Where did it change?')
+  await ui.submitComposer()
+  assert.match(notices.at(-1), /cannot locate/)
+  assert.equal(ui.calls.length, 1)
+})
+
+test('phase202 pending focus excludes competing edits and retires only its own revision', async t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true, pixels: true } })
+  const offer = { ...verified, canLocateChange: true, focusable: true, watchMode: 'Visual changes', lastChange: 'Change 3. Visual change in top right.' }
+  const notices = []
+  ui.notify = text => notices.push(text)
+  let settle, fail
+  ui.send = op => {
+    ui.calls.push(op)
+    return new Promise((resolve, reject) => { settle = resolve; fail = reject })
+  }
+  for (const outcome of ['accepted', 'error', 'withheld', 'edited', 'replaced']) {
+    ui.type('')
+    ui.updatePlan('plan_progress', { ...offer, areaRevision: outcome })
+    ui.type('Just watch there')
+    const pending = ui.submitComposer()
+    assert.ok(ui.areas.every(b => b.disabled))
+    assert.equal(ui.localVoiceWatch(), null)
+    assert.equal(ui.localVoiceWatch(true).revision, outcome)
+    assert.ok(ui.localVoiceWatch(true).pending)
+    ui.updatePlan('plan_progress', { ...offer, areaRevision: outcome })
+    assert.ok(ui.areas.every(b => b.disabled))
+    await ui.steerVisualArea('center')
+    assert.deepEqual(ui.calls.splice(0), ['watch_focus_latest'])
+    if (outcome === 'edited') ui.type('A new draft')
+    if (outcome === 'replaced') ui.updatePlan('plan_progress', { ...offer, areaRevision: 'fresh' })
+    notices.length = 0
+    if (outcome === 'error') fail(Error('stale'))
+    else if (outcome === 'withheld') settle({ answer: 'Choose one area', queued: false, areaChanged: false })
+    else settle({ answer: 'Queued', queued: true, areaChanged: true })
+    await pending
+    const queued = ['accepted', 'edited'].includes(outcome)
+    assert.ok(ui.areas.every(b => Boolean(b.disabled) === queued), outcome)
+    if (outcome === 'edited' || outcome === 'replaced') {
+      assert.equal(notices.length, 0)
+      assert.equal(ui.input.value, outcome === 'edited' ? 'A new draft' : 'Just watch there')
+    } else if (outcome === 'error') {
+      assert.match(notices.at(-1), /recheck/)
+      assert.equal(ui.input.value, 'Just watch there')
+    } else {
+      assert.equal(notices.at(-1), queued ? 'Queued' : 'Choose one area')
+      assert.equal(ui.input.value, '')
+    }
+  }
+})
+
+test('phase202 dictation keeps Stop during a pending typed focus', async t => {
+  const { localVoice } = await import('../public/local-voice.js')
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true, pixels: true } })
+  const fields = {}, calls = []
+  const field = id => fields[id] ??= { value: '', showModal() { this.open = true }, close() { this.open = false } }
+  globalThis.document = { getElementById: field, addEventListener() {} }
+  globalThis.window = { addEventListener() {} }
+  localVoice({
+    ready: () => ({ watch: ui.localVoiceWatch(true), settings: 'device', label: 'This watch' }),
+    run: () => assert.fail('watch transcript reached the planner'),
+    notify() {},
+    send: async (op, data) => { calls.push([op, data]); return { answer: 'Watch stopped.' } },
+  })
+  ui.updatePlan('plan_progress', { ...verified, areaRevision: '9-0', canLocateChange: true, focusable: true,
+    watchMode: 'Visual changes', lastChange: 'Change 3. Visual change in top right.' })
+  let settle
+  ui.send = () => new Promise(resolve => { settle = resolve })
+  ui.notify = () => {}
+  field('local-open').onclick()
+  ui.type('Watch only there')
+  const pending = ui.submitComposer()
+  field('local-transcript').value = 'Watch the center instead'
+  await field('local-submit').onclick()
+  assert.equal(calls.length, 0)
+  field('local-open').onclick()
+  field('local-transcript').value = 'Stop'
+  await field('local-submit').onclick()
+  assert.deepEqual(calls, [['local_voice_watch', { id: 'a', revision: '9-0', settings: 'device', goal: 'Stop' }]])
+  settle({ queued: false, answer: 'Ended' })
+  await pending
+})

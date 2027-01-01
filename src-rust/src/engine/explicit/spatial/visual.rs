@@ -241,10 +241,25 @@ impl Visual {
         self.location = Some((number, at, area, part));
     }
 
-    pub(super) fn location(&self, number: usize) -> Option<String> {
+    fn current_location(&self, number: usize) -> Option<(&'static str, &'static str)> {
         let (n, at, area, part) = self.location?;
-        (n == number && at.elapsed() < Duration::from_secs(60))
-            .then(|| format!("Change {n} was in the {part} quarter of the {area} area. No input sent."))
+        (n == number && at.elapsed() < Duration::from_secs(60)).then_some((area, part))
+    }
+
+    pub(super) fn focus_area(&self, number: usize, window: Rect, covers: &[Cover]) -> Option<&'static str> {
+        let (area, _) = self.current_location(number)?;
+        // Narrowing keeps the entire cell, so veto sensitive covers anywhere in it.
+        let i = AREAS.iter().position(|&name| name == area)?;
+        let left = window.x + window.w * (i % 3) as f64 / 3.;
+        let top = window.y + window.h * (i / 3) as f64 / 3.;
+        (!covers.iter().any(|c| c.role.is_none() &&
+            c.rect.x <= left + window.w / 3. && c.rect.x + c.rect.w >= left &&
+            c.rect.y <= top + window.h / 3. && c.rect.y + c.rect.h >= top)).then_some(area)
+    }
+
+    pub(super) fn location(&self, number: usize) -> Option<String> {
+        let (area, part) = self.current_location(number)?;
+        Some(format!("Change {number} was in the {part} quarter of the {area} area. No input sent."))
     }
 
     // The final pair of reads cannot establish that the same controls were
@@ -860,6 +875,23 @@ mod attribution_tests {
         });
         let points = (0..8).flat_map(|y| (0..8).map(move |x| y * 96 + x)).collect();
         (f, points)
+    }
+
+    #[test]
+    fn phase202_focus_excludes_sensitive_neighbors_and_expired_changes() {
+        let (f, points) = fixture();
+        let window = f.window.bounds;
+        let mut detector = Visual::default();
+        detector.points[0] = points;
+        let neighbor = Cover { role: None, rect: Rect {
+            x: window.x + window.w / 4., y: window.y + window.h / 4., w: 2., h: 2.,
+        }};
+        detector.locate(window, &[], "top left", 3, Instant::now());
+        assert_eq!(detector.focus_area(3, window, &[]), Some("top left"));
+        assert!(detector.focus_area(3, window, &[neighbor]).is_none());
+        assert!(detector.focus_area(4, window, &[]).is_none());
+        detector.locate(window, &[], "top left", 3, Instant::now() - Duration::from_secs(61));
+        assert!(detector.focus_area(3, window, &[]).is_none());
     }
 
     #[test]

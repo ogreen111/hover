@@ -29,7 +29,9 @@ MOCK = {
 # A capability can have several independent positive or negative fixtures.
 CASES = {
     ("mock", "visual-context", False, "screen_map::window_monitor_phase199_location_answers_after_a_fresh_read"): ("observed", 1),
+    ("mock", "visual-context", False, "screen_map::window_monitor_phase202_focus_narrows_to_latest_single_area"): ("observed", 1),
     ("mock", "visual-context", True, "screen_map::window_monitor_phase199_location_withholds_ambiguous_sensitive_and_stale_changes"): ("withheld", 3),
+    ("mock", "visual-context", True, "screen_map::window_monitor_phase202_focus_withholds_multi_area_stale_and_sensitive"): ("withheld", 3),
     ("unsupported", "steer-while-talking", True, "screen_map::phase144_unlinked_voice_cannot_start_a_state_watch"): ("declined", 1),
     ("native", "pointing", False, "icons"): ("pointed", 1),
     ("native", "multi-app", False, "peer-source"): ("synced", 1),

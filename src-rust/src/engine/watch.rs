@@ -367,8 +367,8 @@ impl Run<'_> {
 }
 
 // Area and state changes compete for the same verified revision.
-#[derive(Clone, Copy)]
 pub(super) enum MonitorChange {
+    Focus { area: &'static str, number: usize, settings: String },
     Area(&'static str),
     State(Condition),
 }
@@ -417,6 +417,7 @@ impl LayoutReport {
 }
 
 struct LocationQuestion {
+    focus_settings: Option<String>,
     number: usize,
     asked: Instant,
     reply: oneshot::Sender<Option<String>>,
@@ -459,7 +460,7 @@ impl Runtime {
         self.queue_monitor_change(id, revision, MonitorChange::State(target))
     }
 
-    fn local_watch_access(&self, settings: &str) -> Result<bool> {
+    pub(super) fn local_watch_access(&self, settings: &str) -> Result<bool> {
         let prefs = self.preferences();
         let grants = self.device.permissions();
         ensure!(
@@ -477,6 +478,14 @@ impl Runtime {
     }
 
     pub async fn watch_location(&self, id: &str, revision: &str, settings: &str, number: usize) -> Result<Value> {
+        self.check_location(id, revision, settings, number, false).await
+    }
+
+    pub async fn watch_focus_latest(&self, id: &str, revision: &str, settings: &str, number: usize) -> Result<Value> {
+        self.check_location(id, revision, settings, number, true).await
+    }
+
+    async fn check_location(&self, id: &str, revision: &str, settings: &str, number: usize, focus: bool) -> Result<Value> {
         ensure!(self.local_watch_access(settings)?, "Visual watch access required.");
         let (reply, rx) = oneshot::channel();
         {
@@ -484,10 +493,19 @@ impl Runtime {
             let offer = self.monitor_offer(&mut slot, id, revision, false)?;
             ensure!(offer.latest == Some(number) && number > 0, "Choose the latest visual change.");
             ensure!(offer.question.as_ref().is_none_or(|q| q.reply.is_closed()), "Already checking this change.");
-            offer.question = Some(LocationQuestion { number, asked: Instant::now(), reply });
+            ensure!(!focus || (offer.current.is_empty() && offer.visual_mode == Some("Visual changes")),
+                "Use a whole-window visual watch.");
+            offer.question = Some(LocationQuestion {
+                number, asked: Instant::now(), reply, focus_settings: focus.then(|| settings.to_owned()),
+            });
         }
         let answer = tokio::time::timeout(Duration::from_secs(3), rx).await
             .context("Watch recheck timed out.")?.context("Watch changed or ended.")?;
+        if focus {
+            // The monitor committed the replacement before acknowledging it.
+            return Ok(json!({"executed":false,"queued":answer.is_some(),"areaChanged":answer.is_some(),
+                "answer":answer.as_deref().unwrap_or("Choose one area, like “Watch the top right instead”.")}));
+        }
         ensure!(self.local_watch_access(settings)?, "Visual watch access required.");
         let mut slot = self.pending_area.lock().unwrap();
         let offer = self.monitor_offer(&mut slot, id, revision, false)?;
@@ -621,6 +639,7 @@ impl Runtime {
         let mut slot = self.pending_area.lock().unwrap();
         let offer = self.monitor_offer(&mut slot, id, revision, false)?;
         match change {
+            MonitorChange::Focus { .. } => bail!("Use a verified change."),
             MonitorChange::Area(region) => ensure!(offer.current != region, "Choose a different area."),
             MonitorChange::State(target) => ensure!(
                 offer.state.is_some_and(|current| current != target),
@@ -663,13 +682,31 @@ impl<'a> Run<'a> {
 }
 
 impl AreaSession<'_> {
-    pub(super) fn answer_location(&self, started: Instant, answer: impl FnOnce(usize) -> Option<String>) {
+    pub(super) fn answer_location(&self, started: Instant,
+        answer: impl FnOnce(usize) -> (Option<String>, Option<&'static str>)) -> bool {
         let mut slot = self.engine.pending_area.lock().unwrap();
         let Some(offer) = slot.as_mut().filter(|o| o.ticket == self.ticket &&
-            o.generation == self.generation && !o.updating && o.replacement.is_none()) else { return };
-        if let Some(q) = offer.question.take_if(|q| q.asked <= started) {
-            let _ = q.reply.send(answer(q.number));
+            o.generation == self.generation && !o.updating && o.replacement.is_none()) else { return false };
+        let Some(q) = offer.question.take_if(|q| q.asked <= started) else { return false };
+        let (location, area) = answer(q.number);
+        let Some(settings) = q.focus_settings else {
+            let _ = q.reply.send(location);
+            return false;
+        };
+        let Some(area) = area.filter(|_| location.is_some() && offer.current.is_empty()
+            && offer.latest == Some(q.number) && self.engine.local_watch_access(&settings).unwrap_or(false)
+            && self.engine.lock.live(self.ticket) && Instant::now() < offer.deadline
+            && q.asked.elapsed() < Duration::from_secs(3)) else {
+            let _ = q.reply.send(None);
+            return false;
+        };
+        // Both the acknowledgement and the replacement belong to this locked revision.
+        offer.replacement = Some(MonitorChange::Focus { area, number: q.number, settings });
+        if q.reply.send(Some(format!("Area change queued for {area}. Waiting for two fresh readings. No input sent."))).is_err() {
+            offer.replacement = None;
+            return false;
         }
+        true
     }
 
     // A queued area change takes precedence over completing the watch.
@@ -691,6 +728,7 @@ impl AreaSession<'_> {
     pub(super) fn take(&mut self) -> Option<MonitorChange> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         let offer = slot.as_mut().filter(|o| o.ticket == self.ticket)?;
+        if offer.generation != self.generation { return None; }
         let next = offer.replacement.take()?;
         offer.question = None;
         // Keep a Stop-only binding until two fresh readings verify the change.
@@ -750,7 +788,7 @@ fn phase199_location_requires_a_later_capture_and_yields_to_area_replacement() {
     let asked = Instant::now();
     let (reply, mut rx) = oneshot::channel();
     rt.pending_area.lock().unwrap().as_mut().unwrap().question =
-        Some(LocationQuestion { number: 2, asked, reply });
+        Some(LocationQuestion { number: 2, asked, reply, focus_settings: None });
     session.answer_location(asked - Duration::from_millis(1), |_| panic!("old capture"));
     assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
     rt.steer_visual_area("id", &rev, "center").unwrap();

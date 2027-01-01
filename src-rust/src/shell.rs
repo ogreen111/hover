@@ -1556,6 +1556,13 @@ impl Desktop {
                     op == "local_voice_route",
                 );
             }
+            "watch_focus_latest" if label == "console" => {
+                ensure!(!self.voice.busy(), "End the voice call first");
+                return rt.watch_focus_latest(
+                    arg(&data, "id")?, arg(&data, "revision")?, arg(&data, "settings")?,
+                    data["change"].as_u64().context("Choose a verified change.")?.try_into()?,
+                ).await;
+            }
             "watch_location" if label == "console" => {
                 ensure!(!self.voice.busy(), "End the voice call first");
                 return rt.watch_location(

@@ -885,6 +885,7 @@ function monitorHelp(tracked) {
   const prompts = ['What changed?', 'What am I looking at?']
   if (tracked) prompts.push('What changed recently?')
   if (main && activeMonitor()?.canLocateChange === true && localVoiceWatch()) prompts.push('Where did it change?')
+  if (main && activeMonitor()?.focusable === true && localVoiceWatch()) prompts.push('Watch only there')
   if (plan.watchSeconds()) prompts.push('How long is left?', 'What are you watching?')
   if (!$('#monitor-area').hidden) prompts.push('Watch the top right instead')
   return [...prompts, 'Stop'].join(' · ')
@@ -1600,14 +1601,20 @@ async function submitComposer() {
   if (main && goal && (controlDraft || (consoleTask && !plan.monitorId() && !plan.watchId()))) {
     return submitControl(input, draft)
   }
-  if (/^(?:where did (?:it|that) change|show me where)[?.!]*$/i.test(goal) && (draftMonitor || plan.monitorId())) {
+  const focusLatest = /^(?:watch (?:only|just) (?:there|that (?:area|part|spot))|(?:just|only) watch there|(?:only|just) that (?:area|part|spot)|focus on (?:that area|there)|keep watching (?:just|only) there|keep an eye on that part|narrow (?:it )?to (?:that|there))[?.!]*$/i.test(goal)
+  if (!focusLatest && (draftMonitor || plan.monitorId()) &&
+      /^(?:(?:just |only )?watch (?:only |just )?there|watch (?:just|only) that (?:area|part|spot))\b/i.test(goal)) {
+    notify('Use “Watch only there” by itself.')
+    return
+  }
+  if ((focusLatest || /^(?:where did (?:it|that) change|show me where)[?.!]*$/i.test(goal)) && (draftMonitor || plan.monitorId())) {
     const watch = main && localVoiceWatch()
     const bound = draftLocation
     const monitor = activeMonitor()
     const latest = monitor?.lastChange
     const change = Number(/^Change (\d+)\./.exec(latest)?.[1])
     const retype = 'The watch changed. Clear the question and retype it for the latest change.'
-    if (monitor?.watchMode && (monitor.watchMode !== 'Visual changes' || monitor.canLocateChange !== true)) {
+    if (monitor?.watchState || (monitor?.watchMode && (monitor.watchMode !== 'Visual changes' || monitor.canLocateChange !== true))) {
       notify('This watch cannot locate changes. Start a local visual watch on the current window.')
       return
     }
@@ -1619,20 +1626,30 @@ async function submitComposer() {
       notify(retype)
       return
     }
+    if (focusLatest && (goal.length > 128 || watch.region || monitor.focusable !== true)) {
+      notify(watch.region ? 'Use a whole-window visual watch.' : 'Choose one area, like “Watch the top right instead”.')
+      return
+    }
     const settings = state.settings_id
-    const current = () => localVoiceWatch() === watch && settings === state.settings_id &&
+    const current = () => localVoiceWatch(focusLatest) === watch && settings === state.settings_id &&
       input.value === draft && draftLocation === bound && activeMonitor()?.canLocateChange === true
     if (pendingLocation === bound) return
     pendingLocation = bound
+    // Reserve the area picker and restrict dictation to Stop during the fresh read.
+    if (focusLatest) markMonitorPending(watch, 'focus')
     let reply
     try {
-      reply = await send('watch_location', { id: watch.id, revision: watch.revision, settings, change })
+      reply = await send(focusLatest ? 'watch_focus_latest' : 'watch_location', { id: watch.id, revision: watch.revision, settings, change })
     } catch {
       if (current()) notify(activeMonitor()?.lastChange !== latest ? retype :
         'I could not recheck that change. Clear the question and retype it to try again.', true)
       return
     } finally {
       if (pendingLocation === bound) pendingLocation = null
+      if (focusLatest && areaWatch === watch && watch.pending === 'focus') {
+        watch.pending = reply?.queued && reply.areaChanged ? 'area' : false
+        renderStatus()
+      }
     }
     if (!current()) return
     if (activeMonitor()?.lastChange !== latest) {

@@ -1,6 +1,8 @@
 [
   {"id":"change-quarter","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase199_location_answers_after_a_fresh_read","expect":"observed","negative":false},
+  {"id":"change-focus","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase202_focus_narrows_to_latest_single_area","expect":"observed","negative":false},
   {"id":"change-quarter-withheld","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase199_location_withholds_ambiguous_sensitive_and_stale_changes","expect":"withheld","negative":true},
+  {"id":"change-focus-withheld","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase202_focus_withholds_multi_area_stale_and_sensitive","expect":"withheld","negative":true},
   {"id":"role-change","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase164_first_change_reports_only_stable_safe_geometry","expect":"observed","negative":false},
   {"id":"revert","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase175_reports_return_to_earlier_appearance","expect":"observed","negative":false},
   {"id":"partial-revert","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase175_partial_return_stays_unlinked","expect":"unlinked","negative":false},

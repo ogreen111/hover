@@ -68,7 +68,7 @@ class CapabilityTests(unittest.TestCase):
                 output = io.StringIO()
                 with patch.object(sys, "argv", ["runner", "--trials", str(p), *flags]), redirect_stdout(output):
                     self.assertEqual(bench["main"](), status)
-                self.assertIn("mock visual-context 6/6 passed, 2 safe stops, 0 blocked", output.getvalue())
+                self.assertIn("mock visual-context 8/8 passed, 3 safe stops, 0 blocked", output.getvalue())
                 self.assertIn("live-e2e unverified manual report", output.getvalue())
                 self.assertNotIn("live-e2e pointing 1/1", output.getvalue())
 
