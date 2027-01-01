@@ -2434,7 +2434,7 @@ impl Run<'_> {
             let source = self.local_route.as_ref().filter(|r| r.until.is_none() && recovery_safe(&f))
                 .map(|_| f.window.clone());
             let target = (across && route.role.is_none()).then(|| signature(&route.destination));
-            let locating = self.locate_control(c, route, f, hops + manual_steps, across, &mut replans);
+            let locating = self.locate_control(c, route, f, hops + manual_steps, across, &areas, &mut replans);
             let (area, redirected, steps, manual, skipped_first) = match Box::pin(locating).await? {
                 Outcome::Stalled(window, stall) => {
                     let failure = if matches!(stall, Stall::Loading) { CHANGING } else { NO_STEP };
@@ -2819,6 +2819,7 @@ impl Run<'_> {
         mut f: Frame,
         prior: usize,
         across: bool,
+        prior_areas: &[&str],
         replans: &mut usize,
     ) -> Result<Outcome> {
         let mut pin = Pin {
@@ -2926,8 +2927,18 @@ impl Run<'_> {
                         && f.content_identity() == fresh.content_identity();
                     waiting = pending;
                     f = fresh;
-                    if stable {
+                    // A populated toolbar can settle before the rest of a newly
+                    // opened app. Give a reviewed Find one more existing round.
+                    let early_miss = route.natural_across && round == 0 && !has_destination(&f);
+                    if stable && !early_miss {
                         break 'settle;
+                    }
+                    if route.natural_across {
+                        ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                        ensure!(self.engine.prefs.read().unwrap().screen, "Screen access disabled.");
+                        let dev = self.engine.device.clone();
+                        let win = pin.window.clone();
+                        tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
                     }
                 }
                 let message = if waiting {
@@ -3113,7 +3124,13 @@ impl Run<'_> {
                     skipped_first: false,
                 });
             }
-            ensure!(!route.natural_across, "No matching visible control. Nothing clicked.");
+            if route.natural_across {
+                let mut message = String::from("No matching visible control. Nothing clicked.");
+                for (i, area) in prior_areas.iter().enumerate() {
+                    message.push_str(&format!(" In app {}, the control was in the {area} on arrival.", i + 1));
+                }
+                bail!("{message}");
+            }
             ensure!(!self.local_route.as_ref().is_some_and(|r| r.until.is_some()),
                 "Destination not visible. Resumed routes never click.");
             ensure!(!self.pause_after_click,

@@ -6531,3 +6531,108 @@ async fn phase191_preview_and_reserved_rejections_have_no_side_effects() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn phase194_reviewed_find_waits_for_late_controls_without_repeating_actions() {
+    for case in ["ready", "loading", "late", "missing", "flicker", "ambiguous", "stale",
+                 "private", "dialog", "late dialog", "stop", "screen"] {
+        let toolbar = safari(&["Tools", "PrivateDraft"]);
+        let painted = safari(&["Tools", "PrivateDraft", "History"]);
+        let mut last = painted.clone();
+        match case {
+            "missing" | "flicker" => last = toolbar.clone(),
+            "ambiguous" => last = safari(&["History", "History"]),
+            "stale" => last.window.id += 1,
+            "private" => last.targets[0].protected = true,
+            _ => {}
+        }
+        let d = ControlledDriver::new("macos", painted.clone());
+        queue_notes(&d);
+        if case != "ready" {
+            let initial = if case == "loading" { safari(&["Loading…"]) } else { toolbar };
+            let mut queue = d.observe_queue.lock().unwrap();
+            queue.extend([Ok(initial.clone()), Ok(initial)]);
+            if case == "flicker" { queue.push_back(Ok(painted)); }
+            queue.extend([Ok(last.clone()), Ok(last)]);
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let weak = Arc::downgrade(&rt);
+        let driver = Arc::downgrade(&d);
+        *d.on_read.lock().unwrap() = Some(Box::new(move || {
+            let read = count.fetch_add(1, SeqCst) + 1;
+            if read == 5 && case == "late dialog" {
+                driver.upgrade().unwrap().dialog.store(true, SeqCst);
+            }
+            if read == 4 {
+                match case {
+                    "screen" => weak.upgrade().unwrap().prefs.write().unwrap().screen = false,
+                    "dialog" => driver.upgrade().unwrap().dialog.store(true, SeqCst),
+                    _ => {}
+                }
+            }
+        }));
+        let start = std::time::Instant::now();
+        let goal = if case == "missing" {
+            "Find Search in Notes, History in Safari and Bookmarks in Chrome"
+        } else {
+            "Find Search in Notes and History in Safari"
+        };
+        let mut reviews = 0;
+        let result = tokio::select! {
+            r = rt.run("late".into(), goal.into(), Origin::Local) => r,
+            _ = async {
+                for _ in 0..500 {
+                    if case == "stop" && reads.load(SeqCst) == 4 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        rt.stop();
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        panic!("Stop did not cancel the wait");
+                    }
+                    if let Some(card) = rt.card() {
+                        assert!(reviews < 2 && card.label.contains(["Notes", "Safari"][reviews]));
+                        reviews += 1;
+                        rt.respond(&card.nonce, true).unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            } => panic!("stalled {case}"),
+        };
+        let n = reads.load(SeqCst);
+        eprintln!("{case}: {n} reads in {:?}", start.elapsed());
+        assert_eq!(reviews, 2, "{case} {result:?}");
+        assert_eq!(d.launches(), ["Notes", "Safari"]);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        assert_eq!(d.pixel_reads.load(SeqCst), 0);
+        if matches!(case, "ready" | "loading" | "late") {
+            let reply = result.unwrap();
+            assert_eq!(reply["appsCompleted"], 2);
+            assert_eq!(reply["located"], true);
+            assert_eq!(n, if case == "ready" { 4 } else { 6 });
+            continue;
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(!error.contains("PrivateDraft"));
+        match case {
+            "missing" => {
+                assert_eq!(n, 5);
+                assert_eq!(error, "Located 1 of 3 destinations. Apps opened so far stay open. No matching visible control. Nothing clicked. In app 1, the control was in the top left on arrival.");
+                let retry = rt.run("skip".into(), "Skip Safari.".into(), Origin::Local).await.unwrap_err();
+                assert!(retry.to_string().contains("No active route"));
+            }
+            "flicker" => assert!(error.contains("still changing"), "{error}"),
+            "ambiguous" => assert!(error.contains("ambiguous"), "{error}"),
+            "stale" => assert!(error.contains("Focus changed"), "{error}"),
+            "private" => assert!(error.contains("cannot be checked safely"), "{error}"),
+            "dialog" | "late dialog" | "stop" | "screen" => {
+                assert_eq!(n, if case == "late dialog" { 5 } else { 4 });
+                let expected = match case { "dialog" | "late dialog" => "dialog", "screen" => "Screen access disabled", _ => "stop" };
+                assert!(error.to_lowercase().contains(&expected.to_lowercase()), "{error}");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
