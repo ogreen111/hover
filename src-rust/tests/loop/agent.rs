@@ -1300,6 +1300,10 @@ struct Script {
 #[async_trait]
 impl Brain for Script {
     async fn understand(&self, _: &Session<'_>, goal: &str, _: &PlanningContext) -> Option<Understood> {
+        if matches!(goal, "Dismiss the sample popup" | "Discuss the sample popup") {
+            self.resume.notify_one();
+            std::future::pending::<()>().await;
+        }
         (goal == "Check the fixture amount").then(|| Understood {
             canonical: Some("Scroll down and tell me the total".into()),
             ..Default::default()
@@ -1793,6 +1797,104 @@ async fn unpinned_posts_default_to_source_window_and_respect_explicit_new_window
 }
 
 #[tokio::test]
+async fn phase213_planner_sees_desktop_error_after_success() {
+    check_desktop_outcome("error").await;
+}
+
+#[tokio::test]
+async fn phase213_planner_sees_unverified_result_after_success() {
+    check_desktop_outcome("unverified").await;
+}
+
+#[tokio::test]
+async fn phase213_verified_followup_and_clear_preserve_context_rules() {
+    check_desktop_outcome("verified").await;
+    check_desktop_outcome("clear").await;
+    check_desktop_outcome("recovered").await;
+}
+
+#[tokio::test]
+async fn phase213_early_desktop_failures_retire_stale_success() {
+    for case in [
+        "Resume app route", "Recheck skipped Notes", "Preview interrupted navigation",
+        "Point to Refresh visually", FINISH, "stop classification", "clear during classification",
+        "unrelated", "repeated",
+    ] {
+        check_desktop_outcome(case).await;
+    }
+}
+
+async fn check_desktop_outcome(case: &str) {
+    let lab = Scenario::steps(TestWindow::default(), vec![]);
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let run = |id: &str, goal: &str| lab.rt.run(id.into(), goal.into(), Origin::Local);
+    assert_eq!(run("first", "Open YouTube").await.unwrap()["verified"], true);
+    if matches!(case, "stop classification" | "clear during classification" | "unrelated") {
+        let goal = if case == "unrelated" { "Discuss the sample popup" } else { "Dismiss the sample popup" };
+        let pending = run("stopped", goal);
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("classification did not pause: {result:?}"),
+            _ = lab.plan.resume.notified() => (),
+        }
+        if case == "clear during classification" {
+            lab.rt.clear_chat();
+        }
+        lab.rt.stop();
+        assert!(pending.await.unwrap_err().to_string().contains("Stopped"));
+    } else if case == "repeated" {
+        for id in ["second", "third", "fourth"] {
+            assert!(run(id, "Resume app route").await.is_err());
+        }
+    } else if matches!(case, "error" | "unverified" | "clear" | "recovered") {
+        if case != "error" {
+            lab.plan.queue.lock().unwrap().push_back(done());
+        }
+        let result = run("second", "Dismiss this").await;
+        if case == "error" {
+            assert!(result.unwrap_err().to_string().contains("Unexpected planner turn"));
+        } else {
+            let value = result.unwrap();
+            assert_eq!(value["verified"], false);
+            assert_eq!(value["answer"], "Nothing was sent. Refreshed");
+        }
+        if case == "clear" {
+            lab.rt.clear_chat();
+        } else if case == "recovered" {
+            assert_eq!(run("third", "Open YouTube").await.unwrap()["verified"], true);
+        }
+    } else if case != "verified" {
+        assert!(run("early", case).await.is_err(), "{case}");
+    }
+    lab.plan.screens.lock().unwrap().clear();
+    lab.plan.queue.lock().unwrap().push_back(done());
+    run("question", "Did that work?").await.unwrap();
+    let prior = lab.plan.prior.lock().unwrap();
+    let (goal, planning) = prior.last().unwrap();
+    assert_eq!(goal, "Did that work?");
+    let turns = &planning.prior_turns;
+    if matches!(case, "clear" | "clear during classification") {
+        assert!(turns.is_empty());
+    } else {
+        assert_eq!(turns[0]["kind"], "verified_action");
+        if matches!(case, "verified" | "unrelated") {
+            assert_eq!(turns.len(), 1);
+        } else {
+            assert_eq!(turns.len(), if case == "recovered" { 3 } else { 2 }, "{case}");
+            if case == "recovered" {
+                assert_eq!(turns[2]["kind"], "verified_action");
+            }
+            assert_eq!(turns[1], serde_json::json!({
+                "kind": "unverified_action", "request": "Desktop task",
+                "reply": "The latest desktop task was not verified. Do not assume it succeeded."
+            }));
+        }
+    }
+    assert_eq!(lab.launches(), if case == "recovered" { 2 } else { 1 });
+    assert_eq!(lab.clicks(), 0);
+}
+
+#[tokio::test]
 async fn generic_planner_can_use_previous_chat_and_ask_a_specific_question() {
     let goal = "Do the same for the other one";
     let question = "Which of the two other reports should I open?";
@@ -1838,7 +1940,10 @@ async fn generic_planner_can_use_previous_chat_and_ask_a_specific_question() {
     assert_eq!(lab.run(goal).await.unwrap()["answer"], question);
     let seen = lab.plan.prior.lock().unwrap();
     assert_eq!(seen[0].0, goal);
-    assert_eq!(seen[0].1.prior_turns.len(), 1);
+    // The failed post request leaves the verified link available as context,
+    // but the planner must not treat it as the most recent outcome.
+    assert_eq!(seen[0].1.prior_turns.len(), 2);
+    assert_eq!(seen[0].1.prior_turns[1]["kind"], "unverified_action");
     assert_eq!(
         seen[0].1.prior_turns[0]["reply"],
         "Opened 1 link in a new tab."
@@ -10772,6 +10877,65 @@ async fn verified_chain() -> Scenario {
     lab
 }
 
+async fn failed_resume_after_finish() -> (Scenario, String) {
+    let lab = verified_chain().await;
+    let token = lab.rt.snapshot()["finish"]["id"].as_str().unwrap().to_owned();
+    let err = lab.rt.run("resume".into(), "Resume app route".into(), Origin::Local)
+        .await.unwrap_err();
+    assert_eq!(err.to_string(), "No remaining app route.");
+    lab.plan.screens.lock().unwrap().clear();
+    lab.plan.queue.lock().unwrap().clear();
+    (lab, token)
+}
+
+#[tokio::test]
+async fn phase213c_failed_resume_retires_previous_answer() {
+    for question in ["Did that work?", "What changed?"] {
+        let (lab, _) = failed_resume_after_finish().await;
+        lab.plan.queue.lock().unwrap().push_back(done());
+        let result = lab.rt.run("question".into(), question.into(), Origin::Local).await;
+        assert!(!result.as_ref().is_ok_and(|v| v["receipt_only"] == true), "{result:?}");
+        assert!(!format!("{result:?}").contains("Synced"));
+        assert!(lab.rt.snapshot()["finish"].is_null());
+        assert_eq!(lab.clicks(), 1);
+    }
+}
+
+#[tokio::test]
+async fn phase213c_failed_resume_retires_previous_reviewed_click() {
+    let (lab, token) = failed_resume_after_finish().await;
+    let reads = lab.d.observations.load(SeqCst);
+    lab.plan.queue.lock().unwrap().push_back(click("Export"));
+    let next = lab.rt.reviewed_finish("next".into(), EXPORT_CHAIN.into(), &token);
+    tokio::select! {
+        result = next => assert!(result.is_err()),
+        card = lab.review() => panic!("stale receipt offered {}", card.label),
+    }
+    assert!(lab.rt.card().is_none() && lab.screens().is_empty());
+    assert_eq!(lab.d.observations.load(SeqCst), reads);
+    assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn phase213c_stopped_classification_preserves_a_newer_finish() {
+    let lab = finish_lab(&[""], vec![click("Refresh")]);
+    lab.d.chain_case.store(1, SeqCst);
+    let pending = lab.rt.run("older".into(), "Dismiss the sample popup".into(), Origin::Local);
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("classification did not pause: {result:?}"),
+        _ = lab.plan.resume.notified() => (),
+    }
+    assert_eq!(lab.reviewed_click(REFRESH_CHAIN).await.unwrap()["verified"], true);
+    let token = lab.rt.snapshot()["finish"]["id"].as_str().unwrap().to_owned();
+    lab.rt.stop();
+    assert!(pending.await.unwrap_err().to_string().contains("Stopped"));
+    let answer = lab.rt.reviewed_finish("ask".into(), "What changed?".into(), &token).await.unwrap();
+    assert_eq!(answer["receipt_only"], true);
+    assert!(answer["answer"].as_str().unwrap().contains("Synced"));
+    assert_eq!(lab.clicks(), 1);
+}
+
 #[tokio::test]
 async fn phase151_reviewed_voice_and_typed_receipts_are_local() {
     for voice in [false, true] {
@@ -10884,6 +11048,9 @@ async fn phase151_pending_dispatch_is_uncertain() {
         .await
         .unwrap();
     assert!(result["answer"].as_str().unwrap().contains("uncertain"));
+    assert!(lab.rt.run("resume".into(), "Resume app route".into(), Origin::Local).await.is_err());
+    let warning = lab.rt.run("warning".into(), "What changed?".into(), Origin::Local).await.unwrap();
+    assert_eq!(warning["answer"], result["answer"]);
     assert_eq!(lab.clicks(), 0);
 }
 
@@ -10919,6 +11086,7 @@ async fn phase151_peer_receipt_stays_bound_to_source() {
 #[tokio::test]
 async fn phase151_stale_voice_and_unreviewed_requests_cannot_act() {
     let lab = verified_chain().await;
+    let original = lab.rt.snapshot()["finish"]["id"].clone();
     assert!(lab
         .rt
         .reviewed_finish(
@@ -10928,6 +11096,7 @@ async fn phase151_stale_voice_and_unreviewed_requests_cannot_act() {
         )
         .await
         .is_err());
+    assert_eq!(lab.rt.snapshot()["finish"]["id"], original);
     assert!(lab
         .rt
         .run_local_voice("unbound".into(), EXPORT_CHAIN.into())

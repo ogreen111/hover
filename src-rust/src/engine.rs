@@ -570,6 +570,7 @@ struct Run<'a> {
     /// The original request matched a shortcut without a rewrite or replay.
     literal_shortcut: bool,
     standalone_answer: bool,
+    desktop_request: bool,
     /// A restriction on this task, never permission to send input.
     confirmed_window: Option<ConfirmedWindow>,
     /// Windows that existed just before the last input.
@@ -1124,7 +1125,8 @@ fn needs_initial_screen(goal: &str, planning: &PlanningContext) -> bool {
             | "hey, how are you"
             | "hello, how are you"
             | "tell me a joke"
-    ) || planning.prior_turns.last().is_some_and(|turn| {
+    ) || planning.prior_turns.iter().rev()
+        .find(|turn| turn["kind"] != "unverified_action").is_some_and(|turn| {
         turn["kind"] == "reply"
             && matches!(
                 text.as_str(),
@@ -1806,6 +1808,7 @@ pub(crate) struct Chat {
     watch_ticket: Option<u64>,
     route_nonce: Option<String>,
     turns: VecDeque<Value>,
+    turn_revision: Arc<()>,
     browser_tabs: Option<post_tabs::Batch>,
     pending_browser: Option<PendingBrowser>,
     inspected_display: Option<u32>,
@@ -1911,6 +1914,7 @@ impl Chat {
     }
 
     fn remember(&mut self, kind: &str, request: &str, reply: &str) {
+        self.turn_revision = Arc::default();
         if self.turns.len() == 4 {
             self.turns.pop_front();
         }
@@ -3279,6 +3283,7 @@ impl Runtime {
             paused_site: None,
             workflow_parent: None,
             standalone_answer: false,
+            desktop_request: false,
             literal_shortcut: false,
             confirmed_window: None,
             known_windows: Vec::new(),
@@ -3383,10 +3388,6 @@ impl Runtime {
         entry: Entry,
         call_chat: Option<&Mutex<Chat>>,
     ) -> Result<Value> {
-        // Take before validation so rejected, unrelated and overlapping requests
-        // cannot leave an earlier route available for a later turn.
-        let (generation, remaining) = self.remaining_route.lock().unwrap().take();
-        let widget = entry == Entry::Widget;
         let local_voice = matches!(entry, Entry::LocalVoice | Entry::ReviewedFinish(_));
         let chat = if local_voice {
             None
@@ -3395,6 +3396,57 @@ impl Runtime {
         } else {
             call_chat
         };
+        // A stopped request can finish after Clear or after a newer turn.
+        let revision = chat.map(|state| state.lock().unwrap().turn_revision.clone());
+        // Early navigation failures can bypass the normal receipt reset.
+        // Never discard a dispatch warning or a newer run's receipt.
+        let prior_success = if origin == Origin::Local && !local_voice && direct.is_none() {
+            self.finish_receipt.lock().unwrap().as_ref().filter(|r| r.verified).map(|r| r.id)
+        } else {
+            None
+        };
+        let mut desktop = false;
+        let output = Box::pin(self.run_request(
+            id, goal, origin, direct, entry, call_chat, chat, &mut desktop,
+        )).await;
+        if desktop && output.as_ref().map_or(true, |value| value["verified"] == false) {
+            if let Some(id) = prior_success {
+                self.finish_receipt.lock().unwrap().take_if(|r| r.id == id);
+            }
+            if let Some((state, revision)) = chat.zip(revision) {
+                let mut chat = state.lock().unwrap();
+                // Never send the failed request, screen, error or reply to the planner.
+                if Arc::ptr_eq(&revision, &chat.turn_revision)
+                    && chat.turns.iter().any(|turn| turn["kind"] == "verified_action")
+                    && !chat.turns.back().is_some_and(|turn| turn["kind"] == "unverified_action")
+                {
+                    chat.remember(
+                        "unverified_action",
+                        "Desktop task",
+                        "The latest desktop task was not verified. Do not assume it succeeded.",
+                    );
+                }
+            }
+        }
+        output
+    }
+
+    async fn run_request(
+        &self,
+        id: String,
+        goal: String,
+        origin: Origin,
+        direct: Option<DirectTool<'_>>,
+        entry: Entry,
+        call_chat: Option<&Mutex<Chat>>,
+        chat: Option<&Mutex<Chat>>,
+        desktop_outcome: &mut bool,
+    ) -> Result<Value> {
+        // Take before validation so rejected, unrelated and overlapping requests
+        // cannot leave an earlier route available for a later turn.
+        let (generation, remaining) = self.remaining_route.lock().unwrap().take();
+        let widget = entry == Entry::Widget;
+        let local_voice = matches!(entry, Entry::LocalVoice | Entry::ReviewedFinish(_));
         ensure!(
             id.len() <= 100 && !id.is_empty() && goal.len() <= 4096 && !goal.trim().is_empty(),
             "Enter a short goal"
@@ -3403,6 +3455,7 @@ impl Runtime {
             ensure!(origin == Origin::Local && call_chat.is_none()
                 && entry == Entry::Standard && goal.eq_ignore_ascii_case(tasks::navigate::RESUME),
                 "Type Resume app route by itself in Hover.");
+            *desktop_outcome = true;
             let saved = remaining.context("No remaining app route.")?;
             let stops = self.stop_events.subscribe();
             let emergency = self.lock.emergencies();
@@ -3462,6 +3515,7 @@ impl Runtime {
         let stalled = self.stalled.lock().unwrap().take();
         if let (None, Some(request)) = (direct, tasks::navigate::recovery_request(&goal)) {
             ensure!(console && !reviewed, "Type the correction in the console.");
+            *desktop_outcome = true;
             let saved = stalled.context(if matches!(request, tasks::navigate::Recovery::Recheck(_)) {
                 "No skipped app to check."
             } else { "No active route to correct." })?;
@@ -3494,6 +3548,7 @@ impl Runtime {
                 console && !reviewed && goal.eq_ignore_ascii_case(PREVIEW),
                 PREVIEW_EXPIRED
             );
+            *desktop_outcome = true;
             let saved = interrupted.context(PREVIEW_EXPIRED)?;
             let _session = self.session()?;
             let (mut job, _) = self.begin_run(id, origin, chat, false, false, false, &stops, emergency)?;
@@ -3505,7 +3560,13 @@ impl Runtime {
         }
         drop(interrupted);
         // Direct tools carry data, even when a prompt looks exactly like a command.
-        let visual = if direct.is_none() { explicit::visual_request(&goal)? } else { None };
+        let visual = if direct.is_none() {
+            let label = explicit::visual_request(&goal);
+            *desktop_outcome = !matches!(label, Ok(None));
+            label?
+        } else {
+            None
+        };
         if let Some(label) = visual {
             ensure!(
                 origin == Origin::Local && call_chat.is_none()
@@ -3535,6 +3596,7 @@ impl Runtime {
             Ok(None)
         };
         if question || next || !matches!(finish, Ok(None)) {
+            *desktop_outcome = !question;
             let _session = self.session()?;
             let keys = self.secrets();
             let (mut job, prefs) =
@@ -3891,6 +3953,9 @@ impl Runtime {
                 Box::pin(self.brain.understand(&session, said, &context)),
             );
             tokio::pin!(classify);
+            // Until classification finishes, only an explicit desktop command
+            // can be interrupted as a desktop task.
+            *desktop_outcome = unmatched && explicit_desktop(said);
             loop {
                 let changed = self.lock.notified();
                 ensure!(self.lock.emergencies() == emergency, "Stopped");
@@ -3904,6 +3969,7 @@ impl Runtime {
         } else {
             None
         };
+        *desktop_outcome = false;
         let request = understood
             .as_ref()
             .and_then(|u| u.canonical.as_deref())
@@ -4227,6 +4293,7 @@ impl Runtime {
                         || looks_like_desktop_nav(goal)
                         || displays::read_target(goal).is_some()
                         || screen_question(goal)));
+            job.desktop_request = desktop;
             self.event(
                 "request",
                 json!({"req_id":job.id,"controlTicket":ticket.to_string(),"goal":k.redactor.display(if let Some(t)=task.as_ref(){t.label()}else if resumed.is_some() { typed } else { goal }),"desktop":desktop,"widget":widget}),
@@ -4356,6 +4423,7 @@ impl Runtime {
                 }
             }=>result
         }})).await;
+        *desktop_outcome = job.desktop_request && !job.local_total && !workflow_control;
         // Cancellation can drop the verification future after dispatch succeeded.
         if job.verifying_click && output.is_err() {
             job.sequence_started = true;
@@ -5787,7 +5855,8 @@ impl Run<'_> {
             // A Studio edit applies when the request names the Studio or an
             // image, or the conversation was just working on one. "Add a
             // title to this slide" is work for the app in front.
-            let recent_studio = self.planning.prior_turns.iter().rev().take(3)
+            let recent_studio = self.planning.prior_turns.iter().rev()
+                .filter(|turn| turn["kind"] != "unverified_action").take(3)
                 .any(|turn| turn["kind"] == "studio");
             let control = match crate::controls::Control::in_context(goal, recent_studio) {
                 Ok(control) => control,
@@ -6055,6 +6124,7 @@ impl Run<'_> {
         match lane {
             Lane::FirecrawlResearch => self.web_search(c, goal, "auto").await,
             Lane::DesktopReflex => {
+                self.desktop_request = true;
                 ensure!(
                     self.mode != Mode::Background,
                     "Background mode only runs research, memory and answers"
