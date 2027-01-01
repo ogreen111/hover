@@ -654,6 +654,7 @@ impl Run<'_> {
         let mut document_seen = false;
         let mut window_changed = false;
         let mut page_verified = false;
+        let mut verified_sequence = None;
         // A generic unverified launch is ambiguous. Only a full series of
         // successful reads of one native process with no window can qualify.
         let mut missing_pid = None;
@@ -692,7 +693,7 @@ impl Run<'_> {
                     .filter(|_| can_read)
                     .map(|i: &crate::platform::LaunchInfo| i.pid)
             });
-            let sequence = engine.lock.sequence();
+            let mut sequence = engine.lock.sequence();
             // Dropping a blocking task's handle does not remove it from the queue.
             // Check the original budget and generation before starting any OS read.
             let lock = engine.lock.clone();
@@ -714,9 +715,8 @@ impl Run<'_> {
                 missing_window = false;
                 continue;
             };
-            if !web && !matches!(handoff, Handoff::Single)
-                && (!engine.lock.live(ticket) || engine.lock.sequence() != sequence)
-            {
+            let interrupted = !engine.lock.live(ticket) || engine.lock.sequence() != sequence;
+            if interrupted {
                 // The launch already happened. A mismatch here must not
                 // create a resumable FocusChanged error for this leg.
                 self.ready().await?;
@@ -729,19 +729,33 @@ impl Run<'_> {
                 // A cold start may have no window to pin yet. Only use the
                 // remaining observation slots, never retry the launch.
                 if info.pid == 0 || info.window == 0 {
+                    ensure!(!web && !matches!(handoff, Handoff::Single),
+                        "No window to verify after resuming.");
                     missing_window = false;
                     continue;
                 }
-                let sequence = engine.lock.sequence();
+                // An automatic browser sample now has a PID. Never inspect another
+                // browser's document while rechecking the original window.
+                let pinned = read.or_else(|| auto_first.then_some(info.pid));
+                if let Some(pid) = pinned {
+                    ensure!(pid == info.pid && engine.preferences().screen
+                        && browser.map_or_else(|| is_browser(&info.app), |b| same_app(b, &info.app)),
+                        "Browser verification interrupted.");
+                }
+                sequence = engine.lock.sequence();
                 let dev = engine.device.clone();
                 let lock = engine.lock.clone();
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
                 let fresh = tokio::time::timeout_at(
                     deadline,
                     tokio::task::spawn_blocking(move || {
-                        ensure!(lock.live(ticket) && lock.sequence() == sequence
+                        ensure!((pinned.is_none() || dev.permissions().accessibility)
+                            && lock.live(ticket) && lock.sequence() == sequence
                             && tokio::time::Instant::now() < deadline, "Stopped before verification");
-                        dev.launch_info(None)
+                        match post_browser {
+                            Some(pid) => dev.post_info(pid),
+                            None => dev.launch_info(pinned),
+                        }
                     }),
                 )
                 .await
@@ -799,6 +813,9 @@ impl Run<'_> {
                 || ((read == Some(info.pid) || (auto_first && !info.document.is_empty()))
                     && (same_page(nav.target(), &info.document)
                         || search.is_some_and(|terms| search_matches(terms, &info.document))));
+            if interrupted && web && (read.is_some() || auto_first) {
+                ensure!(verified, "The page could not be verified after resuming.");
+            }
             if display.is_some() {
                 verified &= info.window > 0 && !previous_windows.contains(&u64::from(info.window));
             }
@@ -827,7 +844,7 @@ impl Run<'_> {
                     budget,
                     tokio::task::spawn_blocking(move || {
                         if dev.permissions().accessibility
-                            && lock.live(ticket)
+                            && lock.live(ticket) && lock.sequence() == sequence
                             && Instant::now() < deadline
                         {
                             dev.browser_page(false).ok().flatten()
@@ -839,6 +856,9 @@ impl Run<'_> {
                 .await;
                 self.ready().await?;
                 self.check_drive_mode()?;
+                if engine.lock.sequence() != sequence || !engine.preferences().screen {
+                    return Err(failure.unwrap_or_else(|| anyhow::anyhow!("Search verification interrupted.")));
+                }
                 if let Ok(Ok(Some(page))) = result {
                     verified = page.window.pid == info.pid
                         && page.window.id == u64::from(info.window)
@@ -848,6 +868,9 @@ impl Run<'_> {
                         && search.is_some_and(|terms| search_matches(terms, &page.document));
                     page_verified = verified;
                 }
+            }
+            if verified {
+                verified_sequence = Some(sequence);
             }
             observed = Some(info);
             if verified || (display.is_none() && !can_read) {
@@ -871,10 +894,15 @@ impl Run<'_> {
             let lock = engine.lock.clone();
             let (ticket, info) = (self.ticket, info.clone());
             tokio::task::spawn_blocking(move || {
-                ensure!(lock.live(ticket), "Stopped before placing the window");
+                ensure!(lock.live(ticket) && verified_sequence == Some(lock.sequence()),
+                    "Stopped before placing the window");
                 dev.place_launch(display, &info)
             })
             .await??;
+        }
+        if let Some(sequence) = verified_sequence {
+            ensure!(engine.lock.live(ticket) && engine.lock.sequence() == sequence,
+                "Launch verification interrupted.");
         }
         frame.clocks.feedback += elapsed(check);
         let active = observed.as_ref().map(|i| i.app.as_str());

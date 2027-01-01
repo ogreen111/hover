@@ -75,6 +75,9 @@ struct Device {
     expected_launch_window: u32,
     mac_launch: bool,
     launch_checks: AtomicUsize,
+    launch_hook: Mutex<Option<Box<dyn FnMut(&mut LaunchInfo) + Send>>>,
+    placements: AtomicUsize,
+    recovery_pause: Mutex<Option<std::sync::Weak<Runtime>>>,
     empty_launch_reads: usize,
     delayed_window: usize,
     missing_reads: usize,
@@ -928,7 +931,13 @@ impl DesktopDriver for Device {
     fn browser_page(&self, read_links: bool) -> Result<Option<BrowserPage>> {
         if self.missing_document || self.document_after_open_error.is_some() {
             self.recovery_reads.lock().unwrap().push(read_links);
-            return Ok(self.recovery_page.lock().unwrap().take());
+            let page = self.recovery_page.lock().unwrap().take();
+            if let Some(rt) = self.recovery_pause.lock().unwrap().take() {
+                let rt = rt.upgrade().unwrap();
+                rt.lock.pause();
+                assert!(rt.resume());
+            }
+            return Ok(page);
         }
         if let Some(tabs) = &self.shortcut_tabs {
             let tab_ids = tabs.lock().unwrap().pop_front().unwrap_or_default();
@@ -1279,7 +1288,13 @@ impl DesktopDriver for Device {
                 }
             }
         }
+        if let Some(hook) = self.launch_hook.lock().unwrap().as_mut() { hook(&mut info); }
         Ok(info)
+    }
+    fn place_launch(&self, display: u32, info: &LaunchInfo) -> Result<()> {
+        assert_eq!((display, info.window), (1, 6));
+        self.placements.fetch_add(1, SeqCst);
+        Ok(())
     }
 }
 struct Script {
@@ -2364,8 +2379,104 @@ async fn safari_search_after_dispatch_error_requires_the_exact_query_without_ret
     }
 }
 #[tokio::test]
+async fn phase224_interrupted_launch_requires_fresh_matching_evidence() {
+    let mut outcomes = Vec::new();
+    for case in ["same", "window", "private", "held", "stop", "web", "url", "auto", "missing", "revoked"] {
+        let lab = Scenario::new(Device { mac_launch: true, ..Default::default() }, vec![], screen());
+        let web = matches!(case, "web" | "url" | "auto" | "revoked");
+        let rt = Arc::downgrade(&lab.rt);
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let signal = paused.clone();
+        let mut interrupted = false;
+        *lab.d.launch_hook.lock().unwrap() = Some(Box::new(move |info| {
+            if case == "auto" && !interrupted {
+                info.document = "https://www.google.com/search?q=football".into();
+            }
+            if web && info.document.is_empty() { return; }
+            if !interrupted {
+                interrupted = true;
+                let rt = rt.upgrade().unwrap();
+                rt.lock.pause();
+                if case == "missing" { info.window = 0; }
+                if case == "revoked" { rt.prefs.write().unwrap().screen = false; }
+                if matches!(case, "held" | "stop") {
+                    signal.notify_one();
+                } else {
+                    assert!(rt.resume());
+                }
+            } else {
+                match case {
+                    "window" => info.window += 1,
+                    "private" => info.title = "Private Browsing".into(),
+                    "url" => info.document = "https://www.google.com/search?q=baseball".into(),
+                    _ => {}
+                }
+            }
+        }));
+        let goal = if web { "Open Safari and search for football" } else { "Open Calculator" };
+        let run = lab.run(goal);
+        tokio::pin!(run);
+        if matches!(case, "held" | "stop") {
+            tokio::select! {
+                result = &mut run => panic!("completed during pause: {result:?}"),
+                _ = paused.notified() => {}
+            }
+            drop(lab.d.launch_hook.lock().unwrap());
+            assert_eq!(lab.d.launch_checks.load(SeqCst), 1);
+            if case == "stop" { lab.rt.stop(); } else { assert!(lab.rt.resume()); }
+        }
+        let result = run.await;
+        let reads = lab.d.launch_checks.load(SeqCst);
+        assert_eq!(lab.launches(), 1);
+        assert_eq!(lab.d.window.writes.load(SeqCst), 0);
+        if case == "auto" { assert_eq!(lab.d.document_reads.load(SeqCst), 1); }
+        outcomes.push((case, reads, result.ok().map(|r| r["verified"] == true)));
+    }
+    assert_eq!(outcomes, [
+        ("same", 2, Some(true)), ("window", 2, None), ("private", 2, None),
+        ("held", 2, Some(true)), ("stop", 1, None), ("web", 3, Some(true)), ("url", 3, None), ("auto", 2, Some(true)),
+        ("missing", 1, None), ("revoked", 2, None),
+    ]);
+}
+
+#[test]
+fn phase224_queued_placement_requires_uninterrupted_verification() {
+    for pause in [false, true] {
+        tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
+            .build().unwrap().block_on(async {
+                let lab = Scenario::new(Device { mac_launch: true, ..Default::default() }, vec![], screen());
+                let (started, blocked) = tokio::sync::oneshot::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                let mut worker = Some((started, gate));
+                *lab.d.launch_hook.lock().unwrap() = Some(Box::new(move |_| {
+                    let (started, gate) = worker.take().unwrap();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = started.send(());
+                        let _ = gate.recv();
+                    });
+                }));
+                let run = lab.run("Open Calculator on display 1");
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => panic!("missing placement: {result:?}"),
+                    ready = blocked => ready.unwrap(),
+                }
+                // The only worker has returned the observation. Queue placement behind the gate.
+                assert!(futures_util::poll!(&mut run).is_pending());
+                if pause { lab.rt.lock.pause(); assert!(lab.rt.resume()); }
+                release.send(()).unwrap();
+                let result = run.await;
+                assert_eq!(lab.launches(), 1);
+                assert_eq!(lab.d.placements.load(SeqCst), usize::from(!pause));
+                assert_eq!(result.is_err(), pause);
+            });
+    }
+}
+
+#[tokio::test]
 async fn search_recovery_checks_one_page_without_links_only_for_the_same_window_and_query() {
     for case in [
+        "paused",
         "match",
         "query",
         "pid",
@@ -2404,6 +2515,9 @@ async fn search_recovery_checks_one_page_without_links_only_for_the_same_window_
             vec![],
             screen(),
         );
+        if case == "paused" {
+            *lab.d.recovery_pause.lock().unwrap() = Some(Arc::downgrade(&lab.rt));
+        }
         let result = lab.run("Open Safari and search for football").await;
         assert_eq!(lab.launches(), 1);
         assert_eq!(*lab.d.recovery_reads.lock().unwrap(), [false], "{case}");
