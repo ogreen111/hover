@@ -329,7 +329,89 @@ char *rd_self_vision_probe(void) {
             if (!result) return NULL;
             [samples addObject:result];
         }
-        return encoded(@[words, @(blue), samples]);
+
+        // Keep the OCR pair separate from the fixed fractional-box checks.
+        enum { VisionPlus, LowLight, LowDark, TooLow, Erased, FlatGray, Gradient, Above, VisionMinus };
+        NSArray *plus = nil;
+        NSMutableArray *checks = [NSMutableArray new];
+        for (int i = VisionPlus; i <= VisionMinus; i++) {
+            NSBitmapImageRep *canvas = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL pixelsWide:360 pixelsHigh:360
+                bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+            if (!canvas) return NULL;
+            NSGraphicsContext *drawing = [NSGraphicsContext graphicsContextWithBitmapImageRep:canvas];
+            if (!drawing) return NULL;
+            NSColor *fg = i == LowDark ? NSColor.whiteColor : NSColor.blackColor;
+            NSColor *bg = i == LowDark ? NSColor.blackColor : NSColor.whiteColor;
+            int x = i == Above ? 180 : 276, y = i == Above ? 276 : 180;
+            [NSGraphicsContext saveGraphicsState];
+            NSGraphicsContext.currentContext = drawing;
+            [bg setFill];
+            NSRectFill(NSMakeRect(0, 0, 360, 360));
+            [@"Layers" drawAtPoint:NSMakePoint(180-size.width/2, 180-size.height/2) withAttributes:@{
+                NSFontAttributeName:style[NSFontAttributeName], NSForegroundColorAttributeName:fg
+            }];
+            [fg set];
+            NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-13, y-13, 26, 26)];
+            circle.lineWidth = 2;
+            [circle stroke];
+            NSRectFill(NSMakeRect(x-7, y-1, 14, 2));
+            if (i != VisionMinus) NSRectFill(NSMakeRect(x-1, y-7, 2, 14));
+            [NSGraphicsContext restoreGraphicsState];
+            CGImageRef sample = canvas.CGImage;
+            if (!sample) return NULL;
+            if (i == VisionPlus || i == VisionMinus) {
+                NSArray *result = pointWords(sample, CGRectMake(0, 0, 360, 360), PlusRight);
+                if (!result) return NULL;
+                if (i == VisionPlus) {
+                    plus = result;
+                    continue;
+                }
+                BOOL layers = NO, unmarked = YES;
+                for (NSArray *pair in result) {
+                    if (pair[1] != NSNull.null) unmarked = NO;
+                    layers |= [pair[0][@"label"] isEqual:@"Layers"] && [pair[0][@"context"] isEqual:@""];
+                }
+                // Require ink from both the ring and the minus, with a gap between.
+                NSColorSpace *rgb = NSColorSpace.deviceRGBColorSpace;
+                NSColor *ring = [[canvas colorAtX:x-13 y:180] colorUsingColorSpace:rgb];
+                NSColor *bar = [[canvas colorAtX:x y:180] colorUsingColorSpace:rgb];
+                NSColor *gap = [[canvas colorAtX:x y:175] colorUsingColorSpace:rgb];
+                BOOL rejected = layers && unmarked && ring && bar && gap &&
+                    ring.redComponent < .1 && bar.redComponent < .1 && gap.redComponent > .9;
+                [checks addObject:@(rejected)];
+                continue;
+            }
+            NSMutableData *gray = [NSMutableData dataWithLength:360*360];
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceGray();
+            CGContextRef ctx = CGBitmapContextCreate(gray.mutableBytes, 360, 360, 8, 360, space,
+                                                     (CGBitmapInfo)kCGImageAlphaNone);
+            CGColorSpaceRelease(space);
+            if (!ctx) return NULL;
+            CGContextDrawImage(ctx, CGRectMake(0, 0, 360, 360), sample);
+            CGContextRelease(ctx);
+            uint8_t *pixels = gray.mutableBytes;
+            CGRect label = CGRectMake(180-size.width/2, 169, size.width, 22);
+            uint8_t mode = i == Above ? PlusAbove : PlusRight;
+            CGRect expected = CGRectMake(x-14, 360-y-14, 28, 28);
+            if (i == Erased || i == FlatGray || i == Gradient) {
+                // Changing any pixel in the symbol strip could reject the shape before checking label ink.
+                for (int row = floor(CGRectGetMinY(label)); row < ceil(CGRectGetMaxY(label)); row++)
+                    for (int col = floor(CGRectGetMinX(label)); col < ceil(CGRectGetMaxX(label)); col++)
+                        if (i == Erased || pixels[row*360+col] == pixels[0])
+                            pixels[row*360+col] = i == Erased ? pixels[0] : i == FlatGray ? 128 : col;
+            }
+            // Prove the centered shape still matches on this exact bitmap.
+            if (!CGRectEqualToRect(circledPlus(pixels, 360, 360, label, mode), expected)) return NULL;
+            CGRect shifted = i == Above ? CGRectOffset(label, 4.5, 0) :
+                CGRectOffset(label, 0, i == TooLow ? 5 : 4.5);
+            CGRect mark = circledPlus(pixels, 360, 360, shifted, mode);
+            BOOL passed = (i == LowLight || i == LowDark) ?
+                CGRectEqualToRect(mark, expected) : CGRectIsEmpty(mark);
+            [checks addObject:@(passed)];
+        }
+        return encoded(@[words, @(blue), samples, plus, checks]);
     }
 }
 

@@ -87,12 +87,22 @@ fn check_squares(samples: &[Vec<(Target, Option<Rect>)>]) -> bool {
     })
 }
 
-fn report(id: &str, (text, quadrant): (bool, bool), blue: bool, squares: bool, counts: bool) -> Value {
+fn check_plus(words: &[(Target, Option<Rect>)], checks: [bool; 8]) -> bool {
+    let expected = Rect { x: 262., y: 166., w: 28., h: 28. };
+    let mut labels = words.iter().filter(|(word, _)| word.label == "Layers");
+    checks.into_iter().all(|ok| ok)
+        && labels.next().is_some_and(|(word, mark)| word.role == "ocr"
+            && word.context.is_empty() && word.rect.valid() && *mark == Some(expected))
+        && labels.next().is_none()
+        && words.iter().filter(|(_, mark)| mark.is_some()).count() == 1
+}
+
+fn report(id: &str, (text, quadrant): (bool, bool), blue: bool, squares: bool, counts: bool, plus: bool) -> Value {
     json!({
         "id":id, "surface":"offscreen-vision",
-        "status":if text && quadrant && blue && squares && counts { "ready" } else { "unavailable" },
+        "status":if text && quadrant && blue && squares && counts && plus { "ready" } else { "unavailable" },
         "text_matched":text, "box_in_expected_quadrant":quadrant, "colour_ok":blue,
-        "square_ok":squares, "layout_counts_ok":counts,
+        "square_ok":squares, "layout_counts_ok":counts, "plus_ok":plus,
         "window_onscreen":false, "elapsed_ms":STARTED.elapsed().as_millis() as u64,
     })
 }
@@ -112,8 +122,9 @@ pub(super) fn run() -> Result<()> {
         std::env::var("HOVER_SMOKE_EXIT").ok().as_deref(),
     )?;
     profile_lock(&dir)?;
-    let (words, blue, samples) = synthetic_vision().unwrap_or_default();
-    let receipt = report(&id, check(words), blue, check_squares(&samples), crate::engine::layout_self_check());
+    let (words, blue, samples, plus, checks) = synthetic_vision().unwrap_or_default();
+    let receipt = report(&id, check(words), blue, check_squares(&samples),
+        crate::engine::layout_self_check(), check_plus(&plus, checks));
     let tmp = tempfile::NamedTempFile::new_in(path.parent().context("Missing directory")?)?;
     std::fs::write(tmp.path(), receipt.to_string())?;
     tmp.persist_noclobber(path)?;
@@ -195,6 +206,44 @@ mod tests {
     }
 
     #[test]
+    fn phase201_requires_one_exact_circled_plus_and_all_controls() {
+        let word = Target {
+            role: "ocr".into(), label: "Layers".into(),
+            rect: Rect { x: 148., y: 169., w: 64., h: 22. },
+            ..Default::default()
+        };
+        let mark = Rect { x: 262., y: 166., w: 28., h: 28. };
+        let mut words = vec![(word.clone(), Some(mark))];
+        assert!(check_plus(&words, [true; 8]));
+        assert!(!check_plus(&[], [true; 8]));
+        for i in 0..8 {
+            let mut checks = [true; 8];
+            checks[i] = false;
+            assert!(!check_plus(&words, checks));
+        }
+        for invalid in [
+            Target { role: "button".into(), ..word.clone() },
+            Target { rect: Rect::default(), ..word.clone() },
+        ] {
+            assert!(!check_plus(&[(invalid, Some(mark))], [true; 8]));
+        }
+        words.push((word.clone(), None));
+        assert!(!check_plus(&words, [true; 8]));
+        words.pop();
+        words.push((Target { label: "Other".into(), ..word }, Some(mark)));
+        assert!(!check_plus(&words, [true; 8]));
+        words.pop();
+        words[0].1 = Some(Rect { x: 263., ..mark });
+        assert!(!check_plus(&words, [true; 8]));
+        words[0].1 = Some(mark);
+        words[0].0.context = "uncertain".into();
+        assert!(!check_plus(&words, [true; 8]));
+        words[0].0.context.clear();
+        words[0].0.label.clear();
+        assert!(!check_plus(&words, [true; 8]));
+    }
+
+    #[test]
     fn phase171_checks_the_full_box_and_keeps_text_out_of_receipts() {
         let mut target = Target {
             role: "ocr".into(),
@@ -209,16 +258,17 @@ mod tests {
         };
         let good = check(vec![target.clone()]);
         assert_eq!(good, (true, true));
-        assert_eq!(report("id", good, false, true, true)["status"], "unavailable");
-        assert_eq!(report("id", good, true, false, true)["status"], "unavailable");
-        assert_eq!(report("id", good, true, true, false)["status"], "unavailable");
-        let receipt = report("id", good, true, true, true);
+        assert_eq!(report("id", good, false, true, true, true)["status"], "unavailable");
+        assert_eq!(report("id", good, true, false, true, true)["status"], "unavailable");
+        assert_eq!(report("id", good, true, true, false, true)["status"], "unavailable");
+        assert_eq!(report("id", good, true, true, true, false)["status"], "unavailable");
+        let receipt = report("id", good, true, true, true, true);
         assert_eq!(
             receipt,
             json!({
                 "id":"id", "surface":"offscreen-vision", "status":"ready",
                 "text_matched":true, "box_in_expected_quadrant":true, "colour_ok":true,
-                "square_ok":true, "layout_counts_ok":true,
+                "square_ok":true, "layout_counts_ok":true, "plus_ok":true,
                 "window_onscreen":false, "elapsed_ms":receipt["elapsed_ms"],
             })
         );
