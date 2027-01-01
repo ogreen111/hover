@@ -118,8 +118,10 @@ pub fn preview(request: &str, context: Context) -> Preview {
         Some(workflow::Command::Use { request, .. }) => request,
         None => request,
     };
-    if stop_request(goal) {
-        return fixed("stop", "");
+    match stop_intent(goal) {
+        StopIntent::Stop => return fixed("stop", ""),
+        StopIntent::Unclear => return fixed("stop.unclear", UNCLEAR_STOP),
+        StopIntent::Other => {}
     }
     if let Some((question, both)) = explicit::parse_ask(goal) {
         return fixed(if both { "ask.compare" } else { "ask.claude" }, question);

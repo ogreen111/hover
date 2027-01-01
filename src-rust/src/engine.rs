@@ -81,27 +81,52 @@ pub(crate) fn desktop_pause_request(goal: &str) -> bool {
         .eq_ignore_ascii_case("pause the desktop task")
 }
 
-/// A request to stop the current task. Exact after the conversational
-/// wrapping is removed, so "please stop" stops and "pause the music" does not.
-pub(crate) fn stop_request(goal: &str) -> bool {
-    matches!(
-        crate::utterance::core(goal).to_lowercase().as_str(),
-        "stop"
-            | "cancel"
-            | "pause"
-            | "abort"
-            | "halt"
-            | "stop it"
-            | "stop that"
-            | "stop this"
-            | "cancel it"
-            | "cancel that"
-            | "cancel this"
-            | "stop everything"
-            | "cancel everything"
-            | "stop the task"
-            | "cancel the task"
-    )
+pub(crate) const UNCLEAR_STOP: &str = "No action taken. Say “Stop” to stop the current task.";
+
+pub(crate) enum StopIntent {
+    Stop,
+    Unclear,
+    Other,
+}
+
+/// Keep interjections local to stop commands. "Wait for the page" is a task.
+pub(crate) fn stop_intent(goal: &str) -> StopIntent {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:hold on|hold up|hang on|wait)(?: (?:a )?(?:sec(?:ond)?|minute|moment))?",
+            r"(?:\s*[,.!?;:…—–-]+\s*|\s+)(?:please\s+)?){0,3}",
+            r"(stop|cancel|pause|abort|halt)(?:\s+(.+))?$"
+        )).unwrap()
+    });
+    static AGENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:what(?:ever)? you(?:['’]?re| are) (?:doing|working on)|",
+            r"your (?:current )?task|the current task)\b"
+        )).unwrap()
+    });
+    let core = crate::utterance::core(goal).to_lowercase();
+    let Some(parts) = COMMAND.captures(core.trim_end_matches('…').trim_end()) else {
+        return StopIntent::Other;
+    };
+    let object = parts.get(2).map_or("", |m| m.as_str());
+    if object.is_empty()
+        || (matches!(&parts[1], "stop" | "cancel")
+            && matches!(object, "it" | "that" | "this" | "everything" | "the task"))
+    {
+        return StopIntent::Stop;
+    }
+    match AGENT.find(object) {
+        Some(target) if target.end() == object.len() => StopIntent::Stop,
+        Some(_) => StopIntent::Unclear,
+        None if object.starts_with("doing your ") => StopIntent::Unclear,
+        None => StopIntent::Other,
+    }
+}
+
+fn stop_request(goal: &str) -> bool {
+    matches!(stop_intent(goal), StopIntent::Stop)
 }
 
 /// Local memory commands. `Some((true, text))` saves, `Some((false, query))`
@@ -2327,10 +2352,14 @@ impl Runtime {
         let active = self.active.lock().unwrap();
         let (t, request) = active.as_ref().context("Task ended.")?;
         ensure!(id == request && ticket == t.to_string() && self.lock.belongs(*t), "Task changed.");
-        if stop_request(text) {
-            // Keep begin_run excluded until the stop signals have been sent.
-            self.stop_task();
-            return Ok(json!({"stopped":true}));
+        match stop_intent(text) {
+            StopIntent::Stop => {
+                // Keep begin_run excluded until the stop signals have been sent.
+                self.stop_task();
+                return Ok(json!({"stopped":true}));
+            }
+            StopIntent::Unclear => bail!("{UNCLEAR_STOP}"),
+            StopIntent::Other => {}
         }
         if desktop_pause_request(text) {
             let paused = self.lock.paused_ticket(*t) || self.lock.pause_desktop(Some(*t));
@@ -3809,6 +3838,9 @@ impl Runtime {
         if typed_total.is_some() || page::total_request(goal).is_some() {
             ensure!(typed_total == Some(true) && typed == goal && matches!(page_request, Some(page::Turn::Total)),
                 "Ask for the total directly in Hover.");
+        }
+        if direct.is_none() && matches!(stop_intent(goal), StopIntent::Unclear) {
+            return Ok(json!({"answer":UNCLEAR_STOP}));
         }
         if direct.is_none() && stop_request(goal) {
             if origin == Origin::Mcp {
@@ -7242,6 +7274,69 @@ async fn phase182_app_or_unclear_answer_ends_the_grade_question() -> Result<()> 
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) const TASK_STOPS: &[&str] = &[
+    "Hold on, cancel what you're doing.",
+    "Wait, stop what you are doing",
+    "hang on — abort whatever you’re doing",
+    "cancel your current task",
+    "halt what you're working on",
+    "okay hold on, pause the current task",
+    "Hold on. Cancel what you're doing.",
+    "Wait. Stop.", "Hang on. Cancel that.", "Hold on… stop",
+    "Wait? Stop what you're doing.", "Hold on; cancel what you're doing",
+    "Wait, wait, stop…", "hold on a second, stop", "hang on a sec, stop",
+    "hold up, stop…", "stop what youre doing", "Wait: stop what you’re working on",
+    "Wait a moment... Hang on a minute! Please stop.",
+];
+
+#[cfg(test)]
+pub(crate) const NOT_TASK_STOPS: &[&str] = &[
+    "don't cancel what you're doing", "cancel the meeting you scheduled",
+    "wait for the page to load then click Next", "cancel my subscription",
+    "pause the music", "stop the video and go back", "stop by the store",
+    "say ‘cancel your current task’", "“stop what you're doing”",
+    "cancel what you ordered", "hold on", "wait for it",
+    "Wait. Stop by the store", "Wait. Don't stop.", "Hold on… “stop”",
+    "Wait, wait, stop the music", "Hold on a second, cancel the meeting",
+    "Hold up the image", "hang on a sec, pause the video", "Wait for a second",
+    "Hold on. Pause the desktop task.", "Wait. Stop the video and go back",
+];
+
+#[cfg(test)]
+pub(crate) const UNCLEAR_TASK_STOPS: &[&str] = &[
+    "cancel your current task and send it", "stop doing your thing over there",
+    "hang on, stop what you're doing and click Save",
+];
+
+#[tokio::test]
+async fn phase183_stop_is_local_even_when_idle() -> Result<()> {
+    let (rt, _dir) = local_no_screen_runtime();
+    for voice in [false, true] {
+        let context = preview::Context { voice, ..Default::default() };
+        for text in TASK_STOPS {
+            let seen = preview::preview(text, context);
+            assert_eq!(seen.route, "stop", "{text}");
+            assert!(seen.deterministic && !seen.reads_screen);
+            let result = rt.run("idle".into(), text.to_string(),
+                if voice { Origin::Voice } else { Origin::Local }).await?;
+            assert_eq!(result["message"], "Stopped");
+        }
+        for text in NOT_TASK_STOPS {
+            assert_ne!(preview::preview(text, context).route, "stop", "{text}");
+        }
+        for text in UNCLEAR_TASK_STOPS {
+            let seen = preview::preview(text, context);
+            assert_eq!(seen.route, "stop.unclear", "{text}");
+            assert!(seen.deterministic && !seen.reads_screen);
+            let result = rt.run("unclear".into(), text.to_string(),
+                if voice { Origin::Voice } else { Origin::Local }).await?;
+            assert_eq!(result["answer"], UNCLEAR_STOP);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn phase181_console_controls_are_local_and_bound_to_one_ticket() -> Result<()> {
     let (mut rt, _dir) = local_no_screen_runtime();
@@ -7252,15 +7347,18 @@ fn phase181_console_controls_are_local_and_bound_to_one_ticket() -> Result<()> {
         }
     });
     let mut old = String::new();
-    for (n, stop) in ["Stop.", "Stop!", "please stop", "Hover, stop the task", "cancel that", "  STOP  ", "pause"].iter().enumerate() {
+    for (n, stop) in ["Stop.", "Stop!", "please stop", "Hover, stop the task", "cancel that", "  STOP  ", "pause"].iter().chain(TASK_STOPS).enumerate() {
         let id = format!("task-{n}");
         let stops = rt.stop_events.subscribe();
         let (run, _) = rt.begin_run(id.clone(), Origin::Local, None, false, false, false, &stops, rt.lock.emergencies())?;
         let ticket = run.ticket.to_string();
         assert!(rt.typed_control(&id, &old, None, stop).is_err());
         assert!(rt.typed_control("other", &ticket, None, stop).is_err());
-        for draft in ["don't stop", "Stop by the store", "Stop talking and send it", "pause the music"] {
+        for draft in ["don't stop", "Stop by the store", "Stop talking and send it", "pause the music"].iter().chain(NOT_TASK_STOPS) {
             assert_eq!(rt.typed_control(&id, &ticket, None, draft)?, json!({}));
+        }
+        for text in UNCLEAR_TASK_STOPS {
+            assert_eq!(rt.typed_control(&id, &ticket, None, text).unwrap_err().to_string(), UNCLEAR_STOP);
         }
         assert!(rt.lock.live(run.ticket));
         assert_eq!(rt.typed_control(&id, &ticket, None, "Pause the desktop task.")?["paused"], true);

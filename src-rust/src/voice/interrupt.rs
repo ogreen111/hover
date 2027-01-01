@@ -4,6 +4,7 @@ use super::*;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Interruption {
     Stop,
+    UnclearStop,
     Pause,
     Silence,
     TimeLeft,
@@ -79,15 +80,15 @@ impl Interruption {
             .or_else(|| core.strip_prefix("actually "))
             .or_else(|| core.strip_prefix("no, "))
             .unwrap_or(&core);
-        if crate::engine::stop_request(command)
-            || matches!(
-                command,
-                "stop the desktop task"
-                    | "cancel the desktop task"
-                    | "stop the watch"
-                    | "stop watching"
-            )
-        {
+        match crate::engine::stop_intent(command) {
+            crate::engine::StopIntent::Stop => return Some(Self::Stop),
+            crate::engine::StopIntent::Unclear => return Some(Self::UnclearStop),
+            crate::engine::StopIntent::Other => {}
+        }
+        if matches!(
+            command,
+            "stop the desktop task" | "cancel the desktop task" | "stop the watch" | "stop watching"
+        ) {
             return Some(Self::Stop);
         }
         if matches!(command, "stop speaking" | "stop talking" | "pause speaking") {
@@ -189,6 +190,9 @@ impl Interruption {
         chat: &Mutex<Chat>,
         steering: &Steering,
     ) -> Result<Value> {
+        if self == Self::UnclearStop {
+            return Ok(json!({"error":crate::engine::UNCLEAR_STOP}));
+        }
         rt.event(
             "voice",
             json!({"type":"interrupt","id":id,"playbackOnly":self == Self::Silence}),
@@ -343,6 +347,22 @@ mod tests {
             "Use sources instead",
         ] {
             assert!(!is_correction(goal, true));
+        }
+    }
+
+    #[test]
+    fn phase183_stop_matches_whole_transcripts() {
+        for active in [false, true] {
+            for text in crate::engine::TASK_STOPS {
+                assert_eq!(Interruption::parse_for(text, active), Some(Interruption::Stop), "{text}");
+            }
+            for text in crate::engine::NOT_TASK_STOPS {
+                assert_ne!(Interruption::parse_for(text, active), Some(Interruption::Stop), "{text}");
+            }
+            for text in crate::engine::UNCLEAR_TASK_STOPS {
+                assert_eq!(Interruption::parse_for(text, active), Some(Interruption::UnclearStop), "{text}");
+            }
+            assert_eq!(Interruption::parse_for("Pause the desktop task.", active), Some(Interruption::Pause));
         }
     }
 
