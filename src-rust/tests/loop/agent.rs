@@ -11744,3 +11744,40 @@ async fn phase187_stop_or_takeover_during_feedback_never_resends() {
         check_feedback_calls(&lab);
     }
 }
+
+#[tokio::test]
+async fn phase213d_clear_during_receipt_question_retires_answer_and_token() {
+    for reviewed in [false, true] {
+        let mut lab = verified_chain().await;
+        let token = lab.rt.snapshot()["finish"]["id"].as_str().unwrap().to_owned();
+        let reads = lab.d.observations.load(SeqCst);
+        let runtime = Arc::new(Mutex::new(None::<std::sync::Weak<Runtime>>));
+        let sink = runtime.clone();
+        Arc::get_mut(&mut lab.rt).unwrap().sink = Arc::new(move |kind, data| {
+            if kind == "request" && data["req_id"] == "ask" {
+                let rt = sink.lock().unwrap().take().unwrap().upgrade().unwrap();
+                rt.clear_chat();
+                assert!(rt.snapshot()["finish"].is_null());
+            }
+        });
+        *runtime.lock().unwrap() = Some(Arc::downgrade(&lab.rt));
+
+        let question = "What changed?".into();
+        let result = if reviewed {
+            lab.rt.reviewed_finish("ask".into(), question, &token).await
+        } else {
+            lab.rt.run("ask".into(), question, Origin::Local).await
+        };
+        assert!(runtime.lock().unwrap().is_none(), "request callback did not run");
+        assert!(lab.rt.snapshot()["finish"].is_null(), "Clear was undone");
+        assert!(result.is_err(), "stale answer returned");
+        assert!(lab.rt.reviewed_finish("again".into(), "Did that work?".into(), &token).await.is_err());
+        tokio::select! {
+            result = lab.rt.reviewed_finish("next".into(), EXPORT_CHAIN.into(), &token) => assert!(result.is_err()),
+            card = lab.review() => panic!("stale receipt offered {}", card.label),
+        }
+        assert!(lab.rt.card().is_none());
+        assert_eq!(lab.d.observations.load(SeqCst), reads);
+        assert_eq!((lab.clicks(), lab.screens().len()), (1, 1));
+    }
+}

@@ -3611,15 +3611,15 @@ impl Runtime {
             }
             ensure!(console, "Type a finish condition in the Mac console.");
             if question || next {
+                let settings = signature(&prefs);
                 let mut slot = self.finish_receipt.lock().unwrap();
                 if let Entry::ReviewedFinish(id) = entry {
                     ensure!(slot.as_ref().is_some_and(|r| r.id == id), FRESH_FINISH);
                 }
                 job.prior_finish = slot.take();
-                drop(slot);
                 let prior = job.prior_finish.as_ref().context(FRESH_FINISH)?;
                 ensure!(
-                    prior.current(&signature(&prefs)) && job.mode == Mode::Drive,
+                    prior.current(&settings) && job.mode == Mode::Drive,
                     FRESH_FINISH
                 );
                 ensure!(
@@ -3627,15 +3627,22 @@ impl Runtime {
                     FRESH_FINISH
                 );
                 if question {
+                    // Leave the receipt visible to Clear and revalidate after the callback.
+                    let id = prior.id;
+                    *slot = job.prior_finish.take();
+                    drop(slot);
                     self.event(
                         "request",
                         json!({"req_id":job.id,"controlTicket":job.ticket.to_string(),"goal":goal,"desktop":false,"widget":false}),
                     );
-                    let answer =
-                        json!({"answer":prior.answer,"receipt_only":true,"executed":false});
-                    *self.finish_receipt.lock().unwrap() = job.prior_finish.take();
-                    return Ok(answer);
+                    let settings = signature(self.preferences());
+                    let slot = self.finish_receipt.lock().unwrap();
+                    let receipt = slot.as_ref()
+                        .filter(|r| r.id == id && r.current(&settings))
+                        .context(FRESH_FINISH)?;
+                    return Ok(json!({"answer":receipt.answer,"receipt_only":true,"executed":false}));
                 }
+                drop(slot);
                 ensure!(
                     prior.verified && prefs.vessel == crate::settings::Vessel::Local,
                     FRESH_FINISH
@@ -7923,6 +7930,52 @@ fn phase153_reserves_only_visual_pointing_attempts() {
         "point\nto Refresh visually",
     ] {
         assert!(explicit::visual_request(text).is_err());
+    }
+}
+
+#[tokio::test]
+async fn phase213e_receipt_question_rechecks_settings_and_preserves_replacement() {
+    for replace in [false, true] {
+        let (mut rt, _dir) = local_no_screen_runtime();
+        let settings = signature(rt.preferences());
+        let receipt = move |id, verified| FinishReceipt {
+            id,
+            until: Instant::now() + Duration::from_secs(60),
+            settings: settings.clone(),
+            source: WindowInfo::default(),
+            peer: None,
+            areas: vec![],
+            label: "Refresh",
+            answer: if verified { "Synced" } else { "Unverified" }.into(),
+            verified,
+        };
+        let old = Uuid::new_v4();
+        let new = Uuid::new_v4();
+        *rt.finish_receipt.lock().unwrap() = Some(receipt(old, true));
+        let rt = Arc::new_cyclic(|weak: &std::sync::Weak<Runtime>| {
+            let weak = weak.clone();
+            rt.sink = Arc::new(move |kind, data| {
+                if kind == "request" && data["req_id"] == "ask" {
+                    let rt = weak.upgrade().unwrap();
+                    if replace {
+                        *rt.finish_receipt.lock().unwrap() = Some(receipt(new, false));
+                    } else {
+                        rt.prefs.write().unwrap().fish_voice = "fixture".into();
+                    }
+                }
+            });
+            rt
+        });
+        let result = rt.reviewed_finish("ask".into(), "What changed?".into(), &old.to_string()).await;
+        assert_eq!(result.unwrap_err().to_string(), FRESH_FINISH);
+        if replace {
+            assert_eq!(rt.snapshot()["finish"]["id"], new.to_string());
+            let answer = rt.reviewed_finish("again".into(), "Did that work?".into(), &new.to_string()).await.unwrap();
+            assert_eq!(answer["answer"], "Unverified");
+        } else {
+            assert_eq!(rt.preferences().fish_voice, "fixture");
+            assert!(rt.snapshot()["finish"].is_null());
+        }
     }
 }
 
