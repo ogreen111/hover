@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::var_os("HOVER_SMOKE_VISION").is_some() && !args.is_empty() {
+        std::process::exit(3);
+    }
     match args.first().map(String::as_str) {
         #[cfg(target_os = "macos")]
         Some("--import-hover-keychain") => match reflexdesk::settings::import_hover_keychain() {

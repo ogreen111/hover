@@ -15,6 +15,8 @@ mod organizer;
 mod windows;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::region;
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+pub(crate) use macos::synthetic_vision;
 #[cfg(target_os = "macos")]
 pub use macos::Native;
 #[cfg(windows)]

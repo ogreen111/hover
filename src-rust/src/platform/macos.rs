@@ -144,6 +144,14 @@ fn decode<T: DeserializeOwned>(raw: *mut c_char) -> Option<T> {
         result
     }
 }
+#[cfg(feature = "desktop")]
+pub(crate) fn synthetic_vision() -> Option<(Vec<Target>, bool)> {
+    extern "C" {
+        fn rd_self_vision_probe() -> *mut c_char;
+    }
+    decode(unsafe { rd_self_vision_probe() })
+}
+
 static MONITOR: OnceLock<Arc<Interlock>> = OnceLock::new();
 static LISTENER_STATE: LazyLock<(Mutex<bool>, Condvar)> =
     LazyLock::new(|| (Mutex::new(false), Condvar::new()));

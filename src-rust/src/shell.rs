@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod vision_probe;
 mod widget_probe;
 use crate::{
     bridge,
@@ -2605,6 +2607,13 @@ fn app_context() -> tauri::Context<tauri::Wry> {
 
 pub fn run() {
     let _ = *STARTED;
+    if std::env::var_os("HOVER_SMOKE_VISION").is_some() {
+        #[cfg(target_os = "macos")]
+        if vision_probe::run().is_ok() {
+            return;
+        }
+        std::process::exit(3);
+    }
     if std::env::var_os("HOVER_SMOKE_WIDGET").is_some() {
         if widget_probe::run().is_err() {
             std::process::exit(3);

@@ -262,6 +262,37 @@ static char *encoded(id object) {
     return p;
 }
 void rd_free(char *p) { free(p); }
+// Fixed synthetic pixels only. No window, display selection or capture.
+char *rd_self_vision_probe(void) {
+    @autoreleasepool {
+        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:960 pixelsHigh:600
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+            colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+        if (!bitmap) return NULL;
+        NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+        if (!context) return NULL;
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = context;
+        [NSColor.whiteColor setFill];
+        NSRectFill(NSMakeRect(0, 0, 960, 600));
+        [[NSColor colorWithDeviceRed:0 green:0 blue:1 alpha:1] setFill];
+        NSRectFill(NSMakeRect(760, 260, 80, 80));
+        [@"River Road" drawAtPoint:NSMakePoint(80, 400) withAttributes:@{
+            NSFontAttributeName: [NSFont boldSystemFontOfSize:56],
+            NSForegroundColorAttributeName: NSColor.blackColor
+        }];
+        [NSGraphicsContext restoreGraphicsState];
+        CGImageRef image = bitmap.CGImage;
+        if (!image) return NULL;
+        NSArray *words = visionWords(image, 0, 0, 960, 600);
+        if (!words) return NULL;
+        NSColor *patch = [[bitmap colorAtX:800 y:300] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+        BOOL blue = patch && patch.blueComponent > .9 && patch.greenComponent < .1 && patch.redComponent < .1;
+        return encoded(@[words, @(blue)]);
+    }
+}
+
 char *rd_region(void) {
     @autoreleasepool {
         return encoded(@[NSLocale.currentLocale.regionCode ?: @""]);

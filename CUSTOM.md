@@ -1189,3 +1189,9 @@ The receipt lists earlier apps in route order. **Held** means the indexed view s
 ### Phase 168 — Your turn
 
 When you choose **I’ll do this step** during typed Mac Safety navigation, the card can show where Hover last saw the control. Check its position in the original window before acting because the layout may have changed. After **Resume navigation**, Hover compares its usual observations and reports whether a new control stayed visible, the view stayed the same or it couldn’t verify a change. Neither the location nor the progress note confirms your click or the app’s response.
+
+## Offscreen Vision check on macOS
+
+Run `node scripts/vision-smoke.mjs "/Applications/Hover Local.app/Contents/MacOS/reflexdesk"` with a build that includes the probe. The executable draws “River Road” and a blue patch into a private AppKit bitmap. It checks Apple Vision text recognition, the indexed text box in the upper-left quadrant and the patch colour. The runner deletes its temporary offline profile and receipt on exit.
+
+A ready result covers synthetic recognition only. The probe opens no window, reads no desktop pixels and neither checks nor requests permissions. Screen capture, occlusion, Accessibility and input remain untested by this check.
