@@ -561,6 +561,7 @@ struct Run<'a> {
     workflow_uncertain: bool,
     sequence_started: bool,
     verifying_click: bool,
+    manual_review: Option<(tasks::navigate::ManualStep, u64)>,
     second_click: Option<SecondClick>,
     progress: Option<(usize, usize)>,
     paused_apps: Option<launch::AppPlan>,
@@ -3271,6 +3272,7 @@ impl Runtime {
             workflow_uncertain: false,
             sequence_started: false,
             verifying_click: false,
+            manual_review: None,
             second_click: None,
             progress: None,
             paused_apps: None,
@@ -5375,12 +5377,22 @@ impl Run<'_> {
         until: Option<Instant>,
         windows: Vec<String>,
     ) -> Result<(Instant, ReviewReply)> {
-        // Input can pause the run while a target is being chosen. Wait for
-        // Resume, as every other step does, and start the approval clock then.
-        loop {
-            self.ready().await?;
-            if self.engine.lock.reviewing(self.ticket) {
-                break;
+        if let Some((step, sequence)) = self.manual_review {
+            // Never wait on stale evidence here. Only a newly opened card gets
+            // its own approval clock.
+            step.check()?;
+            ensure!(
+                self.engine.lock.reviewing(self.ticket)
+                    && self.engine.lock.sequence() == sequence.wrapping_add(1),
+                "Navigation interrupted. Repeat the task."
+            );
+            step.check()?;
+        } else {
+            loop {
+                self.ready().await?;
+                if self.engine.lock.reviewing(self.ticket) {
+                    break;
+                }
             }
         }
         self.update_progress("paused", "Waiting for approval");
@@ -5425,7 +5437,7 @@ impl Run<'_> {
                     .await
                     .context("Manual step timed out")??;
                 return match reply {
-                    ReviewReply::ResumeNavigation => Err(tasks::navigate::ManualStep.into()),
+                    ReviewReply::ResumeNavigation => Err(tasks::navigate::ManualStep(until).into()),
                     _ => bail!("Action cancelled"),
                 };
             }

@@ -124,8 +124,30 @@ impl std::fmt::Display for Redirect {
 impl std::error::Error for Redirect {}
 
 // Like a redirect, this exits the action before it can reach dispatch.
-#[derive(Debug)]
-pub(in crate::engine) struct ManualStep;
+#[derive(Clone, Copy, Debug)]
+pub(in crate::engine) struct ManualStep(pub(in crate::engine) Instant);
+
+impl ManualStep {
+    const EXPIRED: &str = "Manual step timed out. Check the window and repeat the task.";
+
+    pub(in crate::engine) fn check(self) -> Result<()> {
+        ensure!(tokio::time::Instant::now() < self.0.into(), Self::EXPIRED);
+        Ok(())
+    }
+}
+
+async fn during_verification<T>(
+    step: Option<ManualStep>,
+    task: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let Some(step) = step else { return Ok(task.await) };
+    step.check()?;
+    let value = tokio::time::timeout_at(step.0.into(), task).await.context(ManualStep::EXPIRED)?;
+    // A ready future can win even when the timer is also ready.
+    step.check()?;
+    Ok(value)
+}
+
 impl std::fmt::Display for ManualStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Navigation step handed to the user.")
@@ -1482,6 +1504,21 @@ struct Pin {
     page_digest: String,
     source: String,
     url: String,
+}
+
+impl Pin {
+    fn after_disclosure(&mut self, label: Option<&str>, after: &Frame) {
+        // A reviewed sidebar disclosure can shrink the content pane.
+        // The next observation must confirm the same new boundary.
+        if matches!(label, Some("show sidebar" | "expand sidebar")) {
+            if let Some(rect) = after
+                .document
+                .filter(|r| r.valid() && self.window.bounds.contains(r.center()))
+            {
+                self.document = Some(rect);
+            }
+        }
+    }
 }
 
 fn check(f: &Frame, pin: &Pin) -> Result<()> {
@@ -2976,6 +3013,7 @@ impl Run<'_> {
         let mut redirected = false;
         let mut used = Vec::new();
         let mut manual = 0;
+        let mut verifying = None;
         let mut manual_before = None;
         let mut manual_note = None;
         let mut next_named = 0;
@@ -2987,6 +3025,29 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            let original_document = pin.document;
+            let sequence = if verifying.is_some() {
+                during_verification(verifying, self.ready()).await??;
+                let sequence = self.engine.lock.sequence();
+                let dev = self.engine.device.clone();
+                let win = pin.window.clone();
+                during_verification(verifying, async move {
+                    tokio::task::spawn_blocking(move || {
+                        ensure!(
+                            dev.observe_front_window() == Some((win.pid, win.id)),
+                            "Return to the original window before resuming navigation."
+                        );
+                        dev.check_dialog(&win)
+                    }).await?
+                }).await??;
+                f = during_verification(verifying,
+                    self.agent_observation(false, Some((pin.window.pid, pin.window.id))),
+                ).await??;
+                pin.after_disclosure(used.last().map(String::as_str), &f);
+                Some(sequence)
+            } else {
+                None
+            };
             check(&f, &pin)?;
             if let Some((proof, _)) = &route.follow_up {
                 proof.check_frame(&f)?;
@@ -3027,15 +3088,15 @@ impl Run<'_> {
                     if delay == 0 {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    during_verification(verifying, tokio::time::sleep(Duration::from_millis(delay))).await?;
                     self.check_drive_mode()?;
                     ensure!(
                         self.engine.prefs.read().unwrap().screen,
                         "Screen access disabled."
                     );
-                    let fresh = self
-                        .agent_observation(false, Some((pin.window.pid, pin.window.id)))
-                        .await?;
+                    let fresh = during_verification(verifying,
+                        self.agent_observation(false, Some((pin.window.pid, pin.window.id))),
+                    ).await??;
                     // AX is sampled before Vision. A newly painted button may
                     // appear as one noisy OCR frame between the loading screen
                     // and its native controls. Never use that text for input.
@@ -3088,7 +3149,9 @@ impl Run<'_> {
                         ensure!(self.engine.prefs.read().unwrap().screen, "Screen access disabled.");
                         let dev = self.engine.device.clone();
                         let win = pin.window.clone();
-                        tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
+                        during_verification(verifying, async move {
+                            tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await?
+                        }).await??;
                     }
                 }
                 let message = if waiting {
@@ -3111,11 +3174,26 @@ impl Run<'_> {
                 if self.pause_after_click { "Destination disappeared after the approved click. No further clicks." }
                 else { "The destination disappeared after loading. No click sent." }
             );
-            self.ready().await?;
+            during_verification(verifying, self.ready()).await??;
             self.check_drive_mode()?;
             let dev = self.engine.device.clone();
             let win = pin.window.clone();
-            tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
+            during_verification(verifying, async move {
+                tokio::task::spawn_blocking(move || {
+                    if verifying.is_some() {
+                        ensure!(
+                            dev.observe_front_window() == Some((win.pid, win.id)),
+                            "Focus changed. Repeat the task in the original window."
+                        );
+                    }
+                    dev.check_dialog(&win)
+                }).await?
+            }).await??;
+            if sequence.is_some_and(|seq| seq != self.engine.lock.sequence()) {
+                // A pause invalidates both samples, even if already resumed.
+                pin.document = original_document;
+                continue;
+            }
             ensure!(self.engine.lock.live(self.ticket), "Stopped");
             ensure!(
                 self.engine.prefs.read().unwrap().screen,
@@ -3242,6 +3320,13 @@ impl Run<'_> {
                     return self
                         .finish_expected(c, &pin, route, Some(target.clone()))
                         .await;
+                }
+                if let Some(step) = verifying {
+                    step.check()?;
+                    ensure!(
+                        self.engine.lock.live(self.ticket) && sequence == Some(self.engine.lock.sequence()),
+                        "Navigation interrupted. Repeat the task."
+                    );
                 }
                 let area = explicit::position(pin.window.bounds, target.rect);
                 self.log(
@@ -3424,12 +3509,14 @@ impl Run<'_> {
                 && matches!(route.verb, Verb::Navigate | Verb::Find)
                 && self.engine.lock.sequence() == self.start_sequence
                 && self.engine.preferences() == *c.p;
-            let taken_over = match self
+            self.manual_review = verifying.zip(sequence);
+            let result = self
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
-                .await
-            {
+                .await;
+            self.manual_review = None;
+            verifying = match result {
                 Ok(Some(preview)) => return Ok(Outcome::Preview(preview)),
-                Ok(None) => false,
+                Ok(None) => None,
                 Err(error) if error.is::<InterruptedBeforeInput>() => {
                     let e = self.engine;
                     // Only the first review of a single, unchanged, typed native route.
@@ -3490,9 +3577,12 @@ impl Run<'_> {
                     });
                     bail!("{error} Within 45 seconds, type “{PREVIEW}” for a read-only check.")
                 }
-                Err(error) if error.is::<ManualStep>() => true,
+                Err(error) if error.is::<ManualStep>() => Some(error.downcast::<ManualStep>()?),
                 Err(error) => {
                     let redirect = error.downcast::<Redirect>()?;
+                    // Only a valid redirect from the new review can reach
+                    // this branch. Its target starts with fresh observations.
+                    verifying = None;
                     route = redirect.0;
                     redirected = true;
                     if across {
@@ -3524,32 +3614,18 @@ impl Run<'_> {
                 next_named += 1;
             }
             used.push(label);
-            let after = if taken_over {
+            if verifying.is_some() {
                 manual += 1;
                 manual_before = manual_observation(&f);
                 manual_note = Some(MANUAL_UNKNOWN);
-                self.update_progress("running", "Checking what changed after your step");
-                self.check_drive_mode()?;
-                ensure!(
-                    self.engine.prefs.read().unwrap().screen,
-                    "Screen access disabled."
+                self.update_progress(
+                    "running",
+                    "Checking your step. If paused, select Resume within the original 45 seconds.",
                 );
-                let dev = self.engine.device.clone();
-                let win = pin.window.clone();
-                tokio::task::spawn_blocking(move || {
-                    ensure!(
-                        dev.observe_front_window() == Some((win.pid, win.id)),
-                        "Return to the original window before resuming navigation."
-                    );
-                    dev.check_dialog(&win)
-                })
-                .await??;
-                // Only a newly visible choice can continue this route. Never
-                // dispatch the skipped step or count it as a Hover click.
                 prior_labels = f.targets.iter().map(name).collect();
-                self.agent_observation(false, Some((pin.window.pid, pin.window.id)))
-                    .await?
-            } else {
+                continue;
+            }
+            let after = {
                 if self.pause_after_click {
                     self.open_route(c, &pin)?;
                 }
@@ -3568,19 +3644,7 @@ impl Run<'_> {
                 }
                 after
             };
-            // A reviewed sidebar disclosure can shrink the content pane.
-            // The next observation must confirm the same new boundary.
-            if matches!(
-                used.last().map(String::as_str),
-                Some("show sidebar" | "expand sidebar")
-            ) {
-                if let Some(rect) = after
-                    .document
-                    .filter(|r| r.valid() && pin.window.bounds.contains(r.center()))
-                {
-                    pin.document = Some(rect);
-                }
-            }
+            pin.after_disclosure(used.last().map(String::as_str), &after);
             f = after;
         }
     }

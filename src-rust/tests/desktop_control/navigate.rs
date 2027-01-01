@@ -1533,6 +1533,159 @@ async fn manual_navigation(case: &str) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn phase212_fresh_review_redirect_outlives_the_manual_step() {
+    use std::time::Duration;
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    *d.front.lock().unwrap() = Some((50, 500));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let run = rt.run("redirect".into(), GOAL.into(), Origin::Local);
+    tokio::pin!(run);
+    let old = tokio::select! {
+        result = &mut run => panic!("missing approval: {result:?}"),
+        card = pending_review(&rt) => card,
+    };
+    rt.take_over_navigation(&old.nonce).unwrap();
+    let manual = rt.card().unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    *d.steady_frame.lock().unwrap() = view(&["Show sidebar", "Help"]);
+    rt.resume_navigation(&manual.nonce).unwrap();
+    let fresh = tokio::select! {
+        result = &mut run => panic!("missing fresh review: {result:?}"),
+        card = pending_review(&rt) => card,
+    };
+    assert_ne!(fresh.nonce, manual.nonce);
+    assert_ne!(fresh.nonce, old.nonce);
+    // Advance only the executor clock. Queue the valid reply before polling
+    // the run again so the test isolates the deadline used after redirect.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    tokio::time::resume();
+    assert!(rt.redirect_navigation(&manual.nonce, "Help").is_err());
+    rt.redirect_navigation(&fresh.nonce, "Help").unwrap();
+    assert!(rt.respond(&fresh.nonce, true).is_err());
+    let result = run.await;
+    let reply = result.unwrap();
+    assert_eq!(reply["located"], true);
+    assert_eq!(reply["redirected"], true);
+    assert_eq!(reply["manualSteps"], 1);
+    assert_eq!(reply["hops"], 0);
+    assert!(rt.card().is_none() && d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase212_pointer_pause_keeps_the_original_manual_deadline() {
+    manual_pointer_pause("expire").await;
+}
+
+#[tokio::test]
+async fn phase212_late_resume_cannot_reuse_manual_evidence() {
+    manual_pointer_pause("late").await;
+}
+
+#[tokio::test]
+async fn phase212_manual_pause_rechecks_after_resume_and_honors_stop() {
+    for case in ["stop", "focus", "next", "destination"] {
+        manual_pointer_pause(case).await;
+    }
+}
+
+async fn manual_pointer_pause(case: &str) {
+    use std::time::Duration;
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    *d.front.lock().unwrap() = Some((50, 500));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let run = rt.run("manual".into(), GOAL.into(), Origin::Local);
+    tokio::pin!(run);
+    let old = tokio::select! {
+        result = &mut run => panic!("missing approval: {result:?}"),
+        card = pending_review(&rt) => card,
+    };
+    rt.take_over_navigation(&old.nonce).unwrap();
+    let manual = rt.card().unwrap();
+    if matches!(case, "expire" | "late") {
+        // Use a separate runtime for each simulated deadline. The engine
+        // records the original handoff with std::time::Instant.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(35)).await;
+    }
+    *d.steady_frame.lock().unwrap() = view(&["Preferences"]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let lock = rt.lock.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut signal = Some(tx);
+    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+        if counter.fetch_add(1, SeqCst) == 1 {
+            lock.pointer(100., 0.);
+            signal.take().unwrap().send(()).unwrap();
+        }
+    }));
+    rt.resume_navigation(&manual.nonce).unwrap();
+    tokio::select! {
+        result = &mut run => panic!("finished during pointer pause: {result:?}"),
+        signal = rx => signal.unwrap(),
+    }
+    assert_eq!(rt.lock.state(), "paused");
+    assert!(rt.card().is_none() && d.actions().is_empty());
+    match case {
+        "expire" => (),
+        "stop" => rt.stop(),
+        _ => {
+            if case == "late" {
+                tokio::time::advance(Duration::from_secs(11)).await;
+            }
+            if case == "focus" {
+                *d.front.lock().unwrap() = Some((55, 501));
+            }
+            if case == "next" || case == "late" {
+                *d.steady_frame.lock().unwrap() = view(&["Show sidebar"]);
+            }
+            assert!(rt.resume());
+        }
+    }
+    if case == "next" {
+        let next = tokio::select! {
+            result = &mut run => panic!("missing fresh review: {result:?}"),
+            card = pending_review(&rt) => card,
+        };
+        assert_ne!(next.nonce, old.nonce);
+        assert_ne!(next.nonce, manual.nonce);
+        assert!(reads.load(SeqCst) >= 4 && d.actions().is_empty());
+        rt.respond(&next.nonce, false).unwrap();
+    }
+    let limit = if case == "expire" { 11 } else { 3 };
+    let result = tokio::time::timeout(Duration::from_secs(limit), &mut run)
+        .await.expect("verification outlived its deadline");
+    match case {
+        "expire" | "late" => {
+            assert!(result.unwrap_err().to_string().contains("Manual step timed out"));
+            assert_eq!(reads.load(SeqCst), 2);
+        }
+        "destination" => {
+            assert_eq!(result.unwrap()["located"], true);
+            assert!(reads.load(SeqCst) >= 4);
+        }
+        _ => assert!(result.is_err(), "{case}"),
+    }
+    assert!(!rt.resume() && rt.card().is_none());
+    assert!(rt.resume_navigation(&manual.nonce).is_err());
+    if case == "expire" {
+        tokio::time::resume();
+        let fresh = rt.run("fresh".into(), GOAL.into(), Origin::Local).await.unwrap();
+        assert_eq!(fresh["located"], true);
+        assert_eq!(fresh["hops"], 0);
+        assert!(reads.load(SeqCst) >= 4);
+    }
+    assert!(d.actions().is_empty() && d.launches().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
 async fn phase69_manual_resume_rechecks_the_original_window_without_input() {
     let reply = manual_navigation("recover").await.unwrap();
     assert_eq!(reply["manualSteps"], 1);
