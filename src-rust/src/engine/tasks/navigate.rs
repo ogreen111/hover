@@ -17,6 +17,7 @@ enum Verb {
 pub(in crate::engine) struct Route {
     app: Option<&'static str>,
     verb: Verb,
+    natural_across: bool,
     pub(super) adaptive: bool,
     recheck: bool,
     destination: String,
@@ -584,6 +585,9 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             }
             return Some(Task::Navigate(routes));
         }
+        if let Some(task) = natural_across(text, &normalized) {
+            return Some(task);
+        }
         if normalized.starts_with("find the ") {
             if let Some(question) = control_question(text, &normalized) {
                 return Some(question);
@@ -596,10 +600,10 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             "show" | "where" | "where's" | "where’s"
         )
     }) {
-        if let Some(question) = control_question(text, core) {
-            return Some(question);
-        }
         let request = core.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if let Some(task) = natural_across(text, &request).or_else(|| control_question(text, core)) {
+            return Some(task);
+        }
         if let Some(rest) = ["where is ", "where's ", "where’s ", "where can i find "]
             .iter()
             .find_map(|prefix| request.strip_prefix(prefix))
@@ -706,6 +710,88 @@ pub(super) fn parse(text: &str) -> Option<Task> {
         }
     }
     single(text)
+}
+
+// Recognize the scope before interpreting any labels. Once reserved, malformed
+// routes must not become an open-ended request or a browser search.
+fn natural_across(text: &str, request: &str) -> Option<Task> {
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r", ?(?:and )?| and | or ").unwrap());
+    if request.starts_with("show me how to ") {
+        return None;
+    }
+    let body = ["find ", "show me ", "where is ", "where's ", "where’s ", "where can i find "]
+        .iter().find_map(|prefix| request.strip_prefix(prefix))?;
+    let parts: Vec<_> = SEPARATOR.split(body).collect();
+    if parts.len() < 2 { return None; }
+    let (first, scope) = parts[0].rsplit_once(" in ")?;
+    let both = scope.starts_with("both ");
+    let paired = parts[1..].iter().any(|part| part.contains(" in "));
+    let target = first.split_once(" in the ").map_or(first, |(name, _)| name);
+    let role = target.ends_with(" button") || target.ends_with(" link") || target.ends_with(" checkbox");
+    if !paired && !both && !role && !request.starts_with("where") {
+        return None;
+    }
+    // Research may end with a single app (for example, saving a report in
+    // Notes). A location in the first clause does not make that an app route.
+    let first_app = scope.split_once(" via ").map_or(scope, |(app, _)| app);
+    if !both && !role && first_app != "this window" && navigation::application(first_app).is_none() {
+        // Reserve an unknown first app only for a fully paired lookup.
+        if !parts.iter().all(|part| part.rsplit_once(" in ").is_some_and(|(name, _)|
+            name.starts_with("the ") || !name.contains(' '))) {
+            return None;
+        }
+    }
+    if !parts.iter().any(|part| {
+        let app = part.rsplit_once(" in ").map_or(*part, |(_, app)| app);
+        navigation::application(app.strip_prefix("both ").unwrap_or(app)).is_some()
+    }) {
+        return None;
+    }
+    let invalid = Task::Invalid("Name two to four different apps and one visible control per app. Try “Find the Print button in both Preview and TextEdit”.");
+    if parts.len() > 4 || (both && (paired || parts.len() != 2)) || text.contains(char::is_control)
+        || body.split_whitespace().any(|w| matches!(w, "or" | "via" | "then" | "instead"))
+    {
+        return Some(invalid);
+    }
+    let mut legs = Vec::new();
+    let mut roles = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let (name, app) = if paired {
+            let Some(pair) = part.rsplit_once(" in ") else { return Some(invalid) };
+            pair
+        } else {
+            (first, if i == 0 { scope.strip_prefix("both ").unwrap_or(scope) } else { *part })
+        };
+        let name = if paired && i > 0 && request.starts_with("find ") && name.starts_with("find the ") {
+            name.strip_prefix("find ").unwrap_or(name)
+        } else {
+            name
+        };
+        let (name, position) = name.split_at(name.find(" in the ").unwrap_or(name.len()));
+        // Check the noun phrase before stripping a role. Otherwise “save the
+        // link” would turn into a lookup for a link named “save the”.
+        let name = match name.strip_prefix("the ") {
+            Some(literal) => literal,
+            None if matches!(name.split_once(' '), None | Some((_, "button" | "link"))) => name,
+            None => return Some(invalid),
+        };
+        let (label, kind) = match name.rsplit_once(' ') {
+            Some((label, role @ ("button" | "link"))) => (label, Some(role.to_owned())),
+            _ => (name, None),
+        };
+        if navigation::application(app).is_none() || label.contains(" in ") || label.contains(" as a ")
+            || label.ends_with(" checkbox") || invalid_route_label(label) {
+            return Some(invalid);
+        }
+        legs.push(format!("find {label}{position} in {app}"));
+        roles.push(kind);
+    }
+    let Some(Task::Navigate(mut routes)) = across(&legs.join(" then ")) else { return Some(invalid) };
+    for (route, role) in routes.iter_mut().zip(roles) {
+        route.role = role;
+        route.natural_across = true;
+    }
+    Some(Task::Navigate(routes))
 }
 
 fn across(text: &str) -> Option<Task> {
@@ -855,6 +941,7 @@ fn single(text: &str) -> Option<Task> {
     Some(Task::Navigate(vec![Route {
         app,
         verb,
+        natural_across: false,
         adaptive: false,
         recheck: false,
         destination: destination.into(),
@@ -2156,7 +2243,7 @@ impl Run<'_> {
         {
             ensure!(!c.k.redactor.secret(label), "Use a plain control name.");
         }
-        let reviewed_apps = (across || previous.is_some()) && routes[0].role.is_some();
+        let reviewed_apps = routes[0].natural_across || ((across || previous.is_some()) && routes[0].role.is_some());
         let expect = routes[0].verb == Verb::Expect;
         let chained = routes[0].after_expect.is_some();
         let two_clicks = routes[0].click_expected;
@@ -2218,7 +2305,7 @@ impl Run<'_> {
         let handoff = if let Some(pin) = previous {
             pin
         } else if routes[0].app.is_some()
-            && (self.origin == Origin::Voice || routes[0].role.is_some())
+            && (self.origin == Origin::Voice || routes[0].role.is_some() || routes[0].natural_across)
         {
             ensure!(!c.p.local_only, "Device only is enabled.");
             Handoff::AppFind {
@@ -2284,11 +2371,16 @@ impl Run<'_> {
                     if handoff.app_find() && route.role.is_some() {
                         let kind = route.role.as_deref().context("Name a button or link.")?;
                         nav.label = format!("{app} and find the “{}” {kind}", route.destination);
+                    } else if handoff.app_find() {
+                        nav.label = format!("{app} and find “{}”", route.destination);
+                    }
+                    if handoff.app_find() {
                         if let Some(area) = &route.region {
                             nav.label.push_str(&format!(" in the {area}"));
                         }
-                    } else if handoff.app_find() {
-                        nav.label = format!("{app} and find “{}”", route.destination);
+                    }
+                    if route.natural_across && index == 0 {
+                        nav.label = format!("{} (route: {})", nav.label, apps.join(", "));
                     }
                     match self.launch_from(c, nav, None, 0., true, handoff).await {
                         Ok(launch) => break launch,
@@ -2760,7 +2852,7 @@ impl Run<'_> {
                     && route.role.as_deref().is_none_or(|role| has_role(t, role))
             };
             let has_destination = |frame: &Frame| frame.targets.iter().any(is_destination);
-            let can_offer = across && self.typed_console && self.resume_source.is_none()
+            let can_offer = across && !route.natural_across && self.typed_console && self.resume_source.is_none()
                 && self.progress.is_some_and(|(done, _)| done > 0)
                 && self.origin == Origin::Local && self.mode == Mode::Drive
                 && !c.p.local_only && route.verb == Verb::Find && route.via.is_empty()
@@ -3021,6 +3113,7 @@ impl Run<'_> {
                     skipped_first: false,
                 });
             }
+            ensure!(!route.natural_across, "No matching visible control. Nothing clicked.");
             ensure!(!self.local_route.as_ref().is_some_and(|r| r.until.is_some()),
                 "Destination not visible. Resumed routes never click.");
             ensure!(!self.pause_after_click,
@@ -3892,4 +3985,152 @@ async fn phase190_direct_research_consumes_offer_but_keeps_query_as_data() {
     let result = rt.voice_research("how do I resume app routes in Remix", "search", None).await;
     assert!(rt.remaining_route.lock().unwrap().offer.is_none());
     assert_eq!(result.unwrap_err().to_string(), offline);
+}
+
+#[test]
+fn phase191_natural_cross_app_corpus() {
+    let mut total = 0;
+    let mut accepted = 0;
+    let mut equivalent = 0;
+    for opening in ["Find", "Find the", "Where is", "Where’s", "Where can I find", "Show me"] {
+        for apps in [&["Notes", "Calendar"][..], &["Safari", "Chrome"],
+            &["Preview", "TextEdit", "Finder"], &["Notes", "Calendar", "Finder", "Preview"]] {
+            for role in ["", " button", " link"] {
+                for shared in [true, false] {
+                    let both = if apps.len() == 2 { "both " } else { "" };
+                    if shared && both.is_empty() && role.is_empty() && !opening.starts_with("Where") {
+                        continue;
+                    }
+                    let sep = if apps.len() == 2 { " and " } else { ", " };
+                    let mut legs = Vec::new();
+                    let mut canonical = Vec::new();
+                    for (i, app) in apps.iter().enumerate() {
+                        let label = if shared { "Print" } else { ["History", "Bookmarks", "Search", "Help"][i] };
+                        legs.push(format!("{label}{role} in {app}"));
+                        canonical.push(format!("find {label} in {app}"));
+                    }
+                    let body = if shared {
+                        format!("Print{role} in {both}{}", apps.join(sep))
+                    } else {
+                        legs.join(sep)
+                    };
+                    let text = format!("{opening} {body}?");
+                    total += 1;
+                    let Some(Task::Navigate(actual)) = super::parse(&text) else { continue };
+                    accepted += 1;
+                    let Some(Task::Navigate(expected)) = parse(&format!("Navigate across apps: {}", canonical.join(" then ")))
+                        else { panic!("canonical {text}") };
+                    if actual.len() == expected.len() && actual.iter().zip(expected).all(|(a, b)| {
+                        a.app == b.app && a.destination == b.destination && a.verb == b.verb
+                            && a.region == b.region && a.via.is_empty() && !a.adaptive && !a.recheck
+                            && a.role.as_deref().unwrap_or("") == role.trim()
+                    }) { equivalent += 1; }
+                }
+            }
+        }
+    }
+    let invalid = [
+        "Find the Delete button in Notes and Calendar", "Show me Send in Notes and Help in Calendar",
+        "Where is Password in Safari and Chrome?", "Find Help in both Notes and Apple Notes",
+        "Find the Help button in Notes and Unknown", "Find Help in Notes and Search in Unknown",
+        "Find Help in both Notes and Calendar and Finder", "Find Help in Notes or Search in Finder",
+        "Find the Help button in Notes or Finder", "Find Help in Notes and Zoom in this window",
+        "Find the Help link in Notes, Finder, Preview, Calendar and TextEdit",
+        "Find Search in Notes via Tools and Help in Calendar", "Find Search in Notes and Help in Calendar then click Send",
+        "Show me the Help checkbox in Notes and Finder", "Find Help in Notes and Click Send in Finder",
+        "Find Help in Notes and Help in Finder and Delete", "Find Help in Notes and Help in Finder via Tools",
+    ];
+    let rejected = invalid.iter().filter(|s| matches!(super::parse(s), Some(Task::Invalid(_)))).count();
+    eprintln!("corpus accepted {accepted}/{total} equivalent {equivalent} rejected {rejected}/{}", invalid.len());
+    for text in invalid {
+        assert!(matches!(super::parse(text), Some(Task::Invalid(_))), "{text}");
+    }
+    assert_eq!((accepted, equivalent, rejected), (total, total, invalid.len()));
+}
+
+#[test]
+fn phase191_nonclaims() {
+    let notes = r#"Some("Notes")/help/Some("button")/None"#;
+    for (text, expected) in [
+        ("Find flights in Safari and Chrome", "none"),
+        ("Find the Help button in Notes", notes),
+        ("Open Notes and find Help in this window", r#"Some("Notes")/help/None/None"#),
+        ("In Notes, find the Help button", notes),
+        ("Where is the Help button in the top left?", "other"),
+        ("Find Help in this window", "None/help/None/None"),
+        ("Where is the Help button in Notes?", notes),
+        ("Point to resources for visually impaired users", "none"),
+        ("Find the Search button in Notes, then find the Downloads link in Safari",
+            r#"Some("Notes")/search/Some("button")/None;Some("Safari")/downloads/Some("link")/None"#),
+    ] {
+        let result = match super::parse(text) {
+            Some(Task::Navigate(routes)) => routes.iter().map(|r| format!("{:?}/{}/{:?}/{:?}", r.app, r.destination, r.role, r.region)).collect::<Vec<_>>().join(";"),
+            Some(Task::Invalid(_)) => "invalid".into(),
+            Some(_) => "other".into(),
+            None => "none".into(),
+        };
+        assert_eq!(result, expected, "{text}");
+    }
+}
+
+
+#[test]
+fn phase191_voice_still_requires_two_role_scoped_apps() {
+    assert!(is_voice_locator("Find the Search button in Notes and the Downloads link in Safari"));
+    assert!(is_voice_locator("Find the Print button in both Preview and TextEdit"));
+    assert!(!is_voice_locator("Where can I find History in Safari and Bookmarks in Chrome?"));
+    assert!(!is_voice_locator("Find the Print button in Preview, TextEdit and Notes"));
+}
+
+#[test]
+fn phase191_regions_stay_bound_to_their_leg() {
+    let Some(Task::Navigate(routes)) = super::parse(
+        "Show me Search in the top left in Notes, the History link in the top right in Safari, and Help in Preview"
+    ) else { panic!("missing regional route") };
+    assert_eq!(routes.len(), 3);
+    assert_eq!(routes[0].region.as_deref(), Some("top left"));
+    assert_eq!(routes[1].role.as_deref(), Some("link"));
+    assert_eq!(routes[1].region.as_deref(), Some("top right"));
+    assert!(routes[2].region.is_none());
+    assert!(matches!(super::parse("Find Search in the attic in Notes and Help in Preview"), Some(Task::Invalid(_))));
+}
+
+#[test]
+fn phase191_leave_guidance_and_research_to_their_own_parsers() {
+    for text in [
+        "Show me how to print in Preview and how to zoom in TextEdit",
+        "Show me how to search in Notes and Calendar",
+        "Find the five best restaurants in Charleston, compare their reviews and prices, and save the results in Notes.",
+        "Find six cafes in Charleston, compare prices and save the results in Notes",
+        "Find restaurants in Charleston and save the results in Notes",
+    ] {
+        assert!(parse(text).is_none(), "{text}");
+        assert!(!matches!(super::parse(text), Some(Task::Navigate(_))), "{text}");
+    }
+}
+
+#[test]
+fn phase191_action_clauses_are_not_control_names() {
+    assert!(matches!(super::parse("Find Help in Unknown and Search in Notes"), Some(Task::Invalid(_))));
+    for clause in ["save the link", "print the page", "copy it", "paste this",
+        "show me the Help link", "click the Help button", "save the Search button",
+        "find the Delete button", "find the Help button via Tools"] {
+        let text = format!("Find the Downloads button in Safari and {clause} in Notes");
+        assert!(matches!(super::parse(&text), Some(Task::Invalid(_))), "{text}");
+    }
+}
+
+#[test]
+fn phase191_repeated_find_and_literal_controls() {
+    for (text, expected) in [
+        ("Find the Explore link in Spotify and find the Search button in Apple Music", "search"),
+        ("Find the Save button in Notes and the Print button in Preview", "print"),
+        ("Find the Copy button in Notes and the Save As button in TextEdit", "save as"),
+    ] {
+        let Some(Task::Navigate(routes)) = super::parse(text) else { panic!("{text}") };
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[1].destination, expected);
+        assert_eq!(routes[1].role.as_deref(), Some("button"));
+        assert!(routes.iter().all(|r| r.natural_across && r.via.is_empty()));
+    }
 }

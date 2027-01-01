@@ -6440,3 +6440,94 @@ async fn phase190_no_redirect_preserves_ordinary_task_receipts_and_retry_rules()
     assert!(d.actions().is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn phase191_reviews_each_app_and_never_activates_or_explores() {
+    for case in ["question", "shared", "roles", "deny", "missing", "redirect"] {
+        let (goal, first, second) = match case {
+            "shared" => ("Find the Print button in both Preview and TextEdit", "Preview", "TextEdit"),
+            "roles" => ("Find the Search button in Notes and the Downloads link in Safari", "Notes", "Safari"),
+            _ => ("Where can I find History in Safari and Bookmarks in Chrome?", "Safari", "Google Chrome"),
+        };
+        let mut last = app_view(second, &["Print", "Downloads", "Bookmarks"]);
+        last.window = sample_window(second, "Fixture", 60, 600);
+        last.targets[1].role = "AXLink".into();
+        let d = ControlledDriver::new("macos", last);
+        let labels = if case == "missing" { &["Tools", "More", "Show Sidebar"][..] }
+            else { &["Print", "Search", "History", "Help"][..] };
+        queue_visit(&d, app_view(first, labels));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let mut reviews = 0;
+        let result = tokio::select! {
+            r = rt.run("natural".into(), goal.into(), Origin::Local) => r,
+            _ = async {
+                for _ in 0..500 {
+                    if let Some(card) = rt.card() {
+                        let index = d.launches().len();
+                        assert!(index < 2 && d.actions().is_empty());
+                        assert!(card.label.contains([first, second][index]));
+                        if index == 0 { assert!(card.label.contains(second)); }
+                        reviews += 1;
+                        if case == "redirect" && reviews == 1 {
+                            rt.redirect_navigation(&card.nonce, "Help").unwrap();
+                        } else {
+                            if case == "redirect" && reviews == 2 {
+                                assert!(card.label.to_lowercase().contains("help"));
+                            }
+                            rt.respond(&card.nonce, case != "deny").unwrap();
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => panic!("review stalled"),
+        };
+        assert_eq!(reviews, match case { "deny" | "missing" => 1, "redirect" => 3, _ => 2 }, "{case}: {result:?}");
+        match case {
+            "deny" => assert!(result.is_err() && d.launches().is_empty()),
+            "missing" => {
+                assert!(result.is_err());
+                assert_eq!(d.launches(), [first]);
+            }
+            _ => {
+                let value = result.unwrap();
+                assert_eq!(value["appsCompleted"], 2);
+                assert_eq!(value["hops"], 0);
+                assert!(!value.to_string().contains(RESUME_ROUTE));
+                assert_eq!(d.launches(), [first, second]);
+            }
+        }
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase191_preview_and_reserved_rejections_have_no_side_effects() {
+    let question = "Where can I find History in Safari and Bookmarks in Chrome?";
+    for (goal, mode, origin) in [
+        (question, Mode::DryRun, Origin::Local),
+        (question, Mode::Guide, Origin::Local),
+        (question, Mode::Drive, Origin::Voice),
+        (question, Mode::Drive, Origin::Mcp),
+        (question, Mode::Yolo, Origin::Local),
+        ("Find the Delete button in both Notes and Calendar", Mode::Drive, Origin::Local),
+        ("Find Search in Notes and Help in Finder via Tools", Mode::Drive, Origin::Local),
+        ("Find the Help link in Notes and Unknown", Mode::Drive, Origin::Local),
+    ] {
+        let d = ControlledDriver::new("macos", app_view("Notes", &["Search"]));
+        *d.on_read.lock().unwrap() = Some(Box::new(|| panic!("unexpected observation")));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), mode, true);
+        let result = rt.run("natural".into(), goal.into(), origin).await;
+        if matches!(mode, Mode::DryRun | Mode::Guide) {
+            let preview = result.unwrap();
+            let proposal = preview["proposed"].as_str().unwrap();
+            assert!(proposal.contains("Safari") && proposal.contains("Google Chrome"));
+        } else {
+            assert!(result.is_err(), "{goal}: {result:?}");
+        }
+        assert!(d.launches().is_empty() && d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

@@ -2263,6 +2263,7 @@ mod tests {
             use super::*;
 
             const PAIR: &str = "Find the Preview button in Notes, then find the General link in Reminders";
+            const NATURAL_PAIR: &str = "Find the Preview button in Notes and the General link in Reminders";
             const APPS: [&str; 2] = ["Notes", "Reminders"];
 
             #[derive(Default)]
@@ -2357,6 +2358,9 @@ mod tests {
                                     assert_eq!(*apps.launches.lock().unwrap(), APPS[..reviews]);
                                     assert_eq!(*apps.observed.lock().unwrap(), APPS[..reviews]);
                                     assert!(card.label.contains(APPS[reviews]), "{}", card.label);
+                                    if goals == [NATURAL_PAIR] && reviews == 0 {
+                                        assert!(card.label.contains("Notes, Reminders"), "{}", card.label);
+                                    }
                                     assert!(card.label.to_lowercase().contains(["preview", "general"][reviews]));
                                     assert!(card.details.contains("without clicking"));
                                     if switch && reviews == 1 {
@@ -2393,6 +2397,24 @@ mod tests {
                         refused(result);
                     }
                 }
+            }
+
+            #[tokio::test]
+            async fn phase191_voice_pair_needs_roles_even_with_an_active_chat() {
+                run(&[NATURAL_PAIR], &[true, true]).await;
+
+                let apps = Arc::new(Apps::default());
+                let lab = lab_with(apps.clone(), true);
+                *lab.rt.mode.lock().unwrap() = Mode::Drive;
+                let chat = phase57_chat(&lab);
+                let goal = "Where can I find Preview in Notes and General in Reminders?";
+                let err = timeout(Duration::from_secs(3), lab.rt.voice_desktop(goal, &chat))
+                    .await.unwrap().unwrap_err();
+                assert_eq!(err.to_string(), "Type navigation requests directly in Hover.");
+                assert!(lab.rt.card().is_none());
+                assert!(apps.launches.lock().unwrap().is_empty());
+                assert!(apps.observed.lock().unwrap().is_empty());
+                assert_eq!(*apps.dispatches.lock().unwrap(), 0);
             }
 
             #[tokio::test]
