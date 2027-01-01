@@ -2519,9 +2519,28 @@ impl Run<'_> {
                     .filter(|&pid| pid != 0 && launch.window != 0)
                     .context("Could not verify the launched window.")?;
                 self.check_drive_mode()?;
-                let frame = self
-                    .agent_observation(false, Some((pid, launch.window)))
-                    .await?;
+                // The window server can briefly lose the front record after a
+                // reviewed launch. Only repeat this pinned read, never a launch
+                // or a scan following input.
+                let retry = handoff.app_find() && route.verb == Verb::Find
+                    && hops == 0 && manual_steps == 0 && self.step == 0
+                    && self.confirmed_window.is_none()
+                    && self.engine.device.supports().platform == "macos";
+                let mut waits = [80, 160].into_iter();
+                let frame = loop {
+                    match self.agent_observation(false, Some((pid, launch.window))).await {
+                        Err(error) if retry && error.to_string() == "Focus a desktop window first" => {
+                            let Some(ms) = waits.next() else { return Err(error) };
+                            self.update_progress("recovering", "Waiting for the launched window");
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            self.ready().await?;
+                            self.check_drive_mode()?;
+                            ensure!(self.engine.preferences() == *c.p && c.p.screen, "Route settings changed.");
+                            self.engine.device.require_control()?;
+                        }
+                        result => break result?,
+                    }
+                };
                 ensure!(
                     navigation::same_app(app, &frame.window.app),
                     "The launched app changed."

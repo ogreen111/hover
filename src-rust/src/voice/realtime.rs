@@ -1692,7 +1692,9 @@ mod tests {
                 },
                 Arc::new(Network),
                 Arc::new(move |kind, v| {
-                    if kind == "voice" || kind == "ui_request" || kind == "notice" {
+                    if kind == "voice" || kind == "ui_request" || kind == "notice"
+                        || (kind == "plan_progress" && v["status"] == "recovering")
+                    {
                         let _ = tx.send(v);
                     }
                 }),
@@ -2306,6 +2308,8 @@ mod tests {
 
             #[derive(Default)]
             struct Apps {
+                fault: &'static str,
+                reads: Mutex<Vec<tokio::time::Instant>>,
                 ambiguous: Option<&'static str>,
                 launches: Mutex<Vec<String>>,
                 observed: Mutex<Vec<String>>,
@@ -2317,7 +2321,8 @@ mod tests {
                     Capabilities { platform: "macos", ..Capabilities::everything() }
                 }
                 fn permissions(&self) -> Permissions {
-                    Permissions { accessibility: true, monitor: true, ..Default::default() }
+                    let denied = self.fault == "denied" && !self.reads.lock().unwrap().is_empty();
+                    Permissions { accessibility: !denied, monitor: true, ..Default::default() }
                 }
                 fn permissions_page(&self, _: &str) -> Result<()> { unreachable!() }
                 fn monitor(&self, _: Arc<Interlock>) -> Result<()> { Ok(()) }
@@ -2365,6 +2370,22 @@ mod tests {
                         }],
                         ..Default::default()
                     };
+                    if frame.window.app == "Reminders" && !self.fault.is_empty() {
+                        let mut reads = self.reads.lock().unwrap();
+                        reads.push(tokio::time::Instant::now());
+                        match (self.fault, reads.len()) {
+                            ("similar", _) => anyhow::bail!("Focus a desktop window first (denied)"),
+                            ("settle", 1) => (),
+                            ("persistent" | "settle", _) | ("transient", 2) | (_, 1) => {
+                                anyhow::bail!("Focus a desktop window first");
+                            }
+                            ("changed", 2) => frame.window.id += 1,
+                            ("pid", 2) => frame.window.pid += 1,
+                            ("app", 2) => frame.window.app = "Notes".into(),
+                            ("protected", 2) => frame.targets[0].protected = true,
+                            _ => (),
+                        }
+                    }
                     if self.ambiguous == Some(frame.window.app.as_str()) {
                         let mut other = frame.targets[0].clone();
                         other.rect.x = 500.;
@@ -2384,7 +2405,12 @@ mod tests {
             }
 
             async fn exercise(goals: &[&str], decisions: &[bool], mode: Mode, switch: bool, ambiguous: Option<&'static str>) {
-                let apps = Arc::new(Apps { ambiguous, ..Default::default() });
+                exercise_apps(goals, decisions, mode, switch, Apps { ambiguous, ..Default::default() }).await;
+            }
+
+            async fn exercise_apps(goals: &[&str], decisions: &[bool], mode: Mode, switch: bool, fixture: Apps) {
+                let ambiguous = fixture.ambiguous;
+                let apps = Arc::new(fixture);
                 let mut lab = lab_with(apps.clone(), true);
                 *lab.rt.mode.lock().unwrap() = mode;
                 let calls: Vec<_> = goals.iter().enumerate().map(|(i, goal)| {
@@ -2392,11 +2418,23 @@ mod tests {
                 }).collect();
                 lab.owner.schedule(lab.rt.clone(), &lab.id, &calls).unwrap();
                 let mut reviews = 0;
+                let interrupt = matches!(apps.fault, "stop" | "mode" | "screen");
+                let mut interrupted = false;
                 let batch = timeout(Duration::from_secs(8), async {
                     loop {
                         tokio::select! {
                             reply = lab.replies.recv() => break reply.unwrap(),
                             _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                                if interrupt
+                                    && lab.events.try_iter().any(|e| e["detail"] == "Waiting for the launched window")
+                                {
+                                    interrupted = true;
+                                    match apps.fault {
+                                        "stop" => lab.rt.stop(),
+                                        "mode" => *lab.rt.mode.lock().unwrap() = Mode::Guide,
+                                        _ => lab.rt.prefs.write().unwrap().screen = false,
+                                    }
+                                }
                                 if let Some(card) = lab.rt.card() {
                                     let allow = *decisions.get(reviews).expect("Unexpected review");
                                     assert_eq!(*apps.launches.lock().unwrap(), APPS[..reviews]);
@@ -2417,6 +2455,7 @@ mod tests {
                         }
                     }
                 }).await.unwrap();
+                assert_eq!(interrupted, interrupt, "{}", apps.fault);
                 assert_eq!(reviews, decisions.len(), "{batch}");
                 assert!(lab.rt.card().is_none());
                 let approved = if switch { 1 } else { decisions.iter().filter(|&&allow| allow).count() };
@@ -2427,6 +2466,24 @@ mod tests {
                 assert_eq!(replies.len(), goals.len());
                 for reply in replies {
                     let result = &reply["response"];
+                    if !apps.fault.is_empty() {
+                        let reads = apps.reads.lock().unwrap();
+                        let expected = match apps.fault {
+                            "transient" => 4, // two misses, first frame and settling read
+                            "persistent" => 3,
+                            "similar" | "stop" | "mode" | "screen" | "denied" => 1,
+                            _ => 2,
+                        };
+                        assert_eq!(reads.len(), expected, "{}: {result}", apps.fault);
+                        if matches!(apps.fault, "persistent" | "transient") {
+                            assert!(reads[1] - reads[0] >= Duration::from_millis(80));
+                            assert!(reads[2] - reads[1] >= Duration::from_millis(160));
+                        }
+                        if apps.fault != "transient" {
+                            refused(result);
+                            continue;
+                        }
+                    }
                     if let Some(app) = ambiguous {
                         assert!(!phase57_chat(&lab).lock().unwrap().is_find_answer("the left one"));
                         let completed = approved - 1;
@@ -2486,6 +2543,20 @@ mod tests {
                 assert!(apps.launches.lock().unwrap().is_empty());
                 assert!(apps.observed.lock().unwrap().is_empty());
                 assert_eq!(*apps.dispatches.lock().unwrap(), 0);
+            }
+
+            #[tokio::test]
+            async fn phase210_second_app_recovers_only_the_initial_read() {
+                for fault in ["transient", "persistent", "settle", "similar"] {
+                    exercise_apps(&[PAIR], &[true, true], Mode::Drive, false, Apps { fault, ..Default::default() }).await;
+                }
+            }
+
+            #[tokio::test]
+            async fn phase210_second_app_stops_on_changed_scope_or_lost_access() {
+                for fault in ["stop", "mode", "screen", "denied", "changed", "pid", "app", "protected"] {
+                    exercise_apps(&[NATURAL_PAIR], &[true, true], Mode::Drive, false, Apps { fault, ..Default::default() }).await;
+                }
             }
 
             #[tokio::test]
