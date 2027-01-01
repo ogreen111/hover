@@ -869,7 +869,7 @@ function renderMonitor() {
   for (const button of all('.monitor-action')) button.hidden = !monitor
   const autoField = tracked ? 'lastChange' : following ? 'overview' : null
   const field = monitorSelection?.field || (!floating || widgetView === 'expanded' ? autoField : null)
-  const value = field && monitor[field]
+  const value = field === 'help' ? monitorHelp(tracked) : field && monitor[field]
   const fallback = tracked ? monitor.detail : 'Waiting for a verified window layout.'
   const answer = typeof value === 'string' && value.trim() ? value : fallback
   const output = $('#monitor-answer')
@@ -881,9 +881,16 @@ function renderMonitor() {
     button.setAttribute('aria-pressed', String(button.dataset.monitor === field))
   }
 }
+function monitorHelp(tracked) {
+  const prompts = ['What changed?', 'What am I looking at?']
+  if (tracked) prompts.push('What changed recently?')
+  if (plan.watchSeconds()) prompts.push('How long is left?', 'What are you watching?')
+  if (!$('#monitor-area').hidden) prompts.push('Watch the top right instead')
+  return [...prompts, 'Stop'].join(' · ')
+}
 function showMonitor(field) {
   const monitor = activeMonitor()
-  if (!monitor || !['overview', 'lastChange', 'recentChanges'].includes(field)) return
+  if (!monitor || !['overview', 'lastChange', 'recentChanges', 'help'].includes(field)) return
   if ((monitor.visual === true || monitor.layout === true) && areaWatch?.pending) return false
   if (field === 'recentChanges' && monitor.visual !== true && monitor.layout !== true) {
     notify('Recent changes are available during a local layout or visual watch.')
@@ -1434,6 +1441,11 @@ function layoutQuestion(goal) {
   return /^what (?:disappeared|was replaced|came back)[?.!]*$/i.test(goal)
 }
 function monitorQuestion(goal) {
+  if (draftMonitor || plan.monitorId()) {
+    if (/^what +can +i +ask[?.!]*$/i.test(goal)) return 'help'
+    if (/^any +changes[?.!]*$/i.test(goal)) return 'lastChange'
+    if (/^what(?:['’]s| +has)? +changed +so +far[?.!]*$/i.test(goal)) return 'recentChanges'
+  }
   if (/^what\s+am\s+i\s+looking\s+at[?.!]*$/i.test(goal)) return 'overview'
   if (/^what\s+changed[?.!]*$/i.test(goal)) return 'lastChange'
   if (/^what\s+changed\s+recently[?.!]*$/i.test(goal)) return 'recentChanges'
@@ -1822,7 +1834,8 @@ async function run(previewId = '', listing = '', spoken = null) {
   const fromLibrary = !spoken && !listing && input.value === learnedDraft
   const rawGoal = spoken ? spoken.goal : listing ? `Open ${listing}` : input.value.trim()
   if (!rawGoal && !previewId) return
-  if (!previewId && /^(stop|pause|cancel)$/i.test(rawGoal)) {
+  if (!previewId && (/^(stop|pause|cancel)$/i.test(rawGoal) ||
+      (!spoken && !listing && /^(stop|pause|cancel)[.!]+$/i.test(rawGoal) && plan.monitorId()))) {
     if (!spoken) input.value = ''
     await stopTask()
     return

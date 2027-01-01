@@ -2253,3 +2253,124 @@ test('phase186 typed count questions stay bound to the verified layout revision'
   assert.equal(ui.calls.length, 4)
   assert.match(notices.at(-1), /verified layout watch/)
 })
+
+function watchForm(ui) {
+  const form = {}
+  const select = ui.$
+  ui.$ = selector => selector === '#composer' ? form : select(selector)
+  ui.input.addEventListener = (key, handler) => { ui.input[key] = handler }
+  let pending
+  ui.protect = (_, action) => { pending = action() }
+  const start = app.indexOf("  $('#goal').addEventListener('input', trackWatchDraft)")
+  runInNewContext(app.slice(start, app.indexOf("  document.addEventListener('click'", start)), ui)
+  return text => {
+    ui.input.value = text
+    ui.input.input({ inputType: 'insertText' })
+    form.onsubmit({ preventDefault() {} })
+    return pending
+  }
+}
+
+test('watch form answers bounded summary questions and scopes help to available controls', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const progress of [monitor, follow, layout, { ...visual, areaRevision: 'one' }]) {
+    const ui = monitoring('')
+    const submit = watchForm(ui)
+    ui.plan.update('plan_progress', { ...progress, recentChanges: 'Recent only.' })
+    ui.renderMonitor()
+    const seconds = ui.plan.watchSeconds()
+    const tracked = !!(progress.layout || progress.visual)
+    ui.run = () => assert.fail('started a request')
+    await submit('What can I ask?')
+    assert.match(ui.answer.textContent, /What changed\?/)
+    assert.equal(ui.answer.textContent.includes('What changed recently?'), tracked)
+    assert.equal(ui.answer.textContent.includes('Watch the top right instead'), !ui.picker.hidden)
+    assert.equal(ui.answer.textContent.includes('How long is left?'), !!seconds)
+    await submit(' ANY changes? ')
+    assert.equal(ui.answer.textContent, monitor.lastChange)
+    assert.equal(ui.input.value, '')
+    for (const question of ["What's changed so far?", 'What’s changed so far?', 'What has changed so far?']) {
+      await submit(question)
+      assert.equal(ui.input.value, tracked ? '' : question)
+      assert.equal(ui.answer.textContent, tracked ? 'Recent only.' : monitor.lastChange)
+    }
+    assert.equal(ui.plan.watchSeconds(), seconds)
+    assert.deepEqual(ui.calls, [])
+    ui.stopTask()
+  }
+})
+
+test('watch form clears help on expiry and binds summaries to the original request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring('')
+  const submit = watchForm(ui)
+  ui.run = () => assert.fail('started a request')
+  ui.notify = text => { ui.notice = text }
+  ui.plan.update('plan_progress', visual)
+  await submit('What can I ask?')
+  t.mock.timers.tick(3000)
+  assert.equal(ui.answer.textContent, '')
+  await submit('Any changes?')
+  assert.match(ui.notice, /Rechecking/)
+  assert.equal(ui.input.value, 'Any changes?')
+  ui.plan.update('plan_progress', { ...visual, lastChange: 'Resumed.' })
+  await ui.submitComposer()
+  assert.equal(ui.answer.textContent, 'Resumed.')
+  ui.input.value = 'Any changes?'
+  ui.trackWatchDraft()
+  ui.plan.start('b')
+  ui.currentReq = 'b'
+  ui.plan.update('plan_progress', { ...monitor, req_id: 'b', lastChange: 'Other.' })
+  ui.renderMonitor()
+  await ui.submitComposer()
+  assert.match(ui.notice, /watch ended/)
+  assert.equal(ui.answer.textContent, '')
+  assert.deepEqual(ui.calls, [])
+})
+
+test('watch form preserves Stop, busy controls and unrelated drafts', async () => {
+  for (const text of ['Stop', 'stop.', 'cancel']) {
+    const ui = monitoring('')
+    await watchForm(ui)(text)
+    assert.deepEqual(ui.calls, [['stop', undefined, undefined]])
+    assert.equal(ui.panel.hidden, true)
+  }
+  for (const text of ['Any changes? Then stop', 'What can I ask? Open Notes', 'Any changes to the plan?']) {
+    const ui = monitoring('')
+    await watchForm(ui)(text)
+    assert.equal(ui.input.value, text)
+    assert.equal(ui.answer.textContent, '')
+    assert.deepEqual(ui.calls, [])
+  }
+  for (const text of ['Any changes?', "What's changed so far?", 'What can I ask?']) {
+    const ui = runningConsole('')
+    ui.reply = {}
+    await watchForm(ui)(text)
+    assert.deepEqual(ui.calls, [['typed_control', 'a', '5', null, text]])
+    const idle = monitoring('')
+    idle.plan.finish('a')
+    idle.currentReq = ''
+    idle.state.state = 'idle'
+    idle.run = () => idle.calls.push(idle.input.value)
+    await watchForm(idle)(text)
+    assert.deepEqual(idle.calls, [text])
+  }
+})
+
+test('watch form keeps area and state corrections ahead of local answers', async t => {
+  const ui = areaComposer(t)
+  const submit = watchForm(ui)
+  ui.notify = text => { ui.notice = text }
+  ui.updatePlan('plan_progress', verified)
+  await submit('What can I ask?')
+  await submit('Actually, tell me when it says saved')
+  assert.match(ui.notice, /State changes only/)
+  await submit('Watch the far side instead')
+  assert.match(ui.notice, /Choose one area/)
+  await submit('Watch the top right instead')
+  assert.deepEqual(ui.calls, [['steer_visual_area', { id: 'a', revision: verified.areaRevision, area: 'top right' }]])
+  await submit('Any changes?')
+  assert.equal(ui.input.value, 'Any changes?')
+  assert.equal(ui.answer.textContent, 'Updating watch area…')
+  assert.equal(ui.calls.length, 1)
+})
