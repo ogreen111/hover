@@ -395,7 +395,7 @@ impl Run<'_> {
         check()?;
         let keys = engine.secrets();
         ensure!(!keys.redactor.secret(label), POINT_BLOCK);
-        engine.event("request", json!({"req_id":self.id,"goal":"Point to a visible button","pointOnly":true,"desktop":true,"widget":false}));
+        engine.event("request", json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":"Point to a visible button","pointOnly":true,"desktop":true,"widget":false}));
         engine.event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         // Pin before the cold start. Return command-bar activation once and
         // revalidate the window after warming Vision on synthetic pixels.

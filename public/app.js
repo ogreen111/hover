@@ -912,6 +912,7 @@ function updatePrompt() {
   else if (activeWatch()) field.placeholder = plan.textWatch() ? 'Watch for the text Ready instead' : 'Watch for the Preview button instead'
   else if (activeMonitor()?.watchState) field.placeholder = 'Watch for sync failure instead'
   else if (activeMonitor()) field.placeholder = 'Ask about this window locally'
+  else if (main && consoleTask?.nonce) field.placeholder = 'Change next step: Actually, … then press Enter'
   else if (main) field.placeholder = 'What would you like to do?'
   else field.placeholder = widgetView === 'expanded' && feedItems.length ? 'Follow up' : 'Ask anything'
 }
@@ -1458,8 +1459,79 @@ function stateCorrection(goal) {
     if (short === name || full === phrase) return 'tell me when ' + phrase
   }
 }
-function trackWatchDraft() {
+let consoleTask = null
+let controlDraft = null
+function clearCommand(field) {
+  field.value = ''
+  controlDraft = null
+}
+function consoleControlEvent(kind, payload) {
+  if (kind === 'request') {
+    if (lastRequest?.id !== payload.req_id) return
+    consoleTask = payload.controlTicket ? { id: payload.req_id, ticket: payload.controlTicket } : null
+  } else if (kind === 'halt') {
+    consoleTask = null
+    // Halt leaves the field intact. Keep its obsolete binding until the draft clears.
+    if (!$('#goal').value.trim()) controlDraft = null
+  } else if (consoleTask && payload.req_id === consoleTask.id) {
+    if (kind === 'settled') consoleTask = null
+    else if (!payload.closed) consoleTask.nonce = payload.nonce
+    else if (consoleTask.nonce === payload.nonce) consoleTask.nonce = null
+  }
+  updatePrompt()
+}
+async function submitControl(input, draft) {
+  const task = consoleTask
+  const bound = controlDraft
+  const correction = /^actually,/i.test(draft.trim())
+  if (!task || task.id !== lastRequest?.id || (currentReq && currentReq !== task.id)) {
+    if (/^(stop|pause|cancel)[.!]*$/i.test(draft.trim())) {
+      clearCommand(input)
+      fitDraft()
+      return stopTask()
+    }
+    notify('The task changed. Clear the draft and try again.')
+    return
+  }
+  const nonce = correction && bound?.task === task && bound.nonce && task.nonce === bound.nonce ? bound.nonce : null
+  if (correction && !nonce) {
+    notify('No matching checkpoint. Clear the draft and retype it when Change next step appears.')
+    return
+  }
+  const result = await send('typed_control', { req_id: task.id, ticket: task.ticket, nonce, text: draft })
+  if (consoleTask && consoleTask !== task) return
+  if (result.paused === false && !result.acked) {
+    notify('No running desktop task to pause.')
+    return
+  }
+  if (!result.stopped && !result.acked && !result.paused) {
+    notify('To change the next step, type “Actually, …” at a checkpoint. Otherwise stop or pause first.')
+    return
+  }
+  if (result.acked) {
+    if (task.nonce === nonce) task.nonce = null
+    updatePrompt()
+    notify(result.paused ? 'Change queued. Select Resume.' : 'Change queued for the next step.')
+  }
+  if (controlDraft === bound && input.value === draft) {
+    clearCommand(input)
+    fitDraft()
+  }
+}
+function trackWatchDraft(event) {
   const goal = $('#goal').value.trim()
+  if (main) {
+    if (!goal) controlDraft = null
+    else if ((event?.inputType === 'historyUndo' || event?.inputType === 'historyRedo') &&
+             ((consoleTask && !plan.monitorId() && !plan.watchId()) || /^actually,/i.test(goal))) {
+      controlDraft = { task: consoleTask, nonce: null }
+    } else if (controlDraft) {
+      // Even a same-text replacement must invalidate an in-flight acknowledgement.
+      controlDraft = { ...controlDraft }
+    } else if (consoleTask && !plan.monitorId() && !plan.watchId()) {
+      controlDraft = { task: consoleTask, nonce: consoleTask.nonce }
+    }
+  }
   if (monitorSelection && floating && widgetView !== 'expanded') {
     monitorSelection = null
     renderMonitor()
@@ -1478,7 +1550,11 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  if (main && goal && (controlDraft || (consoleTask && !plan.monitorId() && !plan.watchId()))) {
+    return submitControl(input, draft)
+  }
   if (/^pause the desktop task[?.!]*$/i.test(goal)) {
+    if (main && consoleTask) return submitControl(input, draft)
     const result = await send('pause_desktop')
     if (!result.paused) notify('No running desktop task to pause.')
     if (input.value === draft) {
@@ -1651,6 +1727,7 @@ async function submitComposer() {
   draftMonitor = null
   if (!correction && !/^watch\s+for\s+.*\s+instead\b/is.test(goal)) {
     draftWatch = null
+    if (main && consoleTask) return submitControl(input, draft)
     return run()
   }
   const id = activeWatch()
@@ -1719,6 +1796,11 @@ async function run(previewId = '', listing = '', spoken = null) {
   if (!previewId && /^(stop|pause|cancel)$/i.test(rawGoal)) {
     if (!spoken) input.value = ''
     await stopTask()
+    return
+  }
+  // Never turn a busy console draft into a fresh request after a settings write.
+  if (main && (currentReq || state?.state !== 'idle') && !previewId && !listing && !spoken) {
+    notify('Finish or stop the current task first.')
     return
   }
   // A fast Return must use the new model or mode. If the settings write
@@ -2170,6 +2252,7 @@ function event(kind, payload) {
       break
     case 'request':
       started(payload)
+      if (main) consoleControlEvent(kind, payload)
       break
     case 'run_error':
       failed(payload.req_id, payload.message)
@@ -2212,6 +2295,7 @@ function event(kind, payload) {
       }
       break
     case 'agent_checkpoint':
+      if (main) consoleControlEvent(kind, payload)
       if (floating) agentCheckpoint(payload)
       break
     case 'plan':
@@ -2219,6 +2303,7 @@ function event(kind, payload) {
       updatePlan(kind, payload)
       break
     case 'settled':
+      if (main) consoleControlEvent(kind, payload)
       if (floating && $('#agent-correct').taskId === payload.req_id) {
         const button = $('#agent-correct')
         if (button.nonceId) agentCheckpoint({ ...payload, nonce: button.nonceId, closed: true })
@@ -2242,6 +2327,7 @@ function event(kind, payload) {
       }
       break
     case 'halt':
+      if (main) consoleControlEvent(kind, payload)
       dictation?.cancel()
       plan.start(null)
       fireTask = ''
@@ -2373,7 +2459,7 @@ function event(kind, payload) {
       learningSession++
       dictation?.forget()
       lessons?.clearSession()
-      if (learnedDraft && $('#goal').value === learnedDraft) $('#goal').value = ''
+      if (learnedDraft && $('#goal').value === learnedDraft) clearCommand($('#goal'))
       learnedDraft = null
       plan.start(null)
       renderMonitor()
@@ -2384,7 +2470,7 @@ function event(kind, payload) {
       feedItems = []
       seenPrompts.clear()
       seenResults.clear()
-      if (payload.action !== 'clear_chat') $('#goal').value = ''
+      if (payload.action !== 'clear_chat') clearCommand($('#goal'))
       fitDraft()
       showChats(payload)
       if (main) void protect(null, ui.restoreTurns)
@@ -2505,7 +2591,7 @@ async function init() {
       learningSession++
       dictation.forget()
       if (command.value === learnedDraft) {
-        command.value = ''
+        clearCommand(command)
         fitDraft()
       }
       learnedDraft = null

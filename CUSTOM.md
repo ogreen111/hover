@@ -1229,3 +1229,11 @@ This describes sampled appearance only. A blinking indicator can match too. It c
 When an area returns to an earlier appearance, compare the times if both entries are still listed. The referenced change may have left the list. Switching areas or following another window restarts numbering while the original watch timer continues. Following shows only the latest change.
 
 Quiet mode and first-change answers keep their existing wording. Elapsed time stays in the in-memory summary and adds no clock time, date, capture, permission or stored history.
+
+## Phase 181 — Console controls during a task
+
+In the main console, submit **Please stop**, **Stop.** or **Cancel that** to stop the current task. Bare **Pause** also stops it. Use **Pause the desktop task** for a resumable pause. The Stop button and double Escape still work independently.
+
+When the command field shows **Change next step**, type **Actually, use the Downloads folder** and press Enter. This sends one constraint to the existing local planner checkpoint. It cannot approve an action. If typing paused the task, select **Resume** after Hover acknowledges the change.
+
+A draft started before the checkpoint, a rejected change or an expired checkpoint stays in the field. Clear it and type again at the next checkpoint. Hover never automatically runs the draft when the task finishes.

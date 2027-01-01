@@ -136,6 +136,185 @@ function watching(goal = 'Watch for the Preview button instead', progress = watc
   return ui
 }
 
+function runningConsole(text, checkpoint = true) {
+  const ui = watching('', { req_id: 'a', status: 'running' })
+  ui.lastRequest = { id: 'a' }
+  ui.consoleControlEvent('request', { req_id: 'a', controlTicket: '5' })
+  if (checkpoint) ui.consoleControlEvent('agent_checkpoint', { req_id: 'a', nonce: 'one' })
+  ui.input.value = text
+  ui.trackWatchDraft()
+  ui.send = (op, data) => {
+    ui.calls.push([op, data.req_id, data.ticket, data.nonce, data.text])
+    return ui.reply
+  }
+  return ui
+}
+
+test('phase181 console submits one bound control and never runs a busy draft', async () => {
+  for (const text of ['Stop.', 'Stop!', 'please stop', 'Hover, stop the task', 'cancel that', '  STOP  ', 'pause', 'Pause the desktop task.']) {
+    const ui = runningConsole(text)
+    ui.reply = text === 'Pause the desktop task.' ? { paused: true } : { stopped: true }
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['typed_control', 'a', '5', null, text]])
+    assert.equal(ui.input.value, '')
+  }
+  for (const text of ["don't stop", 'Stop by the store', 'Stop talking and send it', 'pause the music', 'Use Downloads']) {
+    const ui = runningConsole(text)
+    ui.reply = {}
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['typed_control', 'a', '5', null, text]])
+    assert.equal(ui.input.value, text)
+  }
+})
+
+test('phase181 corrections need the original checkpoint and acknowledgement', async () => {
+  const text = 'Actually, use the Downloads folder'
+  const ui = runningConsole(text)
+  assert.match(ui.input.placeholder, /Actually,/)
+  ui.reply = { acked: true, paused: true }
+  const pending = ui.submitComposer()
+  assert.equal(ui.input.value, text)
+  await pending
+  assert.deepEqual(ui.calls, [['typed_control', 'a', '5', 'one', text]])
+  assert.equal(ui.input.value, '')
+  for (const change of ['expired', 'closed', 'new nonce', 'settled', 'replacement', 'late opening']) {
+    const view = runningConsole(text, change !== 'late opening')
+    if (change === 'closed') view.consoleControlEvent('agent_checkpoint', { req_id: 'a', nonce: 'one', closed: true })
+    if (change === 'new nonce' || change === 'late opening') view.consoleControlEvent('agent_checkpoint', { req_id: 'a', nonce: 'two' })
+    if (change === 'settled') view.consoleControlEvent('settled', { req_id: 'a' })
+    if (change === 'replacement') {
+      view.lastRequest = { id: 'b' }
+      view.currentReq = 'b'
+      view.consoleControlEvent('request', { req_id: 'b', controlTicket: '9' })
+    }
+    if (change !== 'expired') {
+      await view.submitComposer()
+      assert.deepEqual(view.calls, [])
+    } else {
+      view.reply = Promise.reject(Error('Checkpoint expired.'))
+      await assert.rejects(view.submitComposer(), /expired/)
+      assert.deepEqual(view.calls, [['typed_control', 'a', '5', 'one', text]])
+    }
+    assert.equal(view.input.value, text)
+  }
+})
+
+function haltConsole(ui) {
+  Object.assign(ui, { kind: 'halt', payload: { end_voice: false }, seenResults: new Set(),
+    failed() {}, renderStatus() {}, ui: { halt() {}, config: { stopPreview() {} } } })
+  runInNewContext("switch (kind) {" + app.slice(app.indexOf("case 'halt':"), app.indexOf("case 'widget_blur':")) + '}', ui)
+  ui.consoleControlEvent('agent_checkpoint', { req_id: 'a', nonce: 'one', closed: true })
+  ui.consoleControlEvent('settled', { req_id: 'a' })
+}
+
+test('phase181 halt leaves a busy draft inert until the user clears the field', async () => {
+  for (const text of ['Actually, use Downloads', 'Use Downloads']) {
+    const ui = runningConsole(text)
+    ui.run = () => ui.calls.push(['run', ui.input.value])
+    haltConsole(ui)
+    assert.equal(ui.state.state, 'idle')
+    assert.equal(ui.input.value, text)
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [])
+    ui.input.value = ''
+    ui.trackWatchDraft()
+    ui.input.value = 'Open Notes'
+    ui.trackWatchDraft()
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [['run', 'Open Notes']])
+  }
+})
+
+test('phase181 halt before Stop reply clears only the unchanged Stop draft', async () => {
+  for (const replacement of [null, 'Open Notes', 'Stop']) {
+    const ui = runningConsole('Stop')
+    ui.reply = { stopped: true }
+    const pending = ui.submitComposer()
+    haltConsole(ui)
+    assert.equal(ui.input.value, 'Stop')
+    if (replacement !== null) {
+      ui.input.value = replacement
+      ui.trackWatchDraft()
+    }
+    await pending
+    assert.equal(ui.input.value, replacement ?? '')
+    assert.deepEqual(ui.calls, [['typed_control', 'a', '5', null, 'Stop']])
+  }
+})
+
+test('phase181 replacement Stop targets B while a settled draft cannot start an idle run', async () => {
+  const ui = runningConsole('Use Downloads')
+  ui.consoleControlEvent('settled', { req_id: 'a' })
+  ui.currentReq = ''
+  ui.state.state = 'idle'
+  ui.run = () => assert.fail('stale busy draft ran')
+  await ui.submitComposer()
+  ui.currentReq = 'b'
+  ui.lastRequest = { id: 'b' }
+  ui.consoleControlEvent('request', { req_id: 'b', controlTicket: '9' })
+  ui.input.value = 'Stop'
+  ui.trackWatchDraft()
+  ui.reply = { stopped: true }
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['typed_control', 'b', '9', null, 'Stop']])
+})
+
+test('phase181 chat switch clears the binding and history cannot restore a live nonce', async () => {
+  const ui = runningConsole('Actually, use Downloads')
+  Object.assign(ui, { lessons: null, renderMonitor() {}, feedVersion: 0, ui: { resetConversation() {} },
+    seenPrompts: new Set(), seenResults: new Set(), showChats() {}, protect() {}, floating: false,
+    payload: { action: 'switch_chat' } })
+  runInNewContext(app.slice(app.indexOf("case 'chat_changed':") + "case 'chat_changed':".length,
+    app.indexOf("      break", app.indexOf("case 'chat_changed':"))), ui)
+  assert.equal(ui.input.value, '')
+  ui.currentReq = 'b'
+  ui.lastRequest = { id: 'b' }
+  ui.consoleControlEvent('request', { req_id: 'b', controlTicket: '9' })
+  ui.consoleControlEvent('agent_checkpoint', { req_id: 'b', nonce: 'two' })
+  ui.input.value = 'Actually, use Documents'
+  ui.trackWatchDraft()
+  ui.reply = { acked: true }
+  await ui.submitComposer()
+  ui.consoleControlEvent('agent_checkpoint', { req_id: 'b', nonce: 'three' })
+  for (const inputType of ['historyUndo', 'historyRedo']) {
+    ui.input.value = 'Actually, use Downloads'
+    ui.trackWatchDraft({ inputType })
+    ui.input.value += ' instead'
+    ui.trackWatchDraft()
+    await ui.submitComposer()
+  }
+  assert.deepEqual(ui.calls, [['typed_control', 'b', '9', 'two', 'Actually, use Documents']])
+})
+
+test('phase181 failed pause explains why and a bare Stop survives a missing request', async () => {
+  const ui = runningConsole('Pause the desktop task')
+  ui.notify = message => { ui.message = message }
+  ui.reply = { paused: false }
+  await ui.submitComposer()
+  assert.match(ui.message, /No running desktop task/)
+  ui.consoleControlEvent('halt', {})
+  ui.input.value = 'Stop'
+  ui.trackWatchDraft()
+  ui.stopTask = () => ui.calls.push(['stop'])
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls.at(-1), ['stop'])
+})
+
+test('phase181 late acknowledgement cannot clear a newer draft or task', async () => {
+  for (const replace of [false, true]) {
+    const ui = runningConsole('Actually, use Downloads')
+    ui.reply = { acked: true }
+    const pending = ui.submitComposer()
+    if (replace) {
+      ui.lastRequest = { id: 'b' }
+      ui.consoleControlEvent('request', { req_id: 'b', controlTicket: '9' })
+    } else ui.input.value += ' instead'
+    await pending
+    assert.ok(ui.input.value)
+    assert.equal(ui.calls.length, 1)
+  }
+})
+
 test('explicit desktop pause reaches the control before the busy check', async () => {
   const ui = watching(' Pause the desktop task. ')
   await ui.submitComposer()
@@ -1890,7 +2069,7 @@ test('phase157 halting a visual point shows Stopped once without Edit or replay'
     submitted: { id: 'hint', goal: 'Point to Refresh visually' }, currentReq: 'hint',
     plan: { start() {}, finish() {} }, renderMonitor() {}, clearTimeout, noticeTimer: null,
     ui: { answer: (...args) => answers.push(args), halt() {}, config: { stopPreview() {} } },
-    dictation: null, state: null, payload: { end_voice: false },
+    dictation: null, state: null, payload: { end_voice: false }, kind: 'halt', consoleControlEvent() {},
   }
   runInNewContext(app.slice(app.indexOf('const plain ='), app.indexOf('// Size to the actual')) +
     app.slice(app.indexOf('function editButton('), app.indexOf('// A sign-in')) +

@@ -5609,6 +5609,12 @@ async fn phase166_loading_skip_requires_fresh_review_and_never_retries_safari() 
     *d.steady_frame.lock().unwrap() = safari(&["Downloads"]);
     reads.store(0, SeqCst);
     let check = rt.run("check".into(), "Recheck skipped Safari".into(), Origin::Local).await.unwrap();
+    let events = events.lock().unwrap();
+    let ticket = |id: &str| {
+        events.iter().find(|(kind, v)| kind == "request" && v["req_id"] == id)
+            .unwrap().1["controlTicket"].as_str().unwrap().parse::<u64>().unwrap()
+    };
+    assert_ne!(ticket("skip"), ticket("check"));
     assert_eq!(check["lateLocated"]["app"], "Safari");
     assert_eq!(check["verified"], false);
     assert_eq!(reads.load(SeqCst), 2);

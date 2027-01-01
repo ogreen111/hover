@@ -1057,7 +1057,7 @@ impl Run<'_> {
         ensure!(saved.current(self), PREVIEW_EXPIRED);
         self.engine.event(
             "request",
-            json!({"req_id":self.id,"goal":PREVIEW,"desktop":true,"widget":false}),
+            json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":PREVIEW,"desktop":true,"widget":false}),
         );
         let mut area = None;
         for pass in 0..2 {
@@ -1659,7 +1659,7 @@ impl Run<'_> {
             _ if matches!(saved.stall, Stall::Loading) => bail!(SKIP_ONLY),
             _ => bail!("Name one control or skip the stalled app."),
         };
-        self.engine.event("request", json!({"req_id":self.id,"goal":"Continue app navigation","desktop":true,"widget":false}));
+        self.engine.event("request", json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":"Continue app navigation","desktop":true,"widget":false}));
         let window = &saved.window;
         let mut found = None;
         for pass in 0..2 {
@@ -1735,7 +1735,7 @@ impl Run<'_> {
                 && Instant::now() < leg.until && e.lock.sequence() == leg.sequence && e.lock.live(ticket)
         };
         ensure!(self.mode == Mode::Drive && c.p.screen && !c.p.local_only && current(), STALE_ROUTE);
-        e.event("request", json!({"req_id":self.id,"goal":"Check skipped window","desktop":true,"widget":false}));
+        e.event("request", json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":"Check skipped window","desktop":true,"widget":false}));
         let read = async || -> Result<Frame> {
             ensure!(current(), STALE_ROUTE);
             // Standard scans can invoke OCR even with pixels disabled. Monitor is AX-only.

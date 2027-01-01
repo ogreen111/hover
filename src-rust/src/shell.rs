@@ -821,7 +821,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             });
             return;
         }
-        "agent_checkpoint" | "voice_asset" => {
+        "voice_asset" => {
             send(app, "widget", kind, &payload);
             return;
         }
@@ -1266,6 +1266,14 @@ impl Desktop {
             "This surface has no controls"
         );
         match op {
+            "typed_control" if label == "console" => {
+                return rt.typed_control(
+                    arg(&data, "req_id")?,
+                    arg(&data, "ticket")?,
+                    data["nonce"].as_str(),
+                    arg(&data, "text")?,
+                );
+            }
             "correct_agent" if label == "widget" => {
                 rt.correct_agent(
                     arg(&data, "req_id")?,
