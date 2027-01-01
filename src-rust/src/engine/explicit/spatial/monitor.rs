@@ -156,7 +156,7 @@ impl Run<'_> {
         verified: Option<&Changes>,
         follow: Option<(usize, u64)>,
         watch_time: Option<(u64, &str, MonitorMode)>,
-        revision: Option<String>,
+        offer: Option<(String, bool)>,
     ) {
         self.progress = Some((1, 2));
         let mut event = json!({"req_id":self.id,"completed":1,"total":2,
@@ -178,7 +178,10 @@ impl Run<'_> {
                     "layoutRegion"
                 }] = json!(region);
             }
-            if let Some(revision) = revision {
+            if let Some((revision, location_questions)) = offer {
+                if location_questions {
+                    event["canLocateChange"] = json!(true);
+                }
                 event["areaRevision"] = json!(revision);
                 if verified.is_some_and(|c| c.layout.is_some()) {
                     event["watchMode"] = json!("Layout changes");
@@ -223,9 +226,10 @@ impl Run<'_> {
         };
         let mut detector = visual::Visual::default();
         let quiet = mode == MonitorMode::Quiet;
+        let location_questions = mode == MonitorMode::Visual && self.typed_console && launched.is_none();
         let locate_changes = matches!(mode, MonitorMode::Visual | MonitorMode::FirstChange);
         let mut activity = visual::Activity::default();
-        let mut pending: Option<(Vec<u8>, Instant, Vec<visual::Cover>)> = None;
+        let mut pending: Option<(Vec<u8>, Instant, Instant, Vec<visual::Cover>)> = None;
         let mut delays = FIRST_CHANGE_DELAYS.into_iter().cycle();
         let watch_started = Instant::now();
         let deadline = watch_started + Duration::from_secs(minutes.map_or(5, |n| n * 60));
@@ -534,7 +538,7 @@ impl Run<'_> {
                 let mut regions = Vec::new();
                 if quiet {
                     ensure!(self.engine.device.permissions().capture, "Screen Recording unavailable.");
-                    if let Some((sample, at, _)) = pending.take() {
+                    if let Some((sample, _, at, _)) = pending.take() {
                         if let Some((area, seconds)) = activity.observe(sample, at, Instant::now(), region)? {
                             if session.as_mut().is_some_and(|s| !s.suspend()) {
                                 continue;
@@ -547,7 +551,7 @@ impl Run<'_> {
                         }
                         regions.extend(activity.last_movement().filter(|&a| region.is_empty() || a == region).map(String::from));
                     }
-                } else if let Some((sample, _, prior)) = pending.take() {
+                } else if let Some((sample, started, at, prior)) = pending.take() {
                     let changed = if mode == MonitorMode::Visual && self.typed_console
                         && session.is_some() && changes.baseline.is_some()
                     {
@@ -559,6 +563,21 @@ impl Run<'_> {
                     // for areas relearned on the preceding observation.
                     if prior != covers {
                         detector.geometry_changed();
+                    }
+                    if location_questions {
+                        if let Some(session) = &session {
+                            // Answer only from a capture begun after the request and
+                            // checked against a subsequent safe, unchanged AX read.
+                            session.answer_location(started, |n| {
+                                (changed.is_empty() && n == changes.updates)
+                                    .then(|| detector.location(n)).flatten()
+                            });
+                            if let [area] = changed.as_slice() {
+                                if (region.is_empty() || region == *area) && changes.baseline.as_ref() == Some(&scene) {
+                                    detector.locate(original.0.bounds, &covers, area, changes.updates + 1, at);
+                                }
+                            }
+                        }
                     }
                     for area in changed {
                         if region.is_empty() || region == area {
@@ -604,9 +623,11 @@ impl Run<'_> {
                 }
                 if !published || tick || updated {
                     let visual_mode = mode.visual_description().filter(|_| self.typed_console);
-                    let revision = session.as_ref().and_then(|s| s.offer(&self.id, region, state, visual_mode, changes.layout));
+                    let revision = session.as_ref().and_then(|s| s.offer(
+                        &self.id, region, state, visual_mode, changes.layout, location_questions.then_some(changes.updates),
+                    ));
                     if !steerable || revision.is_some() {
-                        self.publish_scene(Some(&changes), follow, watch_time, revision);
+                        self.publish_scene(Some(&changes), follow, watch_time, revision.map(|r| (r, location_questions)));
                     }
                     last_tick = Some(remaining);
                     published = true;
@@ -621,7 +642,7 @@ impl Run<'_> {
                     }
                     detector = visual::Visual::default();
                     if quiet {
-                        if let Some((discarded, at, _)) = pending.take() {
+                        if let Some((discarded, _, at, _)) = pending.take() {
                             activity.relayout(discarded, at, Instant::now())?;
                         }
                         changes.baseline = None;
@@ -659,15 +680,15 @@ impl Run<'_> {
                     let pixels = device.visual_sample(&window)?;
                     let at = Instant::now();
                     ensure!(!quiet || at - started <= Duration::from_millis(750), "Visual capture delayed.");
-                    Ok::<_, anyhow::Error>((pixels, at))
+                    Ok::<_, anyhow::Error>((pixels, started, at))
                 })
                 .await?;
                 // A sample queued at expiry cannot be verified by a later read.
                 if Instant::now() >= deadline {
                     break;
                 }
-                let (pixels, at) = sample?;
-                pending = Some((pixels, at, covers));
+                let (pixels, started, at) = sample?;
+                pending = Some((pixels, started, at, covers));
                 self.check_drive_mode()?;
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                 let prefs = self.engine.prefs.read().unwrap();

@@ -20,6 +20,7 @@ const AREAS: [&str; 9] = [
 
 #[derive(Default)]
 pub(super) struct Visual {
+    location: Option<(usize, Instant, &'static str, &'static str)>,
     prior: [Appearance; 9],
     returned: [Option<usize>; 9],
     points: [Vec<u16>; 9],
@@ -208,9 +209,48 @@ impl Appearance {
 }
 
 impl Visual {
+    // Retain only a fixed description of a compact change in one quarter of
+    // one area. No sample coordinates or control labels enter the reply.
+    pub(super) fn locate(&mut self, window: Rect, covers: &[Cover], area: &'static str, number: usize, at: Instant) {
+        self.location = None;
+        let points = self.changed_points(area);
+        let half = TILE / 2;
+        let Some(&first) = points.first() else { return };
+        let x = first as usize % SIDE / half;
+        let y = first as usize / SIDE / half;
+        let mut rows = 0u32;
+        let mut cols = 0u32;
+        for &p in points {
+            let (i, j) = (p as usize % SIDE, p as usize / SIDE);
+            if i / half != x || j / half != y { return; }
+            rows |= 1 << (j % half);
+            cols |= 1 << (i % half);
+        }
+        let contiguous = |bits: u32| {
+            let span = 32 - bits.leading_zeros() - bits.trailing_zeros();
+            span >= 2 && span == bits.count_ones()
+        };
+        if !contiguous(rows) || !contiguous(cols) ||
+            points.len() * 4 < (rows.count_ones() * cols.count_ones()) as usize { return; }
+        let left = window.x + window.w * x as f64 / 6.;
+        let top = window.y + window.h * y as f64 / 6.;
+        if covers.iter().any(|c| c.role.is_none() &&
+            c.rect.x <= left + window.w / 6. && c.rect.x + c.rect.w >= left &&
+            c.rect.y <= top + window.h / 6. && c.rect.y + c.rect.h >= top) { return; }
+        let part = ["upper left", "upper right", "lower left", "lower right"][(y%2)*2 + x%2];
+        self.location = Some((number, at, area, part));
+    }
+
+    pub(super) fn location(&self, number: usize) -> Option<String> {
+        let (n, at, area, part) = self.location?;
+        (n == number && at.elapsed() < Duration::from_secs(60))
+            .then(|| format!("Change {n} was in the {part} quarter of the {area} area. No input sent."))
+    }
+
     // The final pair of reads cannot establish that the same controls were
     // present when we learned the baseline. Keep no history of old outlines.
     pub(super) fn geometry_changed(&mut self) {
+        self.location = None;
         self.prior = Default::default();
         self.returned = [None; 9];
         self.dirty = [true; 9];
@@ -242,6 +282,9 @@ impl Visual {
     fn observe_inner(&mut self, sample: Vec<u8>, first_change: bool, report: Option<(usize, &str)>) -> Result<Vec<&'static str>> {
         ensure!(sample.len() == SIDE * SIDE * 3, "Incomplete visual sample.");
         self.returned = [None; 9];
+        if self.location.is_some() && self.previous != sample {
+            self.location = None;
+        }
         let last = std::mem::replace(&mut self.previous, sample);
         if last.is_empty() {
             if first_change {
@@ -817,6 +860,49 @@ mod attribution_tests {
         });
         let points = (0..8).flat_map(|y| (0..8).map(move |x| y * 96 + x)).collect();
         (f, points)
+    }
+
+    #[test]
+    fn phase199_one_byte_of_noise_retires_the_location_without_reporting_a_change() {
+        let (f, points) = fixture();
+        let mut detector = Visual::default();
+        let mut sample = vec![0; SIDE * SIDE * 3];
+        detector.observe_report(sample.clone(), 1, "").unwrap();
+        detector.points[0] = points;
+        detector.locate(f.window.bounds, &[], "top left", 1, Instant::now());
+        assert!(detector.location(1).is_some());
+        sample[0] = 1;
+        assert!(detector.observe_report(sample, 2, "").unwrap().is_empty());
+        assert!(detector.location(1).is_none());
+    }
+
+    #[test]
+    fn phase199_location_requires_one_compact_safe_quarter_and_current_number() {
+        let (f, points) = fixture();
+        let window = f.window.bounds;
+        let mut detector = Visual::default();
+        let at = Instant::now();
+        detector.points[0] = points.clone();
+        detector.locate(window, &[], "top left", 2, at);
+        assert!(detector.location(2).unwrap().contains("upper left quarter"));
+        assert!(detector.location(1).is_none());
+        detector.geometry_changed();
+        assert!(detector.location(2).is_none());
+        detector.points[0] = points.clone();
+        detector.locate(window, &[], "top left", 2, at);
+        assert!(detector.location(2).is_none());
+        detector.dirty[0] = false;
+        detector.locate(window, &[], "top left", 2, at - Duration::from_secs(61));
+        assert!(detector.location(2).is_none());
+        let veto = Cover { role: None, rect: Rect { x: 8., y: 16., w: 5., h: 4. } };
+        detector.locate(window, &[veto], "top left", 2, at);
+        assert!(detector.location(2).is_none());
+        for invalid in [vec![], (0..16).collect(), vec![0, 1, 96, 97, 14*96+14, 15*96+15],
+                        (0..32).map(|p| p%2*96 + p/2 + 8).collect()] {
+            detector.points[0] = invalid;
+            detector.locate(window, &[], "top left", 2, at);
+            assert!(detector.location(2).is_none());
+        }
     }
 
     fn suffix(f: &Frame, points: &[u16]) -> Option<&'static str> {

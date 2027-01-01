@@ -884,6 +884,7 @@ function renderMonitor() {
 function monitorHelp(tracked) {
   const prompts = ['What changed?', 'What am I looking at?']
   if (tracked) prompts.push('What changed recently?')
+  if (main && activeMonitor()?.canLocateChange === true && localVoiceWatch()) prompts.push('Where did it change?')
   if (plan.watchSeconds()) prompts.push('How long is left?', 'What are you watching?')
   if (!$('#monitor-area').hidden) prompts.push('Watch the top right instead')
   return [...prompts, 'Stop'].join(' · ')
@@ -1438,6 +1439,8 @@ let draftWatch = null
 let draftTimeWatch = null
 let draftMonitor = null
 let draftArea = null
+let draftLocation = null
+let pendingLocation = null
 function layoutQuestion(goal) {
   return /^what (?:disappeared|was replaced|came back)[?.!]*$/i.test(goal)
 }
@@ -1581,6 +1584,10 @@ function trackWatchDraft(event) {
   else if (!draftArea || (areaWatch && draftArea.scope === areaWatch.scope && draftArea.retired === areaWatch.retired)) draftArea = areaWatch
   if (!/^(?:how|what|where)\b/i.test(goal)) draftTimeWatch = null
   else draftTimeWatch ??= activeWatch()
+  if (!goal || !draftMonitor) draftLocation = null
+  if (goal && main && plan.monitorId()) {
+    draftLocation = draftLocation ? { ...draftLocation } : { watch: areaWatch, latest: activeMonitor()?.lastChange }
+  }
   if (!goal) draftMonitor = null
   else draftMonitor ??= plan.monitorId()
   if (!/^(?:watch (?:for|the) |skip step\b|(?:pause|resume) the guide)/i.test(goal)) draftWatch = null
@@ -1592,6 +1599,51 @@ async function submitComposer() {
   const goal = draft.trim()
   if (main && goal && (controlDraft || (consoleTask && !plan.monitorId() && !plan.watchId()))) {
     return submitControl(input, draft)
+  }
+  if (/^(?:where did (?:it|that) change|show me where)[?.!]*$/i.test(goal) && (draftMonitor || plan.monitorId())) {
+    const watch = main && localVoiceWatch()
+    const bound = draftLocation
+    const monitor = activeMonitor()
+    const latest = monitor?.lastChange
+    const change = Number(/^Change (\d+)\./.exec(latest)?.[1])
+    const retype = 'The watch changed. Clear the question and retype it for the latest change.'
+    if (monitor?.watchMode && (monitor.watchMode !== 'Visual changes' || monitor.canLocateChange !== true)) {
+      notify('This watch cannot locate changes. Start a local visual watch on the current window.')
+      return
+    }
+    if (!watch || !change || !monitor?.watchMode) {
+      notify('Wait for a stable visual change, then clear the question and retype it in the local console.')
+      return
+    }
+    if (draftMonitor !== watch.id || bound?.watch !== watch || bound.latest !== latest) {
+      notify(retype)
+      return
+    }
+    const settings = state.settings_id
+    const current = () => localVoiceWatch() === watch && settings === state.settings_id &&
+      input.value === draft && draftLocation === bound && activeMonitor()?.canLocateChange === true
+    if (pendingLocation === bound) return
+    pendingLocation = bound
+    let reply
+    try {
+      reply = await send('watch_location', { id: watch.id, revision: watch.revision, settings, change })
+    } catch {
+      if (current()) notify(activeMonitor()?.lastChange !== latest ? retype :
+        'I could not recheck that change. Clear the question and retype it to try again.', true)
+      return
+    } finally {
+      if (pendingLocation === bound) pendingLocation = null
+    }
+    if (!current()) return
+    if (activeMonitor()?.lastChange !== latest) {
+      notify(retype)
+      return
+    }
+    notify(reply.answer)
+    input.value = ''
+    draftLocation = draftMonitor = draftWatch = null
+    fitDraft()
+    return
   }
   if (layoutQuestion(goal) && (draftMonitor || plan.monitorId())) {
     const watch = main && localVoiceWatch()

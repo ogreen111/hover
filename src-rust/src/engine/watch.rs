@@ -416,7 +416,15 @@ impl LayoutReport {
     }
 }
 
+struct LocationQuestion {
+    number: usize,
+    asked: Instant,
+    reply: oneshot::Sender<Option<String>>,
+}
+
 pub(super) struct AreaOffer {
+    question: Option<LocationQuestion>,
+    latest: Option<usize>,
     ticket: u64,
     id: String,
     generation: u64,
@@ -451,15 +459,7 @@ impl Runtime {
         self.queue_monitor_change(id, revision, MonitorChange::State(target))
     }
 
-    // A reviewed console transcript can address only the offer captured before recording.
-    // Never submit it as a new task, even if the watch ended during transcription.
-    pub fn local_voice_watch(
-        &self,
-        id: &str,
-        revision: &str,
-        settings: &str,
-        goal: &str,
-    ) -> Result<Value> {
+    fn local_watch_access(&self, settings: &str) -> Result<bool> {
         let prefs = self.preferences();
         let grants = self.device.permissions();
         ensure!(
@@ -473,6 +473,39 @@ impl Runtime {
                 && grants.monitor,
             "Use Device only and Safety with screen access on this Mac."
         );
+        Ok(prefs.pixels && grants.capture)
+    }
+
+    pub async fn watch_location(&self, id: &str, revision: &str, settings: &str, number: usize) -> Result<Value> {
+        ensure!(self.local_watch_access(settings)?, "Visual watch access required.");
+        let (reply, rx) = oneshot::channel();
+        {
+            let mut slot = self.pending_area.lock().unwrap();
+            let offer = self.monitor_offer(&mut slot, id, revision, false)?;
+            ensure!(offer.latest == Some(number) && number > 0, "Choose the latest visual change.");
+            ensure!(offer.question.as_ref().is_none_or(|q| q.reply.is_closed()), "Already checking this change.");
+            offer.question = Some(LocationQuestion { number, asked: Instant::now(), reply });
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(3), rx).await
+            .context("Watch recheck timed out.")?.context("Watch changed or ended.")?;
+        ensure!(self.local_watch_access(settings)?, "Visual watch access required.");
+        let mut slot = self.pending_area.lock().unwrap();
+        let offer = self.monitor_offer(&mut slot, id, revision, false)?;
+        ensure!(offer.latest == Some(number), "The watch has changed.");
+        Ok(json!({"executed":false,"answer":answer.as_deref().unwrap_or(
+            "I could not verify one location for that change. No input sent.")}))
+    }
+
+    // A reviewed console transcript can address only the offer captured before recording.
+    // Never submit it as a new task, even if the watch ended during transcription.
+    pub fn local_voice_watch(
+        &self,
+        id: &str,
+        revision: &str,
+        settings: &str,
+        goal: &str,
+    ) -> Result<Value> {
+        let visual_access = self.local_watch_access(settings)?;
         ensure!(
             goal.len() <= 128
                 && !goal.contains(char::is_control)
@@ -488,7 +521,7 @@ impl Runtime {
         let offer = self.monitor_offer(&mut slot, id, revision, stop)?;
         let mode = match (offer.state, offer.visual_mode) {
             (Some(state), None) => state.description(),
-            (None, Some(mode)) if prefs.pixels && grants.capture => mode,
+            (None, Some(mode)) if visual_access => mode,
             (None, None) if offer.layout.is_some() => "Layout changes",
             _ => bail!("Use a verified state or visual watch."),
         };
@@ -630,6 +663,15 @@ impl<'a> Run<'a> {
 }
 
 impl AreaSession<'_> {
+    pub(super) fn answer_location(&self, started: Instant, answer: impl FnOnce(usize) -> Option<String>) {
+        let mut slot = self.engine.pending_area.lock().unwrap();
+        let Some(offer) = slot.as_mut().filter(|o| o.ticket == self.ticket &&
+            o.generation == self.generation && !o.updating && o.replacement.is_none()) else { return };
+        if let Some(q) = offer.question.take_if(|q| q.asked <= started) {
+            let _ = q.reply.send(answer(q.number));
+        }
+    }
+
     // A queued area change takes precedence over completing the watch.
     pub(super) fn suspend(&mut self) -> bool {
         let mut slot = self.engine.pending_area.lock().unwrap();
@@ -650,6 +692,7 @@ impl AreaSession<'_> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         let offer = slot.as_mut().filter(|o| o.ticket == self.ticket)?;
         let next = offer.replacement.take()?;
+        offer.question = None;
         // Keep a Stop-only binding until two fresh readings verify the change.
         offer.updating = true;
         self.generation += 1;
@@ -663,6 +706,7 @@ impl AreaSession<'_> {
         state: Option<Condition>,
         visual_mode: Option<&'static str>,
         layout: Option<LayoutReport>,
+        latest: Option<usize>,
     ) -> Option<String> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         if !self.engine.lock.live(self.ticket) || Instant::now() >= self.deadline {
@@ -670,6 +714,7 @@ impl AreaSession<'_> {
         }
         if let Some(current) = slot.as_mut().filter(|o| o.ticket == self.ticket && !o.updating) {
             current.layout = layout;
+            current.latest = latest;
             return current
                 .replacement
                 .is_none()
@@ -677,6 +722,8 @@ impl AreaSession<'_> {
         }
         let revision = format!("{}-{}", self.ticket, self.generation);
         *slot = Some(AreaOffer {
+            question: None,
+            latest,
             ticket: self.ticket,
             id: id.to_owned(),
             generation: self.generation,
@@ -693,6 +740,32 @@ impl AreaSession<'_> {
 }
 
 #[test]
+fn phase199_location_requires_a_later_capture_and_yields_to_area_replacement() {
+    let (rt, _dir) = local_no_screen_runtime();
+    let ticket = rt.lock.begin().unwrap();
+    let mut session = AreaSession {
+        engine: &rt, ticket, generation: 0, deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let rev = session.offer("id", "", None, Some("Visual changes"), None, Some(2)).unwrap();
+    let asked = Instant::now();
+    let (reply, mut rx) = oneshot::channel();
+    rt.pending_area.lock().unwrap().as_mut().unwrap().question =
+        Some(LocationQuestion { number: 2, asked, reply });
+    session.answer_location(asked - Duration::from_millis(1), |_| panic!("old capture"));
+    assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    rt.steer_visual_area("id", &rev, "center").unwrap();
+    session.answer_location(Instant::now(), |_| panic!("replacement waiting"));
+    assert!(matches!(session.take(), Some(MonitorChange::Area("center"))));
+    assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, false).is_err());
+    let fresh = session.offer("id", "center", None, Some("Visual changes"), None, Some(2)).unwrap();
+    assert_ne!(fresh, rev);
+    assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, false).is_err());
+    rt.pending_area.lock().unwrap().as_mut().unwrap().deadline = Instant::now();
+    assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &fresh, false).is_err());
+}
+
+#[test]
 fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
     let (rt, _dir) = local_no_screen_runtime();
     let ticket = rt.lock.begin().unwrap();
@@ -702,7 +775,7 @@ fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
         generation: 0,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
-    let rev = session.offer("id", "", None, Some("Quiet"), None).unwrap();
+    let rev = session.offer("id", "", None, Some("Quiet"), None, None).unwrap();
     rt.steer_visual_area("id", &rev, "center").unwrap();
     assert!(session.take().is_some());
     assert!(session.take().is_none());
@@ -723,7 +796,7 @@ fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
         generation: 0,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
-    next.offer("id", "", None, Some("Quiet"), None).unwrap();
+    next.offer("id", "", None, Some("Quiet"), None, None).unwrap();
     assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, true).is_err());
     assert!(rt.lock.live(next.ticket));
     rt.lock.finish(next.ticket);

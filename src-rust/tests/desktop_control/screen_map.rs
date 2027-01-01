@@ -7928,3 +7928,75 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
     }
     Ok(())
 }
+
+async fn location_question(case: &str) {
+    let mut frame = scene("Fixture", &[("AXButton", "PrivateDraft", 0., 0.)]);
+    frame.targets[0].rect.h = 80.;
+    frame.targets[0].editable = case == "editable";
+    let d = marker_driver(frame);
+    queue_button_change(&d);
+    if case == "multiple" {
+        for sample in d.visual_samples.lock().unwrap().iter_mut().skip(2) {
+            for row in 0..8 {
+                sample[row*288+120..row*288+138].fill(200);
+            }
+        }
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    watch_voice_settings(&rt);
+    rt.prefs.write().unwrap().pixels = true;
+    let settings = reflexdesk::model::signature(rt.preferences());
+    let ask = async {
+        let update = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some((_, v)) = events.lock().unwrap().iter().find(|(_, v)|
+                    v["lastChange"].as_str().is_some_and(|s| s.starts_with("Change 1."))) {
+                    break v.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(update["canLocateChange"], true);
+        let rev = update["areaRevision"].as_str().unwrap();
+        assert!(rt.watch_location("other", rev, &settings, 1).await.is_err());
+        assert!(rt.watch_location("watch", "0-0", &settings, 1).await.is_err());
+        assert!(rt.watch_location("watch", rev, "stale", 1).await.is_err());
+        assert!(rt.watch_location("watch", rev, &settings, 2).await.is_err());
+        if case == "newer" {
+            for sample in d.visual_samples.lock().unwrap().iter_mut() { sample.fill(0); }
+        }
+        let before = d.visual_samples.lock().unwrap().len();
+        let reply = rt.watch_location("watch", rev, &settings, 1).await.unwrap();
+        assert!(d.visual_samples.lock().unwrap().len() < before);
+        assert_eq!(reply["executed"], false);
+        assert_eq!(reply["answer"], if case == "compact" {
+            "Change 1 was in the upper left quarter of the top left area. No input sent."
+        } else {
+            "I could not verify one location for that change. No input sent."
+        }, "{case}");
+        rt.stop();
+        assert!(rt.watch_location("watch", rev, &settings, 1).await.is_err());
+    };
+    let (result, ()) = tokio::join!(rt.run("watch".into(), VISUAL_WATCH.into(), Origin::Local), ask);
+    assert!(result.is_err());
+    assert_marker_privacy(&d, &brain, &events);
+    for (kind, payload) in events.lock().unwrap().iter() {
+        assert!(!matches!(kind.as_str(), "watch_point" | "icon_point"));
+        assert!(!payload.to_string().contains("quarter"));
+        if kind == "plan_progress" { assert!(!payload.to_string().contains("\"rect\"")); }
+    }
+    assert!(d.no_input(if case == "compact" { "observed" } else { "withheld" }));
+}
+
+#[tokio::test]
+async fn window_monitor_phase199_location_answers_after_a_fresh_read() {
+    location_question("compact").await;
+}
+
+#[tokio::test]
+async fn window_monitor_phase199_location_withholds_ambiguous_sensitive_and_stale_changes() {
+    for case in ["multiple", "editable", "newer"] {
+        location_question(case).await;
+    }
+}

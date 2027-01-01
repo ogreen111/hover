@@ -2432,3 +2432,123 @@ test('phase198 Find accepts only explicit corrections and never borrows a planne
   await stale.submitComposer()
   assert.deepEqual(stale.calls, [])
 })
+
+test('phase199 location questions require the original visual revision and latest change', async t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true, pixels: true } })
+  const offer = { ...verified, canLocateChange: true, watchMode: 'Visual changes', lastChange: 'Change 3. Visual change in top left.' }
+  ui.updatePlan('plan_progress', offer)
+  const notices = []
+  ui.notify = text => notices.push(text)
+  ui.send = (op, data) => {
+    ui.calls.push([op, { ...data }])
+    return { answer: 'Local area reply' }
+  }
+  assert.match(ui.monitorHelp(true), /Where did it change/)
+  ui.type('Where did it change?')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['watch_location', { id: 'a', revision: offer.areaRevision, settings: 'device', change: 3 }]])
+  assert.equal(notices.at(-1), 'Local area reply')
+  assert.equal(ui.input.value, '')
+  ui.type('Show me where')
+  const pending = ui.submitComposer()
+  ui.updatePlan('plan_progress', { ...offer, lastChange: 'Change 4. Visual change in center.' })
+  await pending
+  assert.equal(notices.length, 2)
+  assert.match(notices.at(-1), /Clear the question and retype/)
+  assert.equal(ui.input.value, 'Show me where')
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, 2)
+  assert.match(notices.at(-1), /Clear the question and retype/)
+  ui.type('')
+  ui.type('Show me where')
+  await ui.submitComposer()
+  assert.equal(ui.calls.at(-1)[1].change, 4)
+  const sent = ui.calls.length
+  const send = ui.send
+  ui.send = async () => { throw Error('Old watch') }
+  ui.type('Where did it change?')
+  await ui.submitComposer()
+  assert.match(notices.at(-1), /Clear the question and retype/)
+  assert.equal(ui.input.value, 'Where did it change?')
+  ui.send = send
+  ui.type('')
+  ui.type('Where did that change?')
+  ui.updatePlan('plan_progress', { ...offer, areaRevision: 'fresh' })
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, sent)
+  ui.type('')
+  ui.updatePlan('plan_progress', { ...offer, visual: false, layout: true, watchMode: 'Layout changes', areaRevision: 'layout' })
+  ui.type('Show me where')
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, sent)
+  assert.equal(notices.at(-1), 'This watch cannot locate changes. Start a local visual watch on the current window.')
+})
+
+test('phase199 launched watches omit location help and late replies cannot reach a replacement', async t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true, pixels: true } })
+  const offer = { ...verified, watchMode: 'Visual changes', lastChange: 'Change 1. Visual change in center.' }
+  ui.updatePlan('plan_progress', offer)
+  assert.doesNotMatch(ui.monitorHelp(true), /Where did it change/)
+  const notices = []
+  ui.notify = text => notices.push(text)
+  ui.type('Where did it change?')
+  await ui.submitComposer()
+  assert.equal(notices.pop(), 'This watch cannot locate changes. Start a local visual watch on the current window.')
+  ui.type('')
+  ui.updatePlan('plan_progress', { ...offer, canLocateChange: true, areaRevision: 'eligible', lastChange: 'No verified changes yet.' })
+  ui.type('Where did it change?')
+  await ui.submitComposer()
+  assert.match(notices.pop(), /Wait for a stable visual change/)
+  assert.deepEqual(ui.calls, [])
+  for (const failure of [false, true]) {
+    ui.type('')
+    ui.updatePlan('plan_progress', { ...offer, canLocateChange: true, areaRevision: 'watch' + failure })
+    ui.type('Show me where')
+    let finish
+    ui.send = () => new Promise((resolve, reject) => {
+      finish = () => failure ? reject(Error('Old watch')) : resolve({ answer: 'Old location' })
+    })
+    const pending = ui.submitComposer()
+    ui.updatePlan('plan_progress', { ...offer, canLocateChange: true, areaRevision: 'replacement' + failure })
+    finish()
+    await pending
+    assert.equal(ui.input.value, 'Show me where')
+    assert.deepEqual(notices, [])
+  }
+})
+
+test('phase199 rechecking waits and duplicate Enter sends one question until the reply settles', async t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true, pixels: true } })
+  const notices = []
+  ui.notify = text => notices.push(text)
+  ui.updatePlan('plan_progress', { ...visual, watchMode: undefined, areaRevision: undefined })
+  ui.type('Where did it change?')
+  await ui.submitComposer()
+  assert.match(notices.pop(), /Wait for a stable visual change/)
+  assert.deepEqual(ui.calls, [])
+  ui.type('')
+  ui.updatePlan('plan_progress', { ...verified, watchMode: 'Visual changes', canLocateChange: true, lastChange: 'Change 1. Visual change in center.' })
+  ui.type('Show me where')
+  let reject
+  ui.send = op => {
+    ui.calls.push(op)
+    return new Promise((_, fail) => { reject = fail })
+  }
+  const first = ui.submitComposer()
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, ['watch_location'])
+  assert.deepEqual(notices, [])
+  reject(Error('Timed out'))
+  await first
+  assert.match(notices.pop(), /Clear the question and retype/)
+  ui.send = op => { ui.calls.push(op); return { answer: 'Current location' } }
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, ['watch_location', 'watch_location'])
+  assert.equal(notices.pop(), 'Current location')
+})
