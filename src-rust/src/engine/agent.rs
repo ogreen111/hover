@@ -1577,14 +1577,29 @@ impl Run<'_> {
         let Some(pin) = &self.peer else {
             return condition.seen(source);
         };
+        ensure!(source.window == pin.source, "Reviewed windows changed.");
+        condition.peer_seen(&self.read_peer(pin).await?, settling)
+    }
+
+    async fn read_peer(&self, pin: &Peer) -> Result<Frame> {
         let start = Instant::now();
         self.check_peer(pin)?;
-        ensure!(source.window == pin.source, "Reviewed windows changed.");
         let dev = self.engine.device.clone();
         let window = pin.other.clone();
-        let mut frame = tokio::task::spawn_blocking(move || dev.observe_peer_window(&window))
-            .await?
-            .map_err(|_| anyhow::anyhow!("Peer unavailable."))?;
+        let lock = self.engine.lock.clone();
+        let ticket = self.ticket;
+        let seq = pin.sequence;
+        let front = (pin.source.pid, pin.source.id);
+        let mut frame = tokio::task::spawn_blocking(move || {
+            ensure!(
+                dev.drive_ready() && dev.observe_front_window() == Some(front)
+                    && lock.live(ticket) && lock.sequence() == seq,
+                "Peer check interrupted."
+            );
+            dev.observe_peer_window(&window)
+        })
+        .await?
+        .map_err(|_| anyhow::anyhow!("Peer unavailable."))?;
         self.check_peer(pin)?;
         ensure!(frame.window == pin.other, "Reviewed windows changed.");
         ensure!(
@@ -1595,7 +1610,44 @@ impl Run<'_> {
         let frame = self.engine.check_observation(frame, start)?;
         ensure!(guard::injection_region(&frame).is_none(), "Unsafe peer.");
         self.safe_finish_frame(&frame)?;
-        condition.peer_seen(&frame, settling)
+        Ok(frame)
+    }
+
+    pub(super) async fn reviewed_route_peer(
+        &self,
+        c: &Session<'_>,
+        name: &str,
+        source: &str,
+        other: &str,
+        sequence: &mut u64,
+    ) -> Result<Option<Frame>> {
+        let Ok(mut pin) = self.peer_windows(name) else {
+            return Ok(None);
+        };
+        if pin.sequence != *sequence || pin.prefs != *c.p || !self.engine.device.drive_ready()
+            || signature(&pin.source) != source || signature(&pin.other) != other
+            || self.confirmed_window.as_ref().is_some_and(|w| (w.pid, w.id) != (pin.source.pid, pin.source.id))
+        {
+            return Ok(None);
+        }
+        self.review(Review {
+            nonce: Uuid::new_v4().to_string(),
+            req_id: self.id.clone(),
+            label: "Allow one local recheck?".into(),
+            context: format!("{} and {}", pin.source.app, name),
+            reason: format!("Read {name} once in the background to recheck its destination."),
+            details: "Local Accessibility text only. No clicks or switching apps.".into(),
+            probability: 1.,
+            rect: Rect::default(),
+            expires: review_expiry(),
+        }).await?;
+        *sequence = sequence.wrapping_add(2);
+        pin.sequence = *sequence;
+        let start = Instant::now();
+        let frame = self.read_peer(&pin).await.ok();
+        ensure!(self.engine.lock.live(self.ticket) && self.engine.lock.sequence() == *sequence,
+            "Peer check interrupted.");
+        Ok(frame.filter(|_| self.engine.device.drive_ready() && start.elapsed() <= Duration::from_millis(300)))
     }
 
     fn check_continuation(&self) -> Result<()> {

@@ -1177,3 +1177,11 @@ During a typed **Navigate across apps** search in Mac Safety mode, Hover can off
 Leave Safari in front and type **Skip Safari** within 45 seconds. Hover leaves the page alone, records the skip separately from completed destinations and asks before opening each remaining app. The original five-click limit still applies.
 
 This offer only accepts a skip. Looking for a different target requires a fresh request. Stop, a focus change or a failed correction ends the offer. Hover cannot offer this skip after a click in Safari, during a role-specific search, in Device only mode or when the window keeps changing.
+
+### Phase 167 — Recheck earlier destinations
+
+In Mac Safety mode with Device only and the local planner enabled, type **Navigate across apps and recheck: find Search in Notes then find Today in Calendar**. Use two to four different native apps. Ordinary routes keep their original behavior.
+
+After finding the last destination, Hover asks separately before reading each eligible earlier window once through Accessibility. Rechecks never switch apps, click, capture images or use a provider. Cancel to stop. Each earlier app needs one visible window that still matches the original window. The last destination is checked on arrival only.
+
+The receipt lists earlier apps in route order. **Held** means the indexed view stayed identical and the control was unique. **Changed** includes a missing, moved or duplicated control and other content changes. **Unavailable** means Hover lacked safe evidence, including a restricted or incomplete view or a read taking longer than 300 ms. Only a full set of held results verifies the route. Checks happen in sequence, so an app can still change after its check. Voice, browsers, skip and recovery are outside this mode.

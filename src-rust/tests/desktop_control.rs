@@ -106,6 +106,8 @@ struct ControlledDriver {
     platform: &'static str,
     observe_queue: Mutex<VecDeque<Result<Frame>>>,
     steady_frame: Mutex<Frame>,
+    peers: Mutex<Vec<Frame>>,
+    peer_reads: AtomicUsize,
     focus_queue: Mutex<VecDeque<Result<()>>>,
     launch_queue: Mutex<VecDeque<LaunchInfo>>,
     dispatched: Mutex<Vec<Action>>,
@@ -139,6 +141,8 @@ impl ControlledDriver {
             platform,
             observe_queue: Mutex::new(VecDeque::new()),
             steady_frame: Mutex::new(frame),
+            peers: Mutex::new(Vec::new()),
+            peer_reads: AtomicUsize::new(0),
             focus_queue: Mutex::new(VecDeque::new()),
             launch_queue: Mutex::new(VecDeque::new()),
             dispatched: Mutex::new(Vec::new()),
@@ -198,6 +202,17 @@ impl DesktopDriver for ControlledDriver {
     }
     fn textedit_stopped(&self) -> bool {
         self.textedit_stopped
+    }
+    fn accessibility_windows(&self) -> Result<Vec<reflexdesk::platform::Display>> {
+        let peers = self.peers.lock().unwrap();
+        anyhow::ensure!(!peers.is_empty(), "No fixture peers");
+        let mut displays = self.displays(true)?;
+        displays[0].windows.extend(peers.iter().map(|f| f.window.clone()));
+        Ok(displays)
+    }
+    fn observe_peer_window(&self, window: &WindowInfo) -> Result<Frame> {
+        self.peer_reads.fetch_add(1, SeqCst);
+        Ok(self.peers.lock().unwrap().iter().find(|f| &f.window == window).unwrap().clone())
     }
     fn displays(&self, list_windows: bool) -> Result<Vec<reflexdesk::platform::Display>> {
         let windows = if list_windows {

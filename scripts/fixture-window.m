@@ -55,6 +55,8 @@ static void addIcons(NSView *view) {
 @interface Board : NSObject <NSApplicationDelegate>
 @property(strong) NSWindow *window;
 @property(assign) BOOL icons;
+@property(assign) double driftDelay;
+@property(strong) NSButton *downloads;
 @property(copy) NSString *signalPath;
 @property(assign) BOOL peer;
 @property(assign) BOOL chain;
@@ -65,6 +67,27 @@ static void addIcons(NSView *view) {
 @end
 
 @implementation Board
+- (void)addButtons:(NSView *)root {
+    NSArray<NSString *> *titles = @[ self.driftDelay > 0 ? @"Downloads" : @"Refresh", @"Export", @"Archive", @"Preview" ];
+    for (NSUInteger i = 0; !self.chain && !self.signalPath && !self.icons && i < titles.count; i++) {
+        NSButton *button = [NSButton buttonWithTitle:titles[i] target:self action:@selector(press:)];
+        if (i == 0 && self.driftDelay > 0) self.downloads = button;
+        button.frame = NSMakeRect(40 + i * 170, 90, 140, 36);
+        [root addSubview:button];
+    }
+}
+- (void)applicationDidResignActive:(NSNotification *)notification {
+    if (!self.downloads) return;
+    NSButton *button = self.downloads;
+    self.downloads = nil;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.driftDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [button removeFromSuperview];
+        puts("{\"drift\":true}");
+        fflush(stdout);
+    });
+}
+
 - (void)addSyncControls:(NSView *)root {
     if (self.peer) {
         self.status = [NSTextField labelWithString:@"Waiting"];
@@ -143,12 +166,7 @@ static void addIcons(NSView *view) {
     }
     if (self.chain) [self addChainControls:self.window.contentView];
     if (self.icons) addIcons(self.window.contentView);
-    NSArray<NSString *> *titles = @[ @"Refresh", @"Export", @"Archive", @"Preview" ];
-    for (NSUInteger i = 0; !self.chain && !self.signalPath && !self.icons && i < titles.count; i++) {
-        NSButton *button = [NSButton buttonWithTitle:titles[i] target:self action:@selector(press:)];
-        button.frame = NSMakeRect(40 + i * 170, 90, 140, 36);
-        [self.window.contentView addSubview:button];
-    }
+    [self addButtons:self.window.contentView];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -171,6 +189,26 @@ int main(int argc, const char *argv[]) {
                 access(board.signalPath.fileSystemRepresentation, F_OK) == 0) return 2;
             board.peer = !strcmp(argv[1], "--peer");
         }
+        if (argc >= 2 && !strcmp(argv[1], "--drift-on-blur")) {
+            if (argc != 3) return 2;
+            char *end;
+            double seconds = strtod(argv[2], &end);
+            if (*end || !isfinite(seconds) || seconds <= 0 || seconds > 60) return 2;
+            board.driftDelay = seconds;
+        }
+#ifdef HOVER_TEST_DRIFT
+        // Exercise the real argument parser, controls and delegate without opening a window.
+        NSView *root = [NSView new];
+        [board addButtons:root];
+        NSButton *button = board.downloads;
+        if (![button.title isEqualToString:@"Downloads"] || root.subviews.count != 4) return 1;
+        NSNotification *blur = [NSNotification notificationWithName:NSApplicationDidResignActiveNotification object:app];
+        [board applicationDidResignActive:blur];
+        [board applicationDidResignActive:blur];
+        if (!button.superview) return 1;
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+        return button.superview || root.subviews.count != 3;
+#endif
         board.chain = argc == 2 && strcmp(argv[1], "--chain") == 0;
         board.icons = argc == 2 && strcmp(argv[1], "--icons") == 0;
         if (argc >= 6 && (strcmp(argv[1], "--overlay=passthrough") == 0 ||

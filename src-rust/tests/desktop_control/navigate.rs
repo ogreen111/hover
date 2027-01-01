@@ -5657,3 +5657,199 @@ async fn expired_loading_skip_cannot_launch_calendar() {
     assert!(rt.card().is_none() && d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+const LOCAL_PAIR: &str = "Navigate across apps: find Search in Notes then find Today in Calendar";
+
+fn local_pair_driver() -> Arc<ControlledDriver> {
+    let mut calendar = app_view("Calendar", &["Today"]);
+    calendar.window = sample_window("Calendar", "Calendar fixture", 60, 600);
+    let d = ControlledDriver::new("macos", calendar);
+    queue_notes(&d);
+    d.front_queue.lock().unwrap().extend([(50,500); 2]);
+    *d.front.lock().unwrap() = Some((60,600));
+    d
+}
+
+fn device_only_route(rt: &Runtime) {
+    let mut p = rt.prefs.write().unwrap();
+    p.local_only = true;
+    p.vessel = Vessel::Local;
+    p.voice = reflexdesk::settings::Speech::Text;
+    p.reflex = false;
+    p.embedding = false;
+    p.workspace = false;
+    p.validate().unwrap();
+}
+
+#[tokio::test]
+async fn phase167_existing_device_only_route_stays_foreground_only() {
+    let d = local_pair_driver();
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    device_only_route(&rt);
+    let value = rt.run("pair".into(), LOCAL_PAIR.into(), Origin::Local).await.unwrap();
+    assert_eq!(value["appsCompleted"], 2);
+    assert!(value["finalCheck"].is_null());
+    assert_eq!(d.peer_reads.load(SeqCst), 0);
+    assert_eq!(d.launches(), ["Notes", "Calendar"]);
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+const RECHECK_PAIR: &str = "Navigate across apps and recheck: find Search in Notes then find Today in Calendar";
+
+#[tokio::test]
+async fn phase167_reviewed_recheck_is_read_only_and_fails_closed() {
+    for case in ["held", "drift", "restricted", "duplicate", "missing", "deny", "stop", "focus", "settings", "permission"] {
+        let d = local_pair_driver();
+        let mut notes = app_view("Notes", &["Search"]);
+        match case {
+            "drift" => notes.targets[0].rect.x += 1.,
+            "restricted" => notes.restricted = true,
+            "duplicate" => d.peers.lock().unwrap().push(notes.clone()),
+            _ => {}
+        }
+        if case != "missing" { d.peers.lock().unwrap().push(notes); }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        let mut approved = None;
+        let value = tokio::select! {
+            r = rt.run("pair".into(), RECHECK_PAIR.into(), Origin::Local) => r,
+            _ = async {
+                for _ in 0..500 {
+                    if let Some(card) = rt.card() {
+                        assert!(approved.is_none());
+                        assert_eq!(card.context, "Calendar and Notes");
+                        assert!(!card.reason.contains("Search"));
+                        assert_eq!(d.peer_reads.load(SeqCst), 0);
+                        match case {
+                            "focus" => *d.front.lock().unwrap() = Some((51,501)),
+                            "settings" => rt.prefs.write().unwrap().local_only = false,
+                            "permission" => d.ax_revoked.store(true, SeqCst),
+                            _ => {}
+                        }
+                        approved = Some(std::time::Instant::now());
+                        if case == "stop" { rt.stop(); } else { rt.respond(&card.nonce, case != "deny").unwrap(); }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => panic!("route stalled"),
+        };
+        assert_eq!(d.launches(), ["Notes", "Calendar"], "{case}: {value:?}");
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        assert_eq!(d.pixel_reads.load(SeqCst), 0);
+        assert_eq!(approved.is_some(), !matches!(case, "missing" | "duplicate"), "{case}: {value:?}");
+        assert_eq!(d.peer_reads.load(SeqCst), usize::from(matches!(case, "held" | "drift" | "restricted")), "{case}");
+        if matches!(case, "deny" | "stop") { assert!(value.is_err()); continue; }
+        let v = value.unwrap();
+        let expected = match case { "held" => "held", "drift" => "changed", _ => "unavailable" };
+        assert_eq!(v["finalCheck"], serde_json::json!([expected]), "{case}: {v}");
+        assert_eq!(v["verified"], case == "held");
+        assert!(!v.to_string().contains("Search") && !v.to_string().contains("Workspace"));
+        if let Some(start) = approved { eprintln!("phase167 {case} {:?}", start.elapsed()); }
+    }
+}
+
+#[tokio::test]
+async fn phase167_recheck_requires_typed_device_only_native_apps() {
+    for (local, origin, goal) in [
+        (false, Origin::Local, RECHECK_PAIR),
+        (true, Origin::Voice, RECHECK_PAIR),
+        (true, Origin::Local, "Navigate across apps and recheck: find Search in Notes then find Downloads in Safari"),
+    ] {
+        let d = local_pair_driver();
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        if local { device_only_route(&rt); }
+        assert!(rt.run("blocked".into(), goal.into(), origin).await.is_err());
+        assert!(rt.card().is_none() && d.launches().is_empty() && d.actions().is_empty());
+        assert_eq!(d.peer_reads.load(SeqCst), 0);
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase167_four_apps_require_three_separate_reviews_in_order() {
+    let d = local_pair_driver();
+    let mut finder = app_view("Finder", &["Downloads"]);
+    finder.window = sample_window("Finder", "Fixture", 70, 700);
+    let mut music = app_view("Music", &["Library"]);
+    music.window = sample_window("Music", "Fixture", 80, 800);
+    queue_visit(&d, finder.clone());
+    queue_visit(&d, music.clone());
+    d.front_queue.lock().unwrap().extend([(70,700),(70,700),(80,800),(80,800)]);
+    finder.targets.clear();
+    d.peers.lock().unwrap().extend([app_view("Notes", &["Search"]), finder, music]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    device_only_route(&rt);
+    let goal = "Navigate across apps and recheck: find Search in Notes then find Downloads in Finder then find Library in Music then find Today in Calendar";
+    let mut reviews = 0;
+    let value = tokio::select! {
+        r = rt.run("four".into(), goal.into(), Origin::Local) => r.unwrap(),
+        _ = async {
+            for _ in 0..500 {
+                if let Some(card) = rt.card() {
+                    assert_eq!(card.context, format!("Calendar and {}", ["Notes","Finder","Music"][reviews]));
+                    assert_eq!(d.peer_reads.load(SeqCst), reviews);
+                    rt.respond(&card.nonce, true).unwrap();
+                    reviews += 1;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        } => panic!("route stalled"),
+    };
+    assert_eq!(reviews, 3);
+    assert_eq!(d.peer_reads.load(SeqCst), 3);
+    assert_eq!(value["finalCheck"], serde_json::json!(["held","changed","held"]));
+    assert_eq!(value["verified"], false);
+    assert_eq!(d.launches(), ["Notes","Finder","Music","Calendar"]);
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase167_standard_arrival_and_text_only_peer_compare_equivalent_ax_content() {
+    for case in ["unchanged", "text", "moved"] {
+        let d = local_pair_driver();
+        let mut peer = app_view("Notes", &["Search"]);
+        peer.spans.push(Span {
+            text: "Nearby fixture".into(),
+            rect: Rect { x: 165., y: 42., w: 90., h: 16. },
+        });
+        // Standard scans run grid and annotate even without pixels. Peer scans skip both.
+        let mut arrival = peer.clone();
+        assert!(arrival.jpeg.is_empty());
+        reflexdesk::platform::grid(&mut arrival);
+        reflexdesk::platform::annotate(&mut arrival);
+        arrival.index().unwrap();
+        assert_eq!(arrival.targets[0].context, "Nearby fixture");
+        assert!(peer.targets[0].context.is_empty());
+        assert_ne!(arrival.identity(), peer.identity());
+        *d.observe_queue.lock().unwrap() = VecDeque::from([Ok(arrival.clone()), Ok(arrival)]);
+        match case {
+            "text" => peer.spans[0].text = "Updated fixture".into(),
+            "moved" => peer.targets[0].rect.x += 1.,
+            _ => {}
+        }
+        d.peers.lock().unwrap().push(peer);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        let (value, ()) = tokio::join!(rt.run("pair".into(), RECHECK_PAIR.into(), Origin::Local), async {
+            let card = pending_review(&rt).await;
+            rt.respond(&card.nonce, true).unwrap();
+        });
+        let v = value.unwrap();
+        assert_eq!(v["verified"], case == "unchanged", "{case}: {v}");
+        assert_eq!(v["finalCheck"][0], if case == "unchanged" { "held" } else { "changed" });
+        assert!(v["answer"].as_str().unwrap().contains("1. top left. 2. top left."));
+        assert!(!v.to_string().contains("Nearby fixture"));
+        assert_eq!(d.peer_reads.load(SeqCst), 1);
+        assert_eq!(d.pixel_reads.load(SeqCst), 0);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

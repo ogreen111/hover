@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run only the in-process listener fixture. No permission dialogs or desktop input.
+# Run the in-process listener and offscreen blur fixtures. No permission dialogs or desktop input.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 stage=$(mktemp -d "${TMPDIR:-/tmp}/hover-listener.XXXXXXXX")
@@ -12,3 +12,7 @@ done
 /usr/bin/clang -fobjc-arc -fblocks -Wall -Wextra -Werror -Wno-deprecated-declarations \
   -mmacosx-version-min=14 "${frameworks[@]}" scripts/input-monitor-test.m -o "$stage/test"
 "$stage/test"
+/usr/bin/clang -fobjc-arc -framework Cocoa -DHOVER_TEST_DRIFT scripts/fixture-window.m -o "$stage/test"
+drift=$("$stage/test" --drift-on-blur 0.03)
+test "$drift" = '{"drift":true}'
+echo "Offscreen blur removed Downloads once."

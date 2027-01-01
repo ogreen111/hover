@@ -17,6 +17,7 @@ pub(in crate::engine) struct Route {
     app: Option<&'static str>,
     verb: Verb,
     pub(super) adaptive: bool,
+    recheck: bool,
     destination: String,
     via: Vec<String>,
     region: Option<String>,
@@ -638,6 +639,18 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             if text.contains(char::is_control) || !rest.starts_with([' ', ':']) {
                 return Some(invalid);
             }
+            if let Some(legs) = rest.strip_prefix(" and recheck:") {
+                let Some(Task::Navigate(mut routes)) = across(legs.trim()) else {
+                    return Some(invalid);
+                };
+                for route in &mut routes {
+                    if route.role.is_some() || route.app.is_none_or(navigation::is_browser) {
+                        return Some(Task::Invalid("Use native apps and plain control names for rechecks."));
+                    }
+                    route.recheck = true;
+                }
+                return Some(Task::Navigate(routes));
+            }
             return Some(across(rest.strip_prefix(':').unwrap_or(rest).trim()).unwrap_or(invalid));
         }
     }
@@ -792,6 +805,7 @@ fn single(text: &str) -> Option<Task> {
         app,
         verb,
         adaptive: false,
+        recheck: false,
         destination: destination.into(),
         via,
         region,
@@ -1605,6 +1619,57 @@ impl Run<'_> {
     }
 }
 
+// Run-local digests only. Frame identity includes the indexed controls and their geometry.
+struct LegProof {
+    window: String,
+    identity: String,
+    label: String,
+}
+
+fn checkable(f: &Frame) -> bool {
+    recovery_safe(f) && f.window.pid != 0 && f.window.id != 0 && !loading_evidence(f, true)
+        && !f.targets.iter().chain(&f.scene_signals).any(|t| {
+            let role = t.role.to_ascii_lowercase();
+            matches!(role.trim_start_matches("ax"), "dialog" | "systemdialog" | "sheet"
+                | "menu" | "menuitem" | "busyindicator" | "progressindicator" | "progressbar" | "ocr")
+        })
+}
+
+impl LegProof {
+    fn new(f: &Frame, target: &Target) -> Self {
+        Self { window: signature(&f.window), identity: f.identity(), label: signature(name(target)) }
+    }
+
+    fn matches_arrival(&self, peer: &Frame) -> bool {
+        // Standard adds nearby AX text even without pixels. Peer deliberately
+        // skips it. Normalize only a temporary copy for this digest comparison.
+        let mut comparable = peer.clone();
+        crate::platform::annotate(&mut comparable);
+        comparable.identity() == self.identity
+    }
+
+    fn classify(&self, f: &Frame) -> &'static str {
+        if !checkable(f) || signature(&f.window) != self.window {
+            "unavailable"
+        } else if self.matches_arrival(f)
+            && f.targets.iter().filter(|t| signature(name(t)) == self.label).count() == 1
+        {
+            "held"
+        } else {
+            "changed"
+        }
+    }
+}
+
+fn append_recheck(answer: &mut String, app: &str, state: &str) {
+    let detail = match state {
+        "held" => "still matched",
+        "changed" => "changed since arrival",
+        _ => "could not be verified",
+    };
+    answer.push_str(&format!(" {app} {detail}."));
+}
+
 enum Outcome {
     Stalled(WindowInfo, Stall),
     Located {
@@ -1613,6 +1678,7 @@ enum Outcome {
         steps: usize,
         manual: usize,
         skipped_first: bool,
+        proof: Option<LegProof>,
     },
     Preview(Value),
 }
@@ -1795,6 +1861,12 @@ impl Run<'_> {
                         || (self.mode == Mode::Drive && voice_app_pair(&routes)))),
             "Type navigation requests directly in Hover."
         );
+        if routes[0].recheck {
+            ensure!(self.typed_console && self.origin == Origin::Local && previous.is_none()
+                && c.p.local_only && c.p.vessel == crate::settings::Vessel::Local
+                && std::env::var_os("REFLEXDESK_TARGET_PID").is_none(),
+                "Type rechecks locally with Device only and the local planner enabled.");
+        }
         for label in routes
             .iter()
             .flat_map(|r| r.via.iter().chain([&r.destination]).chain(&r.after_expect))
@@ -1899,10 +1971,15 @@ impl Run<'_> {
         let discover = routes[0].verb == Verb::Discover;
         let mut manual_steps = 0;
         let apps: Vec<_> = routes.iter().filter_map(|route| route.app).collect();
+        let recheck = routes[0].recheck;
+        let mut proofs = Vec::new();
         let mut legs = routes.into_iter().enumerate();
         while let Some((index, mut route)) = legs.next() {
             let i = offset + index;
             self.ready().await?;
+            if recheck {
+                ensure!(self.engine.preferences() == *c.p, "Route settings changed.");
+            }
             if across {
                 self.report(areas.len(), total, "running", "Checking the next app");
             }
@@ -2007,7 +2084,11 @@ impl Run<'_> {
                     steps,
                     manual,
                     skipped_first,
-                } => (area, redirected, steps, manual, skipped_first),
+                    proof,
+                } => {
+                    if recheck { proofs.push(proof); }
+                    (area, redirected, steps, manual, skipped_first)
+                }
             };
             hops += steps - manual;
             manual_steps += manual;
@@ -2066,7 +2147,11 @@ impl Run<'_> {
                         .map(|(index, region)| format!("{}. {region}.", index + 1))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    format!("Located controls in all {total} apps. {locations} I left the destinations untouched.")
+                    if recheck {
+                        format!("Locations on arrival in all {total} apps. {locations} I left the destinations untouched.")
+                    } else {
+                        format!("Located controls in all {total} apps. {locations} I left the destinations untouched.")
+                    }
                 };
             }
             if adaptive {
@@ -2092,6 +2177,24 @@ impl Run<'_> {
                 result["manualSteps"] = json!(manual_steps);
                 let noun = if manual_steps == 1 { "step" } else { "steps" };
                 answer.push_str(&format!(" You took over {manual_steps} {noun}."));
+            }
+            if recheck && !redirected {
+                let mut sequence = self.engine.lock.sequence();
+                let mut states = Vec::new();
+                let source = proofs.last().and_then(Option::as_ref);
+                for (app, proof) in apps.iter().zip(&proofs).take(total - 1) {
+                    let state = match (source, proof) {
+                        (Some(front), Some(earlier)) => self.reviewed_route_peer(
+                            c, app, &front.window, &earlier.window, &mut sequence,
+                        ).await?.as_ref().map_or("unavailable", |frame| earlier.classify(frame)),
+                        _ => "unavailable",
+                    };
+                    states.push(state);
+                    append_recheck(&mut answer, app, state);
+                }
+                answer.push_str(" The last app was checked on arrival only.");
+                result["verified"] = json!(states.len() == total - 1 && states.iter().all(|s| *s == "held"));
+                result["finalCheck"] = json!(states);
             }
             result["answer"] = json!(answer);
             return Ok(result);
@@ -2176,6 +2279,7 @@ impl Run<'_> {
             return Ok(Outcome::Located {
                 area,
                 redirected: false,
+                proof: None,
                 steps: clicks,
                 manual: 0,
                 skipped_first,
@@ -2572,6 +2676,8 @@ impl Run<'_> {
                 return Ok(Outcome::Located {
                     area,
                     redirected,
+                    proof: (route.recheck && !redirected && checkable(&f)
+                        && self.safe_finish_frame(&f).is_ok()).then(|| LegProof::new(&f, target)),
                     steps: used.len(),
                     manual,
                     skipped_first: false,
@@ -3297,4 +3403,53 @@ fn phase165_scoped_aliases_match_take_routes_and_keep_voice_limits() {
 fn phase166_loading_never_has_a_find_identity() {
     assert!(Stall::Loading.find_identity().is_err());
     assert_eq!(Stall::Missing("verified".into()).find_identity().unwrap(), "verified");
+}
+
+#[test]
+fn phase167_only_unique_unchanged_native_controls_hold() {
+    let mut f = Frame {
+        source: "Accessibility".into(),
+        window: WindowInfo {
+            app: "Notes".into(), id: 500, pid: 50,
+            bounds: Rect { x: 0., y: 0., w: 500., h: 400. },
+            ..Default::default()
+        },
+        targets: vec![Target {
+            label: "Downloads".into(), role: "AXButton".into(),
+            rect: Rect { x: 50., y: 60., w: 100., h: 30. },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    f.index().unwrap();
+    let proof = LegProof::new(&f, &f.targets[0]);
+    assert_eq!(proof.classify(&f), "held");
+    let mut moved = f.clone();
+    moved.targets[0].rect.x += 1.;
+    assert_eq!(proof.classify(&moved), "changed");
+    let mut missing = f.clone();
+    missing.targets.clear();
+    assert_eq!(proof.classify(&missing), "changed");
+    let mut duplicate = f.clone();
+    duplicate.targets.push(f.targets[0].clone());
+    assert_eq!(proof.classify(&duplicate), "changed");
+    assert_eq!(LegProof::new(&duplicate, &duplicate.targets[0]).classify(&duplicate), "changed");
+    for role in ["AXSheet", "AXDialog", "AXMenu", "AXBusyIndicator", "AXProgressIndicator"] {
+        let mut blocked = f.clone();
+        blocked.scene_signals.push(Target { role: role.into(), ..Default::default() });
+        assert_eq!(proof.classify(&blocked), "unavailable");
+    }
+    f.controls_capped = true;
+    assert_eq!(proof.classify(&f), "unavailable");
+    f.controls_capped = false;
+    f.window.id += 1;
+    assert_eq!(proof.classify(&f), "unavailable");
+}
+
+#[test]
+fn phase167_rechecks_append_to_the_existing_receipt() {
+    let receipt = "1. top left. 2. middle right. I used one extra step. You took over 1 step.";
+    let mut answer = receipt.to_owned();
+    append_recheck(&mut answer, "Notes", "changed");
+    assert_eq!(answer, format!("{receipt} Notes changed since arrival."));
 }
