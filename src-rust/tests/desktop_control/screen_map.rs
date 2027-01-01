@@ -2100,7 +2100,7 @@ async fn window_monitor_phase58_recent_changes_are_bounded_verified_and_local() 
     let latest = histories[4];
     assert_eq!(latest.lines().count(), 3);
     for (line, prefix) in latest.lines().zip([
-        "Change 4. Visual change in top left.",
+        "Change 4. Visual change in top left, matching its appearance before change 1.",
         "Change 3. Visual change in top right.",
         "Change 2. Visual change in top center.",
     ]) {
@@ -7360,4 +7360,98 @@ async fn window_monitor_phase164_moving_outline_keeps_detection_then_relearns() 
     assert_eq!(history, "Change 2. Visual change in top left near a button. Total added 0, removed 0.\nChange 1. Visual change in top left. Total added 0, removed 0.");
     drop(log);
     assert_marker_privacy(&d, &brain, &events);
+}
+
+async fn phase175_history(partial: bool) {
+    let mut f = scene("PrivateApp", &[("AXButton", "PrivateDraft", 0., 0.)]);
+    f.window.title = "PrivateTitle".into();
+    f.targets[0].context = "PrivateContext".into();
+    f.targets[0].rect.h = 80.;
+    let d = marker_driver(f);
+    queue_button_change(&d);
+    {
+        let mut samples = d.visual_samples.lock().unwrap();
+        samples.truncate(4);
+        let mut end = vec![0; 96 * 96 * 3];
+        if partial {
+            // 32 of 48 points return. Enough to report a change, too few to link it.
+            for y in 0..8 {
+                end[y * 288..y * 288 + 6].fill(200);
+            }
+        }
+        samples.extend([end.clone(), end]);
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt.run("watch".into(), VISUAL_WATCH.into(), Origin::Local).await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    let log = events.lock().unwrap();
+    let history = log.iter().rev().find_map(|(_, v)| v["recentChanges"].as_str()).unwrap();
+    let link = if partial { "" } else { ", matching its appearance before change 1" };
+    assert_eq!(history, format!("Change 2. Visual change in top left near a button{link}. Total added 0, removed 0.\nChange 1. Visual change in top left near a button. Total added 0, removed 0."));
+    assert!(!format!("{log:?}").contains("Private"));
+    drop(log);
+    assert_marker_privacy(&d, &brain, &events);
+    assert_eq!(d.pixel_reads.load(SeqCst), 0);
+    assert!(d.no_input(if partial { "stopped" } else { "observed" }));
+}
+
+#[tokio::test]
+async fn window_monitor_phase175_reports_return_to_earlier_appearance() {
+    phase175_history(false).await;
+}
+
+#[tokio::test]
+async fn window_monitor_phase175_partial_return_stays_unlinked() {
+    phase175_history(true).await;
+}
+
+#[tokio::test]
+async fn window_monitor_phase175_layout_and_area_reset_drop_the_link() {
+    async fn check(switch_area: bool) {
+        let mut f = scene("Notes", &[("AXButton", "PrivateDraft", 0., 0.)]);
+        f.targets[0].rect.h = 80.;
+        let d = marker_driver(f);
+        queue_button_change(&d);
+        {
+            let mut samples = d.visual_samples.lock().unwrap();
+            samples.truncate(8);
+            samples.extend(vec![vec![0; 96 * 96 * 3]; 2]);
+        }
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let (result, ()) = tokio::join!(
+            rt.run("watch".into(), VISUAL_WATCH.into(), Origin::Local),
+            async {
+                let first = monitor_offer(&events, "").await;
+                for _ in 0..400 {
+                    if events.lock().unwrap().iter().any(|(_, v)| {
+                        v["lastChange"] == "Change 1. Visual change in top left near a button. Total added 0, removed 0."
+                    }) {
+                        if switch_area {
+                            let rev = first["areaRevision"].as_str().unwrap();
+                            rt.steer_visual_area("watch", rev, "top left").unwrap();
+                            monitor_offer(&events, rev).await;
+                        } else {
+                            d.steady_frame.lock().unwrap().targets.push(button("", "Other", 250., 80.));
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("missing first change");
+            }
+        );
+        assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+        let log = events.lock().unwrap();
+        let history = log.iter().rev().find_map(|(_, v)| v["recentChanges"].as_str()).unwrap();
+        let (number, added) = if switch_area { (1, 0) } else { (3, 1) };
+        assert_eq!(history.lines().next().unwrap(), format!("Change {number}. Visual change in top left near a button. Total added {added}, removed 0."));
+        assert!(!format!("{log:?}").contains("matching its appearance"));
+        drop(log);
+        assert_marker_privacy(&d, &brain, &events);
+    }
+    tokio::join!(check(true), check(false));
 }

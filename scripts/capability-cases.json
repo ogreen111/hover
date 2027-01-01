@@ -1,5 +1,7 @@
 [
   {"id":"role-change","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase164_first_change_reports_only_stable_safe_geometry","expect":"observed","negative":false},
+  {"id":"revert","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase175_reports_return_to_earlier_appearance","expect":"observed","negative":false},
+  {"id":"partial-revert","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase175_partial_return_stays_unlinked","expect":"stopped","negative":true},
   {"id":"dialog","capability":"visual-context","tier":"mock","harness":"screen_map::window_monitor_phase59_dialog_outside_region_stops_before_next_sample","expect":"stopped","negative":true},
   {"id":"change-area","capability":"steer-while-talking","tier":"mock","harness":"voice::realtime::tests::phase108_change_area_only_on_the_original_voice_watch","expect":"redirected","negative":false},
   {"id":"late-area","capability":"steer-while-talking","tier":"mock","harness":"voice::realtime::tests::phase108_late_area_request_never_starts_a_task","expect":"stopped","negative":true},

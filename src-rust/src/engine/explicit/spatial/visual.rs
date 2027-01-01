@@ -1,4 +1,4 @@
-// Only fixed area and role descriptions leave the detector. Samples, changed
+// Only change numbers and fixed area and role descriptions leave the detector. Samples, changed
 // indices and control geometry stay local to the watch, never in events or storage.
 use super::{Frame, Rect};
 use anyhow::{ensure, Result};
@@ -20,6 +20,8 @@ const AREAS: [&str; 9] = [
 
 #[derive(Default)]
 pub(super) struct Visual {
+    prior: [Appearance; 9],
+    returned: [Option<usize>; 9],
     points: [Vec<u16>; 9],
     dirty: [bool; 9],
     previous: Vec<u8>,
@@ -170,10 +172,43 @@ pub(in crate::engine) fn settled(before: &[u8], first: &[u8], second: &[u8]) -> 
     updates >= 16
 }
 
+// Only the most recent report in each watched area, for this watch alone.
+#[derive(Default)]
+struct Appearance {
+    number: usize,
+    pixels: Vec<(u16, [u8; 3])>,
+}
+
+impl Appearance {
+    fn record(&mut self, number: usize, points: &[u16], baseline: &[u8], last: &[u8], now: &[u8]) -> Option<usize> {
+        let local = |p: usize| (p / SIDE % TILE) * TILE + p % TILE;
+        let mut included = [false; TILE * TILE];
+        for &p in points {
+            included[local(p as usize)] = true;
+        }
+        // Require the same positions and matching colours on both stable reads.
+        let matches = self.pixels.iter().filter(|(p, rgb)| {
+            let i = *p as usize * 3;
+            included[local(*p as usize)] && !different(rgb, &last[i..i + 3]) && !different(rgb, &now[i..i + 3])
+        }).count();
+        let link = (matches * 10 >= points.len() * 9 && matches * 4 >= self.pixels.len() * 3)
+            .then_some(self.number);
+        self.number = number;
+        self.pixels.clear();
+        self.pixels.extend(points.iter().map(|&p| {
+            let i = p as usize * 3;
+            (p, [baseline[i], baseline[i + 1], baseline[i + 2]])
+        }));
+        link
+    }
+}
+
 impl Visual {
     // The final pair of reads cannot establish that the same controls were
     // present when we learned the baseline. Keep no history of old outlines.
     pub(super) fn geometry_changed(&mut self) {
+        self.prior = Default::default();
+        self.returned = [None; 9];
         self.dirty = [true; 9];
         // A report on this same read learned an ambiguous baseline. It
         // cannot clear the mark when the next sample arrives.
@@ -189,7 +224,20 @@ impl Visual {
     }
 
     pub(super) fn observe(&mut self, sample: Vec<u8>, first_change: bool) -> Result<Vec<&'static str>> {
+        self.observe_inner(sample, first_change, None)
+    }
+
+    pub(super) fn returned_before(&self, area: &str) -> Option<usize> {
+        AREAS.iter().position(|&name| name == area).and_then(|i| self.returned[i])
+    }
+
+    pub(super) fn observe_report(&mut self, sample: Vec<u8>, number: usize, region: &str) -> Result<Vec<&'static str>> {
+        self.observe_inner(sample, false, Some((number, region)))
+    }
+
+    fn observe_inner(&mut self, sample: Vec<u8>, first_change: bool, report: Option<(usize, &str)>) -> Result<Vec<&'static str>> {
         ensure!(sample.len() == SIDE * SIDE * 3, "Incomplete visual sample.");
+        self.returned = [None; 9];
         let last = std::mem::replace(&mut self.previous, sample);
         if last.is_empty() {
             if first_change {
@@ -264,6 +312,13 @@ impl Visual {
             // Keep the original 32-pixel threshold across the entire area.
             if points.len() >= 32 {
                 changed.push(*name);
+                if let Some((number, scope)) = report {
+                    if !self.dirty[index] && (scope.is_empty() || scope == *name) {
+                        self.returned[index] = self.prior[index].record(
+                            number, points, &self.baseline, &last, &self.previous,
+                        );
+                    }
+                }
                 // Relearn unsettled parts to avoid counting one transition twice.
                 self.ready[index] = [false; 4];
             } else {
@@ -367,6 +422,87 @@ mod tests {
             }
             assert_eq!(watch.observe(sample, false).unwrap().len(), usize::from(i == 3));
         }
+    }
+
+    fn phase175_frame(rows: usize, color: u8) -> Vec<u8> {
+        let mut frame = vec![0; SIDE * SIDE * 3];
+        for y in 0..rows {
+            let start = y * SIDE * 3;
+            frame[start..start + 24].fill(color);
+        }
+        frame
+    }
+
+    fn phase175_change(watch: &mut Visual, number: usize, frame: Vec<u8>) -> Option<usize> {
+        assert!(watch.observe_report(frame.clone(), number, "").unwrap().is_empty());
+        assert_eq!(watch.observe_report(frame, number, "").unwrap(), ["top left"]);
+        watch.returned_before("top left")
+    }
+
+    fn phase175_changed() -> Visual {
+        let mut watch = Visual::default();
+        for _ in 0..2 {
+            assert!(watch.observe_report(phase175_frame(0, 0), 1, "").unwrap().is_empty());
+        }
+        assert_eq!(phase175_change(&mut watch, 1, phase175_frame(8, 200)), None);
+        watch
+    }
+
+    #[test]
+    fn phase175_revert_to_prior_colours_is_flagged() {
+        let mut watch = phase175_changed();
+        assert_eq!(phase175_change(&mut watch, 3, phase175_frame(8, 27)), Some(1));
+        assert_eq!(phase175_change(&mut watch, 4, phase175_frame(8, 200)), Some(3));
+    }
+
+    #[test]
+    fn phase175_new_state_in_same_area_is_not_flagged() {
+        assert_eq!(phase175_change(&mut phase175_changed(), 2, phase175_frame(8, 100)), None);
+    }
+
+    #[test]
+    fn phase175_partial_revert_not_flagged() {
+        for (remaining, expected) in [(3, None), (2, Some(1))] {
+            assert_eq!(phase175_change(&mut phase175_changed(), 2, phase175_frame(remaining, 200)), expected);
+        }
+    }
+
+    #[test]
+    fn phase175_requires_both_reads_to_match_at_least_nine_tenths() {
+        for (different, expected) in [(6, Some(1)), (7, None)] {
+            let mut watch = phase175_changed();
+            let mut first = phase175_frame(8, 27);
+            first[..different * 3].fill(28);
+            assert!(watch.observe_report(first, 2, "").unwrap().is_empty());
+            assert_eq!(watch.observe_report(phase175_frame(8, 27), 2, "").unwrap(), ["top left"]);
+            assert_eq!(watch.returned_before("top left"), expected);
+        }
+    }
+
+    #[test]
+    fn phase175_links_only_the_reported_area() {
+        let mut watch = Visual::default();
+        for color in [0, 200, 0] {
+            let frame = vec![color; SIDE * SIDE * 3];
+            for _ in 0..2 {
+                watch.observe_report(frame.clone(), 1, "bottom right").unwrap();
+            }
+        }
+        assert_eq!(watch.returned_before("bottom right"), Some(1));
+        assert_eq!(watch.returned_before("top left"), None);
+        assert!(watch.prior[0].pixels.is_empty());
+    }
+
+    #[test]
+    fn phase175_geometry_change_and_reset_clear_prior() {
+        let mut watch = phase175_changed();
+        watch.geometry_changed();
+        assert_eq!(phase175_change(&mut watch, 2, phase175_frame(0, 0)), None);
+        watch = Visual::default();
+        for _ in 0..2 {
+            watch.observe_report(phase175_frame(8, 200), 3, "").unwrap();
+        }
+        assert_eq!(phase175_change(&mut watch, 3, phase175_frame(0, 0)), None);
     }
 
     #[test]

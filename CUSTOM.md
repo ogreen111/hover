@@ -1215,3 +1215,9 @@ Hover checks the current window for one visible match. If the target is missing 
 When a multi-app route finishes after **Skip Safari**, bring the original Safari window forward yourself. Within two minutes, type **Recheck skipped Safari** in the Hover console in Safety mode. Use the app named in the offer. The check is available once for a skipped plain destination. Another request, Stop or a failed check consumes the offer.
 
 Hover checks the same window twice through Accessibility. It requires unchanged window details, permissions and settings, a stable view and one visible match. It never switches apps, repeats earlier steps, clicks, captures pixels or asks a model. A match describes only the current view. A browser tab or document can change without changing the window title, so the earlier page and route remain unverified.
+
+## Phase 175 — Recognizing a return to an earlier appearance
+
+Type **Watch this window for visual changes**. If a highlight disappears or a canvas changes back, **What changed recently?** may say “matching its appearance before change 1”. Hover compares each area's changed points with their colours just before the last visual change in that area. Both samples must match at least 90% of the newly changed points and cover at least 75% of the previous ones. The referenced change may have left the three-entry history.
+
+This describes sampled appearance only. A blinking indicator can match too. It cannot establish that an action succeeded, failed or was undone, and never authorizes input or ends the watch. Accessibility layout changes, moving control outlines, retries and area switches clear the comparison. The watch uses the existing screen and pixel permissions and samples. Changed points and colours stay in memory only during the watch. No extra capture, text recognition or model call is needed.

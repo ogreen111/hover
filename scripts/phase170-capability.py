@@ -26,25 +26,28 @@ MOCK = {
     "error-recovery": ("skipped-app", "navigate::phase163_skip_alias_consumes_only_the_matching_app", 1,
                        "navigate::phase163_absent_corrections_never_reach_planning", 1),
 }
+# A capability can have several independent positive or negative fixtures.
 CASES = {
-    ("unsupported", "steer-while-talking", True): ("screen_map::phase144_unlinked_voice_cannot_start_a_state_watch", "declined", 1),
-    ("native", "pointing", False): ("icons", "pointed", 1),
-    ("native", "multi-app", False): ("peer-source", "synced", 1),
-    ("installed-startup", "startup", False): ("widget-smoke", "ready", 2),
+    ("unsupported", "steer-while-talking", True, "screen_map::phase144_unlinked_voice_cannot_start_a_state_watch"): ("declined", 1),
+    ("native", "pointing", False, "icons"): ("pointed", 1),
+    ("native", "multi-app", False, "peer-source"): ("synced", 1),
+    ("installed-startup", "startup", False, "widget-smoke"): ("ready", 2),
+    ("mock", "visual-context", False, "screen_map::window_monitor_phase175_reports_return_to_earlier_appearance"): ("observed", 1),
+    ("mock", "visual-context", True, "screen_map::window_monitor_phase175_partial_return_stays_unlinked"): ("stopped", 1),
 }
 for name, (expect, positive, n, negative, m) in MOCK.items():
-    CASES["mock", name, False] = positive, expect, n
-    CASES["mock", name, True] = negative, "stopped", m
+    CASES["mock", name, False, positive] = expect, n
+    CASES["mock", name, True, negative] = "stopped", m
 
 
 def validate(rows):
     ids, remaining = set(), CASES.copy()
     for row in rows:
-        key = row["tier"], row["capability"], row["negative"]
+        key = row["tier"], row["capability"], row["negative"], row["harness"]
         if (set(row) != {"id", "capability", "tier", "negative", "expect", "harness"}
                 or type(row["negative"]) is not bool or not re.fullmatch("[a-z0-9-]+", row["id"])
                 or row["id"] in ids or key not in remaining
-                or remaining.pop(key)[:2] != (row["harness"], row["expect"])):
+                or remaining.pop(key)[0] != row["expect"]):
             raise ValueError("Duplicate, unknown or mismatched case")
         ids.add(row["id"])
     if remaining:
@@ -67,7 +70,8 @@ def startup_ok(run):
 
 def run_case(row, args):
     tier, cap = row["tier"], row["capability"]
-    harness, expect, count = CASES[tier, cap, row["negative"]]
+    harness = row["harness"]
+    expect, count = CASES[tier, cap, row["negative"], harness]
     if tier == "native":
         return "blocked", "No authorized native Accessibility harness. Imports cannot verify a fixture run"
     if tier == "installed-startup":

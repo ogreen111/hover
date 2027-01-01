@@ -477,7 +477,13 @@ impl Run<'_> {
                         regions.extend(activity.last_movement().filter(|&a| region.is_empty() || a == region).map(String::from));
                     }
                 } else if let Some((sample, _, prior)) = pending.take() {
-                    let changed = detector.observe(sample, mode == MonitorMode::FirstChange)?;
+                    let changed = if mode == MonitorMode::Visual && self.typed_console
+                        && session.is_some() && changes.baseline.is_some()
+                    {
+                        detector.observe_report(sample, changes.updates + 1, region)?
+                    } else {
+                        detector.observe(sample, mode == MonitorMode::FirstChange)?
+                    };
                     // Apply this read's change after the detector clears marks
                     // for areas relearned on the preceding observation.
                     if prior != covers {
@@ -486,7 +492,11 @@ impl Run<'_> {
                     for area in changed {
                         if region.is_empty() || region == area {
                             let suffix = visual::attribute(original.0.bounds, detector.changed_points(area), &prior, &covers);
-                            regions.push(format!("{area}{}", suffix.unwrap_or_default()));
+                            let mut description = format!("{area}{}", suffix.unwrap_or_default());
+                            if let Some(number) = detector.returned_before(area) {
+                                description.push_str(&format!(", matching its appearance before change {number}"));
+                            }
+                            regions.push(description);
                         }
                     }
                 }
