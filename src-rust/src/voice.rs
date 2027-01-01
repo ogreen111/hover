@@ -671,6 +671,7 @@ impl Drop for Opening<'_> {
         }
     }
 }
+const CANCELLED_ACTION: &str = "The user cancelled this action.";
 const STOP: &str = "pause_or_stop_agent";
 struct Permit {
     call_id: String,
@@ -1244,7 +1245,7 @@ impl Voice {
     // Reserve IDs synchronously, before reading another server frame. A
     // cancellation can arrive while a prior tool is still awaiting review.
     fn schedule(&self, rt: Arc<Runtime>, id: &str, calls: &[Value]) -> Result<()> {
-        self.schedule_batch(rt, id, calls, false, None)
+        self.schedule_batch(rt, id, calls, None, None)
     }
 
     fn schedule_batch(
@@ -1252,7 +1253,7 @@ impl Voice {
         rt: Arc<Runtime>,
         id: &str,
         calls: &[Value],
-        stopped_response: bool,
+        blocked: Option<&'static str>,
         at_start: Option<&Steering>,
     ) -> Result<()> {
         let (sender, chat) = self
@@ -1318,7 +1319,7 @@ impl Voice {
                     }
                 }
                 let permit = if stops
-                    || stopped_response
+                    || blocked.is_some()
                     || ambiguous
                     || mixed_navigation
                     || correction.is_some_and(|selected| selected != index)
@@ -1340,7 +1341,7 @@ impl Voice {
         // Gemini withdraws a call itself. On Fish Realtime only Stop cancels
         // one, and the model waits until every call has an output.
         let answer_cancelled = rt.preferences().voice == Speech::FishRealtime;
-        let cancelled = || json!({"error":"The user cancelled this action."});
+        let cancelled = move || json!({"error":blocked.unwrap_or(CANCELLED_ACTION)});
         tokio::spawn(async move {
             let mut responses = vec![];
             for (name, call_id, args, permit) in work {
@@ -1364,7 +1365,7 @@ impl Voice {
                     None if Interruption::tool(&name, &args) == Some(Interruption::Stop) => {
                         json!({"stopped":true})
                     }
-                    None if correction.is_some() || stopped_response => cancelled(),
+                    None if correction.is_some() || blocked.is_some() => cancelled(),
                     None if mixed_navigation => {
                         json!({"error":"Ask for one navigation task by itself. No action was taken."})
                     }

@@ -10,6 +10,7 @@ const WORKFLOW_SAVED: &str = "Workflow saved.";
 // How long a tool call may wait for the caller's transcript.
 const TRANSCRIPT_WAIT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u8 = 3;
+const UNBOUND_ACTION: &str = "Hover couldn’t match this action to your request after an interruption. End this call, start a new voice call, and ask again.";
 
 // The spoken clip did not arrive. The model already holds the tool result, so
 // point to it. Never repeat web text or an error here as the caller's words.
@@ -420,6 +421,7 @@ struct Captions {
     interruption: Option<Value>,
     response_id: Option<String>,
     retired: std::collections::HashSet<String>,
+    require_tool_source: bool,
     first_response: Option<String>,
     response_ended: bool,
     steering: Steering,
@@ -514,7 +516,7 @@ impl Captions {
             if !owned
                 && calls.iter().any(|call| Interruption::from_call(call) == Some(Interruption::Stop))
             {
-                owner.schedule_batch(rt.clone(), id, &calls, true, Some(&self.steering))?;
+                owner.schedule_batch(rt.clone(), id, &calls, Some(CANCELLED_ACTION), Some(&self.steering))?;
                 self.stopped_response = true;
                 self.interruption = Some(json!({"stopped":true}));
                 return Ok(());
@@ -586,7 +588,7 @@ impl Captions {
             rt.clone(),
             id,
             &calls,
-            self.stopped_response,
+            self.stopped_response.then_some(CANCELLED_ACTION),
             Some(&self.steering),
         )?;
         self.stopped_response |= calls
@@ -612,7 +614,7 @@ impl Captions {
         if !calls.is_empty() {
             // schedule_batch always executes Stop first. Answer all other
             // outstanding IDs as cancelled without dispatching their actions.
-            owner.schedule_batch(rt.clone(), id, &calls, true, Some(&self.steering))?;
+            owner.schedule_batch(rt.clone(), id, &calls, Some(CANCELLED_ACTION), Some(&self.steering))?;
         }
         Ok(())
     }
@@ -694,19 +696,32 @@ impl Captions {
             "response.done" | "response.created" => response["id"].as_str(),
             _ => None,
         }.filter(|r| !r.is_empty());
-        if let Some(r) = source {
-            let mismatch = kind != "response.created"
-                && self.response_id.as_deref().is_some_and(|active| !active.is_empty() && active != r);
-            if self.retired.contains(r) || mismatch {
-                let mut calls = match kind {
-                    "response.output_item.done" => addressable_call(&frame["item"]).into_iter().collect(),
-                    "response.done" => committed(response),
-                    _ => vec![],
-                };
+        let stale = source.is_some_and(|r| {
+            self.retired.contains(r) || (kind != "response.created"
+                && self.response_id.as_deref().is_some_and(|active| !active.is_empty() && active != r))
+        });
+        if stale || (source.is_none() && self.require_tool_source) {
+            let mut calls = match kind {
+                "response.output_item.done" => addressable_call(&frame["item"]).into_iter().collect(),
+                "response.done" => committed(response),
+                _ => vec![],
+            };
+            // Preserve ordinary anonymous lifecycle events, but never let an
+            // unbound tool completion (even a duplicate) end the active reply.
+            if stale || !calls.is_empty() {
                 calls.retain(|call| self.first_call(call));
                 if !calls.is_empty() {
-                    // Stop still preempts work. Other IDs receive cancellation only.
-                    owner.schedule_batch(rt.clone(), id, &calls, true, Some(&self.steering))?;
+                    // A later anonymous reply cannot prove which turn sent the
+                    // call. A new connection isolates the retry from old frames.
+                    let reason = if !stale && calls.iter().any(|call| {
+                        Interruption::from_call(call) != Some(Interruption::Stop)
+                    }) {
+                        rt.event("notice", json!({"message":UNBOUND_ACTION}));
+                        UNBOUND_ACTION
+                    } else {
+                        CANCELLED_ACTION
+                    };
+                    owner.schedule_batch(rt.clone(), id, &calls, Some(reason), Some(&self.steering))?;
                 }
                 return Ok(false);
             }
@@ -736,6 +751,12 @@ impl Captions {
                 if self.transcribing.as_deref() != Some(item) {
                     self.steering = owner.steering(rt, id);
                 }
+                // A normal completed turn is safe for legacy ID-less tools. Once
+                // speech cuts off a reply, late items can cross multiple turns
+                // and a new response.created cannot establish their ownership.
+                self.require_tool_source |= !self.response_ended
+                    && (self.response_id.is_some() || !self.held_desktop_calls.is_empty()
+                        || !self.delivery.waiting.is_empty());
                 self.first_response = None;
                 self.transcribing = Some(item.to_owned());
                 self.abandon_pending(owner, rt, id)?;
@@ -4617,6 +4638,160 @@ mod tests {
             assert!(lab.replies.try_recv().is_err());
             assert!(lab.rt.card().is_none() && no_input(lab.tabs.as_ref().unwrap(), "observed"));
         }
+    }
+
+    #[tokio::test]
+    async fn phase208c_unidentified_tools_after_barge_in() {
+        for empty in [true, false] {
+            for final_first in [true, false] {
+                let mut lab = navigation_lab();
+                let mut state = Captions::default();
+                let created = |r: &str| json!({"type":"response.created","response":{"id":r}});
+                let tool = |cid: &str| json!({"type":"function_call","status":"completed",
+                    "call_id":cid,"name":"run_desktop_task",
+                    "arguments":json!({"goal":"Find Preview in this window"}).to_string()});
+                lab.feed(&mut state, created("old")).unwrap();
+                lab.feed(&mut state, json!({"type":"input_audio_buffer.speech_started","item_id":"new"})).unwrap();
+                if final_first {
+                    lab.feed(&mut state, created("new")).unwrap();
+                    lab.feed(&mut state, json!({"type":"conversation.item.input_audio_transcription.completed",
+                        "item_id":"new","transcript":"What is new?"})).unwrap();
+                }
+                let mut item = json!({"type":"response.output_item.done","item":tool("late")});
+                let mut done = json!({"type":"response.done","response":{"status":"completed","output":[tool("late")]}});
+                if empty {
+                    item["response_id"] = json!("");
+                    done["response"]["id"] = json!("");
+                }
+                for frame in if final_first { [done, item] } else { [item, done] } {
+                    lab.feed(&mut state, frame).unwrap();
+                }
+                assert!(state.held_desktop_calls.is_empty() && state.held_deadline.is_none());
+                assert!(!state.response_ended && !state.dispatched && state.delivery.waiting.is_empty());
+                let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+                let replies = batch["toolResponse"]["functionResponses"].as_array().unwrap();
+                assert_eq!(replies.len(), 1);
+                assert_eq!(replies[0]["id"], "late");
+                assert_eq!(replies[0]["response"]["error"], UNBOUND_ACTION);
+                assert!(lab.rt.card().is_none() && !lab.kinds().contains(&"tool".into()));
+                if !final_first {
+                    lab.feed(&mut state, created("new")).unwrap();
+                    state.release_held(&lab.owner, &lab.rt, &lab.id).unwrap();
+                }
+                lab.feed(&mut state, json!({"type":"response.done","response":{
+                    "id":"new","status":"completed","output":[tool("fresh")]}})).unwrap();
+                let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+                let reply = &batch["toolResponse"]["functionResponses"][0];
+                assert_eq!(reply["id"], "fresh");
+                assert_eq!(reply["response"]["verified"], true);
+                assert!(lab.replies.try_recv().is_err() && lab.rt.card().is_none());
+                assert!(no_input(lab.tabs.as_ref().unwrap(), "observed"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phase208d_legacy_recovery_requires_a_new_connection() {
+        let mut lab = navigation_lab();
+        let mut state = Captions::default();
+        let item = |cid: &str| json!({"type":"response.output_item.done","item":{
+            "type":"function_call","call_id":cid,"name":"run_desktop_task",
+            "arguments":json!({"goal":"Find Preview in this window"}).to_string()}});
+        let created = json!({"type":"response.created","response":{}});
+        lab.feed(&mut state, created.clone()).unwrap();
+        lab.feed(&mut state, json!({"type":"input_audio_buffer.speech_started","item_id":"next"})).unwrap();
+        let ticket = lab.rt.lock.begin().unwrap();
+        let mut errors = vec![];
+        for cid in ["late", "unknown"] {
+            if cid == "unknown" {
+                lab.feed(&mut state, json!({"type":"conversation.item.input_audio_transcription.completed",
+                    "item_id":"next","transcript":"What is new?"})).unwrap();
+                lab.feed(&mut state, created.clone()).unwrap();
+                lab.feed(&mut state, json!({"type":"response.done","response":{"status":"completed","output":[]}})).unwrap();
+            }
+            lab.feed(&mut state, item(cid)).unwrap();
+            lab.feed(&mut state, item(cid)).unwrap();
+            let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+            let reply = &batch["toolResponse"]["functionResponses"][0];
+            assert_eq!(reply["id"], cid);
+            errors.push(reply["response"]["error"].as_str().unwrap().to_owned());
+        }
+        assert!(lab.rt.card().is_none() && lab.replies.try_recv().is_err());
+        let events: Vec<_> = lab.events.try_iter().collect();
+        assert!(!events.iter().any(|e| e["type"] == "tool"));
+        for error in errors {
+            assert!(error.contains("start a new voice call"), "{error}");
+            assert!(events.iter().any(|e| e["message"] == error));
+        }
+
+        assert!(lab.rt.lock.belongs(ticket));
+        lab.rt.lock.stop();
+        assert!(lab.owner.close_id(&lab.id));
+        let mut opening = lab.owner.reserve(&lab.rt, Speech::FishRealtime, Uuid::new_v4()).unwrap();
+        lab.id = opening.id.clone();
+        let (send, replies) = mpsc::channel(8);
+        lab.replies = replies;
+        {
+            let mut active = lab.owner.call.lock().unwrap();
+            let call = active.as_mut().unwrap();
+            call.send = Some(send);
+            call.ready = true;
+        }
+        opening.connected = true;
+        drop(opening);
+        let mut fresh = Captions::default();
+        lab.feed(&mut fresh, created).unwrap();
+        lab.feed(&mut fresh, item("retry")).unwrap();
+        let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+        assert_eq!(batch["toolResponse"]["functionResponses"][0]["response"]["verified"], true);
+        assert!(no_input(lab.tabs.as_ref().unwrap(), "observed"));
+    }
+
+    #[tokio::test]
+    async fn phase208c_unbound_final_still_stops_and_cancels_siblings() {
+        let mut lab = navigation_lab();
+        let mut state = Captions::default();
+        let ticket = lab.rt.lock.begin().unwrap();
+        lab.feed(&mut state, json!({"type":"response.created","response":{}})).unwrap();
+        lab.feed(&mut state, json!({"type":"input_audio_buffer.speech_started","item_id":"new"})).unwrap();
+        let done = json!({"type":"response.done","response":{"status":"completed","output":[
+            {"type":"function_call","call_id":"work","name":"run_desktop_task","arguments":"{}"},
+            {"type":"function_call","call_id":"stop","name":STOP,"arguments":"{}"}
+        ]}});
+        lab.feed(&mut state, done.clone()).unwrap();
+        assert!(!lab.rt.lock.belongs(ticket));
+        lab.feed(&mut state, done).unwrap();
+        let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+        let replies = batch["toolResponse"]["functionResponses"].as_array().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["response"]["error"], UNBOUND_ACTION);
+        assert_eq!(replies[1]["response"]["stopped"], true);
+        assert!(lab.replies.try_recv().is_err() && lab.rt.card().is_none());
+        assert!(state.held_desktop_calls.is_empty() && !state.response_ended);
+    }
+
+    #[tokio::test]
+    async fn phase208c_completed_turn_keeps_legacy_tool_support() {
+        let mut lab = navigation_lab();
+        let mut state = Captions::default();
+        lab.feed(&mut state, json!({"type":"response.created","response":{"id":"old"}})).unwrap();
+        lab.feed(&mut state, json!({"type":"response.done","response":{"id":"old","status":"completed","output":[]}})).unwrap();
+        lab.feed(&mut state, json!({"type":"input_audio_buffer.speech_started","item_id":"next"})).unwrap();
+        lab.feed(&mut state, json!({"type":"conversation.item.input_audio_transcription.completed",
+            "item_id":"next","transcript":"What is new?"})).unwrap();
+        for cid in ["item", "final"] {
+            let call = json!({"type":"function_call","status":"completed","call_id":cid,
+                "name":"run_desktop_task","arguments":json!({"goal":"Find Preview in this window"}).to_string()});
+            if cid == "item" {
+                lab.feed(&mut state, json!({"type":"response.output_item.done","item":call})).unwrap();
+            }
+            lab.feed(&mut state, json!({"type":"response.done","response":{"status":"completed","output":[call]}})).unwrap();
+            let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+            let reply = &batch["toolResponse"]["functionResponses"][0];
+            assert_eq!(reply["id"], cid);
+            assert_eq!(reply["response"]["verified"], true);
+        }
+        assert!(lab.replies.try_recv().is_err());
     }
 
     #[tokio::test]
