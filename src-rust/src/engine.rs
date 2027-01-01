@@ -515,6 +515,8 @@ struct Run<'a> {
     typed_local: bool,
     typed_console: bool,
     pause_after_click: bool,
+    resume_source: Option<WindowInfo>,
+    skipped_app: Option<&'static str>,
     start_sequence: u64,
     settings_route: bool,
     offer_correction: bool,
@@ -1950,6 +1952,7 @@ pub struct Runtime {
     recent: Mutex<VecDeque<String>>,
     pub(crate) answer_health: answers::Health,
     finish_receipt: Mutex<Option<FinishReceipt>>,
+    stalled: Mutex<Option<tasks::navigate::StalledRoute>>,
     interrupted: Arc<Mutex<Option<tasks::navigate::InterruptedRoute>>>,
     chat: Mutex<Chat>,
     pub changed: Notify,
@@ -1999,6 +2002,7 @@ impl Runtime {
             recent: Mutex::new(VecDeque::new()),
             answer_health: Default::default(),
             finish_receipt: Mutex::default(),
+            stalled: Mutex::default(),
             interrupted: Arc::default(),
             chat: Mutex::default(),
             changed: Notify::new(),
@@ -2109,6 +2113,7 @@ impl Runtime {
             self.prime_button_vision();
         }
         self.interrupted.lock().unwrap().take();
+        self.stalled.lock().unwrap().take();
         self.finish_receipt.lock().unwrap().take();
         self.clear_markers();
         self.event("settings", self.snapshot());
@@ -2116,6 +2121,7 @@ impl Runtime {
     }
     pub fn clear_chat(&self) {
         self.interrupted.lock().unwrap().take();
+        self.stalled.lock().unwrap().take();
         self.finish_receipt.lock().unwrap().take();
         *self.chat.lock().unwrap() = Chat::default();
     }
@@ -2169,6 +2175,7 @@ impl Runtime {
         self.lock.stop();
         self.close_route(None);
         self.interrupted.lock().unwrap().take();
+        self.stalled.lock().unwrap().take();
         self.clear_markers();
         self.stop_events.send_replace(());
         self.ui.stop();
@@ -3129,6 +3136,8 @@ impl Runtime {
             typed_local: false,
             typed_console: false,
             pause_after_click: false,
+            resume_source: None,
+            skipped_app: None,
             start_sequence: self.lock.sequence(),
             settings_route: false,
             offer_correction: false,
@@ -3243,6 +3252,25 @@ impl Runtime {
             && call_chat.is_none()
             && (entry == Entry::Standard || reviewed);
         let interrupted = self.interrupted.lock().unwrap().take();
+        let stalled = self.stalled.lock().unwrap().take();
+        if let (None, Some(request)) = (direct, tasks::navigate::recovery_request(&goal)) {
+            ensure!(console && !reviewed, "Type the correction in the console.");
+            let saved = stalled.context("No active route to correct.")?;
+            let _session = self.session()?;
+            let (mut job, prefs) = self.begin_run(id, origin, chat, false, false, false, &stops, emergency)?;
+            let keys = self.secrets();
+            let ctx = Session { http: &self.http, k: &keys, p: &prefs, store: &self.store };
+            let result = tokio::select! { biased;
+                _ = self.cancelled(job.ticket) => Err(anyhow::anyhow!("Stopped")),
+                result = Box::pin(job.resume_stalled(&ctx, saved, &goal, request)) => result,
+            };
+            return result.map_err(|err| {
+                let Some((done, total)) = job.progress else { return err };
+                let skipped = job.skipped_app.map(|app| format!(" {app} skipped.")).unwrap_or_default();
+                anyhow::anyhow!("Located {done} of {total} destinations.{skipped} Apps opened so far stay open. {err}")
+            });
+        }
+        drop(stalled);
         if direct.is_none() && tasks::navigate::preview_request(&goal) {
             use tasks::navigate::{PREVIEW, PREVIEW_EXPIRED};
             ensure!(

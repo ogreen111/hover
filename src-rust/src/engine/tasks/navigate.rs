@@ -1365,7 +1365,176 @@ fn match_hint(
     format!("After the control name, use {}.", choices.join(" or "))
 }
 
+const STALE_ROUTE: &str = "That route is no longer available. Start a new route.";
+
+const NO_STEP: &str = "No clear next step. Specify a visible navigation button using “via”.";
+
+#[derive(Debug, PartialEq)]
+pub(in crate::engine) enum Recovery {
+    Skip(&'static str),
+    Find(String),
+    Invalid,
+}
+
+// Reserve the same forms even after Stop or expiry. A malformed correction
+// must not become a planner request just because the offer was consumed.
+pub(in crate::engine) fn recovery_request(goal: &str) -> Option<Recovery> {
+    let first = goal.split_whitespace().next()?;
+    if !first.eq_ignore_ascii_case("skip") && !first.eq_ignore_ascii_case("look") {
+        return None;
+    }
+    let normalized = goal.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let core = normalized.strip_suffix(['.', '?', '!']).unwrap_or(&normalized);
+    let valid = goal.len() <= 160 && !goal.chars().any(|c| c.is_control() && c != '\t');
+    if let Some(rest) = core.strip_prefix("skip ") {
+        let application = |s: &str| match s {
+            "zoom.us" => Some("zoom.us"),
+            _ => navigation::application(s),
+        };
+        if let Some(app) = application(rest) {
+            return Some(if valid { Recovery::Skip(app) } else { Recovery::Invalid });
+        }
+        // Match only a full supported name before a clause separator.
+        for (at, _) in rest.match_indices([' ', ',', ';', ':', '.', '!', '?', '&', '|', '/']).take_while(|(at, _)| *at <= 32) {
+            let tail = &rest[at..];
+            if (!tail.starts_with(' ') || matches!(tail.split_whitespace().next(),
+                Some("and" | "then" | "or" | "instead" | "via" | "also" | "before" | "after")))
+                && application(&rest[..at]).is_some() {
+                return Some(Recovery::Invalid);
+            }
+        }
+    }
+    if let Some(rest) = core.strip_prefix("look for ") {
+        if let Some(text) = rest.strip_suffix(" instead") {
+            return Some(if valid { Recovery::Find(text.to_owned()) } else { Recovery::Invalid });
+        }
+        if rest.split(|c: char| !c.is_alphanumeric()).any(|w| w == "instead")
+            && !rest.contains(" instead of ") {
+            return Some(Recovery::Invalid);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct Progress {
+    areas: Vec<&'static str>,
+    hops: usize,
+    replans: usize,
+    skipped: Option<&'static str>,
+}
+
+pub(in crate::engine) struct StalledRoute {
+    until: Instant,
+    sequence: u64,
+    settings: String,
+    app: &'static str,
+    window: WindowInfo,
+    identity: String,
+    progress: Progress,
+    remaining: Vec<Route>,
+}
+
+fn recovery_identity(f: &Frame) -> Result<String> {
+    ensure!(f.source == "Accessibility" && !loading(f) && !f.restricted
+        && !f.browser_alert && !f.controls_capped && !guard::private_frame(f)
+        && !guard::sensitive_window(&f.window) && guard::injection_region(f).is_none()
+        && !f.targets.iter().any(|t| t.protected)
+        && !f.scene_signals.iter().any(|t| t.protected || matches!(t.role.as_str(), "AXSheet" | "AXDialog" | "AXMenu")),
+        STALE_ROUTE);
+    Ok(signature((f.identity(), &f.scene_signals, &f.document, &f.page_digest)))
+}
+
+impl StalledRoute {
+    fn current(&self, run: &Run<'_>) -> bool {
+        let e = run.engine;
+        e.lock.live(run.ticket) && self.sequence == e.lock.sequence() && Instant::now() < self.until
+            && *e.mode.lock().unwrap() == Mode::Drive
+            && signature((e.preferences(), e.device.permissions())) == self.settings
+            && e.device.drive_ready()
+            && e.device.observe_front_window() == Some((self.window.pid, self.window.id))
+            && self.sequence == e.lock.sequence()
+            && Instant::now() < self.until
+            && e.lock.live(run.ticket)
+    }
+}
+
+fn recovered_result(progress: &Progress, total: usize) -> Value {
+    let done = progress.areas.len();
+    let skipped = progress.skipped.map(|app| format!(" {app} skipped.")).unwrap_or_default();
+    json!({"receipt_only":true,"verified":progress.skipped.is_none(),"located":progress.skipped.is_none(),
+        "appsCompleted":done,"areas":progress.areas,"skippedApp":progress.skipped,
+        "hops":progress.hops,"replans":progress.replans,
+        "answer":format!("Located {done} of {total} destinations.{skipped} Locations in order: {}.",progress.areas.join(", "))})
+}
+
+impl Run<'_> {
+    pub(in crate::engine) async fn resume_stalled(
+        &mut self, c: &Session<'_>, mut saved: StalledRoute, goal: &str, request: Recovery,
+    ) -> Result<Value> {
+        let total = saved.progress.areas.len() + 1 + saved.remaining.len();
+        self.progress = Some((saved.progress.areas.len(), total));
+        ensure!(self.mode == Mode::Drive && c.p.screen && !c.p.local_only && saved.current(self), STALE_ROUTE);
+        let target = match request {
+            Recovery::Skip(app) if app == saved.app => None,
+            Recovery::Find(text) => {
+                ensure!(!c.k.redactor.secret(goal) && !guard::injected(goal), "Use a safe control name.");
+                let change = Redirect::parse(&text, &c.k.redactor)?;
+                ensure!(change.plain_find_label() && change.0.destination == text
+                    && !guard::danger(&text) && !guard::injected(&text), "Use a single safe control name.");
+                Some(change.0.destination)
+            }
+            _ => bail!("Name one control or skip the stalled app."),
+        };
+        self.engine.event("request", json!({"req_id":self.id,"goal":"Continue app navigation","desktop":true,"widget":false}));
+        let window = &saved.window;
+        let mut found = None;
+        for pass in 0..2 {
+            if pass == 1 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            ensure!(saved.current(self), STALE_ROUTE);
+            let dev = self.engine.device.clone();
+            let win = window.clone();
+            tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
+            ensure!(saved.current(self), STALE_ROUTE);
+            let Some(label) = &target else { break };
+            let f = self.agent_observation(false, Some((window.pid, window.id))).await?;
+            ensure!(f.window == *window && recovery_identity(&f)? == saved.identity, STALE_ROUTE);
+            let mut matches = f.targets.iter().filter(|t| name(t) == *label);
+            let t = matches.next().context("The new target is not visible. No click sent.")?;
+            ensure!(matches.next().is_none() && visible(&f,t) && !t.protected
+                && !(t.label == window.title && in_title(&f,t)), "No unique visible target. No click sent.");
+            found = Some(t.rect);
+        }
+        if found.is_some() {
+            let dev = self.engine.device.clone();
+            let win = window.clone();
+            tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
+        }
+        ensure!(saved.current(self), STALE_ROUTE);
+        if let Some(rect) = found {
+            let area = explicit::position(window.bounds, rect);
+            self.log("point","Destination located",area,None,None,Some(rect))?;
+            saved.progress.areas.push(area);
+        } else {
+            saved.progress.skipped = Some(saved.app);
+            self.skipped_app = Some(saved.app);
+        }
+        if saved.remaining.is_empty() {
+            return Ok(recovered_result(&saved.progress, total));
+        }
+        self.resume_source = Some(window.clone());
+        let handoff = Handoff::Next {
+            until: None, find: false, editable: false, app: saved.app,
+            pid: window.pid, window: window.id,
+        };
+        Box::pin(self.visit_apps(c, saved.remaining, handoff, false, saved.progress)).await
+    }
+}
+
 enum Outcome {
+    Missing(WindowInfo, String),
     Located {
         area: &'static str,
         redirected: bool,
@@ -1619,7 +1788,7 @@ impl Run<'_> {
             ensure!(!across && previous.is_none(), "Use a single window.");
             return Box::pin(self.settings_destination(c, &routes[0].destination)).await;
         }
-        let mut handoff = if let Some(pin) = previous {
+        let handoff = if let Some(pin) = previous {
             pin
         } else if routes[0].app.is_some()
             && (self.origin == Origin::Voice || routes[0].role.is_some())
@@ -1642,14 +1811,28 @@ impl Run<'_> {
             self.engine
                 .event("plan", json!({"req_id":self.id,"steps":steps}));
         }
-        let mut hops = 0;
+        Box::pin(self.visit_apps(c, routes, handoff, reviewed_apps, Progress::default())).await
+    }
+
+    async fn visit_apps(&mut self, c: &Session<'_>, routes: Vec<Route>, mut handoff: Handoff<'_>,
+        reviewed_apps: bool, progress: Progress) -> Result<Value> {
+        let Progress { mut areas, mut hops, mut replans, skipped } = progress;
+        let offset = areas.len() + usize::from(skipped.is_some());
+        let total = offset + routes.len();
+        let across = total > 1;
+        let adaptive = routes.iter().any(|r| r.adaptive);
+        let expect = routes[0].verb == Verb::Expect;
+        let chained = routes[0].after_expect.is_some();
+        let two_clicks = routes[0].click_expected;
+        let discover = routes[0].verb == Verb::Discover;
         let mut manual_steps = 0;
-        let mut replans = 0;
-        let mut areas = Vec::new();
-        for (i, mut route) in routes.into_iter().enumerate() {
+        let apps: Vec<_> = routes.iter().filter_map(|route| route.app).collect();
+        let mut legs = routes.into_iter().enumerate();
+        while let Some((index, mut route)) = legs.next() {
+            let i = offset + index;
             self.ready().await?;
             if across {
-                self.report(i, total, "running", "Checking the next app");
+                self.report(areas.len(), total, "running", "Checking the next app");
             }
             let f = if let Some(app) = route.app {
                 ensure!(
@@ -1699,6 +1882,9 @@ impl Run<'_> {
                     navigation::same_app(app, &frame.window.app),
                     "The launched app changed."
                 );
+                if self.resume_source.is_some() {
+                    self.resume_source = Some(frame.window.clone());
+                }
                 handoff = Handoff::Next {
                     until: None,
                     find: reviewed_apps,
@@ -1712,8 +1898,32 @@ impl Run<'_> {
                 self.agent_observation(false, None).await?
             };
             // Keep the nested review and verification state off the voice worker's stack.
+            let current_app = route.app;
             let locating = self.locate_control(c, route, f, hops + manual_steps, across, &mut replans);
             let (area, redirected, steps, manual, skipped_first) = match Box::pin(locating).await? {
+                Outcome::Missing(window, identity) => {
+                    let app = current_app.context("Missing application.")?;
+                    let e = self.engine;
+                    let sequence = self.start_sequence.wrapping_add(2 * hops as u64);
+                    ensure!(manual_steps == 0 && e.preferences() == *c.p && e.device.drive_ready()
+                        && e.device.observe_front_window() == Some((window.pid,window.id)), NO_STEP);
+                    let settings = signature((c.p, e.device.permissions()));
+                    let locations = apps.iter().zip(&areas).map(|(app, area)| format!("{app} ({area})"))
+                        .collect::<Vec<_>>().join(", ");
+                    let answer = format!("Located {i} of {total} destinations in {locations}. I couldn’t find the target in {app}. No click sent there. Within 45 seconds type “Skip {app}” or name another control, for example “Look for History instead”.");
+                    let result = json!({"verified":false,"located":false,"appsCompleted":i,
+                        "areas":areas,"failedApp":app,"hops":hops,"answer":answer});
+                    let mut slot = e.stalled.lock().unwrap();
+                    ensure!(e.lock.live(self.ticket), "Stopped");
+                    ensure!(e.lock.sequence() == sequence, NO_STEP);
+                    *slot = Some(StalledRoute {
+                        until: Instant::now() + Duration::from_secs(45),
+                        sequence: sequence.wrapping_add(2), settings, window, identity, app,
+                        progress: Progress { areas, hops, replans, skipped: None },
+                        remaining: legs.map(|(_, route)| route).collect(),
+                    });
+                    return Ok(result);
+                }
                 Outcome::Preview(value) => return Ok(value),
                 Outcome::Located {
                     area,
@@ -1731,11 +1941,14 @@ impl Run<'_> {
                     self.report(i, total, "stopped", "Route changed");
                 } else {
                     areas.push(area);
-                    self.report(completed, total, "running", "Destination located");
+                    self.report(areas.len(), total, "running", "Destination located");
                     if completed < total {
                         continue;
                     }
                 }
+            }
+            if self.resume_source.is_some() {
+                return Ok(recovered_result(&Progress { areas, hops, replans, skipped }, total));
             }
             let mut answer = format!("Found the destination in the {area}. I left it untouched.");
             let mut result = json!({"verified":true,"located":true,"hops":hops,"redirected":redirected,"area":area});
@@ -2349,12 +2562,22 @@ impl Run<'_> {
                     ),
                 }
             });
-            let t = candidates
-                .next()
-                .context(if route.verb == Verb::Discover {
+            let next = candidates.next();
+            if next.is_none() && across && self.typed_console && self.resume_source.is_none()
+                && self.progress.is_some_and(|(done, _)| done > 0)
+                && self.origin == Origin::Local && self.mode == Mode::Drive
+                && !c.p.local_only && route.verb == Verb::Find && route.via.is_empty()
+                && route.region.is_none() && route.follow_up.is_none() && used.is_empty()
+                && !f.restricted && !loading(&f) && f.source == "Accessibility"
+            {
+                if let Ok(identity) = recovery_identity(&f) {
+                    return Ok(Outcome::Missing(f.window, identity));
+                }
+            }
+            let t = next.context(if route.verb == Verb::Discover {
                     "No clear way to reveal it. Bring the control into view."
                 } else {
-                    "No clear next step. Specify a visible navigation button using “via”."
+                    NO_STEP
                 })?;
             let label = name(t);
             ensure!(
@@ -2394,7 +2617,7 @@ impl Run<'_> {
             let mut checks = agent::ActionChecks::default();
             checks.seek = true;
             checks.replan = replan;
-            checks.steerable = !matches!(route.verb, Verb::Expect | Verb::Discover);
+            checks.steerable = self.resume_source.is_none() && !matches!(route.verb, Verb::Expect | Verb::Discover);
             checks.pausable = self.typed_console && self.origin == Origin::Local
                 && c.p.vessel == crate::settings::Vessel::Local
                 && self.mode == Mode::Drive && c.p.local_only && c.p.screen
@@ -2929,4 +3152,18 @@ fn phase162_last_instant_change_has_its_own_verification_deadline() {
     offer.queue(change(), accepted).unwrap();
     assert_eq!(offer.until, accepted + Duration::from_secs(10));
     assert!(offer.queue(change(), end).is_err());
+}
+
+#[test]
+fn phase163_recovery_grammar_reserves_only_corrections() {
+    for goal in ["Look for resources", "Look for documents instead of photos", "Skip the introduction",
+        "Skip Safari tips", "Skip Chrome extensions", "Skip ahead", "Look for the word insteadness"] {
+        assert_eq!(recovery_request(goal), None, "{goal}");
+    }
+    for goal in ["skip  Chrome.", "SKIP Google Chrome?", " skip\tchrome! "] {
+        assert_eq!(recovery_request(goal), Some(Recovery::Skip("Google Chrome")));
+    }
+    for goal in ["Look for  History instead!", "LOOK FOR History  instead.", "Look for History instead?"] {
+        assert_eq!(recovery_request(goal), Some(Recovery::Find("history".into())));
+    }
 }

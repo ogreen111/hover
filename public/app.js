@@ -1753,6 +1753,7 @@ async function run(previewId = '', listing = '', spoken = null) {
       : await send(spoken ? 'local_voice_run' : 'run', { id, goal, ...(spoken?.finish ? { finish: spoken.finish } : {}) })
     if (id !== currentReq) return
     answer({ ...result, req_id: id })
+    if (main && result.failedApp && result.verified === false) void protect(null, () => showConsole('session'))
     if (generation !== learningSession) return
     if (spoken && typeof result.answer === 'string' && result.answer_only === true)
       dictation.remember(goal, result.answer, spoken.settings)

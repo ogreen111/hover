@@ -5035,3 +5035,319 @@ async fn route_pause_expires_without_another_review_or_click() {
     assert_eq!(d.actions().len(), 1);
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn phase163_correct_or_skip_once_without_reopening_apps() {
+    for case in ["correct", "skip", "cancel", "stop", "focus", "dialog", "settings", "changed",
+        "mode", "speech", "race", "duplicate", "unsafe", "missing", "wrong skip", "late dialog",
+        "skip cancel", "skip failure", "skip stop", "skip compound", "find compound"] {
+        let d = ControlledDriver::new("macos", safari(&["History", "Help"]));
+        queue_notes(&d);
+        d.front_queue.lock().unwrap().extend([(50,500); 2]);
+        *d.front.lock().unwrap() = Some((60, 600));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let first = rt.run("first".into(), format!("{ACROSS} then find Today in Calendar"), Origin::Local)
+            .await.unwrap();
+        assert_eq!(first["appsCompleted"], 1);
+        assert_eq!(first["failedApp"], "Safari");
+        assert_eq!(first["verified"], false);
+        assert_eq!(d.launches(), ["Notes","Safari"]);
+        match case {
+            "stop" => rt.stop(),
+            "focus" => *d.front.lock().unwrap() = None,
+            "dialog" => d.dialog.store(true, SeqCst),
+            "settings" => rt.prefs.write().unwrap().screen = false,
+            "mode" => *rt.mode.lock().unwrap() = Mode::Guide,
+            "changed" => *d.steady_frame.lock().unwrap() = safari(&["History"]),
+            "race" => {
+                let stop = rt.clone();
+                *d.on_read.lock().unwrap() = Some(Box::new(move || stop.stop()));
+            }
+            _ => {}
+        }
+        let skipping = matches!(case, "skip" | "skip cancel" | "skip failure" | "skip stop");
+        let command = match case {
+            "skip compound" => "skip Safari; launch Notes",
+            "find compound" => "Look for History instead then click More",
+            "correct" => "  LOOK   for   History   instead!  ",
+            _ if skipping => "  sKip   Safari? ",
+            "unsafe" => "Look for History then Save instead",
+            "missing" => "Look for Favorites instead",
+            "wrong skip" => "Skip Notes",
+            _ => "Look for History instead",
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        if case != "race" {
+            let count = reads.clone();
+            *d.on_read.lock().unwrap() = Some(Box::new(move || { count.fetch_add(1, SeqCst); }));
+        }
+        let resume = async {
+            if case == "speech" {
+                return rt.run_local_voice("resume".into(), command.into()).await;
+            }
+            rt.run("resume".into(), command.into(), Origin::Local).await
+        };
+        let review = async {
+            loop {
+                if let Some(card) = rt.card() {
+                    assert!(skipping || matches!(case, "correct" | "skip" | "cancel" | "duplicate" | "late dialog"), "{case}");
+                    assert!(card.label.contains("Calendar"));
+                    assert_eq!(reads.load(SeqCst), if skipping { 0 } else { 2 });
+                    assert!(rt.redirect_navigation(&card.nonce, "Other").is_err());
+                    if case == "duplicate" {
+                        assert!(rt.run("another".into(), command.into(), Origin::Local).await.is_err());
+                    }
+                    if case == "late dialog" { d.dialog.store(true, SeqCst); }
+                    let front = d.launch_info(None).unwrap();
+                    d.launch_queue.lock().unwrap().push_back(front);
+                    d.front_queue.lock().unwrap().push_back((60,600));
+                    *d.front.lock().unwrap() = Some((50,500));
+                    *d.steady_frame.lock().unwrap() = app_view("Calendar", &["Today"]);
+                    if case == "skip failure" {
+                        *d.steady_frame.lock().unwrap() = app_view("Calendar", &["Other"]);
+                    }
+                    if case == "skip stop" {
+                        rt.stop();
+                    } else {
+                        rt.respond(&card.nonce, !matches!(case, "cancel" | "skip cancel")).unwrap();
+                    }
+                    assert!(rt.respond(&card.nonce, true).is_err());
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            r = resume => r,
+            _ = review => unreachable!(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(4)) => panic!("stalled {case}"),
+        };
+        if matches!(case, "correct" | "skip" | "duplicate") {
+            let value = result.unwrap();
+            let count = if case == "skip" { 2 } else { 3 };
+            assert_eq!(value["areas"].as_array().unwrap().len(), count);
+            assert_eq!(value["appsCompleted"], count);
+            assert_eq!(value["skippedApp"] == "Safari", case == "skip");
+            assert_eq!(d.launches(), ["Notes", "Safari", "Calendar"]);
+            assert_eq!(events.lock().unwrap().iter().filter(|(_,p)| p["phase"] == "point").count(), count);
+        } else {
+            let error = result.unwrap_err().to_string();
+            if skipping {
+                assert!(error.contains("Located 1 of 3 destinations. Safari skipped."), "{case}: {error}");
+            } else if matches!(case, "cancel" | "late dialog") {
+                assert!(error.contains("Located 2 of 3 destinations."), "{case}: {error}");
+            }
+            if case == "skip failure" {
+                assert_eq!(d.launches(), ["Notes", "Safari", "Calendar"]);
+            } else {
+                assert_eq!(d.launches(), ["Notes","Safari"]);
+            }
+        }
+        assert!(rt.run("again".into(), "Skip Safari".into(), Origin::Local).await.is_err());
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase163_no_recovery_after_a_click_in_the_stalled_app() {
+    let d = ControlledDriver::new("macos", safari(&["More"]));
+    queue_notes(&d);
+    d.front_queue.lock().unwrap().extend([(50,500); 2]);
+    *d.front.lock().unwrap() = Some((60,600));
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| *f = safari(&["History"])));
+    let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+    let result = tokio::select! {
+        r = rt.run("route".into(), ACROSS.into(), Origin::Local) => r,
+        _ = async {
+            while rt.card().is_none() { tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+            rt.respond(&rt.card().unwrap().nonce, true).unwrap();
+            std::future::pending::<()>().await;
+        } => unreachable!(),
+    };
+    assert!(result.unwrap_err().to_string().contains("Located 1 of 2"));
+    assert!(rt.run("retry".into(), "Skip Safari".into(), Origin::Local).await.is_err());
+    assert_eq!(d.actions().len(), 1);
+    assert_eq!(d.launches(), ["Notes","Safari"]);
+}
+
+#[tokio::test]
+async fn phase163_budget_and_approvals_survive_the_correction() {
+    let d = ControlledDriver::new("macos", app_view("Notes", &["More"]));
+    queue_visit(&d, app_view("Notes", &["More"]));
+    let weak = Arc::downgrade(&d);
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+        if f.window.app == "Notes" {
+            let d = weak.upgrade().unwrap();
+            let found = app_view("Notes", &["Search"]);
+            d.observe_queue.lock().unwrap().extend([Ok(found.clone()),Ok(found.clone()),Ok(found)]);
+            let mut left = 3;
+            let weak = weak.clone();
+            *d.on_read.lock().unwrap() = Some(Box::new(move || {
+                if left > 0 {
+                    left -= 1;
+                    if left == 0 { *weak.upgrade().unwrap().front.lock().unwrap() = Some((60,600)); }
+                }
+            }));
+            *f = safari(&["History"]);
+        } else {
+            *f = app_view("Calendar", &[match a.target.label.as_str() {
+                "More" => "Show sidebar",
+                "Show sidebar" => "All tools",
+                "All tools" => "Show menu",
+                "Show menu" => "Show more",
+                _ => panic!("sixth click"),
+            }]);
+        }
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let mut old: Option<String> = None;
+    for (id, goal) in [("start", format!("{ACROSS} then find Today in Calendar")), ("resume", "Look for History instead".into())] {
+        let result = tokio::select! {
+            r = rt.run(id.into(), goal, Origin::Local) => r,
+            _ = async {
+                loop {
+                    if let Some(card) = rt.card() {
+                        if let Some(nonce) = &old { assert!(rt.respond(nonce, true).is_err()); }
+                        if card.label.contains("Calendar") {
+                            let front = d.launch_info(None).unwrap();
+                            d.launch_queue.lock().unwrap().push_back(front);
+                            d.front_queue.lock().unwrap().push_back((60,600));
+                            *d.front.lock().unwrap() = Some((50,500));
+                            *d.steady_frame.lock().unwrap() = app_view("Calendar", &["More"]);
+                        }
+                        rt.respond(&card.nonce, true).unwrap();
+                        old = Some(card.nonce);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            } => unreachable!(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => panic!("stalled"),
+        };
+        if id == "start" {
+            assert_eq!(result.unwrap()["hops"], 1);
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("shared five-click limit"), "{err}");
+        }
+    }
+    assert_eq!(d.actions().len(), 5);
+    assert_eq!(d.launches(), ["Notes", "Safari", "Calendar"]);
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "waits through the full 45-second app recovery window"]
+async fn expired_app_recovery_cannot_reopen_a_window() {
+    let d = ControlledDriver::new("macos", safari(&["History"]));
+    queue_notes(&d);
+    d.front_queue.lock().unwrap().extend([(50,500); 2]);
+    *d.front.lock().unwrap() = Some((60,600));
+    let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+    assert_eq!(rt.run("route".into(), ACROSS.into(), Origin::Local).await.unwrap()["failedApp"], "Safari");
+    tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+    assert!(rt.run("resume".into(), "Skip Safari".into(), Origin::Local).await.is_err());
+    assert!(d.actions().is_empty());
+    assert_eq!(d.launches(), ["Notes", "Safari"]);
+}
+
+#[tokio::test]
+async fn phase163_absent_corrections_never_reach_planning() {
+    let d = ControlledDriver::new("macos", safari(&["History"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    for (i, goal) in [" Skip    Chrome! ", "Skip Google Chrome.", "Skip Safari then open Mail",
+        "Skip Safari; click More", "skip Notes and skip Safari", "look  for History instead?",
+        "Look for History instead. Open Notes", "Look for History and General instead",
+        "Look for History instead then click More", "Skip\nSafari", "Look for History instead!!"]
+        .into_iter().enumerate() {
+        let error = rt.run(format!("missing-{i}"), goal.into(), Origin::Local).await.unwrap_err();
+        assert!(error.to_string().contains("No active route"), "{goal}: {error}");
+    }
+    assert_eq!(brain.call_count(), 0);
+    assert!(d.launches().is_empty() && d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase163_ineligible_misses_keep_original_error_and_no_offer() {
+    for case in ["role", "protected", "scene", "epoch", "focus", "stop"] {
+        let mut frame = safari(&["History"]);
+        if case == "scene" {
+            frame.scene_signals.push(Target { protected: true, ..Default::default() });
+        }
+        if case == "protected" { frame.targets[0].protected = true; }
+        let d = ControlledDriver::new("macos", frame);
+        queue_notes(&d);
+        d.front_queue.lock().unwrap().extend([(50,500); 2]);
+        *d.front.lock().unwrap() = Some((60,600));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let weak = Arc::downgrade(&rt);
+        let driver = Arc::downgrade(&d);
+        let mut reads = 0;
+        *d.on_read.lock().unwrap() = Some(Box::new(move || {
+            reads += 1;
+            if reads != 4 { return; }
+            let rt = weak.upgrade().unwrap();
+            match case {
+                "epoch" => { rt.lock.pause(); assert!(rt.resume()); }
+                "focus" => *driver.upgrade().unwrap().front.lock().unwrap() = None,
+                "stop" => rt.stop(),
+                _ => {}
+            }
+        }));
+        let goal = if case == "role" { PHASE76_FIND } else { ACROSS };
+        let mut approvals = 0;
+        let result = tokio::select! {
+            r = rt.run("first".into(), goal.into(), Origin::Local) => r,
+            _ = async {
+                loop {
+                    if let Some(card) = rt.card() {
+                        rt.respond(&card.nonce, true).unwrap();
+                        approvals += 1;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            } => unreachable!(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("stalled {case}"),
+        };
+        let error = result.unwrap_err().to_string();
+        assert!(!error.contains("no longer available"), "{case}: {error}");
+        assert_eq!(approvals, if case == "role" { 2 } else { 0 });
+        match case {
+            "role" => assert!(error.contains("No matching button or link"), "{error}"),
+            "protected" => assert!(error.contains("cannot be checked safely"), "{error}"),
+            "stop" => assert!(error.contains("Stopped"), "{error}"),
+            _ => assert!(error.contains("No clear next step"), "{case}: {error}"),
+        }
+        let retry = rt.run("retry".into(), "Skip Safari.".into(), Origin::Local).await.unwrap_err();
+        assert!(retry.to_string().contains("No active route"), "{case}: {retry}");
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase163_skip_alias_consumes_only_the_matching_app() {
+    let mut last = safari(&["History"]);
+    last.window.app = "Google Chrome".into();
+    let d = ControlledDriver::new("macos", last);
+    queue_notes(&d);
+    d.front_queue.lock().unwrap().extend([(50,500); 2]);
+    *d.front.lock().unwrap() = Some((60,600));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let first = rt.run("route".into(), ACROSS.replace("Safari", "Chrome"), Origin::Local).await.unwrap();
+    assert_eq!(first["failedApp"], "Google Chrome");
+    *d.on_read.lock().unwrap() = Some(Box::new(|| panic!("Skip must not scan the app")));
+    let skip = rt.run("skip".into(), "  SkiP   Chrome! ".into(), Origin::Local).await.unwrap();
+    assert_eq!(skip["skippedApp"], "Google Chrome");
+    assert_eq!(skip["appsCompleted"], 1);
+    assert!(rt.run("again".into(), "Skip Google Chrome.".into(), Origin::Local).await.is_err());
+    assert_eq!(d.launches(), ["Notes", "Google Chrome"]);
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

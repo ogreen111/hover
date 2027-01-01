@@ -1140,3 +1140,12 @@ For a different button, try “Now click Export, done when it says saved”. Hov
 Local Voice shows “This window only · last: Synced” for a current receipt. Review and submit the transcript manually. Start the first command by typing. Plain “Now click Export” without a finish condition is an independent request. It clears the receipt and uses the ordinary review rules. A changed window, expired receipt or repeated click location ends the chain. If stopped during a click, check the dispatch message. An uncertain or unverified receipt can answer questions but cannot authorize another click.
 
 The synthetic Mac fixture supports `--chain`. Its Refresh and Export buttons change an in-memory label to Synced and Saved respectively.
+
+### Phase 163 — Correct a missing target across apps
+
+In Safety mode on Mac, type **Navigate across apps: find Search in Notes then find Downloads in Safari then find Today in Calendar**. If Hover finds Search and the Safari window settles without Downloads or a clear next step, it can offer one correction. Check the locations in the reply. Leave Safari in front and type one of these commands in the console within 45 seconds.
+
+- **Look for History instead** checks the same Safari window twice and points to one visible match. Substitute the control name you want.
+- **Skip Safari** leaves Safari untouched and records the skip in the result.
+
+Hover requests fresh approval before opening each remaining app. The original five-click limit still applies. A correction cannot repeat a click or reopen an earlier app. Stop, another request, a changed window or settings, or an unsuccessful correction ends the offer. The offer requires a stable Accessibility view and is unavailable in Device only mode, by voice, or after a click in the stalled app.

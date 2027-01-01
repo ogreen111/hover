@@ -325,10 +325,14 @@ impl Run<'_> {
         {
             verdict = Verdict::Confirm("Review the proposed destination".into());
         }
-        let review_app = handoff.app_find()
+        let recovery = self.resume_source.clone();
+        let recovery_sequence = engine.lock.sequence().wrapping_add(2);
+        let review_app = recovery.is_some() || handoff.app_find()
             || matches!(handoff, Handoff::AppWatch(..) | Handoff::LayoutWatch(_));
         if review_app && verdict == Verdict::Allow {
-            verdict = Verdict::Confirm(if matches!(handoff, Handoff::LayoutWatch(_)) {
+            verdict = Verdict::Confirm(if recovery.is_some() {
+                "Review opening the next app. Any navigation click needs a separate review.".into()
+            } else if matches!(handoff, Handoff::LayoutWatch(_)) {
                 "Review opening the app and watching its layout locally.".into()
             } else {
                 "Open the app and inspect its window to point at a control without clicking".into()
@@ -534,6 +538,10 @@ impl Run<'_> {
         let search = nav.google_terms.as_deref().filter(|_| {
             explicit && self.origin != Origin::Mcp && display.is_none() && browser.is_some()
         });
+        if recovery.is_some() {
+            ensure!(engine.preferences() == *c.p && engine.lock.sequence() == recovery_sequence,
+                "The resumed route changed.");
+        }
         if review_app {
             self.check_drive_mode()?;
             let prefs = engine.prefs.read().unwrap();
@@ -563,6 +571,11 @@ impl Run<'_> {
                     FocusChanged
                 );
                 ensure!(lock.live(ticket), "Stopped before launch");
+            }
+            if let Some(win) = recovery {
+                dev.check_dialog(&win)?;
+                ensure!(dev.observe_front_window() == Some((win.pid, win.id))
+                    && lock.live(ticket) && lock.sequence() == recovery_sequence, FocusChanged);
             }
             if let Some(deadline) = until {
                 ensure!(Instant::now() < deadline, "Watch expired before launch.");
