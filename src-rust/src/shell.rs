@@ -1558,6 +1558,10 @@ impl Desktop {
                     op == "local_voice_route",
                 );
             }
+            "watch_restore_window" if label == "console" => {
+                ensure!(!self.voice.busy(), "End the voice call first");
+                rt.watch_restore_window(arg(&data, "id")?, arg(&data, "revision")?, arg(&data, "settings")?)?;
+            }
             "watch_focus_latest" if label == "console" => {
                 ensure!(!self.voice.busy(), "End the voice call first");
                 return rt.watch_focus_latest(

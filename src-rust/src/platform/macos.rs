@@ -1522,18 +1522,21 @@ impl DesktopDriver for Native {
                 }
             }
         }
+        let perms = self.fresh_permissions();
+        if let Ok(mut cache) = PERMS_CACHE.lock() {
+            *cache = Some((Instant::now(), perms));
+        }
+        perms
+    }
+    fn fresh_permissions(&self) -> Permissions {
         let p = unsafe { rd_permissions() };
-        let perms = Permissions {
+        Permissions {
             capture: p & 1 != 0,
             accessibility: p & 2 != 0,
             monitor: p & 4 != 0,
             microphone: p & 8 != 0,
             monitor_allowed: p & 16 != 0,
-        };
-        if let Ok(mut cache) = PERMS_CACHE.lock() {
-            *cache = Some((Instant::now(), perms));
         }
-        perms
     }
     fn permissions_page(&self, kind: &str) -> Result<()> {
         invalidate_perms_cache();

@@ -1,5 +1,5 @@
 use super::{scene::Scene, *};
-use crate::engine::watch::{CountChange, LayoutReport, MonitorChange};
+use crate::engine::watch::{CountChange, LayoutReport, MonitorChange, WindowReturn};
 use std::time::Instant;
 
 // Keep the usual 400 ms average sleep, but vary the gaps so that
@@ -156,7 +156,7 @@ impl Run<'_> {
         verified: Option<&Changes>,
         follow: Option<(usize, u64)>,
         watch_time: Option<(u64, &str, MonitorMode)>,
-        offer: Option<(String, bool, bool)>,
+        offer: Option<(String, bool, bool, bool)>,
     ) {
         self.progress = Some((1, 2));
         let mut event = json!({"req_id":self.id,"completed":1,"total":2,
@@ -178,10 +178,11 @@ impl Run<'_> {
                     "layoutRegion"
                 }] = json!(region);
             }
-            if let Some((revision, location_questions, focusable)) = offer {
+            if let Some((revision, location_questions, focusable, restore)) = offer {
                 if location_questions {
                     event["canLocateChange"] = json!(true);
                     event["focusable"] = json!(focusable);
+                    event["canRestoreWindow"] = json!(restore);
                 }
                 event["areaRevision"] = json!(revision);
                 if verified.is_some_and(|c| c.layout.is_some()) {
@@ -259,11 +260,30 @@ impl Run<'_> {
                 "Visual monitoring requires Screen Recording access."
             );
         }
+        // A Device only watch cannot outlive that restriction. Check inside
+        // blocking jobs too, between the window pin, AX scan and pixel read.
+        let visual_access = {
+            let prefs = self.engine.prefs.clone();
+            let local = prefs.read().unwrap().local_only;
+            let device = self.engine.device.clone();
+            move || -> Result<()> {
+                if !visual { return Ok(()); }
+                let grants = device.fresh_permissions();
+                let p = prefs.read().unwrap();
+                ensure!(p.screen && p.pixels, "Window images disabled.");
+                ensure!(!local || (p.local_only && p.validate().is_ok()), "Device only watch settings changed.");
+                ensure!(grants.accessibility && grants.monitor && grants.capture, "Visual watch access required.");
+                Ok(())
+            }
+        };
         let steerable = visual
             || (!following
                 && minutes.is_some()
                 && self.engine.device.supports().platform == "macos");
         let layout_questions = mode == MonitorMode::Pinned && self.typed_console && steerable && launched.is_none();
+        // Only a verified focus from the original whole window grants a return.
+        let original_whole = location_questions && region.is_empty();
+        let mut restore: Option<std::sync::Arc<WindowReturn>> = None;
         let mut previous_clean = false;
         let mut session = steerable.then(|| self.area_session(deadline));
         while Instant::now() < deadline {
@@ -277,7 +297,22 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
-            if let Some(next) = session.as_mut().and_then(|s| s.take()) {
+            let mut next = session.as_mut().and_then(|s| s.take());
+            if let Some(binding) = &restore {
+                if !binding.current(self.engine)? {
+                    // Leave the watch in its focused area. If an unverified
+                    // return already began, discard its provisional readings.
+                    if region.is_empty() {
+                        next = Some(MonitorChange::Area(binding.area));
+                    } else if next.is_none() || matches!(next, Some(MonitorChange::Restore)) {
+                        next = None;
+                        if let Some(session) = &mut session { session.suspend(); }
+                        published = false;
+                    }
+                    restore = None;
+                }
+            }
+            if let Some(next) = next {
                 // Keep the original deadline, window pin and failure budget.
                 // No sample or history from the old area or goal can verify the new one.
                 match next {
@@ -286,9 +321,18 @@ impl Run<'_> {
                             && detector.location(number).is_some() && self.engine.local_watch_access(&settings)?
                             && self.engine.lock.live(self.ticket) && Instant::now() < deadline,
                             "This watch changed or ended.");
+                        restore = original_whole.then(|| WindowReturn::new(area, settings));
                         region = area;
                     }
-                    MonitorChange::Area(area) => region = area,
+                    MonitorChange::Restore => {
+                        ensure!(original_whole && !region.is_empty() && restore.is_some(),
+                            "No focused area to restore.");
+                        region = "";
+                    }
+                    MonitorChange::Area(area) => {
+                        restore = None;
+                        region = area;
+                    }
                     MonitorChange::State(goal) => state = Some(goal),
                 }
                 prior_loading = None;
@@ -309,12 +353,16 @@ impl Run<'_> {
             let device = self.engine.device.clone();
             // Check the pin before every read, including retries. Never use a screenshot
             // to fill in an unavailable Accessibility tree on Mac.
+            let check = visual_access.clone();
             let (front, read) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let active = || {
-                    device
+                    check()?;
+                    let front = device
                         .observe_front_window()
                         .filter(|&(pid, id)| pid != 0 && id != 0)
-                        .context("Cannot verify the active window.")
+                        .context("Cannot verify the active window.")?;
+                    check()?;
+                    Ok::<_, anyhow::Error>(front)
                 };
                 let switched = |from: (u32, u64), to: (u32, u64)| -> Result<bool> {
                     ensure!(following || from == to, "Focus changed. Watch stopped.");
@@ -336,6 +384,7 @@ impl Run<'_> {
                     device.observe_monitor(front)
                 };
                 device.release_capture();
+                check()?;
                 let read = read.and_then(|frame| {
                     ensure!(
                         (frame.window.pid, frame.window.id) == front,
@@ -504,6 +553,14 @@ impl Run<'_> {
             if Instant::now() >= deadline {
                 break;
             }
+            visual_access()?;
+            if let Some(binding) = &restore {
+                if !binding.current(self.engine)? {
+                    pending = None;
+                    previous = None;
+                    continue;
+                }
+            }
             if previous.as_ref() == Some(&scene) && previous_clean == clean {
                 if layout_questions && !clean {
                     changes.layout = Some(LayoutReport::default());
@@ -635,14 +692,26 @@ impl Run<'_> {
                     }
                 }
                 if !published || tick || updated {
+                    visual_access()?;
+                    if region.is_empty() {
+                        if let Some(binding) = &restore {
+                            if !binding.current(self.engine)? {
+                                pending = None;
+                                previous = None;
+                                continue;
+                            }
+                        }
+                        restore = None;
+                    }
                     let visual_mode = mode.visual_description().filter(|_| self.typed_console);
                     let revision = session.as_ref().and_then(|s| s.offer(
                         &self.id, region, state, visual_mode, changes.layout, location_questions.then_some(changes.updates),
+                        restore.as_ref(),
                     ));
                     if !steerable || revision.is_some() {
                         let focusable = location_questions && region.is_empty()
                             && detector.focus_area(changes.updates, original.0.bounds, &covers).is_some();
-                        self.publish_scene(Some(&changes), follow, watch_time, revision.map(|r| (r, location_questions, focusable)));
+                        self.publish_scene(Some(&changes), follow, watch_time, revision.map(|r| (r, location_questions, focusable, restore.is_some())));
                     }
                     last_tick = Some(remaining);
                     published = true;
@@ -663,17 +732,17 @@ impl Run<'_> {
                         changes.baseline = None;
                     }
                 }
-                if minutes.is_some() && (published || previous.is_none() || tick) {
+                // Do not announce a wider scope while the return is provisional.
+                if minutes.is_some() && !(region.is_empty() && restore.is_some())
+                    && (published || previous.is_none() || tick) {
+                    visual_access()?;
                     self.publish_scene(None, follow, watch_time, None);
                     last_tick = Some(remaining);
                     published = false;
                 }
             }
             if visual {
-                {
-                    let prefs = self.engine.prefs.read().unwrap();
-                    ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
-                }
+                let check = visual_access.clone();
                 let device = self.engine.device.clone();
                 let window = original.0.clone();
                 let lock = self.engine.lock.clone();
@@ -683,9 +752,11 @@ impl Run<'_> {
                         lock.live(ticket) && Instant::now() < deadline,
                         "Watch ended."
                     );
+                    check()?;
                     // Return command-bar focus once. Never reclaim it during a watch.
                     if first_window {
                         device.focus(&window)?;
+                        check()?;
                         ensure!(
                             lock.live(ticket) && Instant::now() < deadline,
                             "Watch ended."
@@ -703,11 +774,10 @@ impl Run<'_> {
                     break;
                 }
                 let (pixels, started, at) = sample?;
+                visual_access()?;
                 pending = Some((pixels, started, at, covers));
                 self.check_drive_mode()?;
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
-                let prefs = self.engine.prefs.read().unwrap();
-                ensure!(prefs.screen && prefs.pixels, "Window images disabled.");
             }
             previous_clean = clean;
             previous = Some(scene);

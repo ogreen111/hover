@@ -2677,3 +2677,52 @@ test('phase202 dictation keeps Stop during a pending typed focus', async t => {
   settle({ queued: false, answer: 'Ended' })
   await pending
 })
+
+test('phase205 whole-window return stays bound to the focused visual revision', async t => {
+  const ui = areaComposer(t)
+  Object.assign(ui, { connected: false, voiceStarting: false, preferenceChange: null })
+  Object.assign(ui.state, { mode: 'drive', settings_id: 'device', prefs: { local_only: true, screen: true, pixels: true } })
+  const manual = { ...verified, visualRegion: 'top left', watchMode: 'Visual changes', canRestoreWindow: false }
+  const focused = { ...manual, areaRevision: 'focused', canRestoreWindow: true }
+  ui.notify = () => {}
+  ui.updatePlan('plan_progress', manual)
+  assert.equal(ui.areas.at(-1).disabled, false)
+  assert.doesNotMatch(ui.monitorHelp(true), /whole window again/)
+  ui.type('Watch the whole window again')
+  await ui.submitComposer()
+  ui.updatePlan('plan_progress', focused)
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, 0)
+  assert.equal(ui.areas.at(-1).disabled, false)
+  assert.match(ui.monitorHelp(true), /Watch the whole window again/)
+  ui.type('')
+  ui.type('Watch the whole window again and click')
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, 0)
+  ui.type('Watch the whole window again.')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['watch_restore_window', { id: 'a', revision: 'focused', settings: 'device' }]])
+  assert.ok(ui.areas.every(button => button.disabled))
+  assert.equal(ui.input.value, '')
+  ui.type('Watch the whole window again')
+  ui.plan.finish('a')
+  await ui.submitComposer()
+  assert.equal(ui.calls.length, 1)
+})
+
+test('phase205 ordinary requests and control drafts outside a monitor keep their route', async t => {
+  const ui = areaComposer(t)
+  ui.plan.finish('a')
+  ui.state.state = 'idle'
+  ui.currentReq = ''
+  ui.renderMonitor()
+  ui.run = () => ui.calls.push('ordinary')
+  ui.notify = () => assert.fail('ordinary request intercepted')
+  ui.type('Watch the whole window again for one minute')
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, ['ordinary'])
+  const control = runningConsole('Watch the whole window again for updates')
+  control.submitControl = () => control.calls.push('control')
+  await control.submitComposer()
+  assert.deepEqual(control.calls, ['control'])
+})

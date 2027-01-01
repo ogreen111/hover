@@ -824,7 +824,7 @@ async function resumeTask() {
     $('#agent-edit').placeholder = 'Waiting for planner'
   }
 }
-async function steerMonitor({ area, goal }) {
+async function steerMonitor({ area, goal, restore }) {
   const monitor = activeMonitor()
   const watch = areaWatch
   if (!watch || watch.pending || (monitor?.visual !== true && monitor?.layout !== true) || monitor.req_id !== watch.id ||
@@ -838,6 +838,7 @@ async function steerMonitor({ area, goal }) {
   markMonitorPending(watch, goal ? 'state' : 'area')
   try {
     if (goal) await send('steer_watch', { id: watch.id, revision: watch.revision, goal })
+    else if (restore) await send('watch_restore_window', { id: watch.id, revision: watch.revision, settings: state.settings_id })
     else await send('steer_visual_area', { id: watch.id, revision: watch.revision, area })
     return true
   } catch (error) {
@@ -886,6 +887,7 @@ function monitorHelp(tracked) {
   if (tracked) prompts.push('What changed recently?')
   if (main && activeMonitor()?.canLocateChange === true && localVoiceWatch()) prompts.push('Where did it change?')
   if (main && activeMonitor()?.focusable === true && localVoiceWatch()) prompts.push('Watch only there')
+  if (main && activeMonitor()?.canRestoreWindow === true && localVoiceWatch()) prompts.push('Watch the whole window again')
   if (plan.watchSeconds()) prompts.push('How long is left?', 'What are you watching?')
   if (!$('#monitor-area').hidden) prompts.push('Watch the top right instead')
   return [...prompts, 'Stop'].join(' · ')
@@ -1598,6 +1600,21 @@ async function submitComposer() {
   const input = $('#goal')
   const draft = input.value
   const goal = draft.trim()
+  if ((draftMonitor || plan.monitorId()) && /^watch\s+the\s+whole\s+window\s+again\b/i.test(goal)) {
+    const watch = main && localVoiceWatch()
+    if (!/^watch the whole window again[?.!]?$/i.test(goal) || !watch || draftArea !== watch ||
+        draftMonitor !== watch.id || draftLocation?.watch !== watch || activeMonitor()?.canRestoreWindow !== true) {
+      notify('After “Watch only there”, clear the draft and type “Watch the whole window again” by itself.')
+      return
+    }
+    const bound = draftLocation
+    if (await steerMonitor({ area: 'whole window', restore: true }) && input.value === draft && draftLocation === bound) {
+      input.value = ''
+      draftLocation = draftArea = draftMonitor = draftWatch = null
+      fitDraft()
+    }
+    return
+  }
   if (main && goal && (controlDraft || (consoleTask && !plan.monitorId() && !plan.watchId()))) {
     return submitControl(input, draft)
   }

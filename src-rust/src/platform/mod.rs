@@ -523,6 +523,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn release_capture(&self) {}
     fn permissions(&self) -> Permissions;
+    fn fresh_permissions(&self) -> Permissions {
+        self.permissions()
+    }
     fn drive_ready(&self) -> bool {
         let p = self.permissions();
         p.monitor && p.accessibility

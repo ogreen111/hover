@@ -369,6 +369,7 @@ impl Run<'_> {
 // Area and state changes compete for the same verified revision.
 pub(super) enum MonitorChange {
     Focus { area: &'static str, number: usize, settings: String },
+    Restore,
     Area(&'static str),
     State(Condition),
 }
@@ -423,7 +424,33 @@ struct LocationQuestion {
     reply: oneshot::Sender<Option<String>>,
 }
 
+// A mismatch seen by either the console or the read loop permanently
+// retires this focus, even if preferences revert before the next read.
+// A change and reversion entirely between checks is not observable.
+pub(super) struct WindowReturn {
+    pub area: &'static str,
+    settings: String,
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+impl WindowReturn {
+    pub(super) fn new(area: &'static str, settings: String) -> Arc<Self> {
+        Arc::new(Self { area, settings, revoked: false.into() })
+    }
+
+    pub(super) fn current(&self, engine: &Runtime) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        let (settings, pixels) = engine.watch_permissions()?;
+        ensure!(pixels, "Visual watch access required.");
+        if settings != self.settings {
+            self.revoked.store(true, Ordering::Release);
+        }
+        Ok(!self.revoked.load(Ordering::Acquire))
+    }
+}
+
 pub(super) struct AreaOffer {
+    restore: Option<Arc<WindowReturn>>,
     question: Option<LocationQuestion>,
     latest: Option<usize>,
     ticket: u64,
@@ -461,20 +488,25 @@ impl Runtime {
     }
 
     pub(super) fn local_watch_access(&self, settings: &str) -> Result<bool> {
+        let (current, pixels) = self.watch_permissions()?;
+        ensure!(current == settings, "Use Device only and Safety with screen access on this Mac.");
+        Ok(pixels)
+    }
+
+    fn watch_permissions(&self) -> Result<(String, bool)> {
         let prefs = self.preferences();
-        let grants = self.device.permissions();
+        let grants = self.device.fresh_permissions();
         ensure!(
             prefs.local_only
                 && prefs.screen
                 && prefs.validate().is_ok()
-                && signature(&prefs) == settings
                 && *self.mode.lock().unwrap() == Mode::Drive
                 && self.device.supports().platform == "macos"
                 && grants.accessibility
                 && grants.monitor,
             "Use Device only and Safety with screen access on this Mac."
         );
-        Ok(prefs.pixels && grants.capture)
+        Ok((signature(&prefs), prefs.pixels && grants.capture))
     }
 
     pub async fn watch_location(&self, id: &str, revision: &str, settings: &str, number: usize) -> Result<Value> {
@@ -635,11 +667,23 @@ impl Runtime {
         Ok(offer)
     }
 
+    pub fn watch_restore_window(&self, id: &str, revision: &str, settings: &str) -> Result<()> {
+        let mut slot = self.pending_area.lock().unwrap();
+        let offer = self.monitor_offer(&mut slot, id, revision, false)?;
+        let restore = offer.restore.as_ref().context("No focused area to restore.")?;
+        ensure!(restore.area == offer.current && offer.visual_mode == Some("Visual changes"),
+            "No focused area to restore.");
+        ensure!(offer.question.as_ref().is_none_or(|q| q.reply.is_closed()), "Wait for the current check.");
+        ensure!(restore.current(self)? && restore.settings == settings, "No focused area to restore.");
+        offer.replacement = Some(MonitorChange::Restore);
+        Ok(())
+    }
+
     fn queue_monitor_change(&self, id: &str, revision: &str, change: MonitorChange) -> Result<()> {
         let mut slot = self.pending_area.lock().unwrap();
         let offer = self.monitor_offer(&mut slot, id, revision, false)?;
         match change {
-            MonitorChange::Focus { .. } => bail!("Use a verified change."),
+            MonitorChange::Focus { .. } | MonitorChange::Restore => bail!("Use a verified change."),
             MonitorChange::Area(region) => ensure!(offer.current != region, "Choose a different area."),
             MonitorChange::State(target) => ensure!(
                 offer.state.is_some_and(|current| current != target),
@@ -714,7 +758,11 @@ impl AreaSession<'_> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         // An accepted change is still consumed at the next loop boundary.
         if let Some(offer) = slot.as_ref().filter(|o| o.ticket == self.ticket) {
-            if offer.replacement.is_some() {
+            // A return can arrive after take() but before a settings mismatch.
+            // Retire that revision without consuming a different queued edit.
+            let stale_return = matches!(offer.replacement, Some(MonitorChange::Restore))
+                && offer.restore.as_ref().is_some_and(|r| r.revoked.load(std::sync::atomic::Ordering::Acquire));
+            if offer.replacement.is_some() && !stale_return {
                 return false;
             }
             if !offer.updating {
@@ -745,6 +793,7 @@ impl AreaSession<'_> {
         visual_mode: Option<&'static str>,
         layout: Option<LayoutReport>,
         latest: Option<usize>,
+        restore: Option<&Arc<WindowReturn>>,
     ) -> Option<String> {
         let mut slot = self.engine.pending_area.lock().unwrap();
         if !self.engine.lock.live(self.ticket) || Instant::now() >= self.deadline {
@@ -760,6 +809,7 @@ impl AreaSession<'_> {
         }
         let revision = format!("{}-{}", self.ticket, self.generation);
         *slot = Some(AreaOffer {
+            restore: restore.cloned(),
             question: None,
             latest,
             ticket: self.ticket,
@@ -784,7 +834,7 @@ fn phase199_location_requires_a_later_capture_and_yields_to_area_replacement() {
     let mut session = AreaSession {
         engine: &rt, ticket, generation: 0, deadline: Instant::now() + Duration::from_secs(30),
     };
-    let rev = session.offer("id", "", None, Some("Visual changes"), None, Some(2)).unwrap();
+    let rev = session.offer("id", "", None, Some("Visual changes"), None, Some(2), None).unwrap();
     let asked = Instant::now();
     let (reply, mut rx) = oneshot::channel();
     rt.pending_area.lock().unwrap().as_mut().unwrap().question =
@@ -796,11 +846,68 @@ fn phase199_location_requires_a_later_capture_and_yields_to_area_replacement() {
     assert!(matches!(session.take(), Some(MonitorChange::Area("center"))));
     assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
     assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, false).is_err());
-    let fresh = session.offer("id", "center", None, Some("Visual changes"), None, Some(2)).unwrap();
+    let fresh = session.offer("id", "center", None, Some("Visual changes"), None, Some(2), None).unwrap();
     assert_ne!(fresh, rev);
     assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, false).is_err());
     rt.pending_area.lock().unwrap().as_mut().unwrap().deadline = Instant::now();
     assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &fresh, false).is_err());
+}
+
+#[test]
+fn phase205_revocation_discards_only_a_return_queued_after_take() {
+    let (rt, _dir) = local_no_screen_runtime();
+    let mut session = AreaSession {
+        engine: &rt, ticket: rt.lock.begin().unwrap(), generation: 0,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    for manual in [false, true] {
+        let binding = WindowReturn::new("center", "settings".into());
+        let offer = |s: &AreaSession<'_>, restore| s.offer("id", "center", None,
+            Some("Visual changes"), None, Some(0), restore).unwrap();
+        let rev = offer(&session, Some(&binding));
+        assert!(session.take().is_none());
+        // The console wins the slot between take() and the mismatch check.
+        rt.pending_area.lock().unwrap().as_mut().unwrap().replacement = Some(if manual {
+            MonitorChange::Area("top left")
+        } else {
+            MonitorChange::Restore
+        });
+        binding.revoked.store(true, std::sync::atomic::Ordering::Release);
+        if manual {
+            assert!(!session.suspend());
+            assert!(matches!(session.take(), Some(MonitorChange::Area("top left"))));
+        } else {
+            assert!(session.suspend());
+            assert!(session.take().is_none());
+            assert_ne!(offer(&session, None), rev);
+            let slot = rt.pending_area.lock().unwrap();
+            let kept = slot.as_ref().unwrap();
+            assert_eq!(kept.current, "center");
+            assert!(kept.restore.is_none());
+            drop(slot);
+            assert!(session.suspend());
+        }
+    }
+}
+
+#[test]
+fn phase205_restore_rejects_expired_or_replaced_offer_before_access() {
+    let (rt, _dir) = local_no_screen_runtime();
+    let mut session = AreaSession {
+        engine: &rt, ticket: rt.lock.begin().unwrap(), generation: 0,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let rev = session.offer("id", "center", None, Some("Visual changes"), None, Some(0), Some(&WindowReturn::new("center", "settings".into()))).unwrap();
+    let (reply, _rx) = oneshot::channel();
+    rt.pending_area.lock().unwrap().as_mut().unwrap().question =
+        Some(LocationQuestion { number: 1, asked: Instant::now(), reply, focus_settings: None });
+    let restore = || rt.watch_restore_window("id", &rev, "settings").unwrap_err().to_string();
+    assert_eq!(restore(), "Wait for the current check.");
+    rt.pending_area.lock().unwrap().as_mut().unwrap().deadline = Instant::now();
+    assert_eq!(restore(), "This watch changed or ended.");
+    assert!(session.suspend());
+    session.offer("id", "center", None, Some("Visual changes"), None, Some(0), Some(&WindowReturn::new("center", "settings".into()))).unwrap();
+    assert_eq!(restore(), "This watch changed or ended.");
 }
 
 #[test]
@@ -813,7 +920,7 @@ fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
         generation: 0,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
-    let rev = session.offer("id", "", None, Some("Quiet"), None, None).unwrap();
+    let rev = session.offer("id", "", None, Some("Quiet"), None, None, None).unwrap();
     rt.steer_visual_area("id", &rev, "center").unwrap();
     assert!(session.take().is_some());
     assert!(session.take().is_none());
@@ -834,7 +941,7 @@ fn phase158_stop_binding_survives_revalidation_but_not_expiry_or_replacement() {
         generation: 0,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
-    next.offer("id", "", None, Some("Quiet"), None, None).unwrap();
+    next.offer("id", "", None, Some("Quiet"), None, None, None).unwrap();
     assert!(rt.monitor_offer(&mut rt.pending_area.lock().unwrap(), "id", &rev, true).is_err());
     assert!(rt.lock.live(next.ticket));
     rt.lock.finish(next.ticket);

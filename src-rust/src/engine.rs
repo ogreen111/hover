@@ -2006,7 +2006,7 @@ pub struct Runtime {
     keys_rev: std::sync::atomic::AtomicU64,
     // A live task, call or connection test pins its provider, credential and policy.
     connection: Arc<tokio::sync::RwLock<()>>,
-    pub prefs: RwLock<Prefs>,
+    pub prefs: Arc<RwLock<Prefs>>,
     pub dir: PathBuf,
     pub mode: Mutex<Mode>,
     pub brain: Arc<dyn Brain>,
@@ -2058,7 +2058,7 @@ impl Runtime {
             keychain_wait: std::sync::atomic::AtomicBool::new(false),
             keys_rev: std::sync::atomic::AtomicU64::new(0),
             connection: Default::default(),
-            prefs: RwLock::new(prefs),
+            prefs: Arc::new(RwLock::new(prefs)),
             mode: Mutex::new(Mode::DryRun),
             brain,
             sink,

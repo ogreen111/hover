@@ -7935,6 +7935,13 @@ async fn location_question(case: &str, focus: bool) {
     frame.targets[0].editable = case == "editable";
     let d = marker_driver(frame);
     queue_button_change(&d);
+    let restoring = matches!(case, "restore" | "cancel restore" | "manual after focus" | "changed settings" | "lost pin"
+        | "focused loss" | "unrelated" | "reverted unrelated" | "queued unrelated" | "during unrelated");
+    if restoring {
+        let mut samples = d.visual_samples.lock().unwrap();
+        let last = samples.back().unwrap().clone();
+        samples.extend((0..12).map(|_| last.clone()));
+    }
     if case == "multiple" {
         for sample in d.visual_samples.lock().unwrap().iter_mut().skip(2) {
             for row in 0..8 {
@@ -7947,6 +7954,26 @@ async fn location_question(case: &str, focus: bool) {
     watch_voice_settings(&rt);
     rt.prefs.write().unwrap().pixels = true;
     let settings = reflexdesk::model::signature(rt.preferences());
+    let mut loss = None;
+    let revoke = || {
+        let runtime = Arc::downgrade(&rt);
+        let driver = Arc::downgrade(&d);
+        d.visual_samples.lock().unwrap().truncate(2);
+        let before = events.lock().unwrap().len();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = reads.clone();
+        let mid_scan = case == "capture loss";
+        *d.on_read.lock().unwrap() = Some(Box::new(move || {
+            count.fetch_add(1, SeqCst);
+            if mid_scan { driver.upgrade().unwrap().capture_revoked.store(true, SeqCst); }
+        }));
+        if !mid_scan {
+            *d.on_front.lock().unwrap() = Some(Box::new(move || {
+                runtime.upgrade().unwrap().prefs.write().unwrap().local_only = false;
+            }));
+        }
+        (before, reads)
+    };
     let ask = async {
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -7963,6 +7990,10 @@ async fn location_question(case: &str, focus: bool) {
         assert!(rt.watch_location("watch", "0-0", &settings, 1).await.is_err());
         assert!(rt.watch_location("watch", rev, "stale", 1).await.is_err());
         assert!(rt.watch_location("watch", rev, &settings, 2).await.is_err());
+        if matches!(case, "whole loss" | "capture loss") {
+            loss = Some(revoke());
+            return;
+        }
         if case == "newer" {
             for sample in d.visual_samples.lock().unwrap().iter_mut() { sample.fill(0); }
         }
@@ -7979,7 +8010,7 @@ async fn location_question(case: &str, focus: bool) {
             d.capture_revoked.store(false, SeqCst);
             let reply = rt.watch_focus_latest("watch", rev, &settings, 1).await.unwrap();
             assert_eq!(reply["executed"], false);
-            let queued = matches!(case, "compact" | "stop updating");
+            let queued = restoring || matches!(case, "compact" | "stop updating");
             assert_eq!(reply["queued"], queued);
             assert_eq!(reply["areaChanged"], queued);
             assert!(d.visual_samples.lock().unwrap().len() < before);
@@ -8003,6 +8034,99 @@ async fn location_question(case: &str, focus: bool) {
                 }).await.unwrap();
                 let scope = rt.local_voice_watch("watch", &next, &settings, "What are you watching?").unwrap();
                 assert!(scope["answer"].as_str().unwrap().contains("Visual changes · top left"));
+                if restoring {
+                    assert!(events.lock().unwrap().iter().any(|(_, v)| v["areaRevision"] == next && v["canRestoreWindow"] == true));
+                    let restore = |id, revision| rt.watch_restore_window(id, revision, &settings);
+                    assert!(rt.watch_restore_window("watch", &next, "old").is_err());
+                    assert!(restore("other", &next).is_err());
+                    assert!(restore("watch", rev).is_err());
+                    d.capture_revoked.store(true, SeqCst);
+                    assert!(restore("watch", &next).is_err());
+                    d.capture_revoked.store(false, SeqCst);
+                    if case == "focused loss" {
+                        loss = Some(revoke());
+                        return;
+                    }
+                    if case.ends_with("unrelated") {
+                        if matches!(case, "queued unrelated" | "during unrelated") {
+                            restore("watch", &next).unwrap();
+                        }
+                        if case == "during unrelated" {
+                            let runtime = rt.clone();
+                            *d.on_front.lock().unwrap() = Some(Box::new(move || {
+                                runtime.prefs.write().unwrap().start_muted = true;
+                            }));
+                        } else {
+                            rt.prefs.write().unwrap().start_muted = true;
+                        }
+                        if case == "reverted unrelated" {
+                            assert!(restore("watch", &next).is_err());
+                            rt.prefs.write().unwrap().start_muted = false;
+                            assert!(restore("watch", &next).is_err());
+                        }
+                        let kept = monitor_offer(&events, &next).await;
+                        assert_eq!(kept["visualRegion"], "top left");
+                        assert_eq!(kept["canRestoreWindow"], false);
+                        let current = kept["areaRevision"].as_str().unwrap();
+                        rt.prefs.write().unwrap().start_muted = false;
+                        assert!(restore("watch", &next).is_err());
+                        assert!(restore("watch", current).is_err());
+                        let scope = rt.local_voice_watch("watch", current, &settings, "What are you watching?").unwrap();
+                        assert!(scope["answer"].as_str().unwrap().contains("top left"));
+                        rt.stop();
+                        return;
+                    }
+                    if case == "changed settings" {
+                        rt.prefs.write().unwrap().pixels = false;
+                        assert!(restore("watch", &next).is_err());
+                        rt.stop();
+                        return;
+                    }
+                    if case == "manual after focus" {
+                        rt.steer_visual_area("watch", &next, "center").unwrap();
+                        assert!(restore("watch", &next).is_err());
+                        let manual = monitor_offer(&events, &next).await;
+                        assert_eq!(manual["canRestoreWindow"], false);
+                        assert!(restore("watch", manual["areaRevision"].as_str().unwrap()).is_err());
+                        rt.stop();
+                        return;
+                    }
+                    let before = d.visual_samples.lock().unwrap().len();
+                    restore("watch", &next).unwrap();
+                    assert!(restore("watch", &next).is_err());
+                    assert!(rt.steer_visual_area("watch", &next, "center").is_err());
+                    if case == "lost pin" {
+                        *d.front.lock().unwrap() = Some((987, 654));
+                        return;
+                    }
+                    if case == "cancel restore" {
+                        rt.stop();
+                        assert!(restore("watch", &next).is_err());
+                        return;
+                    }
+                    let whole = monitor_offer(&events, &next).await;
+                    assert_eq!(whole["areaRevision"], format!("{ticket}-{}", generation.parse::<u64>().unwrap() + 2));
+                    assert!(whole["visualRegion"].is_null());
+                    assert_eq!(whole["canRestoreWindow"], false);
+                    assert_eq!(whole["recentChanges"], "No verified changes yet.");
+                    assert!(whole["remainingSeconds"].as_u64().unwrap() <= update["remainingSeconds"].as_u64().unwrap());
+                    assert!(d.visual_samples.lock().unwrap().len() < before);
+                    assert_eq!(d.focus_calls.load(SeqCst), 1);
+                    assert!(restore("watch", &next).is_err());
+                    // A new change outside the old focus must be counted from one.
+                    for sample in d.visual_samples.lock().unwrap().iter_mut() {
+                        for row in 80..88 {
+                            sample[row * 288 + 240..row * 288 + 258].fill(200);
+                        }
+                    }
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        loop {
+                            if events.lock().unwrap().iter().any(|(_, v)| v["areaRevision"] == whole["areaRevision"]
+                                && v["lastChange"].as_str().is_some_and(|s| s.starts_with("Change 1.") && s.contains("bottom right"))) { break; }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }).await.unwrap();
+                }
                 assert!(rt.watch_focus_latest("watch", rev, &settings, 1).await.is_err());
             } else {
                 assert!(reply["answer"].as_str().unwrap().contains("Choose one area"));
@@ -8024,13 +8148,26 @@ async fn location_question(case: &str, focus: bool) {
     };
     let (result, ()) = tokio::join!(rt.run("watch".into(), VISUAL_WATCH.into(), Origin::Local), ask);
     assert!(result.is_err());
+    if let Some((before, reads)) = loss {
+        assert_eq!(reads.load(SeqCst), usize::from(case == "capture loss"), "{case}");
+        assert_eq!(d.visual_samples.lock().unwrap().len(), 2);
+        assert!(!events.lock().unwrap()[before..].iter().any(|(_, v)| v["areaRevision"].is_string() || v["visual"] == true));
+    }
+    if case == "lost pin" {
+        assert!(result.unwrap_err().to_string().contains("Focus changed"));
+    }
+    if matches!(case, "cancel restore" | "lost pin") {
+        let trace = events.lock().unwrap();
+        let mut after_focus = trace.iter().skip_while(|(_, v)| v["canRestoreWindow"] != true);
+        assert!(!after_focus.any(|(_, v)| v["areaRevision"].is_string() && v["visualRegion"].is_null()));
+    }
     assert_marker_privacy(&d, &brain, &events);
     for (kind, payload) in events.lock().unwrap().iter() {
         assert!(!matches!(kind.as_str(), "watch_point" | "icon_point"));
         assert!(!payload.to_string().contains("quarter"));
         if kind == "plan_progress" { assert!(!payload.to_string().contains("\"rect\"")); }
     }
-    assert!(d.no_input(if case == "compact" { "observed" } else { "withheld" }));
+    assert!(d.no_input(if matches!(case, "compact" | "restore") { "observed" } else { "withheld" }));
 }
 
 #[tokio::test]
@@ -8043,6 +8180,55 @@ async fn window_monitor_phase199_location_withholds_ambiguous_sensitive_and_stal
     for case in ["multiple", "editable", "newer"] {
         location_question(case, false).await;
     }
+}
+
+#[tokio::test]
+async fn window_monitor_phase205_explicit_area_is_not_a_contextual_return() {
+    let d = marker_driver(scene("Fixture", &[]));
+    d.visual_samples.lock().unwrap().extend((0..16).map(|_| vec![0; 96 * 96 * 3]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    watch_voice_settings(&rt);
+    rt.prefs.write().unwrap().pixels = true;
+    let settings = reflexdesk::model::signature(rt.preferences());
+    let (result, ()) = tokio::join!(rt.run("region".into(), REGION_WATCH.into(), Origin::Local), async {
+        let first = monitor_offer(&events, "").await;
+        let rev = first["areaRevision"].as_str().unwrap();
+        assert_eq!(first["canRestoreWindow"], false);
+        assert!(rt.watch_restore_window("region", rev, &settings).is_err());
+        rt.steer_visual_area("region", rev, "whole window").unwrap();
+        let whole = monitor_offer(&events, rev).await;
+        assert!(whole["visualRegion"].is_null());
+        assert_eq!(whole["canRestoreWindow"], false);
+        rt.stop();
+    });
+    assert!(result.is_err());
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase205_access_loss_stops_before_another_read_or_publication() {
+    tokio::join!(
+        location_question("whole loss", false), location_question("focused loss", true),
+        location_question("capture loss", false),
+    );
+}
+
+#[tokio::test]
+async fn window_monitor_phase205_unrelated_preference_retires_only_restore() {
+    tokio::join!(
+        location_question("unrelated", true), location_question("queued unrelated", true),
+        location_question("during unrelated", true), location_question("reverted unrelated", true),
+    );
+}
+
+#[tokio::test]
+async fn window_monitor_phase205_restore_requires_focused_scope_and_same_live_ticket() {
+    tokio::join!(
+        location_question("restore", true), location_question("cancel restore", true),
+        location_question("manual after focus", true), location_question("changed settings", true),
+        location_question("lost pin", true),
+    );
 }
 
 #[tokio::test]
