@@ -156,7 +156,22 @@ pub(crate) fn square_match(
     label: &str,
     redactor: &guard::Redactor,
 ) -> Result<(Rect, Rect, Rect)> {
-    shape_match(frame, words, label, redactor, None)
+    let (anchor, pair, mark, _) = shape_match(frame, words, label, redactor, None)?;
+    Ok((anchor, pair, mark))
+}
+
+// Vision sometimes reports the ink of the independently detected ring as
+// a separate "+" word. Allow only conversion noise at the ring boundary.
+fn plus_glyph_fits(glyph: Rect, mark: Rect) -> bool {
+    const EPS: f64 = 0.00001;
+    let (x, y) = glyph.center();
+    let (mx, my) = mark.center();
+    glyph.w.min(glyph.h) >= mark.w * 0.75
+        && (glyph.w - glyph.h).abs() <= 2. + EPS
+        && (x - mx).abs() <= 1. + EPS && (y - my).abs() <= 1. + EPS
+        && glyph.x >= mark.x - EPS && glyph.y >= mark.y - EPS
+        && glyph.x + glyph.w <= mark.x + mark.w + EPS
+        && glyph.y + glyph.h <= mark.y + mark.h + EPS
 }
 
 fn shape_match(
@@ -165,7 +180,7 @@ fn shape_match(
     label: &str,
     redactor: &guard::Redactor,
     plus: Option<&str>,
-) -> Result<(Rect, Rect, Rect)> {
+) -> Result<(Rect, Rect, Rect, Option<(String, Rect)>)> {
     let blocked = if plus.is_some() { PLUS_BLOCK } else { SQUARE_BLOCK };
     let bounds = frame.window.bounds;
     let wanted = visual_phrase::normalized(label);
@@ -200,11 +215,17 @@ fn shape_match(
     );
     let overlaps = |r| platform::covers(r, pair, true, false, false);
     let mut text = String::new();
+    let mut glyph = None;
     for (t, other) in words {
         ensure!(t.role == "ocr" && !t.editable && !t.protected && inside(t.rect, bounds)
-            && !t.label.trim().is_empty()
-            && (std::ptr::eq(t, word) || (!overlaps(t.rect) && !other.is_some_and(overlaps))),
-            blocked);
+            && !t.label.trim().is_empty(), blocked);
+        if plus.is_some() && t.label == "+" {
+            ensure!(words.len() == 2 && other.is_none() && t.context.is_empty()
+                && plus_glyph_fits(t.rect, mark), blocked);
+            glyph = Some((word.label.clone(), t.rect));
+        } else if !std::ptr::eq(t, word) {
+            ensure!(!overlaps(t.rect) && !other.is_some_and(overlaps), blocked);
+        }
         text.push_str(&t.label);
         text.push(' ');
     }
@@ -218,7 +239,7 @@ fn shape_match(
         ensure!(!mentions(&span.text) && (!overlaps(span.rect)
             || (span.rect == bounds && span.text == frame.window.title)), blocked);
     }
-    Ok((anchor, pair, mark))
+    Ok((anchor, pair, mark, glyph))
 }
 
 fn button_match(
@@ -553,12 +574,12 @@ impl Run<'_> {
             .await??;
             check()?;
             let (evidence, visible, rect) = if shape {
-                let (anchor, pair, rect) = shape_match(&frame, &words, label, &keys.redactor, plus)?;
-                ((anchor, Some(rect), None), pair, rect)
+                let (anchor, pair, rect, glyph) = shape_match(&frame, &words, label, &keys.redactor, plus)?;
+                ((anchor, Some(rect), None, glyph), pair, rect)
             } else {
                 let (word, border, button) = button_match(&frame, &words, label, &keys.redactor)?;
                 let rect = button.rect;
-                ((word, border, Some(button)), rect, rect)
+                ((word, border, Some(button), None), rect, rect)
             };
             let device = engine.device.clone();
             let window = frame.window.clone();

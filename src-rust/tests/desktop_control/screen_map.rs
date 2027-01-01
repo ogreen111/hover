@@ -7765,6 +7765,78 @@ async fn phase192_typed_square_from_offscreen_vision() -> Result<()> {
 }
 
 #[tokio::test]
+async fn phase211_only_a_stable_literal_plus_can_corroborate_a_ring() {
+    for case in [
+        "duplicate", "extra", "context", "protected", "editable", "role", "marked", "missing ring",
+        "conflict", "space", "offset", "outside", "tiny", "wide", "ax", "overlay", "changed",
+        "missing", "appeared", "lost ring", "uncertain again", "stable",
+    ] {
+        let mark = Rect { x: 300., y: 124., w: 28., h: 28. };
+        let anchor = visual_button(200.).0;
+        let mut glyph = anchor.clone();
+        glyph.label = "+".into();
+        glyph.rect = Rect { x: 302., y: 126., w: 24., h: 24. };
+        let mut frame = scene("Fixture", &[]);
+        let mut words = vec![(anchor, Some(mark)), (glyph, None)];
+        match case {
+            "duplicate" => words.push(words[1].clone()),
+            "extra" => {
+                let mut extra = visual_button(500.).0;
+                extra.label = "Other".into();
+                words.push((extra, None));
+            }
+            "context" => words[1].0.context = "uncertain".into(),
+            "protected" => words[1].0.protected = true,
+            "editable" => words[1].0.editable = true,
+            "role" => words[1].0.role = "AXButton".into(),
+            "marked" => words[1].1 = Some(mark),
+            "missing ring" => words[0].1 = None,
+            "conflict" => words[1].0.label = "−".into(),
+            "space" => words[1].0.label = " +".into(),
+            "offset" => words[1].0.rect.x += 2.,
+            "outside" => { words[1].0.rect.x = 299.99; words[1].0.rect.w = 28.; }
+            "tiny" => words[1].0.rect = Rect { x: 311., y: 135., w: 6., h: 6. },
+            "wide" => words[1].0.rect = Rect { x: 300., y: 127., w: 28., h: 22. },
+            "ax" => frame.icon_evidence.push(Target { role: "AXButton".into(), rect: mark, ..Default::default() }),
+            _ => (),
+        }
+        let mut second = words.clone();
+        match case {
+            "changed" => second[1].0.rect.y += 0.25,
+            "missing" => { second.pop(); }
+            "appeared" => { words.pop(); }
+            "lost ring" => second[0].1 = None,
+            "uncertain again" => second[1].0.context = "uncertain".into(),
+            "stable" => second.reverse(),
+            _ => (),
+        }
+        let d = marker_driver(frame);
+        if case == "overlay" { *d.covered.lock().unwrap() = Some("overlay".into()); }
+        d.button_reads.lock().unwrap().extend([words, second]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = true;
+        let goal = "Point to the circled plus right of Refresh visually";
+        let result = rt.run("plus".into(), goal.into(), Origin::Local).await;
+        assert_marker_privacy(&d, &brain, &events);
+        assert!(d.hit_checks.lock().unwrap().is_empty());
+        let events = events.lock().unwrap();
+        let points: Vec<_> = events.iter().filter(|(name, _)| name == "icon_point").collect();
+        if case == "stable" {
+            let reply = result.unwrap();
+            assert_eq!(reply["pointOnly"], true);
+            assert_eq!(reply["executed"], false);
+            assert_eq!(reply["verified"], false);
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].1["rect"], serde_json::to_value(mark).unwrap());
+        } else {
+            assert!(result.is_err() && points.is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn phase195_circled_plus_rejects_unverified_or_conflicting_evidence() {
     for case in ["pixels", "uncertain", "ax", "covered", "budget", "wrong", "mixed", "unsafe", "unsupported"] {
         let mut frame = scene("Fixture", &[]);
@@ -7824,7 +7896,7 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
     let (scans, symbols): (HashMap<String, Scan>, Vec<Symbol>) = serde_json::from_slice(&output.stdout)?;
     eprintln!("{} drawn cases and {} native symbols including startup: {:?}", scans.len(), symbols.len(), start.elapsed());
     for dark in [false, true] {
-        let (mut total, mut direct, mut negatives) = (0, 0, 0);
+        let (mut total, mut direct, mut negatives, mut split_aligned) = (0, 0, 0, 0);
         let (mut anchors, mut aligned, mut ocr_aligned, mut marked, mut located) = (0, 0, 0, 0, 0);
         for (name, _, bounds, detected, first, second) in symbols.iter().filter(|s| s.1 == dark) {
             if name != "plus.circle" {
@@ -7836,12 +7908,18 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
             direct += usize::from(*detected);
             let eligible = |s: &Scan| s.len() == 1 && s[0].0.label == "Layers" && s[0].0.context.is_empty();
             let clear = eligible(first) && eligible(second);
+            // Keep the raw singleton metric independent of typed pointing.
+            let split = |s: &Scan| s.len() == 2
+                && s.iter().any(|(t, r)| t.label == "Layers" && t.context.is_empty() && *r == Some(*bounds))
+                && s.iter().any(|(t, r)| t.label == "+" && t.context.is_empty() && r.is_none());
+            let corroborated = split(first) && split(second);
             anchors += usize::from(clear);
             if clear && (first[0].0.rect.center().1 - bounds.center().1).abs() <= 4. {
                 ocr_aligned += 1;
             }
-            if clear && (300. - bounds.center().1).abs() <= 4. {
-                aligned += 1;
+            if (300. - bounds.center().1).abs() <= 4. {
+                aligned += usize::from(clear);
+                split_aligned += usize::from(corroborated);
             }
             marked += usize::from(first.iter().any(|(_, mark)| mark.is_some()));
             let mut frame = scene("Fixture", &[]);
@@ -7859,7 +7937,8 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
             let points: Vec<_> = events.iter().filter(|(name, _)| name == "icon_point").collect();
             assert!(d.hit_checks.lock().unwrap().is_empty());
             if let Ok(reply) = result {
-                assert!(clear);
+                assert!(clear || corroborated);
+                assert!(!dark || !matches!(bounds.w, 24. | 29.));
                 assert_eq!(reply["verified"], false);
                 assert_eq!(reply["executed"], false);
                 assert_eq!(reply["pointOnly"], true);
@@ -7872,12 +7951,13 @@ async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
                 assert_eq!(result.unwrap_err().to_string(), "Could not confirm one circled plus beside that text. Nothing clicked.");
             }
         }
-        eprintln!("dark={dark} total={total} direct={direct} anchors={anchors} ocr_aligned={ocr_aligned} aligned={aligned} marked={marked} located={located} negatives={negatives}");
+        eprintln!("dark={dark} total={total} direct={direct} anchors={anchors} ocr_aligned={ocr_aligned} aligned={aligned} split_aligned={split_aligned} marked={marked} located={located} negatives={negatives}");
         assert!(total >= 11 && negatives >= 75);
         assert_eq!(direct, total);
         assert!(anchors >= if dark { 6 } else { 11 });
-        assert_eq!(located, anchors);
-        assert_eq!(located, aligned);
+        assert!(located >= if dark { 8 } else { 11 });
+        assert_eq!(aligned, anchors);
+        assert_eq!(located, aligned + split_aligned);
     }
     let rect = |x, y| Rect { x, y, w: 28., h: 28. };
     assert_eq!(scans["moved"][0].1, Some(rect(490., 286.)));
