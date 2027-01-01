@@ -946,6 +946,19 @@ async fn coaching_rejects_replaced_window_after_app_launch() {
     assert_eq!(brain.call_count(), 0);
 }
 
+// Validate the elapsed stamp on every line before comparing the fixed summary.
+fn change_text(history: &str) -> String {
+    history.lines().map(|line| {
+        let (description, rest) = line.split_once(" Verified ").expect("missing verification time");
+        let (stamp, totals) = rest.split_once(" into the watch. ").unwrap();
+        let (minutes, seconds) = stamp.split_once(':').unwrap();
+        assert_eq!(seconds.len(), 2);
+        assert!(seconds.parse::<u64>().unwrap() < 60);
+        assert!(minutes.parse::<u64>().unwrap() <= 5);
+        format!("{description} {totals}")
+    }).collect::<Vec<_>>().join("\n")
+}
+
 const MONITOR: &str = "Watch this window for changes";
 
 #[tokio::test]
@@ -1322,7 +1335,7 @@ async fn window_monitor_reports_status_only_changes_then_stops_on_sheet() {
     assert!(updates[1]["overview"].as_str().unwrap().contains("Loading"));
     assert!(updates[2]["overview"].is_null() && updates[2]["lastChange"].is_null());
     assert_eq!(
-        updates[3]["lastChange"],
+        change_text(updates[3]["lastChange"].as_str().unwrap()),
         "Change 1. Loading or progress ended. Error appeared. Total added 0, removed 0."
     );
     assert!(!format!("{events:?}").contains("PrivateDraft"));
@@ -1660,6 +1673,9 @@ async fn window_monitor_phase44_verifies_pixel_only_changes_without_sharing() {
         blank,
         changed.clone(),
         changed.clone(),
+        changed.clone(),
+        changed.clone(),
+        changed.clone(),
         changed,
     ]);
     let brain = ScriptedBrain::new(vec![]);
@@ -1683,9 +1699,14 @@ async fn window_monitor_phase44_verifies_pixel_only_changes_without_sharing() {
             .as_u64()
             .is_some_and(|n| (1..=60).contains(&n))));
     assert_eq!(
-        updates.last().unwrap()["lastChange"],
+        change_text(updates.last().unwrap()["lastChange"].as_str().unwrap()),
         "Change 1. Visual change in top left. Total added 0, removed 0."
     );
+    let first = updates.iter().find(|v| v["lastChange"].as_str().unwrap_or_default().starts_with("Change 1.")).unwrap();
+    let last = updates.last().unwrap();
+    assert_ne!(first["remainingSeconds"], last["remainingSeconds"]);
+    assert_eq!(first["lastChange"], last["lastChange"]);
+    assert_eq!(first["recentChanges"], last["recentChanges"]);
     let trace = format!("{events:?}");
     for forbidden in ["PrivateDraft", "205, 205", "17, 17", "Change 2."] {
         assert!(!trace.contains(forbidden));
@@ -2194,8 +2215,9 @@ async fn window_monitor_phase59_recent_changes_only_include_verified_top_right_u
     let control = "Change 2. link (top right) added ×1. Total added 1, removed 0.";
     assert_eq!(histories.len(), 3, "{histories:?}");
     assert_eq!(histories[0], "No verified changes yet.");
-    assert_eq!(histories[1], pixel);
-    assert_eq!(histories[2], format!("{control}\n{pixel}"));
+    assert_eq!(change_text(histories[1]), pixel);
+    assert_eq!(change_text(histories[2]), format!("{control}\n{pixel}"));
+    assert_eq!(histories[2].lines().nth(1), Some(histories[1]));
 }
 
 #[tokio::test]
@@ -5022,7 +5044,7 @@ async fn window_monitor_phase141_ignores_transient_maximum_and_reports_stable_ra
     assert!(first["overview"].as_str().unwrap().contains("under 25%"));
     let last = updates.next_back().unwrap();
     assert_eq!(
-        last["lastChange"],
+        change_text(last["lastChange"].as_str().unwrap()),
         "Change 1. Progress bar now shows 50% to under 75%. Total added 0, removed 0."
     );
     assert!(updates.all(|v| v["lastChange"] == "No verified changes yet."));
@@ -7254,7 +7276,7 @@ async fn window_monitor_phase164_events_carry_role_never_labels_and_stop_ends_up
         async {
             for _ in 0..400 {
                 if events.lock().unwrap().iter().any(|(_, v)| {
-                    v["lastChange"] == "Change 1. Visual change in top left near a button. Total added 0, removed 0."
+                    v["lastChange"].as_str().is_some_and(|line| line.starts_with("Change 1. Visual change in top left near a button. Verified "))
                 }) {
                     rt.stop();
                     return;
@@ -7357,7 +7379,7 @@ async fn window_monitor_phase164_moving_outline_keeps_detection_then_relearns() 
     assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
     let log = events.lock().unwrap();
     let history = log.iter().rev().find_map(|(_, v)| v["recentChanges"].as_str()).unwrap();
-    assert_eq!(history, "Change 2. Visual change in top left near a button. Total added 0, removed 0.\nChange 1. Visual change in top left. Total added 0, removed 0.");
+    assert_eq!(change_text(history), "Change 2. Visual change in top left near a button. Total added 0, removed 0.\nChange 1. Visual change in top left. Total added 0, removed 0.");
     drop(log);
     assert_marker_privacy(&d, &brain, &events);
 }
@@ -7389,7 +7411,7 @@ async fn phase175_history(partial: bool) {
     let log = events.lock().unwrap();
     let history = log.iter().rev().find_map(|(_, v)| v["recentChanges"].as_str()).unwrap();
     let link = if partial { "" } else { ", matching its appearance before change 1" };
-    assert_eq!(history, format!("Change 2. Visual change in top left near a button{link}. Total added 0, removed 0.\nChange 1. Visual change in top left near a button. Total added 0, removed 0."));
+    assert_eq!(change_text(history), format!("Change 2. Visual change in top left near a button{link}. Total added 0, removed 0.\nChange 1. Visual change in top left near a button. Total added 0, removed 0."));
     assert!(!format!("{log:?}").contains("Private"));
     drop(log);
     assert_marker_privacy(&d, &brain, &events);
@@ -7428,7 +7450,7 @@ async fn window_monitor_phase175_layout_and_area_reset_drop_the_link() {
                 let first = monitor_offer(&events, "").await;
                 for _ in 0..400 {
                     if events.lock().unwrap().iter().any(|(_, v)| {
-                        v["lastChange"] == "Change 1. Visual change in top left near a button. Total added 0, removed 0."
+                        v["lastChange"].as_str().is_some_and(|line| line.starts_with("Change 1. Visual change in top left near a button. Verified "))
                     }) {
                         if switch_area {
                             let rev = first["areaRevision"].as_str().unwrap();
@@ -7448,7 +7470,7 @@ async fn window_monitor_phase175_layout_and_area_reset_drop_the_link() {
         let log = events.lock().unwrap();
         let history = log.iter().rev().find_map(|(_, v)| v["recentChanges"].as_str()).unwrap();
         let (number, added) = if switch_area { (1, 0) } else { (3, 1) };
-        assert_eq!(history.lines().next().unwrap(), format!("Change {number}. Visual change in top left near a button. Total added {added}, removed 0."));
+        assert_eq!(change_text(history.lines().next().unwrap()), format!("Change {number}. Visual change in top left near a button. Total added {added}, removed 0."));
         assert!(!format!("{log:?}").contains("matching its appearance"));
         drop(log);
         assert_marker_privacy(&d, &brain, &events);

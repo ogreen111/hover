@@ -16,7 +16,7 @@ struct Changes {
 }
 
 impl Changes {
-    fn verify(&mut self, next: Scene, regions: &[String], history: bool) {
+    fn verify(&mut self, next: Scene, regions: &[String], history: bool, at: Option<Duration>) {
         let Some(previous) = self.baseline.replace(next) else {
             return;
         };
@@ -57,6 +57,13 @@ impl Changes {
             }
             description.push_str(&details.join(", "));
             description.push('.');
+        }
+        if let Some(at) = at {
+            let seconds = at.as_secs();
+            description.push_str(&format!(
+                " Verified {}:{:02} into the watch.",
+                seconds / 60, seconds % 60
+            ));
         }
         // Retain only the redacted summaries, never the sampled frames.
         self.recent.truncate(if history { 2 } else { 0 });
@@ -173,7 +180,8 @@ impl Run<'_> {
         let mut activity = visual::Activity::default();
         let mut pending: Option<(Vec<u8>, Instant, Vec<visual::Cover>)> = None;
         let mut delays = FIRST_CHANGE_DELAYS.into_iter().cycle();
-        let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
+        let watch_started = Instant::now();
+        let deadline = watch_started + Duration::from_secs(minutes.map_or(5, |n| n * 60));
         self.engine.lock.hands_off(self.ticket);
         let mut changes = Changes::default();
         // A short AX retry discards samples and history. Only remember whether
@@ -503,6 +511,7 @@ impl Run<'_> {
 
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
+                    let first = matches!(mode, MonitorMode::FirstChange | MonitorMode::FirstLayout);
                     if quiet {
                         changes.baseline = Some(scene.clone());
                         if let Some(area) = regions.first() {
@@ -510,11 +519,14 @@ impl Run<'_> {
                             changes.recent.insert(0, format!("Movement in the {area}."));
                         }
                     } else {
-                        changes.verify(scene.clone(), &regions, !following);
+                        changes.verify(
+                            scene.clone(),
+                            &regions,
+                            !following,
+                            (!first).then(|| watch_started.elapsed()),
+                        );
                     }
-                    if matches!(mode, MonitorMode::FirstChange | MonitorMode::FirstLayout)
-                        && changes.updates > 0
-                    {
+                    if first && changes.updates > 0 {
                         if session.as_mut().is_some_and(|s| !s.suspend()) {
                             continue;
                         }
@@ -638,6 +650,37 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase179_verified_times_stay_with_each_change() {
+        let scene = Scene::read(&Frame::default(), "");
+        let mut changes = Changes::default();
+        changes.verify(scene.clone(), &[], true, None);
+        for (ms, time) in [(0, "0:00"), (80000, "1:20"), (80999, "1:20")] {
+            changes.verify(scene.clone(), &["top left".into()], true, Some(Duration::from_millis(ms)));
+            assert_eq!(changes.recent[0], format!(
+                "Change {}. Visual change in top left. Verified {time} into the watch. Total added 0, removed 0.",
+                changes.updates
+            ));
+        }
+        let previous = changes.recent.clone();
+        let area = "top left, matching its appearance before change 1";
+        changes.verify(scene, &[area.into()], true, Some(Duration::from_secs(125)));
+        assert_eq!(changes.recent[0], "Change 4. Visual change in top left, matching its appearance before change 1. Verified 2:05 into the watch. Total added 0, removed 0.");
+        assert_eq!(changes.recent[1..], previous[..2]);
+    }
+
+    #[test]
+    fn phase179_new_scope_restarts_numbering_with_watch_elapsed_time() {
+        let scene = Scene::read(&Frame::default(), "");
+        for history in [true, false] {
+            let mut changes = Changes::default();
+            changes.verify(scene.clone(), &[], history, Some(Duration::from_secs(120)));
+            assert!(changes.recent.is_empty());
+            changes.verify(scene.clone(), &["left".into()], history, Some(Duration::from_secs(125)));
+            assert_eq!(changes.recent[0], "Change 1. Visual change in left. Verified 2:05 into the watch. Total added 0, removed 0.");
+        }
+    }
 
     #[test]
     fn phase142_timeout_never_reports_a_verified_state() {

@@ -505,6 +505,28 @@ test('visual watch shows changes automatically, answers locally and clears on St
   assert.equal(ui.plan.update('plan_progress', visual), false)
 })
 
+test('phase179 keeps a selected view on ticks and surfaces a verified return', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ui = monitoring()
+  const first = 'Change 1. Visual change in top left. Verified 0:02 into the watch. Total added 0, removed 0.'
+  const back = 'Change 2. Visual change in top left, matching its appearance before change 1. Verified 0:04 into the watch. Total added 0, removed 0.'
+  const tick = (remainingSeconds, lastChange, recentChanges) => {
+    ui.plan.update('plan_progress', { ...visual, remainingSeconds, lastChange, recentChanges })
+    ui.renderMonitor()
+  }
+  tick(58, first, first)
+  ui.showMonitor('overview')
+  tick(57, first, first)
+  assert.equal(ui.answer.textContent, visual.overview)
+  const history = [back, first].join('\n')
+  tick(56, back, history)
+  assert.equal(ui.answer.textContent, back)
+  ui.showMonitor('recentChanges')
+  tick(55, back, history)
+  assert.equal(ui.answer.textContent, history)
+  ui.stopTask()
+})
+
 test('visual watch expires three seconds after its latest valid update', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const ui = monitoring()

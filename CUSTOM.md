@@ -1221,3 +1221,11 @@ Hover checks the same window twice through Accessibility. It requires unchanged 
 Type **Watch this window for visual changes**. If a highlight disappears or a canvas changes back, **What changed recently?** may say “matching its appearance before change 1”. Hover compares each area's changed points with their colours just before the last visual change in that area. Both samples must match at least 90% of the newly changed points and cover at least 75% of the previous ones. The referenced change may have left the three-entry history.
 
 This describes sampled appearance only. A blinking indicator can match too. It cannot establish that an action succeeded, failed or was undone, and never authorizes input or ends the watch. Accessibility layout changes, moving control outlines, retries and area switches clear the comparison. The watch uses the existing screen and pixel permissions and samples. Changed points and colours stay in memory only during the watch. No extra capture, text recognition or model call is needed.
+
+## Phase 179 — When a watch verified a change
+
+**What changed recently?** keeps up to three entries. “Verified 1:20 into the watch” means Hover confirmed the change one minute and twenty seconds after the watch started. The time rounds down to whole seconds and stays fixed as the countdown advances. The screen may have changed earlier.
+
+When an area returns to an earlier appearance, compare the times if both entries are still listed. The referenced change may have left the list. Switching areas or following another window restarts numbering while the original watch timer continues. Following shows only the latest change.
+
+Quiet mode and first-change answers keep their existing wording. Elapsed time stays in the in-memory summary and adds no clock time, date, capture, permission or stored history.
