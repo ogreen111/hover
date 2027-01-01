@@ -118,6 +118,7 @@ struct ControlledDriver {
     visual_samples: Mutex<VecDeque<Vec<u8>>>,
     warmups: AtomicUsize,
     on_warmup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    monitor_or_settings_calls: AtomicUsize,
     square_reads: AtomicUsize,
     button_reads: Mutex<VecDeque<Vec<(Target, Option<Rect>)>>>,
     hit_checks: Mutex<Vec<Target>>,
@@ -154,6 +155,7 @@ impl ControlledDriver {
             visual_samples: Mutex::default(),
             warmups: AtomicUsize::new(0),
             on_warmup: Mutex::default(),
+            monitor_or_settings_calls: AtomicUsize::new(0),
             square_reads: AtomicUsize::new(0),
             button_reads: Mutex::default(),
             hit_checks: Mutex::default(),
@@ -204,9 +206,11 @@ impl DesktopDriver for ControlledDriver {
         }
     }
     fn permissions_page(&self, _: &str) -> Result<()> {
+        self.monitor_or_settings_calls.fetch_add(1, SeqCst);
         Ok(())
     }
     fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+        self.monitor_or_settings_calls.fetch_add(1, SeqCst);
         Ok(())
     }
     fn textedit_stopped(&self) -> bool {

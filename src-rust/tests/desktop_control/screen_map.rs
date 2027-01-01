@@ -7679,3 +7679,80 @@ async fn phase188_square_needs_two_matching_local_reads_and_no_ax_conflict() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "offline AppKit and Vision fixture, requires macOS and clang"]
+async fn phase192_typed_square_from_offscreen_vision() -> Result<()> {
+    use std::{process::Command, time::Instant};
+
+    let dir = tempfile::tempdir()?;
+    let binary = dir.path().join("phase192");
+    assert!(Command::new("clang")
+        .args(["-fobjc-arc", "-framework", "Cocoa", "-framework", "Vision",
+               "tests/desktop_control/phase192.m", "-o"])
+        .arg(&binary).status()?.success());
+    let start = Instant::now();
+    let output = Command::new(binary).output()?;
+    eprintln!("Six offscreen Vision reads including helper startup: {:?}", start.elapsed());
+    assert!(output.status.success(), "fixture failed: {}", output.status);
+    let [first, second, ambiguous, before, moved, repeat]: [Vec<(Target, Option<Rect>)>; 6] =
+        serde_json::from_slice(&output.stdout)?;
+    let square = Rect { x: 200., y: 186., w: 28., h: 28. };
+    let shifted = Rect { x: 192., ..square };
+    for (words, expected) in [
+        (&first, Some(square)), (&second, Some(square)), (&ambiguous, None),
+        (&before, Some(square)), (&moved, Some(shifted)), (&repeat, Some(shifted)),
+    ] {
+        assert_eq!(words.len(), 1);
+        let (word, mark) = &words[0];
+        assert_eq!(word.role, "ocr");
+        assert_eq!(word.label, "Layers");
+        assert!(word.context.is_empty() && word.rect.valid());
+        assert_eq!(*mark, expected);
+    }
+    // Moving the square can also shift Vision's OCR bounds. Verify the new pair independently.
+    for (case, samples, expected) in [
+        ("stable", vec![first, second], Some(square)),
+        ("ambiguous", vec![ambiguous], None),
+        ("moved", vec![before, moved.clone()], None),
+        ("settled", vec![moved, repeat], Some(shifted)),
+    ] {
+        let mut frame = scene("Fixture", &[]);
+        frame.window.bounds = Rect { x: 0., y: 0., w: 960., h: 600. };
+        let d = marker_driver(frame);
+        let reads = samples.len();
+        d.button_reads.lock().unwrap().extend(samples);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = true;
+        let start = Instant::now();
+        let result = rt.run("shape".into(), "Point to the solid square right of Layers visually".into(), Origin::Local).await;
+        eprintln!("{case} typed runtime with queued samples: {:?}", start.elapsed());
+        assert_marker_privacy(&d, &brain, &events);
+        assert_eq!(d.monitor_or_settings_calls.load(SeqCst), 0);
+        assert!(d.hit_checks.lock().unwrap().is_empty());
+        assert_eq!(d.square_reads.load(SeqCst), reads);
+        assert!(d.button_reads.lock().unwrap().is_empty());
+        assert!(rt.store.conversation()?.is_empty());
+        assert!(rt.store.history()?.is_empty());
+        let events = events.lock().unwrap();
+        assert!(!format!("{events:?} {result:?}").to_lowercase().contains("layers"));
+        let points: Vec<_> = events.iter().filter(|(name, _)| name == "icon_point").collect();
+        if let Some(square) = expected {
+            let reply = result?;
+            for key in ["located", "pointOnly", "visual"] { assert_eq!(reply[key], true); }
+            for key in ["executed", "verified"] { assert_eq!(reply[key], false); }
+            assert_eq!(reply["evidence"], "visual");
+            assert_eq!(reply["area"], "middle left");
+            assert_eq!(reply["answer"], "I see a solid square to the right of the text in the middle left. Nothing clicked.");
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].1["rect"], serde_json::to_value(square)?);
+        } else {
+            assert!(points.is_empty());
+            assert_eq!(result.unwrap_err().to_string(), "Could not confirm a single solid square beside that text. Nothing clicked.");
+        }
+    }
+    Ok(())
+}
