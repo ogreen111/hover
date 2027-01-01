@@ -107,7 +107,11 @@ pub(crate) fn stop_intent(goal: &str) -> StopIntent {
         Regex::new(concat!(
             r"^(?:(?:hold on|hold up|hang on|wait)(?: (?:a )?(?:sec(?:ond)?|minute|moment))?",
             r"(?:\s*[,.!?;:…—–-]+\s*|\s+)(?:please\s+)?){0,3}",
-            r"(stop|cancel|pause|abort|halt)(?:\s+(.+))?$"
+            // Both forms share the bounded interjections. Match emphatic commands
+            // first so the ordinary object capture cannot swallow a repeated stop.
+            r"(?:(?P<emphatic>stop(?:[\s,.!?;:…—–]+stop)+(?:[\s,.!?;:…—–]+that['’]s enough)?|",
+            r"cancel\s+(?:it|that|this)[\s,.!?;:…—–]+never ?mind)|",
+            r"(?P<verb>stop|cancel|pause|abort|halt)(?:\s+(?P<object>.+))?)$"
         )).unwrap()
     });
     static AGENT: LazyLock<Regex> = LazyLock::new(|| {
@@ -120,9 +124,12 @@ pub(crate) fn stop_intent(goal: &str) -> StopIntent {
     let Some(parts) = COMMAND.captures(core.trim_end_matches('…').trim_end()) else {
         return StopIntent::Other;
     };
-    let object = parts.get(2).map_or("", |m| m.as_str());
+    if parts.name("emphatic").is_some() {
+        return StopIntent::Stop;
+    }
+    let object = parts.name("object").map_or("", |m| m.as_str());
     if object.is_empty()
-        || (matches!(&parts[1], "stop" | "cancel")
+        || (matches!(&parts["verb"], "stop" | "cancel")
             && matches!(object, "it" | "that" | "this" | "everything" | "the task"))
     {
         return StopIntent::Stop;
@@ -7506,6 +7513,11 @@ async fn phase182_app_or_unclear_answer_ends_the_grade_question() -> Result<()> 
 
 #[cfg(test)]
 pub(crate) const TASK_STOPS: &[&str] = &[
+    "Wait, stop, stop!", "Hold on, stop stop", "hang on — cancel that, never mind.",
+    "Wait. Hold up a sec, hang on… please stop stop that’s enough",
+    "Hover, stop, stop!", "Stop! Stop! Stop!", "stop stop stop stop",
+    "okay stop stop that's enough", "Stop, stop, that’s enough.",
+    "Cancel that, never mind.", "Cancel it. Never mind!", "Please cancel this nevermind.",
     "Hold on, cancel what you're doing.",
     "Wait, stop what you are doing",
     "hang on — abort whatever you’re doing",
@@ -7522,6 +7534,14 @@ pub(crate) const TASK_STOPS: &[&str] = &[
 
 #[cfg(test)]
 pub(crate) const NOT_TASK_STOPS: &[&str] = &[
+    "Wait, don't stop stop", "Wait for the page to load", "Hold on, stop stop the music",
+    "Wait, wait, wait, wait, stop stop", "Hang on — cancel that order, never mind.",
+    "Wait, stop stop then click Next", "Wait, “stop stop”",
+    "stop stop motion animation", "stop, stop the music", "stop stop and open Notes",
+    "stop that's enough", "that's enough you can stop now", "don't stop stop",
+    "“stop stop”", "say stop stop", "stop stop talking", "stop stop, that's enough sugar",
+    "cancel that order, never mind", "cancel it, never mind the receipt", "cancel that, then stop",
+    "stopstop", "stop nonstop", "cancel thisnever mind",
     "don't cancel what you're doing", "cancel the meeting you scheduled",
     "wait for the page to load then click Next", "cancel my subscription",
     "pause the music", "stop the video and go back", "stop by the store",

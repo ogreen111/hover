@@ -3375,6 +3375,54 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn phase219_spoken_and_typed_stop_revoke_the_pending_click() {
+            for text in [
+                "Stop, stop!", "Cancel it, never mind.",
+                "Wait, stop, stop!", "Hold on, stop stop", "hang on — cancel that, never mind.",
+            ] {
+                for voice in [false, true] {
+                    let menu = Arc::new(Menu::default());
+                    let mut lab = lab_with(menu.clone(), true);
+                    let (tx, requests) = std::sync::mpsc::channel();
+                    let rt = Arc::get_mut(&mut lab.rt).unwrap();
+                    rt.brain = menu.clone();
+                    rt.sink = Arc::new(move |kind, data| {
+                        if kind == "request" {
+                            tx.send(data).unwrap();
+                        }
+                    });
+                    *rt.mode.lock().unwrap() = Mode::Drive;
+                    let run = lab.rt.run("click".into(), GOAL.into(), crate::model::Origin::Local);
+                    tokio::pin!(run);
+                    timeout(Duration::from_secs(4), async {
+                        let card = loop {
+                            tokio::select! {
+                                done = &mut run => panic!("finished before review: {done:?}"),
+                                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                            }
+                            if let Some(card) = lab.rt.card() {
+                                break card;
+                            }
+                        };
+                        let reply = if voice {
+                            let control = Interruption::parse(text).unwrap();
+                            lab.owner.transcribed_control(&lab.rt, &lab.id, control, &Steering::None).unwrap()
+                        } else {
+                            let request = requests.try_recv().unwrap();
+                            let ticket = request["controlTicket"].as_str().unwrap();
+                            lab.rt.typed_control(&card.req_id, ticket, None, text).unwrap()
+                        };
+                        assert_eq!(reply["stopped"], true);
+                        assert!(lab.rt.respond(&card.nonce, true).is_err());
+                        assert!(run.await.is_err());
+                        assert!(lab.rt.card().is_none());
+                        assert_eq!(menu.clicks.load(SeqCst), 0);
+                    }).await.unwrap();
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn phase100_stop_revokes_the_pending_click() {
             let menu = Arc::new(Menu::default());
             let mut lab = lab_with(menu.clone(), true);
