@@ -1063,6 +1063,17 @@ fn running_bundle() -> Option<std::path::PathBuf> {
 fn arg<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().context("Missing input")
 }
+
+pub(crate) fn typed_control_op(rt: &Runtime, label: &str, data: &Value) -> Result<Value> {
+    ensure!(label == "console", "Open the console for this control");
+    rt.typed_control(
+        arg(data, "req_id")?,
+        arg(data, "ticket")?,
+        data["nonce"].as_str(),
+        arg(data, "text")?,
+    )
+}
+
 async fn fish_voice_target(shell: &Desktop, id: &str, query: &str) -> Result<String> {
     let rt = &shell.rt;
     let prefs = rt.preferences();
@@ -1266,14 +1277,7 @@ impl Desktop {
             "This surface has no controls"
         );
         match op {
-            "typed_control" if label == "console" => {
-                return rt.typed_control(
-                    arg(&data, "req_id")?,
-                    arg(&data, "ticket")?,
-                    data["nonce"].as_str(),
-                    arg(&data, "text")?,
-                );
-            }
+            "typed_control" => return typed_control_op(rt, label, &data),
             "correct_agent" if label == "widget" => {
                 rt.correct_agent(
                     arg(&data, "req_id")?,

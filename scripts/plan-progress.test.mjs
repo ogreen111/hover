@@ -150,6 +150,38 @@ function runningConsole(text, checkpoint = true) {
   return ui
 }
 
+test('phase184 console form sends the typed control wire format exactly once', async () => {
+  const send = app.slice(app.indexOf('const send ='), app.indexOf('if (!main && !floating) send'))
+  const start = app.indexOf("  $('#goal').addEventListener('input', trackWatchDraft)")
+  const form = app.slice(start, app.indexOf("  document.addEventListener('click'", start))
+  for (const [text, nonce, reply] of [
+    ['Please stop', null, { stopped: true }],
+    ['Pause the desktop task.', null, { paused: true }],
+    ['Actually, use the Downloads folder', 'one', { acked: true, paused: true }],
+    ['Stop by the store', null, {}],
+  ]) {
+    const ui = runningConsole('')
+    const composer = {}
+    ui.$ = selector => selector === '#composer' ? composer : ui.input
+    ui.input.addEventListener = (key, handler) => { ui.input[key] = handler }
+    let pending
+    ui.protect = (_, action) => { pending = action() }
+    ui.invoke = (command, payload) => {
+      ui.calls.push([command, JSON.parse(JSON.stringify(payload))])
+      return reply
+    }
+    runInNewContext(send + form, ui)
+    ui.input.value = text
+    ui.input.input({ inputType: 'insertText' })
+    composer.onsubmit({ preventDefault() {} })
+    await pending
+    assert.deepEqual(ui.calls, [['control', {
+      op: 'typed_control', data: { req_id: 'a', ticket: '5', nonce, text },
+    }]])
+    assert.equal(ui.input.value, Object.keys(reply).length ? '' : text)
+  }
+})
+
 test('phase181 console submits one bound control and never runs a busy draft', async () => {
   for (const text of ['Stop.', 'Stop!', 'please stop', 'Hover, stop the task', 'cancel that', '  STOP  ', 'pause', 'Pause the desktop task.']) {
     const ui = runningConsole(text)
