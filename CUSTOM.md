@@ -1157,3 +1157,15 @@ On Mac, **Watch this window for visual changes** and **Watch this window for the
 Hover compares the existing local sample with Accessibility rectangles. A hint requires a nonempty map that stayed stable from the baseline through verification. After a layout shift, the next visual change in each area still counts and establishes a fresh baseline. The smallest mapped element covering at least 75% of the stable changed points can supply a fixed role description. “Outside the mapped controls” means the mapped elements together cover less than 25% of those points. The map may be incomplete. A single sample line, ambiguous coverage, changed geometry or overlap with a known editable or protected field keeps the area-only wording. A control centered outside the selected area or window can suppress a hint where it overlaps the change. Hover never names that neighboring control. Existing safety checks can still stop the watch.
 
 The watch uses no extra capture, OCR or provider request. Labels, window titles and sample coordinates stay out of the description. Quiet, layout and screen-state watches keep their existing behavior.
+
+### Phase 165 — Ask to go somewhere in the current window
+
+Type **Go to Preferences in this window**. You can also start with **Get me to**, **Bring me to**, **Head to** or **Jump to**. These use the same local route as **Take me to**. Include **in this window** to select it. Website and tab requests without that phrase keep their usual routing.
+
+- **Go to Preferences in this window via Tools then Options** requests approval for each navigation click. The five-click limit still applies. Hover points to the destination without activating it.
+- **Head to Downloads in the top right in this window** uses one of the nine grid areas. Name the area each time. A previous watch does not select it, and “sidebar” is not a grid area.
+- **Jump to Settings in this window as a link** checks for that role without starting a path. Use **as a button** for a button.
+
+These starts are for typed requests. During a pending spoken target change, use **Find History instead**. The new starts do not change voice or approval rules.
+
+For the Phase 163 cross-app correction, **Skip Safari please**, **Skip, Safari**, **Skip Safari now** and **Look for History, instead** follow the same one-use, 45-second rule. A cross-app search that specifies a button or link keeps its own review and reports a missing match without offering this correction.

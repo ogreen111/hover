@@ -4900,6 +4900,7 @@ async fn phase162_change_after_dispatch_is_one_verified_lookup() {
                     assert!(rt.steer_route("other", rev, settings, "General", false).is_err());
                     assert!(rt.steer_route("route", "old", settings, "Stop", true).is_err());
                     assert!(rt.steer_route("route", rev, "old", "General", false).is_err());
+                    assert!(submit("go to General instead", true).unwrap_err().to_string().contains("Say find"));
                     if case == "blocked" {
                         let stop = rt.clone();
                         *d.on_front.lock().unwrap() = Some(Box::new(move || {
@@ -5350,4 +5351,92 @@ async fn phase163_skip_alias_consumes_only_the_matching_app() {
     assert_eq!(d.launches(), ["Notes", "Google Chrome"]);
     assert!(d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase165_reviewed_aliases_never_plan_or_click_the_destination() {
+    for goal in ["Go to Preferences in this window", "Okay, could you get me to Preferences in this window please?",
+        "Bring me to Preferences in this window", "Head to Preferences in this window",
+        "Jump to Preferences in this window as a button"] {
+        let d = ControlledDriver::new("macos", view(&["Preferences"]));
+        assert_eq!(navigate(d.clone(), goal, false).await.unwrap()["located"], true);
+        assert!(d.actions().is_empty());
+    }
+    for approve in [true, false] {
+        let d = ControlledDriver::new("macos", view(&["Tools"]));
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
+            *f = match a.target.label.as_str() {
+                "Tools" => view(&["Options"]),
+                "Options" => view(&["Preferences"]),
+                _ => panic!("destination clicked"),
+            };
+        }));
+        let r = navigate(d.clone(), "Go to Preferences in this window via Tools then Options", approve).await;
+        if approve {
+            assert_eq!(r.unwrap()["hops"], 2);
+            assert_eq!(d.actions().len(), 2);
+        } else {
+            assert!(r.is_err());
+            assert!(d.actions().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase165_invalid_scoped_aliases_stop_before_read_or_planner() {
+    for goal in ["Go to Preferences in this window and delete it",
+        "Go to Settings in this window via Delete", "Go to Settings in this window via Tools then Tools",
+        "Go to Preferences in this window instead", "No, go to Settings in this window",
+        "Get me to Settings or Help in this window", "Go to Pref\nerences in this window",
+        "Go to canary-fictional in this window", "Head to Downloads in the sidebar in this window"] {
+        let d = ControlledDriver::new("macos", view(&["Settings"]));
+        *d.on_read.lock().unwrap() = Some(Box::new(|| panic!("unexpected observation")));
+        assert!(navigate(d.clone(), goal, false).await.is_err(), "{goal}");
+        assert!(d.actions().is_empty());
+    }
+}
+
+const CORRECTIONS: [&str; 4] = [
+    "Skip Safari please", "Skip, Safari", "Skip Safari now", "Look for History, instead",
+];
+
+async fn check_correction_variant(command: &str, expired: bool) {
+    let d = ControlledDriver::new("macos", safari(&["History"]));
+    queue_notes(&d);
+    d.front_queue.lock().unwrap().extend([(50,500); 2]);
+    *d.front.lock().unwrap() = Some((60,600));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let first = rt.run("first".into(), ACROSS.into(), Origin::Local).await.unwrap();
+    assert_eq!(first["failedApp"], "Safari");
+    if expired {
+        tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+    }
+    let result = rt.run("resume".into(), command.into(), Origin::Local).await;
+    if expired {
+        assert!(result.unwrap_err().to_string().contains("no longer available"));
+    } else if command.starts_with("Skip") {
+        assert_eq!(result.unwrap()["skippedApp"], "Safari");
+    } else {
+        assert_eq!(result.unwrap()["appsCompleted"], 2);
+    }
+    let error = rt.run("again".into(), command.into(), Origin::Local).await.unwrap_err();
+    assert!(error.to_string().contains("No active route"));
+    assert_eq!(d.launches(), ["Notes","Safari"]);
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase165_correction_variants_are_local_and_one_shot() {
+    for command in CORRECTIONS {
+        check_correction_variant(command, false).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "waits through the full 45-second app recovery window"]
+async fn expired_correction_variants_never_reach_planning() {
+    let [a, b, c, d] = CORRECTIONS.map(|command| check_correction_variant(command, true));
+    tokio::join!(a, b, c, d);
 }

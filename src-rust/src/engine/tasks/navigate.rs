@@ -316,8 +316,49 @@ fn scope_first(text: &str, core: &str) -> Option<Task> {
     )
 }
 
+// Preserve ordinary browser and tab commands. Only an explicit window
+// scope reserves these starts, including malformed requests and corrections.
+fn window_alias(text: &str, core: &str) -> Option<Task> {
+    let first = core.split_whitespace().next()?.trim_end_matches(',').to_ascii_lowercase();
+    if !matches!(first.as_str(), "go" | "get" | "bring" | "head" | "jump" | "no" | "actually" | "i") {
+        return None;
+    }
+    let request = core.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let correction = ["no,", "actually,", "actually ", "i meant ", "i meant,"]
+        .iter().find_map(|prefix| request.strip_prefix(prefix));
+    let start = correction.unwrap_or(&request).trim_start();
+    let rest = ["go to ", "get me to ", "bring me to ", "head to ", "jump to "]
+        .iter().find_map(|prefix| start.strip_prefix(prefix))?;
+    let (before, after) = rest.split_once("in this window")?;
+    if (!before.is_empty() && !before.ends_with(' ')) || after.starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    let invalid = Task::Invalid("Say Find X in this window, or during a route, Find X instead.");
+    if correction.is_some() || before.is_empty() || text.contains(char::is_control)
+        || guard::Redactor::default().secret(text) || rest.contains(" or ")
+        || rest.split_whitespace().any(|word| word == "instead") {
+        return Some(invalid);
+    }
+    // The existing parser takes a role before the window qualifier.
+    let command = match after {
+        " as a link" | " as a button" => format!("Take me to {}{after} in this window", before.trim_end()),
+        _ => format!("Take me to {rest}"),
+    };
+    let Some(Task::Navigate(routes)) = single(&command) else { return Some(invalid) };
+    let label = &routes[0].destination;
+    if invalid_route_label(label) || guard::danger(label) || label.contains(" as a ")
+        || routes[0].via.iter().any(|step| invalid_route_label(step) || step.contains(" as a "))
+        || label.rsplit_once(" in ").is_some_and(|(_, app)| navigation::application(app).is_some()) {
+        return Some(invalid);
+    }
+    Some(Task::Navigate(routes))
+}
+
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
+    if let Some(task) = window_alias(text, core) {
+        return Some(task);
+    }
     if core.split_whitespace().next()?.eq_ignore_ascii_case("help") {
         let normalized = core
             .split_whitespace()
@@ -1380,13 +1421,15 @@ pub(in crate::engine) enum Recovery {
 // must not become a planner request just because the offer was consumed.
 pub(in crate::engine) fn recovery_request(goal: &str) -> Option<Recovery> {
     let first = goal.split_whitespace().next()?;
+    let first = first.strip_suffix(',').unwrap_or(first);
     if !first.eq_ignore_ascii_case("skip") && !first.eq_ignore_ascii_case("look") {
         return None;
     }
     let normalized = goal.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let core = normalized.strip_suffix(['.', '?', '!']).unwrap_or(&normalized);
     let valid = goal.len() <= 160 && !goal.chars().any(|c| c.is_control() && c != '\t');
-    if let Some(rest) = core.strip_prefix("skip ") {
+    if let Some(rest) = core.strip_prefix("skip ").or_else(|| core.strip_prefix("skip, ")) {
+        let rest = rest.strip_suffix(" please").or_else(|| rest.strip_suffix(" now")).unwrap_or(rest);
         let application = |s: &str| match s {
             "zoom.us" => Some("zoom.us"),
             _ => navigation::application(s),
@@ -1406,6 +1449,7 @@ pub(in crate::engine) fn recovery_request(goal: &str) -> Option<Recovery> {
     }
     if let Some(rest) = core.strip_prefix("look for ") {
         if let Some(text) = rest.strip_suffix(" instead") {
+            let text = text.strip_suffix(',').unwrap_or(text);
             return Some(if valid { Recovery::Find(text.to_owned()) } else { Recovery::Invalid });
         }
         if rest.split(|c: char| !c.is_alphanumeric()).any(|w| w == "instead")
@@ -3165,5 +3209,49 @@ fn phase163_recovery_grammar_reserves_only_corrections() {
     }
     for goal in ["Look for  History instead!", "LOOK FOR History  instead.", "Look for History instead?"] {
         assert_eq!(recovery_request(goal), Some(Recovery::Find("history".into())));
+    }
+}
+
+#[test]
+fn phase165_scoped_aliases_match_take_routes_and_keep_voice_limits() {
+    for (goal, end) in [
+        ("Go to Preferences in this window", "Preferences in this window"),
+        ("Okay, could you get me to Appearance in this window please?", "Appearance in this window"),
+        ("Bring me to Downloads in this window", "Downloads in this window"),
+        ("Go to Preferences in this window via Tools then Options", "Preferences in this window via Tools then Options"),
+        ("Head to Downloads in the top right in this window", "Downloads in the top right in this window"),
+        ("Jump to Settings in this window as a link", "Settings as a link in this window"),
+        ("Go to Settings as a button in this window", "Settings as a button in this window"),
+    ] {
+        let Some(Task::Navigate(routes)) = parse(goal) else { panic!("{goal}") };
+        let Some(Task::Navigate(expected)) = single(&format!("Take me to {end}")) else { panic!("{end}") };
+        let [r] = routes.as_slice() else { panic!("{goal}") };
+        assert!(r.app.is_none() && !r.adaptive && r.verb == Verb::Take);
+        assert_eq!(r.destination, expected[0].destination);
+        assert_eq!(r.via, expected[0].via);
+        assert_eq!(r.region, expected[0].region);
+        assert_eq!(r.role, expected[0].role);
+        assert!(!r.allows_voice(Mode::Drive));
+    }
+    for phrase in ["Skip Safari tips please", "Skip, Safari tips", "Skip the introduction now",
+        "Look for documents instead of photos", "Look for History, instead of Geography"] {
+        assert_eq!(recovery_request(phrase), None);
+    }
+    for goal in ["Go to YouTube", "Go to amazon and find me a good drone on the site",
+        "Go to the next tab", "Go to Safari and search for lunar eclipse",
+        "Go to Preferences on this site", "Go to the next tab in this windowless room"] {
+        assert!(parse(goal).is_none(), "{goal}");
+    }
+    for goal in ["Head to Downloads in the sidebar in this window",
+        "Get me to Settings or Help in this window", "Go to Settings in this window instead",
+        "Go to Settings in this window via Tools then Tools", "Go to Settings in this window via Delete",
+        "Go to Preferences in this window and delete it", "Go to Delete in this window",
+        "Go to Settings in this window via More then File then View then Options then Tools then Help",
+        "Go to in this window as a link", "Go to Settings instead in this window",
+        "Go to Settings in this window via click More", "Go to Settings in this window as a field", "Go to Settings in this window via More instead",
+        "No, go to Settings in this window", "Actually, bring me to Settings in this window",
+        "I meant jump to Settings in this window", "Go to Pref\nerences in this window",
+        "Go to canary-fictional in this window", "Go to Preferences in Safari in this window"] {
+        assert!(matches!(parse(goal), Some(Task::Invalid(_))), "{goal}");
     }
 }
