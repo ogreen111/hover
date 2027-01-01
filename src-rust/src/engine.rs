@@ -401,6 +401,7 @@ enum ReviewReply {
     Approve,
     ApproveAndPause,
     Redirect(tasks::navigate::Redirect),
+    ManualWait(Instant, oneshot::Receiver<ReviewReply>),
     ResumeNavigation,
 }
 
@@ -424,11 +425,25 @@ struct Pending {
     navigation_window: Option<(u32, u64)>,
     ticket: u64,
     deadline: Instant,
+    limit: Option<Instant>,
     kind: ReviewKind,
     progress: Option<(usize, usize)>,
     answer: oneshot::Sender<ReviewReply>,
 }
 impl Pending {
+    fn begin_manual_wait(&mut self, now: Instant) -> Result<()> {
+        // Consume the approval channel. The fresh wait can only finish as a
+        // manual step or cancellation, never as permission to dispatch.
+        let deadline = review_deadline(now, self.limit)?;
+        let (tx, rx) = oneshot::channel();
+        let approval = std::mem::replace(&mut self.answer, tx);
+        approval.send(ReviewReply::ManualWait(deadline, rx))
+            .map_err(|_| anyhow::anyhow!("This navigation step is no longer available."))?;
+        self.card.expires += (deadline - self.deadline).as_millis() as i64;
+        self.deadline = deadline;
+        Ok(())
+    }
+
     fn payload(&self) -> Value {
         let mut payload = json!(self.card);
         if !self.windows.is_empty() {
@@ -2231,17 +2246,19 @@ impl Runtime {
         let (payload, progress) = {
             let mut pending = self.pending.lock().unwrap();
             let item = pending.as_mut().context("No pending navigation")?;
+            let now = Instant::now();
             ensure!(
                 matches!(
                     item.kind,
                     ReviewKind::Navigation(_) | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
                 ) && item.card.nonce == nonce
-                    && Instant::now() < item.deadline
+                    && now < item.deadline
                     && self.lock.belongs(item.ticket)
                     && self.lock.state() == "review"
                     && !item.answer.is_closed(),
                 "This navigation step is no longer available."
             );
+            item.begin_manual_wait(now)?;
             // The review may be 45 seconds old. Never redraw its outline as a live target.
             item.card.reason = match item.kind {
                 ReviewKind::Navigation(Some(area)) => format!(
@@ -2398,6 +2415,7 @@ impl Runtime {
                 ensure!(item.card.req_id == *id, "This review cannot be changed.");
                 edit.validate_back(finder, back_until, Instant::now())?;
             }
+            ReviewReply::ManualWait(..) => bail!("Use the navigation takeover control."),
             ReviewReply::Cancel => {}
             ReviewReply::Window(index) => ensure!(
                 item.kind == ReviewKind::Standard && *index < item.windows.len(),
@@ -5165,6 +5183,7 @@ impl Run<'_> {
             navigation_window,
             ticket: self.ticket,
             deadline,
+            limit: until,
             answer: tx,
             progress: self.progress,
             kind,
@@ -5179,7 +5198,16 @@ impl Run<'_> {
             ReviewReply::Correct(_, correction) => return Err(correction.into()),
             ReviewReply::Cancel => bail!("Action cancelled"),
             ReviewReply::Redirect(redirect) => return Err(redirect.into()),
-            ReviewReply::ResumeNavigation => return Err(tasks::navigate::ManualStep.into()),
+            ReviewReply::ManualWait(until, manual) => {
+                let reply = tokio::time::timeout_at(until.into(), manual)
+                    .await
+                    .context("Manual step timed out")??;
+                return match reply {
+                    ReviewReply::ResumeNavigation => Err(tasks::navigate::ManualStep.into()),
+                    _ => bail!("Action cancelled"),
+                };
+            }
+            ReviewReply::ResumeNavigation => bail!("No manual step is waiting."),
             ReviewReply::Approve | ReviewReply::ApproveAndPause | ReviewReply::Window(_) => {}
         }
         tokio::time::timeout_at(deadline.into(), self.ready())
@@ -6560,6 +6588,36 @@ mod asset_tests {
             .unwrap_err()
             .to_string()
             .contains("Review expired"));
+    }
+
+    #[test]
+    fn phase178_manual_wait_respects_the_route_cap_and_retires_the_sender() {
+        let start = Instant::now();
+        for (limit, expected) in [(43, 43), (55, 55), (100, 85)] {
+            let cap = start + Duration::from_secs(limit);
+            let deadline = review_deadline(start, Some(cap)).unwrap();
+            let (answer, mut original) = oneshot::channel();
+            let mut pending = Pending {
+                windows: vec![],
+                card: Review {
+                    nonce: "old".into(), req_id: "test".into(), label: String::new(),
+                    context: String::new(), reason: String::new(), details: String::new(),
+                    probability: 1., rect: Rect::default(),
+                    expires: (deadline - start).as_millis() as i64,
+                },
+                navigation_window: Some((1, 2)), ticket: 1, deadline,
+                limit: Some(cap), kind: ReviewKind::Navigation(None), progress: None, answer,
+            };
+            pending.begin_manual_wait(start + Duration::from_secs(40)).unwrap();
+            let ReviewReply::ManualWait(until, mut manual) = original.try_recv().unwrap() else {
+                panic!("approval was not retired");
+            };
+            assert_eq!(until, start + Duration::from_secs(expected));
+            assert_eq!(pending.deadline, until);
+            assert_eq!(pending.card.expires, expected as i64 * 1000);
+            assert!(pending.answer.send(ReviewReply::ResumeNavigation).is_ok());
+            assert!(matches!(manual.try_recv(), Ok(ReviewReply::ResumeNavigation)));
+        }
     }
 
     #[test]

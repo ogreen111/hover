@@ -1899,7 +1899,7 @@ mod tests {
                 assert_eq!(rt.lock.state(), "review");
                 assert!(!rt.resume());
                 let card = rt.card().unwrap();
-                assert_eq!(card.expires, expires);
+                assert!(card.expires >= expires);
                 let manual = card.nonce;
                 assert_ne!(old, manual);
                 let payload = rt.card_payload().unwrap();

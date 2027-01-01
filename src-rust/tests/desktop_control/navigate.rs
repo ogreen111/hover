@@ -1455,7 +1455,7 @@ async fn manual_navigation(case: &str) -> Result<Value> {
         assert!(!rt.resume());
         let manual = rt.card().unwrap();
         assert_ne!(manual.nonce, old.nonce);
-        assert_eq!(manual.expires, old.expires);
+        assert!(manual.expires >= old.expires);
         for nonce in [&old.nonce, &manual.nonce] {
             assert!(rt.respond(nonce, true).is_err());
             assert!(rt.redirect_navigation(nonce, "Help").is_err());
@@ -1482,7 +1482,7 @@ async fn manual_navigation(case: &str) -> Result<Value> {
                         );
                         let waiting = rt.card().unwrap();
                         assert_eq!(waiting.nonce, manual.nonce);
-                        assert_eq!(waiting.expires, old.expires);
+                        assert_eq!(waiting.expires, manual.expires);
                         assert!(rt.respond(&manual.nonce, true).is_err());
                         assert!(d.actions().is_empty());
                     }
@@ -1595,28 +1595,75 @@ async fn phase50_ordinary_gesture_cannot_be_taken_over() {
 }
 
 #[tokio::test]
-#[ignore = "uses the real 45-second approval window"]
-async fn manual_handoff_keeps_the_original_review_deadline() {
-    use std::time::Duration;
-    let d = ControlledDriver::new("macos", view(&["More"]));
-    let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
-    let run = rt.run("expire".into(), GOAL.into(), Origin::Local);
-    let (result, nonce) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(reflexdesk::engine::REVIEW_TTL + 3), run),
-        async {
-            let first = pending_review(&rt).await;
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            rt.take_over_navigation(&first.nonce).unwrap();
-            rt.card().unwrap().nonce
+#[ignore = "uses real approval and manual timers, up to 85 seconds"]
+async fn manual_handoff_after_forty_seconds_retires_approval_and_waits_once() {
+    use std::time::{Duration, Instant};
+    async fn check(case: &str) {
+        let d = ControlledDriver::new("macos", view(&["More"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let (result, manual) = tokio::join!(rt.run("late".into(), GOAL.into(), Origin::Local), async {
+            let old = pending_review(&rt).await;
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counter = reads.clone();
+            *d.on_read.lock().unwrap() = Some(Box::new(move || { counter.fetch_add(1, SeqCst); }));
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            let start = Instant::now();
+            rt.take_over_navigation(&old.nonce).unwrap();
+            let manual = rt.card().unwrap();
+            assert_ne!(manual.nonce, old.nonce);
+            assert!(manual.expires > old.expires + 39_000);
+            let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+            assert!((44_000..=45_000).contains(&(i128::from(manual.expires) - now)));
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(reads.load(SeqCst), 0);
+            for nonce in [&old.nonce, &manual.nonce] {
+                assert!(rt.respond(nonce, true).is_err());
+                assert!(rt.approve_and_pause(nonce).is_err());
+                assert!(rt.take_over_navigation(nonce).is_err());
+                assert!(rt.redirect_navigation(nonce, "Help").is_err());
+            }
+            assert!(rt.resume_navigation(&old.nonce).is_err());
+            *d.front.lock().unwrap() = Some((50, 501));
+            assert!(rt.resume_navigation(&manual.nonce).is_err());
+            assert_eq!(rt.card().unwrap().expires, manual.expires);
+            *d.front.lock().unwrap() = Some((50, 500));
+            match case {
+                "resume" => {
+                    *d.steady_frame.lock().unwrap() = view(&["Preferences"]);
+                    rt.resume_navigation(&manual.nonce).unwrap();
+                }
+                "stop" => rt.stop(),
+                "expire" => (),
+                _ => unreachable!(),
+            }
+            (manual.nonce, start, reads)
+        });
+        let (nonce, start, reads) = manual;
+        match case {
+            "resume" => {
+                let result = result.unwrap();
+                assert_eq!(result["manualSteps"], 1);
+                assert_eq!(result["hops"], 0);
+                assert!(result["answer"].as_str().unwrap().contains("You took over 1 step"));
+                assert_eq!(reads.load(SeqCst), 2);
+            }
+            "stop" => assert!(result.unwrap_err().to_string().contains("Stopped")),
+            _ => {
+                assert!(result.unwrap_err().to_string().contains("timed out"));
+                assert!(start.elapsed() >= Duration::from_secs(45));
+                assert_eq!(reads.load(SeqCst), 0);
+            }
         }
-    );
-    assert!(result
-        .unwrap()
-        .unwrap_err()
-        .to_string()
-        .contains("timed out"));
-    assert!(rt.card().is_none() && rt.resume_navigation(&nonce).is_err());
-    assert!(d.actions().is_empty());
+        assert!(rt.card().is_none() && rt.resume_navigation(&nonce).is_err());
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+        assert_eq!(d.pixel_reads.load(SeqCst), 0);
+        assert_eq!(brain.call_count(), 0);
+    }
+    tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::join!(check("resume"), check("stop"), check("expire"));
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -5926,12 +5973,13 @@ async fn phase168_takeover_uses_only_historical_guidance_and_no_new_read() {
             let reads = Arc::new(AtomicUsize::new(0));
             let counter = reads.clone();
             *d.on_read.lock().unwrap() = Some(Box::new(move || { counter.fetch_add(1, SeqCst); }));
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             let at = events.lock().unwrap().len();
             rt.take_over_navigation(&original.nonce).unwrap();
             let manual = rt.card().unwrap();
             assert_eq!(manual.reason.contains("Last seen in the top left"), case != "device");
             assert_ne!(manual.nonce, original.nonce);
-            assert_eq!(manual.expires, original.expires);
+            assert!(manual.expires > original.expires);
             assert!(rt.respond(&original.nonce, true).is_err());
             assert!(rt.respond(&manual.nonce, true).is_err());
             assert!(rt.resume_navigation(&original.nonce).is_err());

@@ -636,7 +636,7 @@ Keep the controls on one display. If the window or controls change, a dialog app
 
 On Mac in Safety mode, type **Navigate in this window to Preferences via More then Options**. Substitute the labels in your window. When Hover asks to click More, choose **I’ll do this step**. Wait for **Resume navigation** to appear, then open More yourself in the same window.
 
-Select **Resume navigation** before the original 45-second countdown ends. Hover checks the window again. If Preferences is now visible, Hover points to it. If Options has appeared, Hover offers a new review before clicking it. The skipped click cannot be approved or replayed. Manual steps count toward the existing navigation limit.
+Taking over permanently retires the click approval. The manual card gives you up to 45 seconds from takeover, within any earlier route deadline. Select **Resume navigation** before its countdown ends. Hover checks the window again. If Preferences is now visible, Hover points to it. If Options has appeared, Hover offers a new review before clicking it. The skipped click cannot be approved or replayed. Manual steps count toward the existing navigation limit.
 
 **Cancel**, **Stop**, or a timeout ends navigation. Hover also stops if the window or page changes, a dialog blocks the view or it cannot verify progress. Actions already taken stay in effect. Takeover is available on typed navigation reviews, including adaptive and cross-app routes. Named steps in voice navigation also support takeover (Phase 65). Direct gestures and other approvals keep their existing controls.
 
@@ -732,7 +732,7 @@ In Safety mode, an app name triggers a local review before the app opens. For **
 
 ### Phase 65 — Take over a spoken navigation step
 
-During a provider voice call in Safety mode, say **Navigate in this window to Preferences via More**. When Hover offers to click More, select **I’ll do this step** on the Mac. Wait for the card to change, open More yourself, then choose **Resume navigation** on that card. The original 45-second deadline still applies.
+During a provider voice call in Safety mode, say **Navigate in this window to Preferences via More**. When Hover offers to click More, select **I’ll do this step** on the Mac. Wait for the card to change, open More yourself, then choose **Resume navigation** on that card. The manual countdown starts when you take over and lasts up to 45 seconds within the route’s time limit.
 
 The assistant cannot approve or resume the step by voice. Hover checks the window and looks for the destination again. If another click is needed, it requires a new review. You can cancel the manual step or stop navigation at any time.
 
@@ -756,7 +756,7 @@ To change the target, type **Watch for the Options button instead**. The origina
 
 ### Phase 69 — Return to a manual step after switching windows
 
-If you choose **Resume navigation** while a different window is in front, the manual review stays open. Return to the original window yourself and choose **Resume navigation** again. Hover keeps the original 45-second deadline. You can still cancel or stop the task.
+If you choose **Resume navigation** while a different window is in front, the manual review stays open. Return to the original window yourself and choose **Resume navigation** again. Switching windows does not restart the manual countdown. You can still cancel or stop the task.
 
 Hover does not switch windows for you. After resume, it rechecks the window and the result of your step. If focus changes again or the result is unsafe or unclear, it stops without replaying the skipped click.
 

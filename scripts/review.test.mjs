@@ -200,8 +200,8 @@ test('Cancel closes an edited review without sending a destination', async () =>
   assert.deepEqual(sent, [['review', { nonce: 'one', allow: false }]])
 })
 
-const offer = { ...navigation, takeover: true }
-const manual = { nonce: 'two', manual: true, expires: offer.expires, label: offer.label }
+const offer = { ...navigation, takeover: true, expires: Date.now() + 5000 }
+const manual = { nonce: 'two', manual: true, expires: Date.now() + 45000, label: offer.label }
 
 test('Manual navigation requires a trusted action and a fresh waiting card before resume', async () => {
   const ui = reviewUI()
@@ -231,7 +231,7 @@ test('Manual navigation requires a trusted action and a fresh waiting card befor
   assert.equal(resume.hidden, true)
   ui.displayReview(manual)
   ui.tick()
-  assert.equal(ui.reviewExpires, offer.expires)
+  assert.equal(ui.reviewExpires, manual.expires)
   assert.match($('#reason').textContent, /same window.*resume/i)
   for (const button of [approve, change, takeover]) {
     assert.equal(button.hidden, true)
@@ -297,7 +297,7 @@ test('Editing, cancellation and expiry block handoff actions and late failures l
 const engine = readFileSync(new URL('../src-rust/src/engine.rs', import.meta.url), 'utf8')
 const returnToWindow = 'Return to the original window, then select Resume navigation.'
 
-test('A window mismatch keeps manual review open for retry until its original deadline', async () => {
+test('A window mismatch keeps manual review open for retry until the manual deadline', async () => {
   assert.ok(engine.includes('"' + returnToWindow + '"'))
   const ui = reviewUI()
   const { $ } = ui
