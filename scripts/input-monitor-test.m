@@ -27,6 +27,7 @@ static CFMachPortRef localPort(CGEventTapLocation location, CGEventTapPlacement 
 
 static AXError fixtureAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *value) {
     NSDictionary *attrs = (__bridge NSDictionary *)el;
+    if ([attrs[@"silentMetadata"] isEqual:(__bridge NSString *)key]) return kAXErrorCannotComplete;
     id result = attrs[(__bridge NSString *)key];
     if (!result) return kAXErrorNoValue;
     *value = CFBridgingRetain(result);
@@ -40,6 +41,7 @@ static AXError fixtureAttributes(AXUIElementRef el, CFArrayRef keys, AXCopyMulti
     (void)options;
     batches++;
     NSDictionary *attrs = (__bridge NSDictionary *)el;
+    if ([attrs[@"error"] isEqual:@"hard"]) return kAXErrorFailure;
     if ([attrs[@"error"] isEqual:@"always"]) return kAXErrorCannotComplete;
     if ([attrs[@"error"] isEqual:@"once"]) {
         [(NSMutableDictionary *)attrs removeObjectForKey:@"error"];
@@ -458,6 +460,64 @@ static void checkPickedWindow(void) {
     assert(!rd_total_ax(getpid(), -500, 0, 400, 300));
     assert(sets == writes);
     peer[@"AXChildren"] = picked[@"AXChildren"];
+    // Only a messaging failure at the exact sole AX window is recoverable.
+    currentApp = @{@"AXHidden":@NO, @"AXFocusedWindow":peer, @"AXWindows":@[peer]};
+    peer[@"error"] = @"hard";
+    assert(!rd_click_ax(getpid(), -500, 0, 400, 300, false));
+    peer[@"error"] = @"once";
+    raw = rd_click_ax(getpid(), -500, 0, 400, 300, false);
+    assert(raw && strstr(raw, "\"root_busy\":true") && strstr(raw, "\"title\":\"Selected window\""));
+    rd_free(raw);
+    raw = rd_click_ax(getpid(), -500, 0, 400, 300, true);
+    assert(raw && strstr(raw, "\"root_busy\":false") && strstr(raw, "Selected body"));
+    rd_free(raw);
+    peer[@"error"] = @"always";
+    peer[@"silentMetadata"] = @"AXTitle";
+    assert(!rd_click_ax(getpid(), -500, 0, 400, 300, false));
+    assert(!rd_click_ax(getpid(), -500, 0, 400, 300, true));
+    [peer removeObjectForKey:@"silentMetadata"];
+    currentApp = @{@"AXHidden":@NO, @"AXFocusedWindow":peer, @"AXWindows":@[peer, front]};
+    assert(!rd_click_ax(getpid(), -500, 0, 400, 300, false));
+    [peer removeObjectForKey:@"error"];
+    currentApp = @{@"AXHidden":@NO, @"AXFocusedWindow":front, @"AXWindows":@[peer]};
+    peer[@"AXChildren"] = @[@{@"AXRole":@"AXButton", @"error":@"always"}];
+    raw = rd_click_ax(getpid(), -500, 0, 400, 300, true);
+    assert(raw && strstr(raw, "\"changed\":true") && strstr(raw, "\"root_busy\":false"));
+    rd_free(raw);
+    peer[@"AXChildren"] = @[@{@"AXRole":@"AXButton", @"error":@"once"}.mutableCopy];
+    raw = rd_click_ax(getpid(), -500, 0, 400, 300, false);
+    assert(raw && strstr(raw, "\"changed\":true") && strstr(raw, "\"root_busy\":false"));
+    rd_free(raw);
+    raw = rd_click_ax(getpid(), -500, 0, 400, 300, false);
+    assert(raw && strstr(raw, "\"changed\":false"));
+    rd_free(raw);
+    for (NSString *key in @[@"AXHelp", @"AXURL"]) {
+        peer[@"AXChildren"] = @[@{@"AXRole":@"AXButton", @"AXTitle":@"Refresh",
+            @"AXPosition":other, @"AXSize":extent, @"silent":key}];
+        raw = rd_click_ax(getpid(), -500, 0, 400, 300, true);
+        assert(raw && strstr(raw, "\"partial\":false") && strstr(raw, "Refresh"));
+        rd_free(raw);
+    }
+    for (NSString *key in @[@"AXChildren", @"AXTitle", @"AXPosition", @"AXHelp", @"AXEnabled", @"AXValue"]) {
+        peer[@"AXChildren"] = @[@{@"AXRole":@"AXButton", @"silent":key}];
+        raw = rd_click_ax(getpid(), -500, 0, 400, 300, true);
+        assert(raw && strstr(raw, "\"partial\":true") && strstr(raw, "\"changed\":false"));
+        rd_free(raw);
+    }
+    for (NSString *role in @[@"AXLink", @"AXWebArea"]) {
+        peer[@"AXChildren"] = @[@{@"AXRole":role, @"AXTitle":@"Open", @"silent":@"AXURL"}];
+        raw = rd_click_ax(getpid(), -500, 0, 400, 300, true);
+        assert(raw && strstr(raw, "\"partial\":true") && strstr(raw, "\"changed\":false"));
+        rd_free(raw);
+    }
+    AXError unsupported = kAXErrorAttributeUnsupported;
+    peer[@"AXChildren"] = @[@{@"AXRole":@"AXButton"}, @{@"AXRole":@"AXButton",
+        @"AXChildren":CFBridgingRelease(AXValueCreate(kAXValueAXErrorType, &unsupported))}];
+    raw = rd_click_ax(getpid(), -500, 0, 400, 300, true);
+    assert(raw && strstr(raw, "\"partial\":false"));
+    rd_free(raw);
+    peer[@"AXChildren"] = picked[@"AXChildren"];
+    assert(sets == writes);
     peer[@"AXSheets"] = @[front];
     assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true));
     [peer removeObjectForKey:@"AXSheets"];

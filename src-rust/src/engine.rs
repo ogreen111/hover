@@ -550,6 +550,7 @@ struct Run<'a> {
     workflow_steps: Vec<WorkflowStep>,
     workflow_uncertain: bool,
     sequence_started: bool,
+    verifying_click: bool,
     second_click: Option<SecondClick>,
     progress: Option<(usize, usize)>,
     paused_apps: Option<launch::AppPlan>,
@@ -3222,6 +3223,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             sequence_started: false,
+            verifying_click: false,
             second_click: None,
             progress: None,
             paused_apps: None,
@@ -4259,6 +4261,13 @@ impl Runtime {
                 }
             }=>result
         }})).await;
+        // Cancellation can drop the verification future after dispatch succeeded.
+        if job.verifying_click && output.is_err() {
+            job.sequence_started = true;
+            let receipt = "Input sent once. Stopped because I couldn’t confirm a change. Check the window before continuing.";
+            job.log("unverified", receipt, "Click verification interrupted", None, None, None)?;
+            output = Err(anyhow::anyhow!(receipt));
+        }
         // Cancellation can win the select while the second review is open.
         if let Some(state) = &job.second_click {
             let receipt = match state {
@@ -4769,7 +4778,13 @@ impl Run<'_> {
             self.workflow_uncertain = true;
         }
         if !self.local_total {
-            self.engine.store.log(&entry)?;
+            if let Err(error) = self.engine.store.log(&entry) {
+                // Preserve the sent-input receipt and replay guard even if History is unavailable.
+                if !self.verifying_click || !matches!(phase, "unverified" | "stopped") {
+                    return Err(error);
+                }
+                self.engine.event("notice", json!({"message":"Could not save this step to History"}));
+            }
         }
         self.engine.event("step", json!(entry));
         Ok(())

@@ -490,6 +490,32 @@ pub trait PreparedField: Send {
     ) -> Result<()>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedbackRead {
+    Initial,
+    TitleRetry,
+    NewWindow,
+    Recovery,
+}
+
+/// Only the native window reader can distinguish a title-only race from lost focus.
+#[derive(Debug)]
+pub enum FeedbackError {
+    TitleChanged,
+    WindowTransition(WindowInfo),
+    AxRootBusy,
+}
+impl std::fmt::Display for FeedbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::WindowTransition(_) => "Front window changed during capture",
+            Self::TitleChanged => "Front window changed during capture (title only)",
+            Self::AxRootBusy => "The window did not answer the Accessibility read.",
+        })
+    }
+}
+impl std::error::Error for FeedbackError {}
+
 pub trait DesktopDriver: Send + Sync + 'static {
     /// What this driver can do. Test drivers override it to model another host.
     fn supports(&self) -> Capabilities {
@@ -511,6 +537,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    /// One post-click slot. Drivers must never send input from this read.
+    fn observe_click_feedback(&self, window: &WindowInfo, _read: FeedbackRead) -> Result<Frame> {
+        self.observe_confirmed(false, (window.pid, window.id))
+    }
     /// Recheck the requested window before each scan, including retries.
     fn observe_pinned(&self, pin: (u32, u64), pixels: bool) -> Result<Frame> {
         if let Some(front) = self.observe_front_window() {

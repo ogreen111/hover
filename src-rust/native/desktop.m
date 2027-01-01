@@ -1788,11 +1788,15 @@ static NSArray *attributeNames(void) {
     });
     return names;
 }
-static NSArray *readAttributes(AXUIElementRef e) {
+static NSArray *readAttributesStatus(AXUIElementRef e, AXError *status) {
     CFArrayRef values = NULL;
-    if (AXUIElementCopyMultipleAttributeValues(e, (__bridge CFArrayRef)attributeNames(), 0, &values) != kAXErrorSuccess)
-        return nil;
+    *status = AXUIElementCopyMultipleAttributeValues(e, (__bridge CFArrayRef)attributeNames(), 0, &values);
+    if (*status != kAXErrorSuccess) return nil;
     return CFBridgingRelease(values);
+}
+static NSArray *readAttributes(AXUIElementRef e) {
+    AXError status;
+    return readAttributesStatus(e, &status);
 }
 // After a user-authorized Grok submission, only the selected X document
 // of the same browser can supply a public post. Never switch tabs or take focus.
@@ -1992,7 +1996,7 @@ static NSString *progressContext(NSArray *values) {
     return @"progress:75";
 }
 
-static char *scanAX(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked, bool icons, bool totals) {
+static char *scanAX(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked, bool icons, bool totals, bool feedback) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
             return NULL;
@@ -2117,6 +2121,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
         BOOL draft = NO;
         int count = 0;
         BOOL secure = NO;
+        BOOL rootBusy = NO;
         BOOL changed = NO;
         BOOL dropped = NO;
         BOOL blankTextEdit = NO;
@@ -2127,13 +2132,43 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
             if (stack.count < documentDepth) inDocument = NO;
             NSNumber *parent = parents.lastObject;
             [parents removeLastObject];
+            AXError status = kAXErrorSuccess;
             NSArray *v = icons ? readTogether((__bridge AXUIElementRef)obj, attributeNames())
-                               : readAttributes((__bridge AXUIElementRef)obj);
+                               : readAttributesStatus((__bridge AXUIElementRef)obj, &status);
+            if (feedback && obj == win && v.count < 11) {
+                if (status != kAXErrorCannotComplete) return NULL;
+                // Standard scans can use an approximate AX match. Never recover from one.
+                AXUIElementRef owner = axApplication(pid, 0.12);
+                if (!owner) return NULL;
+                rootBusy = [win isEqual:pickedWindow(owner, bounds)] && solePeer(owner, win);
+                CFRelease(owner);
+                if (!rootBusy) return NULL;
+            }
             if (v.count < 11) {
                 // A view may replace its children while the tree is being read.
                 // Missing elements cannot prove that a control disappeared.
                 changed = YES;
                 continue;
+            }
+            // A successful batch can still lose a subtree, label or geometry.
+            // Missing optional attributes on an ordinary leaf are legitimate.
+            if (feedback) {
+                if (v.count != attributeNames().count || !validText(v[0]).length) dropped = YES;
+                for (NSUInteger i = 0; i < v.count; i++) {
+                    // AXHelp is a last-resort label. AXURL is never consumed for AXButton.
+                    if ((i == 9 && validText(v[2]).length) || (i == 11 && [v[0] isEqual:@"AXButton"]))
+                        continue;
+                    id value = v[i];
+                    AXValueRef ax = (__bridge AXValueRef)value;
+                    if (CFGetTypeID(ax) == AXValueGetTypeID() && AXValueGetType(ax) == kAXValueAXErrorType) {
+                        AXError error;
+                        if (!AXValueGetValue(ax, kAXValueAXErrorType, &error) ||
+                            (error != kAXErrorNoValue && error != kAXErrorAttributeUnsupported))
+                            dropped = YES;
+                    } else if (i == 8 && ![value isKindOfClass:NSArray.class]) {
+                        dropped = YES;
+                    }
+                }
             }
             NSString *role = validText(v[0]);
             BOOL password = [validText(v[1]) isEqualToString:@"AXSecureTextField"];
@@ -2318,9 +2353,12 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
             if (!stable) return NULL;
         }
         if (picked && !nearlySameFrame(axBounds((__bridge AXUIElementRef)win), bounds)) return NULL;
+        NSString *title = validText(attribute((__bridge AXUIElementRef)win, @"AXTitle"));
+        // Only a batch timeout with responsive window metadata can recover.
+        if (rootBusy && !title.length) return NULL;
         return encoded(@{
             @"bounds":box(bounds),
-            @"title" : validText(attribute((__bridge AXUIElementRef)win, @"AXTitle")),
+            @"title" : title,
             @"targets" : targets,
             @"scene_signals" : signals,
             @"icon_evidence" : evidence,
@@ -2334,6 +2372,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
             @"blank_textedit" : @(blankTextEdit),
             @"secure" : @(secure),
             @"changed" : @(changed),
+            @"root_busy" : @(rootBusy),
             // Part of the window was never read.
             @"partial" : (stack.count || dropped || spans.count >= 2400) ? @YES : @NO,
             // Everything was read. Controls past the limit are kept as text.
@@ -2343,16 +2382,21 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
 }
 
 char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked) {
-    return scanAX(pid, x, y, w, h, expectedPost, monitor, picked, false, false);
+    return scanAX(pid, x, y, w, h, expectedPost, monitor, picked, false, false, false);
+}
+
+char *rd_click_ax(int pid, double x, double y, double w, double h, bool recovering) {
+    // A recovery read never requests tree enablement or falls back to another window.
+    return scanAX(pid, x, y, w, h, NULL, recovering, recovering, false, false, true);
 }
 
 // This path matches a single already-visible window. Never enable its tree.
 char *rd_total_ax(int pid, double x, double y, double w, double h) {
-    return scanAX(pid, x, y, w, h, NULL, true, true, false, true);
+    return scanAX(pid, x, y, w, h, NULL, true, true, false, true, false);
 }
 
 char *rd_icon_ax(int pid, double x, double y, double w, double h) {
-    return scanAX(pid, x, y, w, h, NULL, true, false, true, false);
+    return scanAX(pid, x, y, w, h, NULL, true, false, true, false, false);
 }
 
 // One application window, screen pixels only. A new task cannot inherit an old frame.

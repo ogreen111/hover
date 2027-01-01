@@ -1,6 +1,7 @@
 //! Exercise the incremental planner and real launch boundary with a scripted
 //! provider. The direct click-list tests alone never enter either path.
 use super::*;
+use reflexdesk::platform::{FeedbackError, FeedbackRead};
 use reflexdesk::{
     platform::{BrowserLink, BrowserPage, Display, LaunchInfo},
     providers::AgentMove,
@@ -12,6 +13,9 @@ use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Default)]
 struct Device {
+    feedback_script: Vec<&'static str>,
+    feedback_calls: Mutex<Vec<(WindowInfo, FeedbackRead, usize)>>,
+    feedback_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     planner_labels: Vec<&'static str>,
     keep_first_control: bool,
     visual_case: &'static str,
@@ -438,6 +442,48 @@ impl DesktopDriver for Device {
         Ok(frame)
     }
 
+    fn observe_click_feedback(&self, pin: &WindowInfo, read: FeedbackRead) -> Result<Frame> {
+        if self.feedback_script.is_empty() {
+            return self.observe_confirmed(false, (pin.pid, pin.id));
+        }
+        let step = {
+            let mut calls = self.feedback_calls.lock().unwrap();
+            let n = calls.len();
+            calls.push((pin.clone(), read, self.window.writes.load(SeqCst)));
+            self.feedback_script.get(n).copied().unwrap_or("unexpected")
+        };
+        match step {
+            "new" | "existing" | "other" => {
+                let mut next = pin.clone();
+                next.id = if step == "existing" { 8 } else { 7 };
+                if step == "other" { next.pid += 1; }
+                return Err(FeedbackError::WindowTransition(next).into());
+            }
+            "title" => return Err(FeedbackError::TitleChanged.into()),
+            "busy" => return Err(FeedbackError::AxRootBusy.into()),
+            "hard" => anyhow::bail!("PrivateDraft. No input sent."),
+            "lookalike" => anyhow::bail!("The window did not answer the Accessibility read."),
+            "capture" => anyhow::bail!("Front window changed during capture"),
+            "stop" => {
+                let release = self.feedback_release.lock().unwrap().take().unwrap();
+                self.area_seen.notify_one();
+                release.blocking_recv()?;
+                return Err(FeedbackError::AxRootBusy.into());
+            }
+            _ => {}
+        }
+        let mut frame = self.observe(false)?;
+        match step {
+            "fresh" => frame.window.id = 7,
+            "focus" => frame.window.id += 1,
+            "partial" => frame.source.push_str(" (partial)"),
+            "empty" => frame.spans.clear(),
+            "slow" => std::thread::sleep(Duration::from_millis(2200)),
+            "ok" => (),
+            _ => anyhow::bail!("unexpected feedback"),
+        }
+        Ok(frame)
+    }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         assert!(
             self.window.writes.load(SeqCst) == 0 || self.away.load(SeqCst) == 0,
@@ -474,6 +520,9 @@ impl DesktopDriver for Device {
             self.window.moved.store(true, SeqCst);
         }
         let mut f = self.window.observe(pixels)?;
+        if !self.feedback_script.is_empty() {
+            f.source = "Accessibility".into();
+        }
         if let Some(label) = self.planner_labels.get(self.window.writes.load(SeqCst)) {
             f.targets[0].label = (*label).into();
         }
@@ -1061,6 +1110,12 @@ impl DesktopDriver for Device {
         !self.existing_editor
     }
     fn displays(&self, _: bool) -> Result<Vec<Display>> {
+        if !self.feedback_script.is_empty() {
+            return Ok(vec![Display {
+                windows: [6, 8].map(|id| WindowInfo { id, pid: 17, ..Default::default() }).to_vec(),
+                ..Default::default()
+            }]);
+        }
         if self.terminal_in_front {
             return Ok((1..=3)
                 .map(|id| Display {
@@ -11201,4 +11256,99 @@ async fn phase177_partial_effect_neither_promotes_nor_pauses_a_matched_workflow(
         run("/recovery").await.unwrap()["workflows"],
         serde_json::json!([])
     );
+}
+
+fn feedback_lab(script: Vec<&'static str>) -> Scenario {
+    Scenario::new(
+        Device {
+            mac_launch: true,
+            launch_checks: AtomicUsize::new(1),
+            window: TestWindow { role: Some("AXButton"), result: true, ..Default::default() },
+            feedback_script: script,
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), done()],
+        screen(),
+    )
+}
+
+// Worker panics become ordinary observation errors. Assert the entire trace here.
+fn check_feedback_calls(lab: &Scenario) {
+    let script = &lab.d.feedback_script;
+    let calls = lab.d.feedback_calls.lock().unwrap();
+    assert_eq!(calls.len(), script.len(), "{script:?}");
+    let mut pin = TestWindow::default().observe(false).unwrap().window;
+    let mut mode = FeedbackRead::Initial;
+    for (step, call) in script.iter().zip(calls.iter()) {
+        assert_eq!(call, &(pin.clone(), mode, 1), "{script:?}");
+        match *step {
+            "busy" => mode = FeedbackRead::Recovery,
+            "title" => mode = FeedbackRead::TitleRetry,
+            "new" => {
+                pin.id = 7;
+                mode = FeedbackRead::NewWindow;
+            }
+            _ if mode == FeedbackRead::TitleRetry => mode = FeedbackRead::Initial,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase187_click_feedback_needs_two_fresh_reads_without_another_write() {
+    for script in [
+        vec!["ok", "ok"], vec!["busy", "ok", "ok"], vec!["ok", "busy", "ok", "ok"],
+        vec!["new", "fresh", "fresh"], vec!["ok", "new", "fresh", "fresh"],
+        vec!["title", "ok", "ok"], vec!["title", "title", "title", "ok", "ok"],
+        vec!["title", "busy", "ok", "ok"], vec!["ok", "partial", "ok", "ok"],
+    ] {
+        let lab = feedback_lab(script);
+        let result = lab.run(GOAL).await.unwrap();
+        assert_eq!(result["verified"], true, "{result}");
+        assert_eq!(lab.clicks(), 1);
+        check_feedback_calls(&lab);
+    }
+}
+
+#[tokio::test]
+async fn phase187_failure_after_click_is_redacted_terminal_and_not_replayable() {
+    for script in [
+        vec!["hard"], vec!["capture"], vec!["lookalike"], vec!["busy", "hard"],
+        vec!["busy", "focus"], vec!["busy", "partial"], vec!["busy", "empty"],
+        vec!["existing"], vec!["other"], vec!["busy", "new"], vec!["new", "hard"],
+        vec!["new", "ok"], vec!["new", "busy"], vec!["new", "fresh", "partial"],
+        vec!["busy", "title"], vec!["busy", "capture"], vec!["title", "capture"],
+        vec!["title", "title", "title", "title"],
+        vec!["busy", "busy", "busy"], vec!["busy", "slow"],
+    ] {
+        let lab = feedback_lab(script);
+        let error = lab.run(GOAL).await.unwrap_err().to_string();
+        assert!(error.starts_with("Input sent once."), "{error}");
+        assert!(!error.contains("PrivateDraft") && !error.contains("No input"));
+        let receipts = lab.rt.store.history().unwrap();
+        assert!(receipts.iter().any(|r| r.phase == "unverified"));
+        assert!(!receipts.iter().any(|r| r.phase == "verified" || r.message.contains("PrivateDraft")));
+        let retry = lab.rt.run("again".into(), "try again".into(), Origin::Local).await.unwrap_err();
+        assert!(retry.to_string().contains("already sent input"), "{retry}");
+        assert_eq!(lab.clicks(), 1);
+        check_feedback_calls(&lab);
+        assert_eq!(lab.screens().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn phase187_stop_or_takeover_during_feedback_never_resends() {
+    for stop in [true, false] {
+        let lab = feedback_lab(vec!["stop"]);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        *lab.d.feedback_release.lock().unwrap() = Some(wait);
+        let (result, ()) = tokio::join!(lab.run(GOAL), async {
+            tokio::time::timeout(Duration::from_secs(4), lab.d.area_seen.notified()).await.unwrap();
+            if stop { lab.rt.stop(); } else { lab.rt.lock.event(false); }
+            release.send(()).unwrap();
+        });
+        assert!(result.unwrap_err().to_string().starts_with("Input sent once."));
+        assert_eq!(lab.clicks(), 1);
+        check_feedback_calls(&lab);
+    }
 }

@@ -97,6 +97,7 @@ extern "C" {
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> i32;
+    fn rd_click_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, recovering: bool) -> *mut c_char;
     fn rd_total_ax(pid: i32, x: f64, y: f64, w: f64, h: f64) -> *mut c_char;
     fn rd_icon_ax(pid: i32, x: f64, y: f64, w: f64, h: f64) -> *mut c_char;
     fn rd_ax(
@@ -197,6 +198,7 @@ struct Tree {
     many_controls: bool,
     /// The application did not answer, so nothing is known about its fields.
     unread: bool,
+    root_busy: bool,
     application_as_window: bool,
     scene_signals: Vec<Target>,
     icon_evidence: Vec<Target>,
@@ -258,6 +260,7 @@ enum Scan<'a> {
     Preview {
         confirmed: (u32, u64),
     },
+    ClickFeedback(&'a WindowInfo, FeedbackRead),
     AccessibilityOnly,
     Monitor,
     VisualMonitor,
@@ -268,6 +271,49 @@ enum Scan<'a> {
 }
 
 impl Scan<'_> {
+    fn check_feedback(
+        self,
+        tree: &Tree,
+        win: &WindowInfo,
+        selected: impl FnOnce() -> Result<WindowInfo>,
+    ) -> Result<()> {
+        if let Self::ClickFeedback(pin, read) = self {
+            ensure!(!tree.unread && tree.bounds.valid(), super::AX_UNAVAILABLE);
+            if tree.root_busy {
+                // An AX-derived fallback title cannot stand in for a missing WindowServer title.
+                ensure!(
+                    !pin.title.trim().is_empty() && win == pin && tree.title == pin.title
+                        && selected()? == *pin,
+                    "{WINDOW_CHANGED}"
+                );
+                return Err(FeedbackError::AxRootBusy.into());
+            }
+            if matches!(read, FeedbackRead::Recovery | FeedbackRead::NewWindow) {
+                ensure!(!tree.changed && tree.title == pin.title, super::AX_UNAVAILABLE);
+            }
+        }
+        Ok(())
+    }
+    fn check_rescan(self, before: &WindowInfo, after: &WindowInfo, left: u8) -> Result<()> {
+        if let Self::ClickFeedback(pin, FeedbackRead::Initial) = self {
+            if pin == before && after.pid == pin.pid && after.app == pin.app
+                && after.id != 0 && after.id != pin.id && after.bounds.valid()
+            {
+                // Discard this frame. Only the caller has the pre-click window list.
+                return Err(FeedbackError::WindowTransition(after.clone()).into());
+            }
+        }
+        ensure!(title_change_only(before, after), "Front window changed during capture");
+        if left == 0 {
+            if let Self::ClickFeedback(pin, FeedbackRead::Initial | FeedbackRead::TitleRetry) = self {
+                if pin == before || title_change_only(pin, before) {
+                    return Err(FeedbackError::TitleChanged.into());
+                }
+            }
+            bail!("Front window changed during capture");
+        }
+        Ok(())
+    }
     fn check_front(self, window: &WindowInfo) -> Result<()> {
         if let Self::Standard {
             confirmed: Some(expected),
@@ -279,13 +325,13 @@ impl Scan<'_> {
         Ok(())
     }
     fn text_only(self) -> bool {
-        !matches!(self, Self::Standard { .. })
+        !matches!(self, Self::Standard { .. } | Self::ClickFeedback(..))
     }
     fn images(self) -> bool {
         matches!(self, Self::Standard { pixels: true, .. })
     }
     fn ocr(self, frame: &Frame, point: bool) -> bool {
-        matches!(self, Self::Standard { .. })
+        matches!(self, Self::Standard { .. } | Self::ClickFeedback(_, FeedbackRead::Initial | FeedbackRead::TitleRetry))
             && !frame.restricted
             && (point || needs_ocr(frame))
             && (self.images() || frame.x_page.text.is_empty())
@@ -380,6 +426,8 @@ fn tree(win: &WindowInfo, scan: Scan<'_>) -> Result<(Tree, f64)> {
     let raw = unsafe {
         if matches!(scan, Scan::Icons) {
             rd_icon_ax(win.pid as i32, b.x, b.y, b.w, b.h)
+        } else if let Scan::ClickFeedback(_, read) = scan {
+            rd_click_ax(win.pid as i32, b.x, b.y, b.w, b.h, read == FeedbackRead::Recovery)
         } else if matches!(scan, Scan::Total(_)) {
             rd_total_ax(win.pid as i32, b.x, b.y, b.w, b.h)
         } else {
@@ -746,6 +794,13 @@ impl Native {
         // Check the same WindowServer record used below, including on every
         // rescan, before walking its controls or requesting window pixels.
         scan.check_front(&win)?;
+        if let Scan::ClickFeedback(pin, read) = scan {
+            ensure!(perms.accessibility && match read {
+                FeedbackRead::Initial => true,
+                FeedbackRead::TitleRetry => win == *pin || title_change_only(pin, &win),
+                FeedbackRead::Recovery | FeedbackRead::NewWindow => win == *pin,
+            }, "{WINDOW_CHANGED}");
+        }
         ensure!(
             retry.is_none_or(|expected| *expected == win || title_change_only(expected, &win)),
             "Front window changed during capture"
@@ -773,6 +828,7 @@ impl Native {
         });
         let (ax, ax_ms) = scan_result?;
         self.check_window_response(&ax)?;
+        scan.check_feedback(&ax, &win, selected)?;
         if matches!(scan, Scan::Preview { .. }) {
             ensure!(!ax.changed && !ax.unread && ax.bounds.valid(), super::AX_UNAVAILABLE);
         }
@@ -835,14 +891,12 @@ impl Native {
             let current = selected()?;
             if !same_view(&win, &current) {
                 self.release_capture();
-                ensure!(
-                    rescans > 0 && title_change_only(&win, &current),
-                    "Front window changed during capture"
-                );
+                scan.check_rescan(&win, &current, rescans)?;
                 return self.scan_window(scan, display, Some(&current), rescans - 1, point);
             }
             let (retry, ms) = tree(&win, scan)?;
             self.check_window_response(&retry)?;
+            scan.check_feedback(&retry, &win, selected)?;
             frame.clocks.ax_scan += ms;
             if retry.secure {
                 self.release_capture();
@@ -921,18 +975,20 @@ impl Native {
             frame.index()?;
         }
         let end = selected()?;
+        if let Scan::ClickFeedback(pin, FeedbackRead::Recovery | FeedbackRead::NewWindow) = scan {
+            ensure!(end == *pin, "{WINDOW_CHANGED}");
+        }
         if !same_view(&win, &end) {
             self.release_capture();
             // Discard the entire scan. Never combine pixels or controls from two
             // reads. A page often changes its title several times as it loads.
             ensure!(
-                rescans > 0
-                    && title_change_only(&win, &end)
-                    && !frame.restricted
+                !frame.restricted
                     && !private_frame(&frame)
                     && crate::guard::injection_region(&frame).is_none(),
                 "Front window changed during capture"
             );
+            scan.check_rescan(&win, &end, rescans)?;
             return self.scan_window(scan, display, Some(&end), rescans - 1, point);
         }
         Ok(frame)
@@ -1270,6 +1326,68 @@ fn keys_do_not_depend_on_what_covers_the_middle_of_the_window() {
 }
 
 #[test]
+fn phase187_root_timeout_requires_responsive_metadata_and_windowserver_title() {
+    let mut tree = Tree::read(Some(br#"{"root_busy":true,"changed":true,"title":"Selected window",
+        "bounds":{"x":0,"y":0,"w":600,"h":400}}"#));
+    let pin = WindowInfo {
+        id: 6, pid: 17, title: "Selected window".into(), bounds: tree.bounds, ..Default::default()
+    };
+    let untitled = WindowInfo { title: String::new(), ..pin.clone() };
+    for read in [FeedbackRead::Initial, FeedbackRead::Recovery] {
+        let scan = Scan::ClickFeedback(&pin, read);
+        let err = scan.check_feedback(&tree, &pin, || Ok(pin.clone())).unwrap_err();
+        assert!(matches!(err.downcast_ref::<FeedbackError>(), Some(FeedbackError::AxRootBusy)));
+        let err = scan.check_feedback(&tree, &pin, || Ok(untitled.clone())).unwrap_err();
+        assert!(!err.is::<FeedbackError>());
+        let err = scan.check_feedback(&tree, &untitled, || panic!("no title")).unwrap_err();
+        assert!(!err.is::<FeedbackError>());
+        let err = scan.check_feedback(&Tree::read(None), &pin, || panic!("no metadata")).unwrap_err();
+        assert!(!err.is::<FeedbackError>());
+    }
+    tree.title.clear();
+    for window in [&pin, &untitled] {
+        let scan = Scan::ClickFeedback(window, FeedbackRead::Initial);
+        let err = scan.check_feedback(&tree, window, || panic!("no AX title")).unwrap_err();
+        assert!(!err.is::<FeedbackError>());
+    }
+}
+
+#[test]
+fn phase187_title_rescans_end_at_root_timeout_or_focus_change() {
+    let pin = WindowInfo { id: 3, pid: 1, title: "Loading".into(), ..Default::default() };
+    let mut next = pin.clone();
+    next.title = "Ready".into();
+    for read in [FeedbackRead::Initial, FeedbackRead::TitleRetry] {
+        let scan = Scan::ClickFeedback(&pin, read);
+        assert!(scan.check_rescan(&pin, &next, RESCANS).is_ok());
+        let err = scan.check_rescan(&pin, &next, 0).unwrap_err();
+        assert!(matches!(err.downcast_ref::<FeedbackError>(), Some(FeedbackError::TitleChanged)));
+    }
+    let strict = Scan::ClickFeedback(&pin, FeedbackRead::Recovery);
+    assert!(!strict.check_rescan(&pin, &next, 0).unwrap_err().is::<FeedbackError>());
+    next.id += 1;
+    let scan = Scan::ClickFeedback(&pin, FeedbackRead::Initial);
+    for left in [0, RESCANS] {
+        assert!(!scan.check_rescan(&pin, &next, left).unwrap_err().is::<FeedbackError>());
+    }
+}
+
+#[test]
+fn phase187_only_initial_exact_pin_can_report_a_window_transition() {
+    let pin = WindowInfo { id: 6, pid: 17, bounds: Rect { x: 0., y: 0., w: 600., h: 400. }, ..Default::default() };
+    let mut next = WindowInfo { id: 7, ..pin.clone() };
+    let scan = Scan::ClickFeedback(&pin, FeedbackRead::Initial);
+    let err = scan.check_rescan(&pin, &next, RESCANS).unwrap_err();
+    assert!(matches!(err.downcast_ref::<FeedbackError>(), Some(FeedbackError::WindowTransition(w)) if *w == next));
+    for read in [FeedbackRead::TitleRetry, FeedbackRead::NewWindow, FeedbackRead::Recovery] {
+        let err = Scan::ClickFeedback(&pin, read).check_rescan(&pin, &next, 0).unwrap_err();
+        assert!(!err.is::<FeedbackError>());
+    }
+    next.pid += 1;
+    assert!(!scan.check_rescan(&pin, &next, RESCANS).unwrap_err().is::<FeedbackError>());
+}
+
+#[test]
 fn rescan_only_after_title_change_in_the_same_window() {
     let before = WindowInfo {
         id: 3,
@@ -1516,6 +1634,11 @@ impl DesktopDriver for Native {
             },
             None,
         )
+    }
+    fn observe_click_feedback(&self, window: &WindowInfo, read: FeedbackRead) -> Result<Frame> {
+        let _guard = SCAN.lock().unwrap();
+        let rescans = if matches!(read, FeedbackRead::Recovery | FeedbackRead::NewWindow) { 0 } else { RESCANS };
+        self.scan_window(Scan::ClickFeedback(window, read), None, None, rescans, false)
     }
     fn observe_confirmed(&self, pixels: bool, expected: (u32, u64)) -> Result<Frame> {
         self.read_window(

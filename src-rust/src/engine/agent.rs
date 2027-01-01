@@ -2900,6 +2900,13 @@ impl Run<'_> {
                 reviewed_clicks.push((here.0, here.1, action.target.rect));
             }
             visits.push((view, key));
+            // Only an ordinary, already dispatched native button click can recover.
+            self.verifying_click = mac && !area_pending && before_tabs.is_none()
+                && matches!(action.gesture, Gesture::Click) && action.target.role == "AXButton"
+                && !action.target.editable && !action.target.protected
+                && f.window.pid != 0 && f.window.id != 0 && f.window.bounds.valid()
+                && f.source == "Accessibility" && f.document.is_none() && !may_defer_visible_change(&f, &action)
+                && feedback_safe(c, &f) && complete_scan(&f);
             let (verified_change, after_frame) = self
                 .verify_agent_action(
                     c,
@@ -2910,6 +2917,7 @@ impl Run<'_> {
                     false,
                 )
                 .await?;
+            self.verifying_click = false;
             if let Some(target) = before_tabs {
                 let (dev, window) = (engine.device.clone(), f.window.clone());
                 let (lock, ticket) = (engine.lock.clone(), self.ticket);
@@ -3681,6 +3689,61 @@ impl Run<'_> {
         Ok(sample)
     }
 
+    // Preserve ordinary title-only retries until the first root timeout.
+    // After that, each remaining slot allows one pinned AX read and no dispatch.
+    async fn click_feedback(
+        &self, c: &Session<'_>, pin: &WindowInfo, sequence: u64, mode: platform::FeedbackRead,
+        deadline: Instant,
+    ) -> Result<Option<Frame>> {
+        use platform::{FeedbackError, FeedbackRead};
+        let check = || -> Result<()> {
+            self.check_drive_mode()?;
+            ensure!(self.engine.lock.live(self.ticket) && self.engine.lock.sequence() == sequence
+                && self.engine.preferences() == *c.p && self.engine.device.drive_ready(), "Interrupted");
+            Ok(())
+        };
+        let start = Instant::now();
+        let mut attempt = 0;
+        let mut frame = loop {
+            check()?;
+            let read = if attempt == 0 {
+                mode
+            } else {
+                FeedbackRead::TitleRetry
+            };
+            let (device, window) = (self.engine.device.clone(), pin.clone());
+            let (lock, ticket) = (self.engine.lock.clone(), self.ticket);
+            let observed = tokio::task::spawn_blocking(move || {
+                ensure!(lock.live(ticket) && lock.sequence() == sequence, "Interrupted");
+                ensure!(read == FeedbackRead::Initial || Instant::now() < deadline, "Verification expired");
+                device.observe_click_feedback(&window, read)
+            }).await?;
+            check()?;
+            ensure!(read == FeedbackRead::Initial || Instant::now() < deadline, "Verification expired");
+            match observed {
+                Err(e) => match e.downcast_ref::<FeedbackError>() {
+                    Some(FeedbackError::AxRootBusy) if mode != FeedbackRead::NewWindow => return Ok(None),
+                    Some(FeedbackError::TitleChanged) if mode == FeedbackRead::Initial && attempt < 3 => {
+                        attempt += 1;
+                        let delay = Duration::from_millis(60 * attempt);
+                        ensure!(Instant::now() + delay < deadline, "Verification expired");
+                        tokio::time::sleep(delay).await;
+                    }
+                    _ => return Err(e),
+                },
+                Ok(frame) => break frame,
+            }
+        };
+        frame.index()?;
+        let frame = self.engine.check_observation(frame, start)?;
+        if mode != FeedbackRead::Initial {
+            ensure!(frame.window == *pin && frame.source == "Accessibility"
+                && (!frame.targets.is_empty() || !frame.spans.is_empty())
+                && complete_scan(&frame) && feedback_safe(c, &frame), "Unconfirmed");
+        }
+        Ok(Some(frame))
+    }
+
     pub(super) async fn verify_agent_action(
         &mut self,
         c: &Session<'_>,
@@ -3700,9 +3763,16 @@ impl Run<'_> {
         let mut last = None;
         let mut seen = None;
         let label = c.k.redactor.display(&action.label());
+        let mut missed = 0;
+        let mut new_window = None;
         for ms in [50, 140, 290, 510, 850, 1350, 2100] {
             tokio::time::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed())).await;
-            self.ready().await?;
+            if self.verifying_click {
+                ensure!(self.engine.lock.live(self.ticket) && self.engine.lock.sequence() == sequence,
+                    "Interrupted");
+            } else {
+                self.ready().await?;
+            }
             if reviewed {
                 self.check_drive_mode()?;
                 ensure!(
@@ -3710,7 +3780,48 @@ impl Run<'_> {
                     "Area check interrupted."
                 );
             }
-            let frame = self.engine.observe(false).await?;
+            let frame = if self.verifying_click {
+                use platform::{FeedbackError, FeedbackRead};
+                let deadline = start + Duration::from_millis(2100);
+                let (pin, mode) = if let Some(window) = &new_window {
+                    (window, FeedbackRead::NewWindow)
+                } else if missed > 0 {
+                    (&before.window, FeedbackRead::Recovery)
+                } else {
+                    (&before.window, FeedbackRead::Initial)
+                };
+                let read = self.click_feedback(c, pin, sequence, mode, deadline);
+                let result = if mode != FeedbackRead::Initial {
+                    ensure!(Instant::now() < deadline, "Verification expired");
+                    tokio::time::timeout_at(deadline.into(), read).await??
+                } else {
+                    match read.await {
+                        Err(error) => {
+                            let Some(FeedbackError::WindowTransition(next)) = error.downcast_ref() else {
+                                return Err(error);
+                            };
+                            ensure!(next.id != 0 && next.bounds.valid() && next.app == pin.app
+                                && self.confirmed_window.is_none() && self.known_windows.contains(&pin.id)
+                                && self.opened_window(pin, next), "Focus changed");
+                            new_window = Some(next.clone());
+                            last = None;
+                            seen = None;
+                            continue;
+                        }
+                        Ok(frame) => frame,
+                    }
+                };
+                let Some(frame) = result else {
+                    missed += 1;
+                    ensure!(missed <= 2, "Window unavailable");
+                    last = None;
+                    seen = None;
+                    continue;
+                };
+                frame
+            } else {
+                self.engine.observe(false).await?
+            };
             let after = self.checked_view(frame, true)?;
             let opened = self.opened_window(&before.window, &after.window);
             ensure!(
@@ -3719,6 +3830,11 @@ impl Run<'_> {
                         && after.window.id == before.window.id),
                 "Focus changed. I stopped before working in a different window."
             );
+            if self.verifying_click && !complete_scan(&after) {
+                last = None;
+                seen = None;
+                continue;
+            }
             // Always evaluate normal window feedback. Only compare pixels while
             // the original, exact visual pin remains intact.
             let sample = if reviewed {
@@ -3818,6 +3934,7 @@ impl Run<'_> {
             // A transient empty page or a field that reverts on validation
             // must not authorize the next input. Require a stable observation.
             if last.as_ref() == Some(&observation) {
+                ensure!(missed == 0 || gone, "Control change unconfirmed");
                 if seek {
                     ensure!(
                         !after.browser_alert
@@ -3865,6 +3982,7 @@ impl Run<'_> {
             }
             last = Some(observation);
         }
+        ensure!(!self.verifying_click, "Click verification timed out.");
         before.clocks.feedback = elapsed(start);
         self.log(
             "unverified",
