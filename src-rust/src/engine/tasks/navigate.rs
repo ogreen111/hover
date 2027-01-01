@@ -59,6 +59,26 @@ fn invalid_route_label(label: &str) -> bool {
 // Do not include user text in error messages or debug output.
 pub(in crate::engine) struct Redirect(Route);
 impl Redirect {
+    pub(in crate::engine) fn typed_find(text: &str, redactor: &guard::Redactor) -> Result<Self> {
+        const INVALID: &str = "Use one short control name, for example “Actually, find Search instead”.";
+        ensure!(text.len() <= 128 && text.is_ascii() && !text.contains(char::is_control), "{INVALID}");
+        let lower = text.trim().to_ascii_lowercase();
+        let rest = lower.strip_prefix("actually,").context(INVALID)?.trim_start();
+        let label = rest.strip_prefix("find ").or_else(|| rest.strip_prefix("look for "))
+            .and_then(|s| s.strip_suffix(['.', '!']).unwrap_or(s).strip_suffix(" instead"))
+            .context(INVALID)?;
+        ensure!(
+            label.len() <= 80 && label.split(' ').all(|word| {
+                word.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && word.chars().all(|c| c.is_ascii_alphanumeric() || "-'_".contains(c))
+            }) && !guard::danger(label) && !guard::injected(label) && !redactor.secret(text),
+            "{INVALID}"
+        );
+        let target = Self::parse(label, redactor)?;
+        ensure!(target.plain_find_label() && target.0.destination == label, "{INVALID}");
+        Ok(target)
+    }
+
     pub(in crate::engine) fn plain_find_label(&self) -> bool {
         let name = &self.0.destination;
         self.0.region.is_none()

@@ -722,6 +722,10 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                 send(app, name, "theme", &payload["appearance"]);
             }
         }
+        "find_target" => {
+            send(app, "console", kind, &payload);
+            return;
+        }
         "review" => {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
@@ -1066,6 +1070,12 @@ fn arg<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 
 pub(crate) fn typed_control_op(rt: &Runtime, label: &str, data: &Value) -> Result<Value> {
     ensure!(label == "console", "Open the console for this control");
+    if data.get("findToken").is_some() {
+        ensure!(data.get("nonce").is_none(), "Choose one correction.");
+        return rt.redirect_find_launch(
+            arg(data, "req_id")?, arg(data, "ticket")?, arg(data, "findToken")?, arg(data, "text")?,
+        );
+    }
     rt.typed_control(
         arg(data, "req_id")?,
         arg(data, "ticket")?,

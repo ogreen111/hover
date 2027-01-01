@@ -2374,3 +2374,61 @@ test('watch form keeps area and state corrections ahead of local answers', async
   assert.equal(ui.answer.textContent, 'Updating watch area…')
   assert.equal(ui.calls.length, 1)
 })
+
+test('phase198 Find drafts bind to one request, ticket and correction token', async () => {
+  const text = 'Actually, look for Search instead'
+  const card = { req_id: 'a', ticket: '5', findToken: 'f1', closed: false }
+  const draft = (ui, value) => { ui.input.value = value; ui.trackWatchDraft() }
+  for (const change of ['success', 'closed', 'replaced', 'settled', 'halt', 'wrong request', 'wrong ticket',
+    'late opening', 'new task', 'planner', 'history', 'unacknowledged', 'new draft']) {
+    const ui = runningConsole('', false)
+    ui.send = (op, data) => {
+      ui.calls.push([op, JSON.parse(JSON.stringify(data))])
+      if (change === 'new draft') draft(ui, 'Actually, find Notes instead')
+      return { acked: true, redirected: change !== 'unacknowledged' }
+    }
+    if (change === 'late opening') draft(ui, text)
+    ui.consoleControlEvent('find_target', {
+      ...card, req_id: change === 'wrong request' ? 'b' : 'a', ticket: change === 'wrong ticket' ? '4' : '5',
+    })
+    if (change === 'success') assert.match(ui.input.placeholder, /look for/)
+    draft(ui, text)
+    if (change === 'closed') ui.consoleControlEvent('find_target', { ...card, closed: true })
+    if (change === 'replaced') ui.consoleControlEvent('find_target', { ...card, findToken: 'f2' })
+    if (change === 'settled' || change === 'halt') ui.consoleControlEvent(change, card)
+    if (change === 'planner') ui.consoleControlEvent('agent_checkpoint', { req_id: 'a', nonce: 'one' })
+    if (change === 'history') ui.trackWatchDraft({ inputType: 'historyUndo' })
+    if (change === 'new task') {
+      ui.lastRequest = { id: 'b' }
+      ui.currentReq = 'b'
+      ui.consoleControlEvent('request', { req_id: 'b', controlTicket: '6' })
+    }
+    await ui.submitComposer()
+    const sent = ['success', 'new draft', 'unacknowledged'].includes(change)
+    assert.deepEqual(ui.calls, sent ? [['typed_control', { req_id: 'a', ticket: '5', findToken: 'f1', text }]] : [], change)
+    assert.equal(ui.input.value, change === 'success' ? '' : change === 'new draft' ? 'Actually, find Notes instead' : text, change)
+  }
+})
+
+test('phase198 Find accepts only explicit corrections and never borrows a planner draft', async () => {
+  const card = { req_id: 'a', ticket: '5', findToken: 'f1' }
+  for (const text of ['Actually, use Documents', 'Actually, Search instead', 'Actually, find Search',
+    'Actually, find Search instead!!', 'Actually, find Search\n instead', 'Actually, find ' + 's'.repeat(81) + ' instead']) {
+    const ui = runningConsole('', false)
+    ui.consoleControlEvent('find_target', card)
+    ui.input.value = text
+    ui.trackWatchDraft()
+    await ui.submitComposer()
+    assert.deepEqual(ui.calls, [])
+    assert.equal(ui.input.value, text)
+  }
+  const text = 'Actually, find Search instead!'
+  const planner = runningConsole(text)
+  planner.reply = { acked: true }
+  await planner.submitComposer()
+  assert.deepEqual(planner.calls, [['typed_control', 'a', '5', 'one', text]])
+  const stale = runningConsole(text)
+  stale.consoleControlEvent('find_target', card)
+  await stale.submitComposer()
+  assert.deepEqual(stale.calls, [])
+})

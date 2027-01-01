@@ -455,6 +455,8 @@ enum ReviewKind {
 }
 
 struct Pending {
+    // A separate, correction-only token. The review nonce stays in the confirmation window.
+    find_token: Option<String>,
     windows: Vec<String>,
     card: Review,
     navigation_window: Option<(u32, u64)>,
@@ -466,6 +468,12 @@ struct Pending {
     answer: oneshot::Sender<ReviewReply>,
 }
 impl Pending {
+    fn find_event(&self, closed: bool) -> Option<Value> {
+        let token = self.find_token.as_ref()?;
+        Some(json!({"req_id":self.card.req_id, "ticket":self.ticket.to_string(),
+                    "findToken":token, "closed":closed}))
+    }
+
     fn begin_manual_wait(&mut self, now: Instant) -> Result<()> {
         // Consume the approval channel. The fresh wait can only finish as a
         // manual step or cancellation, never as permission to dispatch.
@@ -2449,6 +2457,21 @@ impl Runtime {
         self.reply_to_review(nonce, ReviewReply::ApproveAndPause)
     }
 
+    pub fn redirect_find_launch(&self, id: &str, ticket: &str, token: &str, text: &str) -> Result<Value> {
+        let target = tasks::navigate::Redirect::typed_find(text, &self.secrets().redactor)?;
+        let pending = self.pending.lock().unwrap();
+        let item = pending.as_ref().context("No pending lookup.")?;
+        ensure!(
+            item.kind == ReviewKind::FindLaunch && item.card.req_id == id
+                && item.ticket.to_string() == ticket && item.find_token.as_deref() == Some(token)
+                && self.lock.belongs(item.ticket) && !item.answer.is_closed(),
+            "This lookup has changed."
+        );
+        let nonce = item.card.nonce.clone();
+        self.finish_review(pending, &nonce, ReviewReply::Redirect(target))?;
+        Ok(json!({"acked":true,"redirected":true}))
+    }
+
     pub fn redirect_navigation(&self, nonce: &str, destination: &str) -> Result<()> {
         let redirect = tasks::navigate::Redirect::parse(destination, &self.secrets().redactor)?;
         self.reply_to_review(nonce, ReviewReply::Redirect(redirect))
@@ -2490,7 +2513,14 @@ impl Runtime {
         self.pending.lock().unwrap().as_ref().map(Pending::payload)
     }
     fn reply_to_review(&self, nonce: &str, reply: ReviewReply) -> Result<()> {
-        let mut pending = self.pending.lock().unwrap();
+        self.finish_review(self.pending.lock().unwrap(), nonce, reply)
+    }
+    fn finish_review(
+        &self,
+        mut pending: std::sync::MutexGuard<'_, Option<Pending>>,
+        nonce: &str,
+        reply: ReviewReply,
+    ) -> Result<()> {
         let item = pending.as_ref().context("No pending action")?;
         match &reply {
             ReviewReply::Correct(id, edit) => {
@@ -2533,6 +2563,9 @@ impl Runtime {
         validate_review(nonce, &item.card.nonce, item.deadline, Instant::now())?;
         let item = pending.take().unwrap();
         drop(pending);
+        if let Some(event) = item.find_event(true) {
+            self.event("find_target", event);
+        }
         // Take the card down before waking the step. The step may already be
         // gone, or may put up its next card at once, which this must not hide.
         // The nonce keeps a late dismiss from hiding another task's card.
@@ -2561,6 +2594,9 @@ impl Runtime {
     fn dismiss(&self, t: u64) {
         let item = self.pending.lock().unwrap().take_if(|v| v.ticket == t);
         if let Some(item) = item {
+            if let Some(event) = item.find_event(true) {
+                self.event("find_target", event);
+            }
             self.event(
                 "dismiss",
                 json!({"req_id":item.card.req_id,"nonce":item.card.nonce}),
@@ -5351,6 +5387,7 @@ impl Run<'_> {
             }
         }
         let pending = Pending {
+            find_token: (kind == ReviewKind::FindLaunch).then(|| Uuid::new_v4().to_string()),
             windows,
             card,
             navigation_window,
@@ -5362,7 +5399,11 @@ impl Run<'_> {
             kind,
         };
         let payload = pending.payload();
+        let find = pending.find_event(false);
         *self.engine.pending.lock().unwrap() = Some(pending);
+        if let Some(event) = find {
+            self.engine.event("find_target", event);
+        }
         self.engine.event("review", payload);
         let reply = tokio::time::timeout_at(deadline.into(), rx)
             .await
@@ -6785,6 +6826,7 @@ mod asset_tests {
             let deadline = review_deadline(start, Some(cap)).unwrap();
             let (answer, mut original) = oneshot::channel();
             let mut pending = Pending {
+                find_token: None,
                 windows: vec![],
                 card: Review {
                     nonce: "old".into(), req_id: "test".into(), label: String::new(),
@@ -7455,6 +7497,80 @@ mod console_ipc_tests {
         async fn choose(&self, _: &Session<'_>, _: &Frame, _: &Step, _: Option<&str>, _: bool) -> Result<Pick> {
             panic!("unexpected selection")
         }
+    }
+
+    #[test]
+    fn phase198_console_find_token_is_not_an_approval_or_planner_checkpoint() -> Result<()> {
+        for kind in [ReviewKind::FindLaunch, ReviewKind::Standard, ReviewKind::Navigation(None),
+            ReviewKind::PausableNavigation, ReviewKind::Agent { finder: false, back_until: None }] {
+            let (rt, _dir) = isolated_control_runtime(false, Arc::new(Offline));
+            let stops = rt.stop_events.subscribe();
+            let (run, _) = rt.begin_run("a".into(), Origin::Local, None, false, false, false, &stops, rt.lock.emergencies())?;
+            assert!(rt.lock.reviewing(run.ticket));
+            let (answer, mut rx) = oneshot::channel();
+            let find = kind == ReviewKind::FindLaunch;
+            *rt.pending.lock().unwrap() = Some(Pending {
+                // Even a matching token on a different review kind must be inert.
+                find_token: Some("target".into()), windows: vec![],
+                card: Review {
+                    nonce: "approval".into(), req_id: "a".into(), label: String::new(),
+                    context: String::new(), reason: String::new(), details: String::new(),
+                    probability: 1., rect: Rect::default(), expires: 0,
+                },
+                navigation_window: None, ticket: run.ticket, deadline: Instant::now() + Duration::from_secs(5),
+                limit: None, kind, progress: None, answer,
+            });
+            let data = json!({"req_id":"a", "ticket":run.ticket.to_string(), "findToken":"target",
+                              "text":"Actually, find Search instead!"});
+            for surface in ["widget", "confirm", "overlay"] {
+                assert!(typed_control_op(&rt, surface, &data).is_err());
+            }
+            for (key, value) in [("nonce", json!("approval")), ("findToken", Value::Null),
+                ("findToken", json!("approval")), ("text", json!("Stop.")), ("text", json!("Actually, use Notes"))] {
+                let mut bad = data.clone();
+                bad[key] = value;
+                assert!(typed_control_op(&rt, "console", &bad).is_err());
+            }
+            assert!(rt.typed_control("a", &run.ticket.to_string(), Some("target"), "Actually, look for Search instead").is_err());
+            assert_eq!(rt.card().unwrap().nonce, "approval");
+            assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            if find {
+                rt.pending.lock().unwrap().as_mut().unwrap().deadline = Instant::now();
+                assert!(typed_control_op(&rt, "console", &data).is_err());
+                assert_eq!(rt.card().unwrap().nonce, "approval");
+                rt.pending.lock().unwrap().as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(5);
+                assert_eq!(typed_control_op(&rt, "console", &data)?, json!({"acked":true,"redirected":true}));
+                assert!(matches!(rx.try_recv(), Ok(ReviewReply::Redirect(_))));
+                assert!(rt.card().is_none());
+                assert!(typed_control_op(&rt, "console", &data).is_err());
+            } else {
+                assert!(typed_control_op(&rt, "console", &data).is_err());
+                assert_eq!(rt.card().unwrap().nonce, "approval");
+                assert_eq!(rt.typed_control("a", &run.ticket.to_string(), None, "Stop.")?, json!({"stopped":true}));
+                assert!(matches!(rx.try_recv(), Ok(ReviewReply::Cancel)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase198_planner_keeps_matching_find_language() -> Result<()> {
+        let (rt, _dir) = isolated_control_runtime(false, Arc::new(Offline));
+        let stops = rt.stop_events.subscribe();
+        let (run, _) = rt.begin_run("a".into(), Origin::Local, None, false, false, false, &stops, rt.lock.emergencies())?;
+        *rt.checkpoint.lock().unwrap() = Some(PlannerCheckpoint {
+            id: "a".into(), ticket: run.ticket, nonce: "one".into(),
+            finder: false, back_until: None, queued: None,
+        });
+        let mut data = json!({"req_id":"a","ticket":run.ticket.to_string(),"text":"Actually, look for Search instead","findToken":"one"});
+        assert!(typed_control_op(&rt, "console", &data).is_err());
+        data.as_object_mut().unwrap().remove("findToken");
+        data["nonce"] = json!("one");
+        let ack = typed_control_op(&rt, "console", &data)?;
+        assert_eq!(ack["acked"], true);
+        assert!(ack.get("redirected").is_none());
+        assert_eq!(rt.close_checkpoint(run.ticket).unwrap().0, "look for Search instead");
+        Ok(())
     }
 
     #[test]

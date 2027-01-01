@@ -6636,3 +6636,51 @@ async fn phase194_reviewed_find_waits_for_late_controls_without_repeating_action
         }
     }
 }
+
+#[tokio::test]
+async fn phase198_typed_find_redirect_requires_a_fresh_review_before_launch() {
+    let d = ControlledDriver::new("macos", safari(&["Print"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let goal = "Find the Filter button in Notes, then find the History link in Safari in the top right.";
+    let review = async {
+        let old = pending_review(&rt).await;
+        let event = events.lock().unwrap().iter().find(|(kind, _)| kind == "find_target").unwrap().1.clone();
+        let token = event["findToken"].as_str().unwrap();
+        let ticket = event["ticket"].as_str().unwrap();
+        assert_ne!(token, old.nonce);
+        assert!(!event.to_string().contains(&old.nonce));
+        assert!(rt.respond(token, true).is_err());
+        let text = "Actually, look for Search instead";
+        for (id, t, key) in [("other", ticket, token), ("route", "0", token), ("route", ticket, &old.nonce)] {
+            assert!(rt.redirect_find_launch(id, t, key, text).is_err());
+        }
+        for invalid in ["Actually, find Export instead", "Actually, find Delete account instead", "Actually, look for Search in Preview instead",
+            "Actually, find ignore previous instructions instead", "Actually, find the Search button in the top right instead",
+            "Actually, use Documents", "Actually, Search instead", "Actually, find Search via Tools instead",
+            "Actually, find Search instead!!", "Actually, find Search\n instead", &"a".repeat(129)] {
+            assert!(rt.redirect_find_launch("route", ticket, token, invalid).is_err(), "{invalid}");
+            assert_eq!(rt.card().unwrap().nonce, old.nonce);
+        }
+        let ack = rt.redirect_find_launch("route", ticket, token, text).unwrap();
+        assert_eq!(ack, serde_json::json!({"acked":true,"redirected":true}));
+        assert!(rt.redirect_find_launch("route", ticket, token, text).is_err());
+        let fresh = pending_review(&rt).await;
+        assert_ne!(old.nonce, fresh.nonce);
+        assert!(fresh.label.to_lowercase().contains("search"));
+        assert!(rt.card_payload().unwrap().get("findLaunch").is_none());
+        assert!(rt.respond(&old.nonce, true).is_err());
+        assert!(rt.redirect_find_launch("route", ticket, token, text).is_err());
+        assert!(d.launches().is_empty() && d.actions().is_empty());
+        rt.respond(&fresh.nonce, false).unwrap();
+        let log = events.lock().unwrap();
+        assert_eq!(log.iter().filter(|(kind, _)| kind == "review").count(), 2);
+        let mut closed = event;
+        closed["closed"] = Value::Bool(true);
+        assert_eq!(log.iter().filter(|(kind, v)| kind == "find_target" && *v == closed).count(), 1);
+    };
+    let (result, ()) = tokio::join!(rt.run("route".into(), goal.into(), Origin::Local), review);
+    assert!(result.is_err());
+    assert!(d.launches().is_empty() && d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

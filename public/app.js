@@ -920,6 +920,7 @@ function updatePrompt() {
   else if (activeWatch()) field.placeholder = plan.textWatch() ? 'Watch for the text Ready instead' : 'Watch for the Preview button instead'
   else if (activeMonitor()?.watchState) field.placeholder = 'Watch for sync failure instead'
   else if (activeMonitor()) field.placeholder = 'Ask about this window locally'
+  else if (main && consoleTask?.findToken) field.placeholder = 'Actually, look for … instead'
   else if (main && consoleTask?.nonce) field.placeholder = 'Change next step: Actually, … then press Enter'
   else if (main) field.placeholder = 'What would you like to do?'
   else field.placeholder = widgetView === 'expanded' && feedItems.length ? 'Follow up' : 'Ask anything'
@@ -1491,8 +1492,19 @@ function consoleControlEvent(kind, payload) {
     if (!$('#goal').value.trim()) controlDraft = null
   } else if (consoleTask && payload.req_id === consoleTask.id) {
     if (kind === 'settled') consoleTask = null
-    else if (!payload.closed) consoleTask.nonce = payload.nonce
-    else if (consoleTask.nonce === payload.nonce) consoleTask.nonce = null
+    else if (kind === 'find_target') {
+      if (payload.ticket !== consoleTask.ticket || !payload.findToken) return
+      if (payload.closed) {
+        if (consoleTask.findToken === payload.findToken) consoleTask.findToken = null
+      } else {
+        consoleTask.nonce = null
+        consoleTask.findToken = payload.findToken
+        if (!controlDraft && $('#goal').value.trim()) controlDraft = { task: consoleTask }
+      }
+    } else if (!payload.closed) {
+      consoleTask.findToken = null
+      consoleTask.nonce = payload.nonce
+    } else if (consoleTask.nonce === payload.nonce) consoleTask.nonce = null
   }
   updatePrompt()
 }
@@ -1510,12 +1522,20 @@ async function submitControl(input, draft) {
     return
   }
   const nonce = correction && bound?.task === task && bound.nonce && task.nonce === bound.nonce ? bound.nonce : null
-  if (correction && !nonce) {
+  const findToken = correction && bound?.task === task && bound.findToken === task.findToken && task.findToken
+  if (findToken) {
+    const match = /^actually, *(?:find|look for) ([a-z0-9][a-z0-9'_-]*(?: [a-z0-9][a-z0-9'_-]*)*) instead[.!]?$/i.exec(draft.trim())
+    if (draft.length > 128 || /[^ -~]/.test(draft) || !match || match[1].length > 80) {
+      notify('Type “Actually, look for Search instead” with one control name.')
+      return
+    }
+  } else if (correction && !nonce) {
     notify('No matching checkpoint. Clear the draft and retype it when Change next step appears.')
     return
   }
-  const result = await send('typed_control', { req_id: task.id, ticket: task.ticket, nonce, text: draft })
+  const result = await send('typed_control', { req_id: task.id, ticket: task.ticket, ...(findToken ? { findToken } : { nonce }), text: draft })
   if (consoleTask && consoleTask !== task) return
+  if (findToken && (!result.acked || !result.redirected)) return
   if (result.paused === false && !result.acked) {
     notify('No running desktop task to pause.')
     return
@@ -1524,7 +1544,11 @@ async function submitControl(input, draft) {
     notify('To change the next step, type “Actually, …” at a checkpoint. Otherwise stop or pause first.')
     return
   }
-  if (result.acked) {
+  if (findToken) {
+    if (task.findToken === findToken) task.findToken = null
+    updatePrompt()
+    notify('Target changed. Review the new lookup.')
+  } else if (result.acked) {
     if (task.nonce === nonce) task.nonce = null
     updatePrompt()
     notify(result.paused ? 'Change queued. Select Resume.' : 'Change queued for the next step.')
@@ -1545,7 +1569,7 @@ function trackWatchDraft(event) {
       // Even a same-text replacement must invalidate an in-flight acknowledgement.
       controlDraft = { ...controlDraft }
     } else if (consoleTask && !plan.monitorId() && !plan.watchId()) {
-      controlDraft = { task: consoleTask, nonce: consoleTask.nonce }
+      controlDraft = { task: consoleTask, nonce: consoleTask.nonce, findToken: consoleTask.findToken }
     }
   }
   if (monitorSelection && floating && widgetView !== 'expanded') {
@@ -2335,6 +2359,9 @@ function event(kind, payload) {
         }
         renderStatus()
       }
+      break
+    case 'find_target':
+      if (main) consoleControlEvent(kind, payload)
       break
     case 'agent_checkpoint':
       if (main) consoleControlEvent(kind, payload)
