@@ -2407,6 +2407,7 @@ async fn phase224_interrupted_launch_requires_fresh_matching_evidence() {
             } else {
                 match case {
                     "window" => info.window += 1,
+                    "missing" => info.window = 0,
                     "private" => info.title = "Private Browsing".into(),
                     "url" => info.document = "https://www.google.com/search?q=baseball".into(),
                     _ => {}
@@ -2435,8 +2436,90 @@ async fn phase224_interrupted_launch_requires_fresh_matching_evidence() {
     assert_eq!(outcomes, [
         ("same", 2, Some(true)), ("window", 2, None), ("private", 2, None),
         ("held", 2, Some(true)), ("stop", 1, None), ("web", 3, Some(true)), ("url", 3, None), ("auto", 2, Some(true)),
-        ("missing", 1, None), ("revoked", 2, None),
+        ("missing", 2, None), ("revoked", 2, None),
     ]);
+}
+
+#[tokio::test]
+async fn phase225_interrupted_cold_start_pins_the_expected_process_once() {
+    for (case, reads) in [
+        ("zero pid", 1), ("wrong app", 1), ("private first", 1), ("web", 2),
+        ("ready", 2), ("stop", 1), ("pid drift", 2), ("app drift", 2),
+        ("private", 2), ("pause again", 2),
+    ] {
+        let lab = Scenario::new(Device { mac_launch: true, ..Default::default() }, vec![], screen());
+        let rt = Arc::downgrade(&lab.rt);
+        let mut first = true;
+        *lab.d.launch_hook.lock().unwrap() = Some(Box::new(move |info| {
+            if case == "web" && info.document.is_empty() { return; }
+            let rt = rt.upgrade().unwrap();
+            if first {
+                first = false;
+                info.window = 0;
+                match case {
+                    "zero pid" => info.pid = 0,
+                    "wrong app" => info.app = "Notes".into(),
+                    "private first" => info.title = "Private Browsing".into(),
+                    _ => {}
+                }
+                rt.lock.pause();
+                if case == "stop" { rt.stop(); } else { assert!(rt.resume()); }
+            } else {
+                match case {
+                    "pid drift" => info.pid += 1,
+                    "app drift" => info.app = "Notes".into(),
+                    "private" => info.title = "Private Browsing".into(),
+                    "pause again" => { rt.lock.pause(); assert!(rt.resume()); }
+                    _ => {}
+                }
+            }
+        }));
+        let goal = if case == "web" { "Open Safari and search for football" } else { "Open Calculator" };
+        let result = lab.run(goal).await;
+        assert_eq!(lab.launches(), 1, "{case}");
+        assert_eq!(lab.d.window.writes.load(SeqCst), 0);
+        assert_eq!(lab.d.launch_checks.load(SeqCst), reads, "{case}");
+        if case == "ready" {
+            assert_eq!(result.unwrap()["verified"], true);
+        } else {
+            assert!(result.is_err(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn phase225_cold_pause_cannot_restart_the_observation_budget() {
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
+        .build().unwrap().block_on(async {
+            let lab = Scenario::new(Device { mac_launch: true, ..Default::default() }, vec![], screen());
+            let rt = Arc::downgrade(&lab.rt);
+            let paused = Arc::new(tokio::sync::Notify::new());
+            let signal = paused.clone();
+            *lab.d.launch_hook.lock().unwrap() = Some(Box::new(move |info| {
+                info.window = 0;
+                rt.upgrade().unwrap().lock.pause();
+                signal.notify_one();
+            }));
+            let run = lab.run("Open Calculator");
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => panic!("finished before resume: {result:?}"),
+                _ = paused.notified() => {}
+            }
+            // Drain the cold read on the sole worker, then let the run enter its pause wait.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            lab.d.launch_hook.lock().unwrap().take();
+            assert!(futures_util::poll!(&mut run).is_pending());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(751)).await;
+            assert!(lab.rt.resume());
+            let result = run.await;
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(lab.launches(), 1);
+            assert_eq!(lab.d.launch_checks.load(SeqCst), 1);
+            assert_eq!(lab.d.window.writes.load(SeqCst), 0);
+            assert!(result.is_err());
+        });
 }
 
 #[test]

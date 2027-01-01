@@ -726,9 +726,12 @@ impl Run<'_> {
                     title: info.title.clone(),
                     ..Default::default()
                 }), "Private window excluded. I won’t inspect or repeat the launch.");
-                // A cold start may have no window to pin yet. Only use the
-                // remaining observation slots, never retry the launch.
-                if info.pid == 0 || info.window == 0 {
+                // A single native launch may have a process before it has a window.
+                // Recheck the front window within the original budget and compare the PID
+                // afterward. Some(pid) would request a browser document on a native launch.
+                let cold = info.window == 0 && info.pid != 0 && matches!(handoff, Handoff::Single)
+                    && matches!(&nav.destination, Destination::App(app) if same_app(app, &info.app));
+                if !cold && (info.pid == 0 || info.window == 0) {
                     ensure!(!web && !matches!(handoff, Handoff::Single),
                         "No window to verify after resuming.");
                     missing_window = false;
@@ -745,7 +748,9 @@ impl Run<'_> {
                 sequence = engine.lock.sequence();
                 let dev = engine.device.clone();
                 let lock = engine.lock.clone();
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+                let deadline = if cold { deadline } else {
+                    tokio::time::Instant::now() + Duration::from_millis(750)
+                };
                 let fresh = tokio::time::timeout_at(
                     deadline,
                     tokio::task::spawn_blocking(move || {
@@ -762,7 +767,8 @@ impl Run<'_> {
                 .context("App verification timed out.")???;
                 ensure!(
                     engine.lock.live(ticket) && engine.lock.sequence() == sequence
-                        && info.pid == fresh.pid && info.window == fresh.window
+                        && info.pid == fresh.pid && fresh.window != 0
+                        && (cold || info.window == fresh.window)
                         && same_app(&info.app, &fresh.app),
                     "The app window changed during verification."
                 );
