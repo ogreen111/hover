@@ -1038,6 +1038,47 @@ impl Voice {
             _working: call.working.clone(),
         })
     }
+    fn gemini_frame(
+        &self,
+        rt: &Arc<Runtime>,
+        session: &str,
+        frame: &Value,
+        keys: &Keys,
+    ) -> Result<()> {
+        if frame.get("error").is_some() {
+            bail!("Voice stream failed")
+        }
+        if let Some(sc) = frame.get("serverContent") {
+            if sc["interrupted"] == true {
+                rt.event("voice", json!({"type":"interrupt","id":session}));
+            }
+            // Input transcription has no guaranteed final boundary. Silence and
+            // model turn events cannot authorize cancelling a pending tool.
+            for (key, role) in [
+                ("inputTranscription", "user"),
+                ("outputTranscription", "agent"),
+            ] {
+                if let Some(text) = sc[key]["text"].as_str() {
+                    rt.event("voice", json!({"type":"text","role":role,"text":keys.redactor.display(text),"id":session}));
+                }
+            }
+            for part in sc["modelTurn"]["parts"].as_array().into_iter().flatten() {
+                if let Some(data) = part["inlineData"]["data"].as_str() {
+                    rt.event("voice", json!({"type":"audio","data":data,"id":session}));
+                }
+            }
+            if sc["turnComplete"] == true {
+                rt.event("voice", json!({"type":"turn","id":session}));
+            }
+        }
+        if let Some(ids) = frame["toolCallCancellation"]["ids"].as_array() {
+            self.cancel_tools(session, ids);
+        }
+        if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
+            self.schedule(rt.clone(), session, calls)?;
+        }
+        Ok(())
+    }
     fn cancel_tools(&self, session: &str, ids: &[Value]) {
         let state = self.call.lock().unwrap();
         if let Some(call) = state.as_ref().filter(|c| c.id == session) {
@@ -1534,25 +1575,7 @@ impl Voice {
                                     last_activity = tokio::time::Instant::now();
                                     let frame: Value = serde_json::from_slice(&msg.into_data())?;
                                     if which == Speech::Gemini { checkpoint.observe(&frame); }
-                                    if frame.get("error").is_some() { bail!("Voice stream failed") }
-                                    if let Some(sc) = frame.get("serverContent") {
-                                        if sc["interrupted"] == true { rt.event("voice", json!({"type":"interrupt","id":session})); }
-                                        for (key, role) in [("inputTranscription", "user"), ("outputTranscription", "agent")] {
-                                            if let Some(text) = sc[key]["text"].as_str() { rt.event("voice", json!({"type":"text","role":role,"text":keys.redactor.display(text),"id":session})); }
-                                        }
-                                        for part in sc["modelTurn"]["parts"].as_array().into_iter().flatten() {
-                                            if let Some(data) = part["inlineData"]["data"].as_str() {
-                                                rt.event("voice", json!({"type":"audio","data":data,"id":session}));
-                                            }
-                                        }
-                                        if sc["turnComplete"] == true { rt.event("voice", json!({"type":"turn","id":session})); }
-                                    }
-                                    if let Some(ids) = frame["toolCallCancellation"]["ids"].as_array() {
-                                        owner.cancel_tools(&session, ids);
-                                    }
-                                    if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
-                                        owner.schedule(rt.clone(), &session, calls)?;
-                                    }
+                                    owner.gemini_frame(&rt, &session, &frame, &keys)?;
                                 }
                                 Some(body) = audio_rx.recv() => {
                                     // The worklet emits packets even in silence. Only a
@@ -2905,6 +2928,183 @@ mod tests {
         assert!(!rt.preferences().screen && !rt.preferences().pixels);
         assert!(!rt.preferences().client_yolo);
     }
+    #[tokio::test]
+    async fn phase196_gemini_cancellation_releases_only_its_pending_desktop_run() {
+        use crate::model::{Frame, Rect, WindowInfo};
+        let tabs = Arc::new(Tabs {
+            frame: Some(Frame {
+                window: WindowInfo {
+                    id: 17,
+                    pid: 42,
+                    app: "Google Chrome".into(),
+                    title: "Fixture".into(),
+                    bounds: Rect {
+                        x: 0.,
+                        y: 0.,
+                        w: 1200.,
+                        h: 800.,
+                    },
+                },
+                source: "Accessibility".into(),
+                ..Default::default()
+            }),
+            ids: Mutex::new(vec![1]),
+            background: AtomicBool::new(false),
+            widget_on_browser: AtomicBool::new(false),
+            inputs: Default::default(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let rt = Arc::new(
+            Runtime::new(
+                dir.path().into(),
+                tabs.clone(),
+                Keys::default(),
+                Prefs {
+                    screen: true,
+                    voice: Speech::Gemini,
+                    embedding: false,
+                    ..Default::default()
+                },
+                Arc::new(Network),
+                Arc::new(move |kind, v| {
+                    let _ = tx.send((kind.to_owned(), v));
+                }),
+            )
+            .unwrap(),
+        );
+        *rt.mode.lock().unwrap() = Mode::Drive;
+        let voice = Voice::default();
+        let mut opening = voice.reserve(&rt, Speech::Gemini, Uuid::new_v4()).unwrap();
+        let id = opening.id.clone();
+        let (tx, mut replies) = mpsc::channel(2);
+        {
+            let mut state = voice.call.lock().unwrap();
+            let call = state.as_mut().unwrap();
+            call.send = Some(tx);
+            call.ready = true;
+            opening.connected = true;
+        }
+        let chat = voice.call.lock().unwrap().as_ref().unwrap().chat.clone();
+        let keys = rt.secrets();
+        let frame =
+            |session: &str, value: Value| voice.gemini_frame(&rt, session, &value, &keys).unwrap();
+        let transcript = |text: &str| {
+            frame(
+                &id,
+                json!({"serverContent":{"inputTranscription":{"text":text}}}),
+            )
+        };
+        transcript("Stop");
+        assert_eq!(rt.lock.state(), "idle");
+        for (key, goal) in [
+            ("first", "Watch for the Options button"),
+            ("second", "Open Notes and find Preview in this window"),
+        ] {
+            frame(
+                &id,
+                json!({"toolCall":{"functionCalls":[{
+                    "name":"run_desktop_task", "id":key, "args":{"goal":goal}
+                }]}}),
+            );
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let (kind, v) = events.recv().await.unwrap();
+                    if kind == "review" || (kind == "plan_progress" && v["steerable"] == true) {
+                        break;
+                    }
+                    assert_ne!(kind, "settled", "{v}");
+                }
+            })
+            .await
+            .unwrap();
+            let card = rt.card();
+            assert_eq!(card.is_some(), key == "second");
+            let watch = rt.voice_watch_ticket(&chat);
+            assert_eq!(watch.is_some(), key == "first");
+            let state = rt.lock.state();
+            if key == "first" {
+                transcript("Stop");
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                transcript(" sharing the file");
+            }
+            for text in [
+                "Pause the desktop task.",
+                "click Save",
+                "find Save instead",
+                "approve",
+            ] {
+                transcript(text);
+            }
+            frame(&id, json!({"serverContent":{"interrupted":true}}));
+            frame(&id, json!({"serverContent":{"turnComplete":true}}));
+            frame("stale", json!({"toolCallCancellation":{"ids":[key]}}));
+            frame(
+                &id,
+                json!({"toolCallCancellation":{"ids":["unknown",null]}}),
+            );
+            if key == "second" {
+                frame(&id, json!({"toolCallCancellation":{"ids":["first"]}}));
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(rt.lock.state(), state);
+            assert_eq!(rt.voice_watch_ticket(&chat), watch);
+            assert_eq!(
+                rt.card().map(|c| c.nonce),
+                card.as_ref().map(|c| c.nonce.clone())
+            );
+            let now = std::time::Instant::now();
+            frame(&id, json!({"toolCallCancellation":{"ids":[key,key]}}));
+            let mut cancelled = false;
+            let mut settled = false;
+            timeout(Duration::from_secs(1), async {
+                while !cancelled || !settled {
+                    let (kind, v) = events.recv().await.unwrap();
+                    if kind == "settled" {
+                        assert!(!settled);
+                        settled = true;
+                    }
+                    if kind == "voice" && v["type"] == "tool_cancelled" {
+                        assert_eq!(v["callId"], key);
+                        assert!(!cancelled);
+                        cancelled = true;
+                    }
+                    assert_ne!(kind, "halt");
+                }
+            })
+            .await
+            .unwrap();
+            eprintln!(
+                "Gemini {key} cancellation to settlement {:?}",
+                now.elapsed()
+            );
+            assert!(rt.voice_watch_ticket(&chat).is_none());
+            assert_eq!(rt.lock.state(), "idle");
+            assert!(rt.card().is_none());
+            if let Some(card) = card {
+                assert!(rt.respond(&card.nonce, true).is_err());
+            }
+            tokio::task::yield_now().await;
+            while let Ok((kind, v)) = events.try_recv() {
+                assert!(!matches!(kind.as_str(), "settled" | "halt"));
+                assert!(kind != "voice" || v["type"] != "tool_cancelled");
+            }
+            assert!(voice.current(&id));
+            assert!(matches!(replies.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            assert_eq!(tabs.inputs.load(Ordering::SeqCst), 0);
+        }
+        let next = rt.lock.begin().unwrap();
+        frame(
+            &id,
+            json!({"toolCallCancellation":{"ids":["first","second"]}}),
+        );
+        transcript("Stop");
+        tokio::task::yield_now().await;
+        assert!(rt.lock.live(next));
+        rt.lock.finish(next);
+        voice.close();
+    }
+
     #[tokio::test]
     async fn live_cancel_revokes_inflight_and_queued_ids_but_preserves_other_requests() {
         let mut lab = AudioLab::new();
