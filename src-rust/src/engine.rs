@@ -1958,7 +1958,7 @@ pub struct Runtime {
     recent: Mutex<VecDeque<String>>,
     pub(crate) answer_health: answers::Health,
     finish_receipt: Mutex<Option<FinishReceipt>>,
-    stalled: Mutex<Option<tasks::navigate::StalledRoute>>,
+    stalled: Mutex<Option<tasks::navigate::RecoveryOffer>>,
     interrupted: Arc<Mutex<Option<tasks::navigate::InterruptedRoute>>>,
     chat: Mutex<Chat>,
     pub changed: Notify,
@@ -3252,6 +3252,9 @@ impl Runtime {
             "Enter a short goal"
         );
         if direct.is_none() && desktop_pause_request(&goal) {
+            self.stalled.lock().unwrap().take_if(|offer| {
+                matches!(offer, tasks::navigate::RecoveryOffer::Skipped(_))
+            });
             if origin == Origin::Mcp {
                 self.stop();
                 return Ok(json!({"message":"Stopped"}));
@@ -3279,7 +3282,9 @@ impl Runtime {
         let stalled = self.stalled.lock().unwrap().take();
         if let (None, Some(request)) = (direct, tasks::navigate::recovery_request(&goal)) {
             ensure!(console && !reviewed, "Type the correction in the console.");
-            let saved = stalled.context("No active route to correct.")?;
+            let saved = stalled.context(if matches!(request, tasks::navigate::Recovery::Recheck(_)) {
+                "No skipped app to check."
+            } else { "No active route to correct." })?;
             let _session = self.session()?;
             let (mut job, prefs) = self.begin_run(id, origin, chat, false, false, false, &stops, emergency)?;
             let keys = self.secrets();

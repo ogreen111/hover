@@ -1483,6 +1483,7 @@ const NO_STEP: &str = "No clear next step. Specify a visible navigation button u
 
 #[derive(Debug, PartialEq)]
 pub(in crate::engine) enum Recovery {
+    Recheck(&'static str),
     Skip(&'static str),
     Find(String),
     Invalid,
@@ -1493,6 +1494,18 @@ pub(in crate::engine) enum Recovery {
 pub(in crate::engine) fn recovery_request(goal: &str) -> Option<Recovery> {
     let first = goal.split_whitespace().next()?;
     let first = first.strip_suffix(',').unwrap_or(first);
+    if first.eq_ignore_ascii_case("recheck") {
+        let normalized = goal.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let rest = normalized.strip_prefix("recheck skipped")?;
+        if rest.starts_with(char::is_alphanumeric) { return None; }
+        let valid = rest.starts_with(' ') && !goal.contains(char::is_control);
+        let name = rest.strip_suffix(['.', '?', '!']).unwrap_or(rest).trim_start();
+        let app = if name == "zoom.us" { Some("zoom.us") } else { navigation::application(name) };
+        return Some(match app {
+            Some(app) if valid => Recovery::Recheck(app),
+            _ => Recovery::Invalid,
+        });
+    }
     if !first.eq_ignore_ascii_case("skip") && !first.eq_ignore_ascii_case("look") {
         return None;
     }
@@ -1556,7 +1569,23 @@ impl Stall {
     }
 }
 
+pub(in crate::engine) enum RecoveryOffer {
+    Stalled(StalledRoute),
+    Skipped(SkippedLeg),
+}
+
+pub(in crate::engine) struct SkippedLeg {
+    until: Instant,
+    sequence: u64,
+    settings: String,
+    app: &'static str,
+    pin: (u32, u64),
+    window: String,
+    target: String,
+}
+
 pub(in crate::engine) struct StalledRoute {
+    target: Option<String>,
     until: Instant,
     sequence: u64,
     settings: String,
@@ -1605,8 +1634,15 @@ fn recovered_result(progress: &Progress, total: usize) -> Value {
 
 impl Run<'_> {
     pub(in crate::engine) async fn resume_stalled(
-        &mut self, c: &Session<'_>, mut saved: StalledRoute, goal: &str, request: Recovery,
+        &mut self, c: &Session<'_>, offer: RecoveryOffer, goal: &str, request: Recovery,
     ) -> Result<Value> {
+        let mut saved = match (offer, &request) {
+            (RecoveryOffer::Skipped(leg), Recovery::Recheck(app)) if *app == leg.app =>
+                return self.check_skipped(c, leg).await,
+            (_, Recovery::Recheck(_)) => bail!("No skipped app to check."),
+            (RecoveryOffer::Skipped(_), _) => bail!("No active route to correct."),
+            (RecoveryOffer::Stalled(saved), _) => saved,
+        };
         let total = saved.progress.areas.len() + 1 + saved.remaining.len();
         self.progress = Some((saved.progress.areas.len(), total));
         ensure!(self.mode == Mode::Drive && c.p.screen && !c.p.local_only && saved.current(self), STALE_ROUTE);
@@ -1658,15 +1694,78 @@ impl Run<'_> {
             saved.progress.skipped = Some(saved.app);
             self.skipped_app = Some(saved.app);
         }
-        if saved.remaining.is_empty() {
-            return Ok(recovered_result(&saved.progress, total));
-        }
-        self.resume_source = Some(window.clone());
-        let handoff = Handoff::Next {
-            until: None, find: false, editable: false, app: saved.app,
-            pid: window.pid, window: window.id,
+        let mut result = if saved.remaining.is_empty() {
+            recovered_result(&saved.progress, total)
+        } else {
+            self.resume_source = Some(window.clone());
+            let handoff = Handoff::Next {
+                until: None, find: false, editable: false, app: saved.app,
+                pid: window.pid, window: window.id,
+            };
+            Box::pin(self.visit_apps(c, saved.remaining, handoff, false, saved.progress)).await?
         };
-        Box::pin(self.visit_apps(c, saved.remaining, handoff, false, saved.progress)).await
+        if found.is_none() && self.engine.device.supports().platform == "macos" {
+            if let Some(target) = saved.target {
+                let mut slot = self.engine.stalled.lock().unwrap();
+                if slot.is_some() || result["skippedApp"] != saved.app || result.get("failedApp").is_some() {
+                    return Ok(result);
+                }
+                let sequence = self.engine.lock.sequence();
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                *slot = Some(RecoveryOffer::Skipped(SkippedLeg {
+                    until: Instant::now() + Duration::from_secs(120),
+                    sequence: sequence.wrapping_add(2), settings: saved.settings, app: saved.app,
+                    pin: (window.pid, window.id), window: signature(window), target,
+                }));
+                result["answer"] = json!(format!("{} Bring the skipped window forward and type “Recheck skipped {}” within two minutes to check only what is visible now.",
+                    result["answer"].as_str().unwrap_or_default(), saved.app));
+            }
+        }
+        Ok(result)
+    }
+
+    async fn check_skipped(&mut self, c: &Session<'_>, leg: SkippedLeg) -> Result<Value> {
+        let e = self.engine;
+        let ticket = self.ticket;
+        let current = || {
+            e.lock.live(ticket) && e.lock.sequence() == leg.sequence
+                && *e.mode.lock().unwrap() == Mode::Drive && e.device.drive_ready()
+                && signature((e.preferences(), e.device.permissions())) == leg.settings
+                && e.device.observe_front_window() == Some(leg.pin)
+                && Instant::now() < leg.until && e.lock.sequence() == leg.sequence && e.lock.live(ticket)
+        };
+        ensure!(self.mode == Mode::Drive && c.p.screen && !c.p.local_only && current(), STALE_ROUTE);
+        e.event("request", json!({"req_id":self.id,"goal":"Check skipped window","desktop":true,"widget":false}));
+        let read = async || -> Result<Frame> {
+            ensure!(current(), STALE_ROUTE);
+            // Standard scans can invoke OCR even with pixels disabled. Monitor is AX-only.
+            let dev = e.device.clone();
+            let start = Instant::now();
+            let mut frame = tokio::task::spawn_blocking(move || dev.observe_monitor(leg.pin)).await??;
+            frame.index()?;
+            let f = e.check_observation(frame, start)?;
+            ensure!(current() && signature(&f.window) == leg.window && recovery_safe(&f), STALE_ROUTE);
+            ensure!(!loading(&f) && checkable(&f), CHANGING);
+            let dev = e.device.clone();
+            let window = f.window.clone();
+            tokio::task::spawn_blocking(move || dev.check_dialog(&window)).await??;
+            ensure!(current(), STALE_ROUTE);
+            Ok(f)
+        };
+        let first = recovery_identity(&read().await?)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let f = read().await?;
+        ensure!(first == recovery_identity(&f)?, CHANGING);
+        let mut matches = f.targets.iter().filter(|t| signature(name(t)) == leg.target);
+        let t = matches.next().context("The skipped target is not visible.")?;
+        ensure!(matches.next().is_none() && visible(&f, t) && !t.protected
+            && !(t.label == f.window.title && in_title(&f,t)), "No unique visible target.");
+        let area = explicit::position(f.window.bounds, t.rect);
+        ensure!(current(), STALE_ROUTE);
+        self.log("point","Skipped target visible now",area,None,None,Some(t.rect))?;
+        Ok(json!({"receipt_only":true,"verified":false,"located":false,
+            "lateLocated":{"app":leg.app,"area":area},
+            "answer":format!("The skipped target is visible now in {}, {area}. This checks only the current view. The earlier page and route remain unverified.",leg.app)}))
     }
 }
 
@@ -2113,6 +2212,7 @@ impl Run<'_> {
             };
             // Keep the nested review and verification state off the voice worker's stack.
             let current_app = route.app;
+            let target = (across && route.role.is_none()).then(|| signature(&route.destination));
             let locating = self.locate_control(c, route, f, hops + manual_steps, across, &mut replans);
             let (area, redirected, steps, manual, skipped_first) = match Box::pin(locating).await? {
                 Outcome::Stalled(window, stall) => {
@@ -2134,12 +2234,13 @@ impl Run<'_> {
                     let mut slot = e.stalled.lock().unwrap();
                     ensure!(e.lock.live(self.ticket), "Stopped");
                     ensure!(e.lock.sequence() == sequence, failure);
-                    *slot = Some(StalledRoute {
+                    *slot = Some(RecoveryOffer::Stalled(StalledRoute {
+                        target,
                         until: Instant::now() + Duration::from_secs(45),
                         sequence: sequence.wrapping_add(2), settings, window, stall, app,
                         progress: Progress { areas, hops, replans, skipped: None },
                         remaining: legs.map(|(_, route)| route).collect(),
-                    });
+                    }));
                     return Ok(result);
                 }
                 Outcome::Preview(value) => return Ok(value),
@@ -3444,6 +3545,23 @@ fn phase162_last_instant_change_has_its_own_verification_deadline() {
     offer.queue(change(), accepted).unwrap();
     assert_eq!(offer.until, accepted + Duration::from_secs(10));
     assert!(offer.queue(change(), end).is_err());
+}
+
+#[test]
+fn phase174_recheck_skipped_is_one_reserved_command() {
+    for goal in ["Recheck skipped Safari", "recheck skipped safari.", "RECHECK SKIPPED SAFARI!"] {
+        assert_eq!(recovery_request(goal), Some(Recovery::Recheck("Safari")));
+    }
+    for goal in ["Recheck skipped Safari and click Downloads", "Recheck skipped Safari, then go back",
+        "Recheck skipped Safari—click it", "Recheck skipped Safari…", "Recheck skipped Safari；open Notes",
+        "Recheck skipped Safari\nnow", "Recheck skipped Safari via Tools", "Recheck skipped: Safari",
+        "Recheck skipped Safari??", "Recheck skipped Safari/Notes", "Recheck skipped Safari or Chrome"] {
+        assert_eq!(recovery_request(goal), Some(Recovery::Invalid), "{goal}");
+    }
+    for goal in ["Check Weather again tomorrow", "Check Mail again", "Check Safari again",
+        "Check the forecast again", "Check Safari settings", "Recheck Safari", "Recheck skippedness"] {
+        assert_eq!(recovery_request(goal), None, "{goal}");
+    }
 }
 
 #[test]

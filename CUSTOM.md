@@ -1209,3 +1209,9 @@ In realtime calls, Hover holds a provider Stop for up to 500 ms while waiting fo
 In the typed console, try “Show me where Preferences is in this window”, “Where do I find the Downloads link in this window?” or “I can’t find Preferences in this window”. You can specify a button or link and a region, such as “in the top left”, before or after “in this window”.
 
 Hover checks the current window for one visible match. If the target is missing or ambiguous, it stops without offering to open a menu. These questions never launch an app, click a control or add a voice command.
+
+## Checking a skipped app on macOS
+
+When a multi-app route finishes after **Skip Safari**, bring the original Safari window forward yourself. Within two minutes, type **Recheck skipped Safari** in the Hover console in Safety mode. Use the app named in the offer. The check is available once for a skipped plain destination. Another request, Stop or a failed check consumes the offer.
+
+Hover checks the same window twice through Accessibility. It requires unchanged window details, permissions and settings, a stable view and one visible match. It never switches apps, repeats earlier steps, clicks, captures pixels or asks a model. A match describes only the current view. A browser tab or document can change without changing the window title, so the earlier page and route remain unverified.

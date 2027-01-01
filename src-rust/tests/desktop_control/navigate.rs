@@ -5147,6 +5147,14 @@ async fn phase163_correct_or_skip_once_without_reopening_apps() {
             }
             if case == "skip failure" {
                 assert_eq!(d.launches(), ["Notes", "Safari", "Calendar"]);
+                // Calendar has no target or disclosure after the reviewed launch.
+                // A failed remainder cannot publish a recheck of the earlier skip.
+                assert_eq!(first["hops"], 0);
+                *d.front.lock().unwrap() = Some((60,600));
+                *d.steady_frame.lock().unwrap() = safari(&["Downloads"]);
+                let err = rt.run("late".into(), "Recheck skipped Safari".into(), Origin::Local)
+                    .await.unwrap_err();
+                assert!(err.to_string().contains("No skipped app to check"));
             } else {
                 assert_eq!(d.launches(), ["Notes","Safari"]);
             }
@@ -5547,6 +5555,17 @@ async fn phase166_loading_skip_requires_fresh_review_and_never_retries_safari() 
     assert_eq!(result["verified"], false);
     assert_eq!(d.launches(), ["Notes", "Safari", "Calendar"]);
     assert_eq!(events.lock().unwrap().iter().filter(|(_,v)| v["phase"] == "point").count(), 2);
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+    // The user returns to Safari after the remaining reviewed leg completes.
+    *d.front.lock().unwrap() = Some((60,600));
+    *d.steady_frame.lock().unwrap() = safari(&["Downloads"]);
+    reads.store(0, SeqCst);
+    let check = rt.run("check".into(), "Recheck skipped Safari".into(), Origin::Local).await.unwrap();
+    assert_eq!(check["lateLocated"]["app"], "Safari");
+    assert_eq!(check["verified"], false);
+    assert_eq!(reads.load(SeqCst), 2);
+    assert_eq!(d.launches(), ["Notes", "Safari", "Calendar"]);
     assert!(d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
@@ -5997,4 +6016,91 @@ async fn phase168_later_hover_stop_keeps_the_repeat_and_limit_reason() {
         assert_eq!(brain.call_count(), 0);
         assert_eq!(result.unwrap_err().to_string(), "Navigation limit or repeated view. No further clicks.");
     }
+}
+
+#[tokio::test]
+async fn phase174_check_skipped_once_without_reopening_or_dispatching() {
+    for case in ["missing", "loading", "still loading", "changed", "duplicate", "protected", "dialog",
+        "title", "private", "sheet", "other window", "background", "settings", "mode", "stop", "voice",
+        "wrong app", "compound", "intervening", "other page", "unsafe", "no match"] {
+        let frame = if case == "loading" { pending_safari() } else { safari(&["History"]) };
+        let d = loading_route_driver(frame);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let route = rt.run("route".into(), ACROSS.into(), Origin::Local).await.unwrap();
+        assert_eq!(route["failedApp"], "Safari");
+        let skipped = rt.run("skip".into(), "Skip Safari".into(), Origin::Local).await.unwrap();
+        assert_eq!(skipped["verified"], false);
+        assert!(skipped["answer"].as_str().unwrap().contains("Recheck skipped Safari"));
+        let mut frame = safari(&["Downloads"]);
+        let focus = d.focus_calls.load(SeqCst);
+        let pixels = d.pixel_reads.load(SeqCst);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        *d.on_read.lock().unwrap() = Some(Box::new(move || { count.fetch_add(1, SeqCst); }));
+        let mut command = "Recheck skipped Safari";
+        let mut origin = Origin::Local;
+        match case {
+            "still loading" => frame = pending_safari(),
+            "changed" => d.observe_queue.lock().unwrap().push_back(Ok(safari(&["Downloads", "Help"]))),
+            "duplicate" => frame = safari(&["Downloads", "Downloads"]),
+            "protected" => frame.targets[0].protected = true,
+            "dialog" => d.dialog.store(true, SeqCst),
+            "title" => frame.window.title = "Downloads".into(),
+            "private" => frame.window.title = "Private Browsing".into(),
+            "sheet" => frame.scene_signals.push(Target { role:"AXSheet".into(), ..Default::default() }),
+            "other window" => frame.window.id += 1,
+            "background" => *d.front.lock().unwrap() = Some((50,500)),
+            "settings" => rt.prefs.write().unwrap().screen = false,
+            "mode" => *rt.mode.lock().unwrap() = Mode::Guide,
+            "stop" => {
+                let weak = Arc::downgrade(&rt);
+                *d.on_read.lock().unwrap() = Some(Box::new(move || weak.upgrade().unwrap().stop()));
+            }
+            "voice" => origin = Origin::Voice,
+            "wrong app" => command = "Recheck skipped Notes",
+            "compound" => command = "Recheck skipped Safari and click Downloads",
+            "intervening" => { rt.run("other".into(), "pause the desktop task".into(), Origin::Local).await.unwrap(); }
+            "other page" => frame.window.title = "Other page".into(),
+            "unsafe" => frame.restricted = true,
+            "no match" => frame = safari(&["More"]),
+            _ => {}
+        }
+        *d.steady_frame.lock().unwrap() = frame;
+        let result = rt.run("check".into(), command.into(), origin).await;
+        let success = matches!(case, "missing" | "loading");
+        if success {
+            let receipt = result.unwrap();
+            assert_eq!(receipt["lateLocated"]["app"], "Safari");
+            assert_eq!(receipt["lateLocated"]["area"], "top left");
+            assert_eq!(receipt["verified"], false);
+            assert_eq!(receipt["located"], false);
+            assert_eq!(reads.load(SeqCst), 2);
+        } else {
+            assert!(result.is_err(), "{case}");
+        }
+        assert_eq!(events.lock().unwrap().iter().filter(|(_,v)| v["phase"]=="point").count(), 1 + usize::from(success), "{case}");
+        assert!(rt.run("again".into(), "Recheck skipped Safari".into(), Origin::Local).await.is_err());
+        assert_eq!(d.launches(), ["Notes","Safari"]);
+        assert_eq!(d.focus_calls.load(SeqCst), focus);
+        assert_eq!(d.pixel_reads.load(SeqCst), pixels);
+        assert!(d.actions().is_empty() && rt.card().is_none());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "waits through the full two-minute skipped app check window"]
+async fn expired_skipped_app_check_never_observes() {
+    let d = loading_route_driver(safari(&["History"]));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.run("route".into(), ACROSS.into(), Origin::Local).await.unwrap();
+    rt.run("skip".into(), "Skip Safari".into(), Origin::Local).await.unwrap();
+    *d.on_read.lock().unwrap() = Some(Box::new(|| panic!("expired check observed")));
+    tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+    let error = rt.run("late".into(), "Recheck skipped Safari".into(), Origin::Local).await.unwrap_err();
+    assert!(error.to_string().contains("no longer available"));
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
 }
