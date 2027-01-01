@@ -1169,3 +1169,11 @@ Type **Go to Preferences in this window**. You can also start with **Get me to**
 These starts are for typed requests. During a pending spoken target change, use **Find History instead**. The new starts do not change voice or approval rules.
 
 For the Phase 163 cross-app correction, **Skip Safari please**, **Skip, Safari**, **Skip Safari now** and **Look for History, instead** follow the same one-use, 45-second rule. A cross-app search that specifies a button or link keeps its own review and reports a missing match without offering this correction.
+
+### Phase 166 — Skip Safari when it keeps loading
+
+During a typed **Navigate across apps** search in Mac Safety mode, Hover can offer **Skip Safari** after locating an earlier destination. Safari must show the same loading message and unchanged Accessibility content throughout the usual wait. If the destination becomes visible and stable during that wait, navigation continues normally.
+
+Leave Safari in front and type **Skip Safari** within 45 seconds. Hover leaves the page alone, records the skip separately from completed destinations and asks before opening each remaining app. The original five-click limit still applies.
+
+This offer only accepts a skip. Looking for a different target requires a fresh request. Stop, a focus change or a failed correction ends the offer. Hover cannot offer this skip after a click in Safari, during a role-specific search, in Device only mode or when the window keeps changing.

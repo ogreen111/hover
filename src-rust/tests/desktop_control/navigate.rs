@@ -5440,3 +5440,220 @@ async fn expired_correction_variants_never_reach_planning() {
     let [a, b, c, d] = CORRECTIONS.map(|command| check_correction_variant(command, true));
     tokio::join!(a, b, c, d);
 }
+
+fn pending_safari() -> Frame {
+    let mut frame = safari(&["More"]);
+    frame.scene_signals.push(Target {
+        role: "AXStatus".into(),
+        label: "Loading…".into(),
+        rect: button("", "", 300., 120.).rect,
+        ..Default::default()
+    });
+    frame
+}
+
+fn loading_route_driver(frame: Frame) -> Arc<ControlledDriver> {
+    let d = ControlledDriver::new("macos", frame);
+    queue_notes(&d);
+    d.front_queue.lock().unwrap().extend([(50,500); 2]);
+    *d.front.lock().unwrap() = Some((60,600));
+    d
+}
+
+#[tokio::test]
+async fn phase166_loading_skip_requires_fresh_review_and_never_retries_safari() {
+    let d = loading_route_driver(pending_safari());
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let first = rt.run("start".into(), format!("{ACROSS} then find Today in Calendar"), Origin::Local)
+        .await.unwrap();
+    let answer = first["answer"].as_str().unwrap();
+    assert!(answer.contains("Safari is still loading") && answer.contains("Skip Safari"));
+    assert!(!answer.contains("instead"));
+    assert_eq!(first["appsCompleted"], 1);
+    assert_eq!(first["verified"], false);
+    assert_eq!(first["failedApp"], "Safari");
+    assert_eq!(d.launches(), ["Notes", "Safari"]);
+    assert!(d.actions().is_empty());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    *d.on_read.lock().unwrap() = Some(Box::new(move || { counter.fetch_add(1, SeqCst); }));
+    let mut approvals = 0;
+    let result = tokio::select! {
+        r = rt.run("skip".into(), "Skip Safari.".into(), Origin::Local) => r,
+        _ = async {
+            loop {
+                if let Some(card) = rt.card() {
+                    assert!(card.label.contains("Calendar"));
+                    assert_eq!(reads.load(SeqCst), 0);
+                    assert_eq!(d.launches(), ["Notes", "Safari"]);
+                    let front = d.launch_info(None).unwrap();
+                    d.launch_queue.lock().unwrap().push_back(front);
+                    d.front_queue.lock().unwrap().push_back((60,600));
+                    *d.front.lock().unwrap() = Some((50,500));
+                    *d.steady_frame.lock().unwrap() = app_view("Calendar", &["Today"]);
+                    rt.respond(&card.nonce, true).unwrap();
+                    approvals += 1;
+                    assert!(rt.respond(&card.nonce, true).is_err());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => unreachable!(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(4)) => panic!("resume stalled"),
+    }.unwrap();
+    assert_eq!(approvals, 1);
+    assert_eq!(result["skippedApp"], "Safari");
+    assert_eq!(result["appsCompleted"], 2);
+    assert_eq!(result["verified"], false);
+    assert_eq!(d.launches(), ["Notes", "Safari", "Calendar"]);
+    assert_eq!(events.lock().unwrap().iter().filter(|(_,v)| v["phase"] == "point").count(), 2);
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase166_loading_offer_cannot_find_or_outlive_its_window() {
+    async fn check(case: &str) {
+        let d = loading_route_driver(pending_safari());
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let first = rt.run("start".into(), ACROSS.into(), Origin::Local).await.unwrap();
+        assert_eq!(first["failedApp"], "Safari");
+        *d.on_read.lock().unwrap() = Some(Box::new(|| panic!("unexpected Safari read")));
+        match case {
+            "settings" => rt.prefs.write().unwrap().screen = false,
+            "focus" => *d.front.lock().unwrap() = None,
+            "stop" => rt.stop(),
+            "dialog" => d.dialog.store(true, SeqCst),
+            _ => {}
+        }
+        let command = match case {
+            "find" => "Look for History instead",
+            "wrong" => "Skip Notes",
+            _ => "Skip Safari",
+        };
+        let result = rt.run("resume".into(), command.into(), Origin::Local).await;
+        if case == "skip" {
+            let value = result.unwrap();
+            assert_eq!(value["appsCompleted"], 1);
+            assert_eq!(value["skippedApp"], "Safari");
+        } else {
+            let error = result.unwrap_err().to_string();
+            if case == "find" { assert!(error.contains("Skip Safari"), "{error}"); }
+        }
+        assert!(rt.run("again".into(), "Skip Safari".into(), Origin::Local).await.is_err());
+        assert_eq!(events.lock().unwrap().iter().filter(|(_,v)| v["phase"] == "point").count(), 1);
+        assert_eq!(d.launches(), ["Notes","Safari"]);
+        assert!(d.actions().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+    tokio::join!(check("skip"), check("find"), check("wrong"), check("settings"),
+        check("focus"), check("stop"), check("dialog"));
+}
+
+#[tokio::test]
+async fn phase166_churn_and_unsafe_loading_do_not_offer_recovery() {
+    async fn check(case: &'static str) {
+        let mut frame = match case {
+            "churn" => safari(&["History"]),
+            "empty" => safari(&[]),
+            "item" => safari(&["Loading"]),
+            _ => pending_safari(),
+        };
+        if case == "protected" {
+            frame.scene_signals[0].protected = true;
+        }
+        let d = loading_route_driver(frame);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let runtime = Arc::downgrade(&rt);
+        let driver = Arc::downgrade(&d);
+        let mut reads = 0;
+        *d.on_read.lock().unwrap() = Some(Box::new(move || {
+            reads += 1;
+            if reads < 4 { return; }
+            let rt = runtime.upgrade().unwrap();
+            let d = driver.upgrade().unwrap();
+            match case {
+                "churn" => d.steady_frame.lock().unwrap().targets[0].rect.x += 1.,
+                "scene" if reads == 4 => d.steady_frame.lock().unwrap().scene_signals[0].rect.x += 1.,
+                "epoch" if reads == 4 => { rt.lock.pause(); assert!(rt.resume()); }
+                "focus" => *d.front.lock().unwrap() = None,
+                "stop" => rt.stop(),
+                "dialog" => d.dialog.store(true, SeqCst),
+                _ => {}
+            }
+        }));
+        let error = rt.run("start".into(), ACROSS.into(), Origin::Local).await.unwrap_err().to_string();
+        if matches!(case, "churn" | "scene" | "empty" | "item" | "protected" | "epoch") {
+            assert!(error.contains("still changing or loading"), "{case}: {error}");
+        }
+        let retry = rt.run("retry".into(), "Skip Safari".into(), Origin::Local).await.unwrap_err();
+        assert!(retry.to_string().contains("No active route"), "{case}: {retry}");
+        assert!(d.actions().is_empty());
+        assert_eq!(d.launches(), ["Notes","Safari"]);
+        assert_eq!(brain.call_count(), 0);
+    }
+    tokio::join!(check("churn"), check("scene"), check("protected"), check("empty"),
+        check("item"), check("epoch"), check("focus"), check("stop"), check("dialog"));
+}
+
+#[tokio::test]
+async fn phase166_no_skip_after_click_in_loading_safari() {
+    let d = loading_route_driver(safari(&["More"]));
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| {
+        *f = pending_safari();
+        f.targets[0].label = "History".into();
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let result = tokio::select! {
+        r = rt.run("start".into(), ACROSS.into(), Origin::Local) => r,
+        _ = async {
+            while rt.card().is_none() { tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+            rt.respond(&rt.card().unwrap().nonce, true).unwrap();
+            std::future::pending::<()>().await;
+        } => unreachable!(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => panic!("stalled"),
+    };
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("still changing or loading"), "{error}");
+    let error = rt.run("skip".into(), "Skip Safari".into(), Origin::Local).await.unwrap_err();
+    assert!(error.to_string().contains("No active route"));
+    assert_eq!(d.actions().len(), 1);
+    assert_eq!(d.launches(), ["Notes","Safari"]);
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase166_safari_settling_during_existing_wait_finishes_normally() {
+    let d = loading_route_driver(safari(&["Downloads"]));
+    d.observe_queue.lock().unwrap().extend(vec![pending_safari(); 6].into_iter().map(Ok));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let value = rt.run("start".into(), ACROSS.into(), Origin::Local).await.unwrap();
+    assert_eq!(value["appsCompleted"], 2);
+    assert_eq!(value["located"], true);
+    assert!(value["failedApp"].is_null());
+    let error = rt.run("skip".into(), "Skip Safari".into(), Origin::Local).await.unwrap_err();
+    assert!(error.to_string().contains("No active route"));
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "waits through the full 45-second app recovery window"]
+async fn expired_loading_skip_cannot_launch_calendar() {
+    let d = loading_route_driver(pending_safari());
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let first = rt.run("start".into(), format!("{ACROSS} then find Today in Calendar"), Origin::Local)
+        .await.unwrap();
+    assert_eq!(first["failedApp"], "Safari");
+    tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+    let error = rt.run("skip".into(), "Skip Safari".into(), Origin::Local).await.unwrap_err();
+    assert!(error.to_string().contains("no longer available"));
+    assert_eq!(d.launches(), ["Notes", "Safari"]);
+    assert!(rt.card().is_none() && d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+}

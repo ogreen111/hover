@@ -1295,6 +1295,12 @@ fn unchanged_toolbar(before: &Frame, after: &Frame) -> bool {
 }
 
 fn loading(f: &Frame) -> bool {
+    loading_evidence(f, false)
+}
+
+// The settle loop also waits on empty views and lone items named Loading.
+// Only an explicit status or standalone progress message can justify a skip.
+fn loading_evidence(f: &Frame, explicit_only: bool) -> bool {
     let marker = |text: &str| {
         let text = text.trim().trim_end_matches(['.', '…']);
         text.eq_ignore_ascii_case("loading")
@@ -1313,7 +1319,7 @@ fn loading(f: &Frame) -> bool {
     };
     // Vision can split the window title into several words. A title and
     // progress text alone are still a wait screen, never click candidates.
-    let vision_wait = f.targets.iter().all(|t| t.role == "ocr")
+    let vision_wait = !explicit_only && f.targets.iter().all(|t| t.role == "ocr")
         && (f.targets.iter().all(|t| marker(&t.label) || in_title(f, t))
             || f.targets
                 .iter()
@@ -1328,7 +1334,7 @@ fn loading(f: &Frame) -> bool {
     vision_wait
         || f.targets.iter().any(|t| {
             !t.editable
-                && (f.targets.len() == 1
+                && ((!explicit_only && f.targets.len() == 1)
                     || matches!(
                         t.role.as_str(),
                         "AXStaticText" | "AXStatus" | "AXProgressIndicator" | "AXBusyIndicator"
@@ -1468,24 +1474,44 @@ struct Progress {
     skipped: Option<&'static str>,
 }
 
+const SKIP_ONLY: &str = "Only “Skip Safari” is available while Safari is loading.";
+const CHANGING: &str = "The window is still changing or loading. No further clicks.";
+
+enum Stall {
+    Missing(String),
+    Loading,
+}
+
+impl Stall {
+    fn find_identity(&self) -> Result<&str> {
+        match self {
+            Self::Missing(identity) => Ok(identity),
+            Self::Loading => bail!(SKIP_ONLY),
+        }
+    }
+}
+
 pub(in crate::engine) struct StalledRoute {
     until: Instant,
     sequence: u64,
     settings: String,
     app: &'static str,
     window: WindowInfo,
-    identity: String,
+    stall: Stall,
     progress: Progress,
     remaining: Vec<Route>,
 }
 
-fn recovery_identity(f: &Frame) -> Result<String> {
-    ensure!(f.source == "Accessibility" && !loading(f) && !f.restricted
+fn recovery_safe(f: &Frame) -> bool {
+    f.source == "Accessibility" && !f.restricted
         && !f.browser_alert && !f.controls_capped && !guard::private_frame(f)
         && !guard::sensitive_window(&f.window) && guard::injection_region(f).is_none()
         && !f.targets.iter().any(|t| t.protected)
-        && !f.scene_signals.iter().any(|t| t.protected || matches!(t.role.as_str(), "AXSheet" | "AXDialog" | "AXMenu")),
-        STALE_ROUTE);
+        && !f.scene_signals.iter().any(|t| t.protected || matches!(t.role.as_str(), "AXSheet" | "AXDialog" | "AXMenu"))
+}
+
+fn recovery_identity(f: &Frame) -> Result<String> {
+    ensure!(recovery_safe(f) && !loading(f), STALE_ROUTE);
     Ok(signature((f.identity(), &f.scene_signals, &f.document, &f.page_digest)))
 }
 
@@ -1522,12 +1548,14 @@ impl Run<'_> {
         let target = match request {
             Recovery::Skip(app) if app == saved.app => None,
             Recovery::Find(text) => {
+                let identity = saved.stall.find_identity()?;
                 ensure!(!c.k.redactor.secret(goal) && !guard::injected(goal), "Use a safe control name.");
                 let change = Redirect::parse(&text, &c.k.redactor)?;
                 ensure!(change.plain_find_label() && change.0.destination == text
                     && !guard::danger(&text) && !guard::injected(&text), "Use a single safe control name.");
-                Some(change.0.destination)
+                Some((change.0.destination, identity))
             }
+            _ if matches!(saved.stall, Stall::Loading) => bail!(SKIP_ONLY),
             _ => bail!("Name one control or skip the stalled app."),
         };
         self.engine.event("request", json!({"req_id":self.id,"goal":"Continue app navigation","desktop":true,"widget":false}));
@@ -1542,9 +1570,9 @@ impl Run<'_> {
             let win = window.clone();
             tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
             ensure!(saved.current(self), STALE_ROUTE);
-            let Some(label) = &target else { break };
+            let Some((label, identity)) = &target else { break };
             let f = self.agent_observation(false, Some((window.pid, window.id))).await?;
-            ensure!(f.window == *window && recovery_identity(&f)? == saved.identity, STALE_ROUTE);
+            ensure!(f.window == *window && recovery_identity(&f)? == *identity, STALE_ROUTE);
             let mut matches = f.targets.iter().filter(|t| name(t) == *label);
             let t = matches.next().context("The new target is not visible. No click sent.")?;
             ensure!(matches.next().is_none() && visible(&f,t) && !t.protected
@@ -1578,7 +1606,7 @@ impl Run<'_> {
 }
 
 enum Outcome {
-    Missing(WindowInfo, String),
+    Stalled(WindowInfo, Stall),
     Located {
         area: &'static str,
         redirected: bool,
@@ -1945,24 +1973,28 @@ impl Run<'_> {
             let current_app = route.app;
             let locating = self.locate_control(c, route, f, hops + manual_steps, across, &mut replans);
             let (area, redirected, steps, manual, skipped_first) = match Box::pin(locating).await? {
-                Outcome::Missing(window, identity) => {
+                Outcome::Stalled(window, stall) => {
+                    let failure = if matches!(stall, Stall::Loading) { CHANGING } else { NO_STEP };
                     let app = current_app.context("Missing application.")?;
                     let e = self.engine;
                     let sequence = self.start_sequence.wrapping_add(2 * hops as u64);
                     ensure!(manual_steps == 0 && e.preferences() == *c.p && e.device.drive_ready()
-                        && e.device.observe_front_window() == Some((window.pid,window.id)), NO_STEP);
+                        && e.device.observe_front_window() == Some((window.pid,window.id)), failure);
                     let settings = signature((c.p, e.device.permissions()));
                     let locations = apps.iter().zip(&areas).map(|(app, area)| format!("{app} ({area})"))
                         .collect::<Vec<_>>().join(", ");
-                    let answer = format!("Located {i} of {total} destinations in {locations}. I couldn’t find the target in {app}. No click sent there. Within 45 seconds type “Skip {app}” or name another control, for example “Look for History instead”.");
+                    let answer = match stall {
+                        Stall::Loading => format!("Located {i} of {total} destinations in {locations}. Safari is still loading. No click sent there. Within 45 seconds type “Skip Safari”."),
+                        Stall::Missing(_) => format!("Located {i} of {total} destinations in {locations}. I couldn’t find the target in {app}. No click sent there. Within 45 seconds type “Skip {app}” or name another control, for example “Look for History instead”."),
+                    };
                     let result = json!({"verified":false,"located":false,"appsCompleted":i,
                         "areas":areas,"failedApp":app,"hops":hops,"answer":answer});
                     let mut slot = e.stalled.lock().unwrap();
                     ensure!(e.lock.live(self.ticket), "Stopped");
-                    ensure!(e.lock.sequence() == sequence, NO_STEP);
+                    ensure!(e.lock.sequence() == sequence, failure);
                     *slot = Some(StalledRoute {
                         until: Instant::now() + Duration::from_secs(45),
-                        sequence: sequence.wrapping_add(2), settings, window, identity, app,
+                        sequence: sequence.wrapping_add(2), settings, window, stall, app,
                         progress: Progress { areas, hops, replans, skipped: None },
                         remaining: legs.map(|(_, route)| route).collect(),
                     });
@@ -2308,7 +2340,14 @@ impl Run<'_> {
                     && route.role.as_deref().is_none_or(|role| has_role(t, role))
             };
             let has_destination = |frame: &Frame| frame.targets.iter().any(is_destination);
+            let can_offer = across && self.typed_console && self.resume_source.is_none()
+                && self.progress.is_some_and(|(done, _)| done > 0)
+                && self.origin == Origin::Local && self.mode == Mode::Drive
+                && !c.p.local_only && route.verb == Verb::Find && route.via.is_empty()
+                && route.region.is_none() && route.follow_up.is_none() && used.is_empty();
             let mut waiting = loading(&f);
+            let mut skip_loading = can_offer && route.app == Some("Safari") && route.role.is_none()
+                && waiting && recovery_safe(&f) && loading_evidence(&f, true);
             let mut previous_vision_wait = false;
             let mut allow_extra = false;
             let mut destination_only = false;
@@ -2354,6 +2393,10 @@ impl Run<'_> {
                     }
                     check(&fresh, &pin)?;
                     let pending = loading(&fresh);
+                    // Use only the existing bounded reads. One interruption
+                    // or changing scene rules out the skip-only offer.
+                    skip_loading = skip_loading && pending && recovery_safe(&fresh)
+                        && f.identity() == fresh.identity() && f.scene_signals == fresh.scene_signals;
                     previous_vision_wait = waiting && f.targets.iter().all(|t| t.role == "ocr");
                     allow_extra = waiting || pending || f.source != fresh.source;
                     // A file or label named “Loading” must not hide an already
@@ -2383,10 +2426,7 @@ impl Run<'_> {
                     self.report(used.len(), LIMIT + 1, "recovering", message);
                 }
             }
-            ensure!(
-                stable,
-                "The window is still changing or loading. No further clicks."
-            );
+            ensure!(stable || skip_loading, CHANGING);
             ensure!(
                 !destination_only || has_destination(&f),
                 if self.pause_after_click { "Destination disappeared after the approved click. No further clicks." }
@@ -2402,6 +2442,9 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            if !stable {
+                return Ok(Outcome::Stalled(f.window, Stall::Loading));
+            }
             if self.pause_after_click {
                 if !redirected {
                     route = self.wait_for_target(&pin).await?.0;
@@ -2607,15 +2650,9 @@ impl Run<'_> {
                 }
             });
             let next = candidates.next();
-            if next.is_none() && across && self.typed_console && self.resume_source.is_none()
-                && self.progress.is_some_and(|(done, _)| done > 0)
-                && self.origin == Origin::Local && self.mode == Mode::Drive
-                && !c.p.local_only && route.verb == Verb::Find && route.via.is_empty()
-                && route.region.is_none() && route.follow_up.is_none() && used.is_empty()
-                && !f.restricted && !loading(&f) && f.source == "Accessibility"
-            {
+            if next.is_none() && can_offer {
                 if let Ok(identity) = recovery_identity(&f) {
-                    return Ok(Outcome::Missing(f.window, identity));
+                    return Ok(Outcome::Stalled(f.window, Stall::Missing(identity)));
                 }
             }
             let t = next.context(if route.verb == Verb::Discover {
@@ -3254,4 +3291,10 @@ fn phase165_scoped_aliases_match_take_routes_and_keep_voice_limits() {
         "Go to canary-fictional in this window", "Go to Preferences in Safari in this window"] {
         assert!(matches!(parse(goal), Some(Task::Invalid(_))), "{goal}");
     }
+}
+
+#[test]
+fn phase166_loading_never_has_a_find_identity() {
+    assert!(Stall::Loading.find_identity().is_err());
+    assert_eq!(Stall::Missing("verified".into()).find_identity().unwrap(), "verified");
 }
