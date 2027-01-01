@@ -1992,7 +1992,7 @@ static NSString *progressContext(NSArray *values) {
     return @"progress:75";
 }
 
-static char *scanAX(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked, bool icons) {
+static char *scanAX(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked, bool icons, bool totals) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
             return NULL;
@@ -2145,6 +2145,18 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
             CGRect r = boundsOf(v[5], v[6]);
             BOOL visible = CGRectIntersectsRect(bounds, r);
             NSString *valText = validText(v[4]);
+            if (totals) {
+                // Exclude web content, editable values and clipped scroll containers.
+                if (!role.length || editable || [role isEqual:@"AXWebArea"] ||
+                    [role isEqual:@"AXScrollArea"] || [role isEqual:@"AXBusyIndicator"] ||
+                    [role isEqual:@"AXProgressIndicator"]) return NULL;
+                for (id value in @[v[2], v[3], v[4], v[9], v[10]]) {
+                    if ([value isKindOfClass:NSString.class] && [value length] > 1600) return NULL;
+                }
+                if ([role isEqual:@"AXStaticText"] &&
+                    (!visible || !CGRectContainsRect(bounds, r) || !valText.length ||
+                     ![v[4] isEqual:valText])) return NULL;
+            }
             // Missing or whitespace-only values are not evidence of an empty document.
             if (visible && [role isEqual:@"AXTextArea"] && [v[4] isKindOfClass:NSString.class] &&
                 [v[4] length] == 0 &&
@@ -2165,6 +2177,10 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
                 label = valText;
             if (!label.length)
                 label = validText(v[9]);
+            // The root title was checked as window metadata. Its rect covers every row.
+            if (totals && obj == win && [role isEqual:@"AXWindow"] && [label isEqual:validText(v[2])])
+                label = @"";
+            if (totals && [role isEqual:@"AXStaticText"] && ![label isEqual:valText]) return NULL;
             NSString *href = v.count > 11 && [v[11] isKindOfClass:NSURL.class]
                                  ? [v[11] absoluteString]
                                  : (v.count > 11 ? validText(v[11]) : @"");
@@ -2273,7 +2289,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
                 }];
             } else if (label.length && spans.count < 2400) {
                 // Index actual static values under the web area, never descriptions or toolbar labels.
-                if (inDocument && visible && [role isEqual:@"AXStaticText"] &&
+                if ((inDocument || totals) && visible && [role isEqual:@"AXStaticText"] &&
                     [label isEqual:valText] && [v[4] isKindOfClass:NSString.class] && [v[4] isEqual:label])
                     [documentText addObject:@(spans.count)];
                 [spans addObject:@{@"text" : label, @"rect" : box(r)}];
@@ -2282,6 +2298,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
                 BOOL offscreenLeafGroup = !xURL.length && r.size.width > 0 && r.size.height > 0 &&
                                           ![containerRoles containsObject:role] &&
                                           !CGRectIntersectsRect(cullBounds, r);
+                if (totals && offscreenLeafGroup) return NULL;
                 if (!offscreenLeafGroup) {
                     for (id child in [v[8] reverseObjectEnumerator]) {
                         if (stack.count < 6000) {
@@ -2326,11 +2343,16 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
 }
 
 char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost, bool monitor, bool picked) {
-    return scanAX(pid, x, y, w, h, expectedPost, monitor, picked, false);
+    return scanAX(pid, x, y, w, h, expectedPost, monitor, picked, false, false);
+}
+
+// This path matches a single already-visible window. Never enable its tree.
+char *rd_total_ax(int pid, double x, double y, double w, double h) {
+    return scanAX(pid, x, y, w, h, NULL, true, true, false, true);
 }
 
 char *rd_icon_ax(int pid, double x, double y, double w, double h) {
-    return scanAX(pid, x, y, w, h, NULL, true, false, true);
+    return scanAX(pid, x, y, w, h, NULL, true, false, true, false);
 }
 
 // One application window, screen pixels only. A new task cannot inherit an old frame.

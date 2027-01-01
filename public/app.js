@@ -1553,6 +1553,16 @@ async function submitComposer() {
   if (main && goal && (controlDraft || (consoleTask && !plan.monitorId() && !plan.watchId()))) {
     return submitControl(input, draft)
   }
+  if (main && /^compare window totals in /i.test(goal)) {
+    if (currentReq || state?.state !== 'idle' || learnedDraft === draft || preferenceChange) {
+      notify('Type the comparison in an idle console.')
+      return
+    }
+    const generation = learningSession
+    const result = await send('compare_totals', { goal })
+    if (generation === learningSession) notify(result.message)
+    return
+  }
   if (/^pause the desktop task[?.!]*$/i.test(goal)) {
     if (main && consoleTask) return submitControl(input, draft)
     const result = await send('pause_desktop')

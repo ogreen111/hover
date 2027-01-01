@@ -432,6 +432,32 @@ static void checkPickedWindow(void) {
     raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true);
     assert(raw && strstr(raw, "AXStaticText") && !strstr(raw, "Wrong window"));
     rd_free(raw);
+    // Exercise the production total scan with in-process AX attributes only.
+    int writes = sets;
+    CGPoint origin = CGPointMake(-480, 25);
+    CGSize rowSize = CGSizeMake(130, 20);
+    NSMutableDictionary *totalRow = [@{@"AXRole":@"AXStaticText", @"AXValue":@"Total: $12.50",
+        @"AXPosition":CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &origin)),
+        @"AXSize":CFBridgingRelease(AXValueCreate(kAXValueCGSizeType, &rowSize))} mutableCopy];
+    peer[@"AXChildren"] = @[totalRow];
+    raw = rd_total_ax(getpid(), -500, 0, 400, 300);
+    assert(raw && strstr(raw, "\"document_text\":[0]") && strstr(raw, "Total: $12.50"));
+    rd_free(raw);
+    raw = rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true);
+    assert(raw && strstr(raw, "\"document_text\":[]"));
+    rd_free(raw);
+    for (NSString *role in @[@"AXWebArea", @"AXScrollArea", @"AXTextField", @"AXBusyIndicator"]) {
+        peer[@"AXChildren"] = @[@{@"AXRole":role, @"AXChildren":@[totalRow]}];
+        assert(!rd_total_ax(getpid(), -500, 0, 400, 300));
+    }
+    peer[@"AXChildren"] = @[totalRow];
+    totalRow[@"AXTitle"] = @"Different value";
+    assert(!rd_total_ax(getpid(), -500, 0, 400, 300));
+    [totalRow removeObjectForKey:@"AXTitle"];
+    totalRow[@"AXSize"] = extent; // Crosses the right and bottom edges.
+    assert(!rd_total_ax(getpid(), -500, 0, 400, 300));
+    assert(sets == writes);
+    peer[@"AXChildren"] = picked[@"AXChildren"];
     peer[@"AXSheets"] = @[front];
     assert(!rd_ax(getpid(), -500, 0, 400, 300, NULL, true, true));
     [peer removeObjectForKey:@"AXSheets"];

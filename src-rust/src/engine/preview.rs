@@ -54,6 +54,9 @@ pub(super) fn task_preview(task: &tasks::Task) -> Preview {
 
 pub fn preview(request: &str, context: Context) -> Preview {
     let request = request.trim();
+    if total_comparison(request) {
+        return fixed("local.compare_totals", "Typed console review only");
+    }
     if explicit::recovery_command(request) {
         return fixed("recovery.settings", "");
     }

@@ -117,7 +117,7 @@ fn total_document(frame: &Frame, address: &str) -> Result<Rect> {
         .context("Missing Chrome document bounds.")
 }
 
-fn unique_total(frame: &Frame, document: Rect) -> Option<&str> {
+pub(super) fn unique_total(frame: &Frame, document: Rect) -> Option<&str> {
     static ROW: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"\A(?:Order total|Grand total|Total):? \$(?:0|[1-9][0-9]{0,5})\.[0-9]{2}\z",

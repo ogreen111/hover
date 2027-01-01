@@ -97,6 +97,7 @@ extern "C" {
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> i32;
+    fn rd_total_ax(pid: i32, x: f64, y: f64, w: f64, h: f64) -> *mut c_char;
     fn rd_icon_ax(pid: i32, x: f64, y: f64, w: f64, h: f64) -> *mut c_char;
     fn rd_ax(
         pid: i32,
@@ -263,6 +264,7 @@ enum Scan<'a> {
     Icons,
     Picked(&'a WindowInfo),
     Peer(&'a WindowInfo),
+    Total(&'a WindowInfo),
 }
 
 impl Scan<'_> {
@@ -372,12 +374,14 @@ fn document_ocr_requires_complete_text_inside_the_field() {
 }
 
 fn tree(win: &WindowInfo, scan: Scan<'_>) -> Result<(Tree, f64)> {
-    let picked = matches!(scan, Scan::Picked(_) | Scan::Peer(_));
+    let picked = matches!(scan, Scan::Picked(_) | Scan::Peer(_) | Scan::Total(_));
     let b = win.bounds;
     let now = Instant::now();
     let raw = unsafe {
         if matches!(scan, Scan::Icons) {
             rd_icon_ax(win.pid as i32, b.x, b.y, b.w, b.h)
+        } else if matches!(scan, Scan::Total(_)) {
+            rd_total_ax(win.pid as i32, b.x, b.y, b.w, b.h)
         } else {
             rd_ax(
                 win.pid as i32,
@@ -730,7 +734,7 @@ impl Native {
             "Allow Accessibility for Hover to read controls. You can still open apps and search the web."
         );
         let selected = || match (scan, display) {
-            (Scan::Picked(chosen) | Scan::Peer(chosen), _) => {
+            (Scan::Picked(chosen) | Scan::Peer(chosen) | Scan::Total(chosen), _) => {
                 verify_picked(chosen, &self.displays(true)?)
             }
             (_, Some(id)) => {
@@ -772,7 +776,7 @@ impl Native {
         if matches!(scan, Scan::Preview { .. }) {
             ensure!(!ax.changed && !ax.unread && ax.bounds.valid(), super::AX_UNAVAILABLE);
         }
-        if let Scan::Peer(pin) = scan {
+        if let Scan::Peer(pin) | Scan::Total(pin) = scan {
             ensure!(
                 !ax.changed && win == *pin && ax.title == pin.title && ax.bounds.valid(),
                 "Peer changed."
@@ -1582,6 +1586,10 @@ impl DesktopDriver for Native {
     fn observe_peer_window(&self, window: &WindowInfo) -> Result<Frame> {
         let _guard = SCAN.lock().unwrap();
         self.scan_window(Scan::Peer(window), None, Some(window), 0, false)
+    }
+    fn observe_total_window(&self, window: &WindowInfo) -> Result<Frame> {
+        let _guard = SCAN.lock().unwrap();
+        self.scan_window(Scan::Total(window), None, Some(window), 0, false)
     }
     fn observe_picked_window(&self, window: &WindowInfo) -> Result<Frame> {
         self.read_window(Scan::Picked(window), None)

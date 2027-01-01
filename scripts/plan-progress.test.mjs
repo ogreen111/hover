@@ -2184,3 +2184,23 @@ test('phase176 learning requires more than a verified final effect', async () =>
     assert.deepEqual(learned, partial ? [] : [goal])
   }
 })
+
+test('phase185 comparisons only use the idle typed console operation', async () => {
+  const goal = 'Compare window totals in Atlas and Cedar'
+  const ui = watching(goal, { req_id: 'a', status: 'running' })
+  ui.run = () => assert.fail('planner')
+  ui.send = (op, data) => {
+    ui.calls.push([op, data.goal])
+    return { message: 'Comparison unavailable.' }
+  }
+  await ui.submitComposer()
+  ui.currentReq = ''
+  ui.state.state = 'idle'
+  ui.learnedDraft = goal
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [])
+  ui.learnedDraft = null
+  ui.notify = message => ui.calls.push(message)
+  await ui.submitComposer()
+  assert.deepEqual(ui.calls, [['compare_totals', goal], 'Comparison unavailable.'])
+})

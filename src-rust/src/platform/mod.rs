@@ -576,6 +576,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_peer_window(&self, _window: &WindowInfo) -> Result<Frame> {
         anyhow::bail!("Peer observation unavailable.")
     }
+    /// Complete, read-only AX scan after approval of both pinned windows.
+    fn observe_total_window(&self, _window: &WindowInfo) -> Result<Frame> {
+        anyhow::bail!("Native total check unavailable.")
+    }
     fn observe_picked_window(&self, _window: &WindowInfo) -> Result<Frame> {
         anyhow::bail!("Pick window via Accessibility is available on Mac only.")
     }

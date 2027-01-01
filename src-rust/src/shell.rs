@@ -1569,9 +1569,15 @@ impl Desktop {
                 .await?;
                 return Ok(json!(text));
             }
+            #[cfg(target_os = "macos")]
+            "compare_totals" if label == "console" => {
+                ensure!(!self.voice.busy(), "Compare outside a call.");
+                return Ok(json!({"message":rt.compare_totals(arg(&data, "goal")?).await}));
+            }
             "run" | "local_voice_run" | "local_question" => {
                 let req_id = arg(&data, "id")?.to_string();
                 let goal = arg(&data, "goal")?;
+                ensure!(!crate::engine::total_comparison(goal), "In the local console, type “Compare window totals in <App> and <App>”.");
                 let other = if label == "widget" {
                     "console"
                 } else {

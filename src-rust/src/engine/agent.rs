@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod totals;
+
 use super::*;
 use crate::{
     navigation::{self, Navigation},
@@ -1467,6 +1470,8 @@ impl Run<'_> {
             matches.next().is_none()
                 && other.pid != source.pid
                 && source.app != name
+                && (!self.local_total || (source.id != other.id
+                    && windows().filter(|w| w.pid == source.pid || w.app == source.app).count() == 1))
                 && windows().filter(|w| w.pid == other.pid).count() == 1,
             "Use one visible window in a different app."
         );
@@ -1479,6 +1484,7 @@ impl Run<'_> {
                     && !w.app.is_empty()
                     && !navigation::is_browser(&w.app)
                     && !guard::private_window(w)
+                    && (!self.local_total || !guard::browser_private_window(w))
                     && !guard::sensitive_window(w)
                     && [&w.app, &w.title]
                         .iter()
@@ -1583,10 +1589,15 @@ impl Run<'_> {
     }
 
     async fn read_peer(&self, pin: &Peer) -> Result<Frame> {
+        self.read_pinned(pin, &pin.other).await
+    }
+
+    async fn read_pinned(&self, pin: &Peer, expected: &WindowInfo) -> Result<Frame> {
         let start = Instant::now();
         self.check_peer(pin)?;
         let dev = self.engine.device.clone();
-        let window = pin.other.clone();
+        let window = expected.clone();
+        let totals = self.local_total;
         let lock = self.engine.lock.clone();
         let ticket = self.ticket;
         let seq = pin.sequence;
@@ -1597,12 +1608,22 @@ impl Run<'_> {
                     && lock.live(ticket) && lock.sequence() == seq,
                 "Peer check interrupted."
             );
-            dev.observe_peer_window(&window)
+            if totals {
+                dev.observe_total_window(&window)
+            } else {
+                dev.observe_peer_window(&window)
+            }
         })
         .await?
         .map_err(|_| anyhow::anyhow!("Peer unavailable."))?;
         self.check_peer(pin)?;
-        ensure!(frame.window == pin.other, "Reviewed windows changed.");
+        ensure!(frame.window == *expected, "Reviewed windows changed.");
+        if totals {
+            ensure!(frame.source == "Accessibility" && frame.field_values.is_empty()
+                && frame.targets.iter().all(|t| !t.editable && t.rect.valid()
+                    && frame.window.bounds.contains(t.rect.center()))
+                && frame.spans.iter().all(|s| s.rect.valid()), "Incomplete native window.");
+        }
         ensure!(
             !frame.restricted && frame.jpeg.is_empty() && start.elapsed() < Duration::from_secs(5),
             "Peer check unsafe or stale."
