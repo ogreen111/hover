@@ -146,36 +146,57 @@ fn inside(inner: Rect, outer: Rect) -> bool {
         && inner.y + inner.h <= outer.y + outer.h
 }
 
+const PLUS_BLOCK: &str = "Could not confirm one circled plus beside that text. Nothing clicked.";
 const SQUARE_BLOCK: &str = "Could not confirm a single solid square beside that text. Nothing clicked.";
 
+#[cfg(all(target_os = "macos", feature = "desktop"))]
 pub(crate) fn square_match(
     frame: &Frame,
     words: &[(Target, Option<Rect>)],
     label: &str,
     redactor: &guard::Redactor,
 ) -> Result<(Rect, Rect, Rect)> {
+    shape_match(frame, words, label, redactor, None)
+}
+
+fn shape_match(
+    frame: &Frame,
+    words: &[(Target, Option<Rect>)],
+    label: &str,
+    redactor: &guard::Redactor,
+    plus: Option<&str>,
+) -> Result<(Rect, Rect, Rect)> {
+    let blocked = if plus.is_some() { PLUS_BLOCK } else { SQUARE_BLOCK };
     let bounds = frame.window.bounds;
     let wanted = visual_phrase::normalized(label);
-    ensure!(!wanted.is_empty() && words.len() <= 64, SQUARE_BLOCK);
+    ensure!(!wanted.is_empty() && words.len() <= 64, blocked);
     let mentions = |s: &str| visual_phrase::normalized(s).contains(&wanted);
     let mut matches = words.iter().filter(|(t, _)| mentions(&t.label));
-    let (word, mark) = matches.next().context(SQUARE_BLOCK)?;
-    let square = mark.context(SQUARE_BLOCK)?;
+    let (word, mark) = matches.next().context(blocked)?;
+    let mark = mark.context(blocked)?;
     let anchor = word.rect;
-    let top = anchor.y.min(square.y);
-    let pair = Rect {
-        x: anchor.x, y: top, w: square.x + square.w - anchor.x,
-        h: (anchor.y + anchor.h).max(square.y + square.h) - top,
+    let side = plus.unwrap_or("right of");
+    let gap = match side {
+        "left of" => anchor.x - (mark.x + mark.w),
+        "above" => anchor.y - (mark.y + mark.h),
+        "below" => mark.y - (anchor.y + anchor.h),
+        _ => mark.x - (anchor.x + anchor.w),
     };
+    let x = anchor.x.min(mark.x);
+    let y = anchor.y.min(mark.y);
+    let pair = Rect {
+        x, y, w: (anchor.x + anchor.w).max(mark.x + mark.w) - x,
+        h: (anchor.y + anchor.h).max(mark.y + mark.h) - y,
+    };
+    let sizes = if plus.is_some() { 24.0..=36.0 } else { 20.0..=40.0 };
     ensure!(
         matches.next().is_none() && word.context.is_empty()
             && visual_phrase::normalized(&word.label) == wanted
-            && square.valid() && square.w == square.h && (20.0..=40.0).contains(&square.w)
-            && square.x >= anchor.x + anchor.w + 6.
-            && screen_map::adjacent(anchor, square, "right of")
+            && mark.valid() && mark.w == mark.h && sizes.contains(&mark.w)
+            && gap >= 6. && screen_map::adjacent(anchor, mark, side)
             && inside(pair, bounds) && pair.x > bounds.x && pair.y > bounds.y
             && pair.x + pair.w < bounds.x + bounds.w && pair.y + pair.h < bounds.y + bounds.h,
-        SQUARE_BLOCK
+        blocked
     );
     let overlaps = |r| platform::covers(r, pair, true, false, false);
     let mut text = String::new();
@@ -183,21 +204,21 @@ pub(crate) fn square_match(
         ensure!(t.role == "ocr" && !t.editable && !t.protected && inside(t.rect, bounds)
             && !t.label.trim().is_empty()
             && (std::ptr::eq(t, word) || (!overlaps(t.rect) && !other.is_some_and(overlaps))),
-            SQUARE_BLOCK);
+            blocked);
         text.push_str(&t.label);
         text.push(' ');
     }
     ensure!(!guard::danger(&text) && !guard::injected(&text) && !redactor.secret(&text)
-        && guard::injection_region(frame).is_none(), SQUARE_BLOCK);
+        && guard::injection_region(frame).is_none(), blocked);
     for t in frame.targets.iter().chain(&frame.scene_signals).chain(&frame.icon_evidence) {
-        ensure!(!mentions(&t.label) && !overlaps(t.rect), SQUARE_BLOCK);
+        ensure!(!mentions(&t.label) && !overlaps(t.rect), blocked);
     }
     for span in &frame.spans {
         // The AX window title itself spans the entire window.
         ensure!(!mentions(&span.text) && (!overlaps(span.rect)
-            || (span.rect == bounds && span.text == frame.window.title)), SQUARE_BLOCK);
+            || (span.rect == bounds && span.text == frame.window.title)), blocked);
     }
-    Ok((anchor, pair, square))
+    Ok((anchor, pair, mark))
 }
 
 fn button_match(
@@ -450,17 +471,30 @@ impl Run<'_> {
         let keys = engine.secrets();
         ensure!(!keys.redactor.secret(label), POINT_BLOCK);
         let lower = label.to_ascii_lowercase();
-        let anchor = lower.strip_prefix("solid square right of ");
-        let square = anchor.is_some();
+        let (plus, anchor) = if let Some(rest) = lower.strip_prefix("circled plus ") {
+            let rest = rest.strip_prefix("to the ").filter(|s| s.starts_with("right of ") || s.starts_with("left of ")).unwrap_or(rest);
+            let (side, anchor) = ["right of", "left of", "above", "below"].into_iter()
+                .find_map(|side| Some((side, rest.strip_prefix(side)?.strip_prefix(' ')?)))
+                .context(PLUS_BLOCK)?;
+            (Some(side), Some(anchor))
+        } else {
+            (None, lower.strip_prefix("solid square right of "))
+        };
+        let shape = anchor.is_some();
+        let (blocked, goal, progress) = if plus.is_some() {
+            (PLUS_BLOCK, "Point to a circled plus", "Checking the same circled plus again")
+        } else if shape {
+            (SQUARE_BLOCK, "Point to a visible square", "Checking the same square again")
+        } else {
+            (POINT_BLOCK, "Point to a visible button", "Checking the same button again")
+        };
         let label = if let Some(anchor) = anchor {
             ensure!(anchor.len() >= 3 && anchor.bytes().all(|b| b.is_ascii_alphanumeric())
-                && !keys.redactor.secret(anchor) && !guard::danger(anchor), SQUARE_BLOCK);
+                && !keys.redactor.secret(anchor) && !guard::danger(anchor), blocked);
             anchor
         } else {
             label
         };
-        let blocked = if square { SQUARE_BLOCK } else { POINT_BLOCK };
-        let goal = if square { "Point to a visible square" } else { "Point to a visible button" };
         engine.event("request", json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":goal,"pointOnly":true,"desktop":true,"widget":false}));
         engine.event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         // Pin before the cold start. Return command-bar activation once and
@@ -489,12 +523,14 @@ impl Run<'_> {
             })
             .await?;
         let mut first = None;
+        let started = Instant::now();
         for pass in 0..2 {
             if pass == 1 {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
             check()?;
-            let start = Instant::now();
+            let start = if plus.is_some() { started } else { Instant::now() };
+            ensure!(start.elapsed() <= Duration::from_secs(5), blocked);
             let frame = self.finish_read(Some(&pin)).await?;
             check()?;
             ensure!(
@@ -510,12 +546,14 @@ impl Run<'_> {
             let lock = engine.lock.clone();
             let words = tokio::task::spawn_blocking(move || {
                 ensure!(lock.live(ticket) && lock.sequence() == seq, "Stopped");
-                if square { device.square_words(&window) } else { device.button_words(&window) }
+                if let Some(side) = plus { device.circled_plus_words(&window, side) }
+                else if shape { device.square_words(&window) }
+                else { device.button_words(&window) }
             })
             .await??;
             check()?;
-            let (evidence, visible, rect) = if square {
-                let (anchor, pair, rect) = square_match(&frame, &words, label, &keys.redactor)?;
+            let (evidence, visible, rect) = if shape {
+                let (anchor, pair, rect) = shape_match(&frame, &words, label, &keys.redactor, plus)?;
                 ((anchor, Some(rect), None), pair, rect)
             } else {
                 let (word, border, button) = button_match(&frame, &words, label, &keys.redactor)?;
@@ -548,17 +586,24 @@ impl Run<'_> {
                     "icon_point",
                     json!({"req_id":self.id,"phase":"point","rect":rect}),
                 );
-                if square {
+                if shape {
+                    let description = match plus {
+                        Some("right of") => "circled plus to the right of",
+                        Some("left of") => "circled plus to the left of",
+                        Some("above") => "circled plus above",
+                        Some("below") => "circled plus below",
+                        _ => "solid square to the right of",
+                    };
                     return Ok(json!({"located":true,"executed":false,"verified":false,"pointOnly":true,
                         "visual":true,"evidence":"visual","area":area,
-                        "answer":format!("I see a solid square to the right of the text in the {area}. Nothing clicked.")}));
+                        "answer":format!("I see a {description} the text in the {area}. Nothing clicked.")}));
                 }
                 return Ok(
                     json!({"located":true,"executed":false,"pointOnly":true,"visual":false,
                     "area":area,"answer":format!("Look in the {area} of the window. No input sent.")}),
                 );
             }
-            self.report(1, 2, "running", if square { "Checking the same square again" } else { "Checking the same button again" });
+            self.report(1, 2, "running", progress);
             first = Some(evidence);
         }
         bail!(blocked)

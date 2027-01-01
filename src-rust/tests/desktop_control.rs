@@ -119,6 +119,7 @@ struct ControlledDriver {
     warmups: AtomicUsize,
     on_warmup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     monitor_or_settings_calls: AtomicUsize,
+    plus_reads: Mutex<Vec<String>>,
     square_reads: AtomicUsize,
     button_reads: Mutex<VecDeque<Vec<(Target, Option<Rect>)>>>,
     hit_checks: Mutex<Vec<Target>>,
@@ -156,6 +157,7 @@ impl ControlledDriver {
             warmups: AtomicUsize::new(0),
             on_warmup: Mutex::default(),
             monitor_or_settings_calls: AtomicUsize::new(0),
+            plus_reads: Mutex::default(),
             square_reads: AtomicUsize::new(0),
             button_reads: Mutex::default(),
             hit_checks: Mutex::default(),
@@ -271,6 +273,10 @@ impl DesktopDriver for ControlledDriver {
         if let Some(hook) = self.on_warmup.lock().unwrap().take() {
             hook();
         }
+    }
+    fn circled_plus_words(&self, window: &WindowInfo, side: &str) -> Result<Vec<(Target, Option<Rect>)>> {
+        self.plus_reads.lock().unwrap().push(side.into());
+        self.button_words(window)
     }
     fn square_words(&self, window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
         self.square_reads.fetch_add(1, SeqCst);

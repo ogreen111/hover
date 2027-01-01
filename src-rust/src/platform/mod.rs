@@ -556,6 +556,9 @@ pub trait DesktopDriver: Send + Sync + 'static {
         anyhow::bail!("Visual sampling is unavailable.")
     }
     fn prepare_button_vision(&self) {}
+    fn circled_plus_words(&self, _window: &WindowInfo, _side: &str) -> Result<Vec<(Target, Option<Rect>)>> {
+        anyhow::bail!("Visual circled plus lookup unavailable.")
+    }
     /// OCR and isolated squares to the right, for explicit visual guidance only.
     fn square_words(&self, _window: &WindowInfo) -> Result<Vec<(Target, Option<Rect>)>> {
         anyhow::bail!("Visual square lookup unavailable.")

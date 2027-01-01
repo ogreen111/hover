@@ -2746,7 +2746,7 @@ bool rd_point_visible(pid_t pid, uint32_t wid, double x, double y, double w, dou
 }
 
 bool rd_visual_sample(pid_t pid, uint32_t wid, const char *owner, const char *title,
-                      double x, double y, double w, double h, uint8_t *rgb, size_t len, char **words, bool square) {
+                      double x, double y, double w, double h, uint8_t *rgb, size_t len, char **words, uint8_t mode) {
     @autoreleasepool {
         if (NSThread.isMainThread || pid <= 0 || pid == getpid() || !wid || !owner || !title ||
             (words ? (w < 44 || h < 22 || w > 4096 || h > 4096 || floor(w) != w || floor(h) != h)
@@ -2795,7 +2795,7 @@ bool rd_visual_sample(pid_t pid, uint32_t wid, const char *owner, const char *ti
             if (dispatch_semaphore_wait(ready, deadline) ||
                 !frame || ![sampleWindow(expected, bounds) isEqual:pin]) return false;
             if (words) {
-                NSArray *result = pointWords((__bridge CGImageRef)frame, bounds, square);
+                NSArray *result = pointWords((__bridge CGImageRef)frame, bounds, mode);
                 if (!result || ![sampleWindow(expected, bounds) isEqual:pin]) return false;
                 *words = encoded(result);
                 return *words != NULL;

@@ -7756,3 +7756,166 @@ async fn phase192_typed_square_from_offscreen_vision() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn phase195_circled_plus_rejects_unverified_or_conflicting_evidence() {
+    for case in ["pixels", "uncertain", "ax", "covered", "budget", "wrong", "mixed", "unsafe", "unsupported"] {
+        let mut frame = scene("Fixture", &[]);
+        let (mut word, _) = visual_button(200.);
+        let rect = Rect { x: 300., y: 124., w: 28., h: 28. };
+        if case == "ax" {
+            frame.icon_evidence.push(Target { role: "AXButton".into(), rect, ..Default::default() });
+        }
+        if case == "uncertain" { word.context = "uncertain".into(); }
+        let mut words = vec![(word, Some(rect))];
+        if case == "budget" {
+            let mut other = visual_button(500.).0;
+            other.label = "More".into();
+            words.extend(vec![(other, None); 64]);
+        }
+        let d = marker_driver(frame);
+        if case == "covered" { *d.covered.lock().unwrap() = Some("overlay".into()); }
+        d.button_reads.lock().unwrap().extend([words.clone(), words]);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = case != "pixels";
+        let clause = match case {
+            "mixed" => "right of Refresh then click",
+            "unsafe" => "right of Delete",
+            "unsupported" => "near Refresh",
+            "wrong" => "above Refresh",
+            _ => "right of Refresh",
+        };
+        let goal = format!("Point to the circled plus {clause} visually");
+        assert!(rt.run("plus".into(), goal, Origin::Local).await.is_err(), "{case}");
+        assert_marker_privacy(&d, &brain, &events);
+        assert!(!events.lock().unwrap().iter().any(|(name, _)| name == "icon_point"));
+        let reads = if matches!(case, "pixels" | "mixed" | "unsafe" | "unsupported") { 0 } else { 1 };
+        assert_eq!(d.plus_reads.lock().unwrap().len(), reads, "{case}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "offline circled plus fixture, requires macOS Vision and clang"]
+async fn phase195_offscreen_circled_plus_in_four_directions() -> Result<()> {
+    use std::{collections::HashMap, process::Command, time::Instant};
+
+    let dir = tempfile::tempdir()?;
+    let binary = dir.path().join("phase195");
+    assert!(Command::new("clang")
+        .args(["-fobjc-arc", "-framework", "Cocoa", "-framework", "Vision",
+               "tests/desktop_control/phase195.m", "-o"])
+        .arg(&binary).status()?.success());
+    let start = Instant::now();
+    let output = Command::new(binary).output()?;
+    assert!(output.status.success(), "fixture failed: {}", output.status);
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    type Scan = Vec<(Target, Option<Rect>)>;
+    type Symbol = (String, bool, Rect, bool, Scan, Scan);
+    let (scans, symbols): (HashMap<String, Scan>, Vec<Symbol>) = serde_json::from_slice(&output.stdout)?;
+    eprintln!("{} drawn cases and {} native symbols including startup: {:?}", scans.len(), symbols.len(), start.elapsed());
+    for dark in [false, true] {
+        let (mut total, mut direct, mut negatives) = (0, 0, 0);
+        let (mut anchors, mut aligned, mut marked, mut located) = (0, 0, 0, 0);
+        for (name, _, bounds, detected, first, second) in symbols.iter().filter(|s| s.1 == dark) {
+            if name != "plus.circle" {
+                negatives += 1;
+                assert!(!detected && first.iter().all(|(_, mark)| mark.is_none()), "{name} {bounds:?}");
+                continue;
+            }
+            total += 1;
+            direct += usize::from(*detected);
+            let eligible = |s: &Scan| s.len() == 1 && s[0].0.label == "Layers" && s[0].0.context.is_empty();
+            let clear = eligible(first) && eligible(second);
+            anchors += usize::from(clear);
+            if clear && (first[0].0.rect.center().1 - bounds.center().1).abs() <= 4. {
+                aligned += 1;
+            }
+            marked += usize::from(first.iter().any(|(_, mark)| mark.is_some()));
+            let mut frame = scene("Fixture", &[]);
+            frame.window.bounds = Rect { x: 0., y: 0., w: 960., h: 600. };
+            let d = marker_driver(frame);
+            d.button_reads.lock().unwrap().extend([first.clone(), second.clone()]);
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+            watch_voice_settings(&rt);
+            rt.prefs.write().unwrap().pixels = true;
+            let goal = "Point to the circled plus to the right of Layers visually";
+            let result = rt.run("native".into(), goal.into(), Origin::Local).await;
+            assert_marker_privacy(&d, &brain, &events);
+            let events = events.lock().unwrap();
+            let points: Vec<_> = events.iter().filter(|(name, _)| name == "icon_point").collect();
+            if let Ok(reply) = result {
+                assert!(clear);
+                assert_eq!(reply["executed"], false);
+                assert_eq!(reply["pointOnly"], true);
+                assert_eq!(*d.plus_reads.lock().unwrap(), ["right of", "right of"]);
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].1["rect"], serde_json::to_value(bounds)?);
+                located += 1;
+            } else {
+                assert!(points.is_empty());
+            }
+        }
+        eprintln!("dark={dark} total={total} direct={direct} anchors={anchors} aligned={aligned} marked={marked} located={located} negatives={negatives}");
+        assert!(direct*5 >= total*4 && anchors >= 4 && aligned >= 4 && negatives >= 35);
+        assert!(located*5 >= aligned*4 && located*3 >= anchors*2);
+    }
+    let rect = |x, y| Rect { x, y, w: 28., h: 28. };
+    assert_eq!(scans["moved"][0].1, Some(rect(490., 286.)));
+    for case in ["right", "left", "above", "below", "twoTone", "moved", "double", "bare",
+                 "broken", "gap", "offset", "short", "square", "minus", "faint", "ring", "duplicate", "between", "wrong", "clipped"] {
+        let (side, expected) = match case {
+            "left" => ("left of", Some(rect(290., 286.))),
+            "above" => ("above", Some(rect(386., 211.))),
+            "below" => ("below", Some(rect(386., 361.))),
+            "right" | "twoTone" => ("right of", Some(rect(482., 286.))),
+            _ => ("right of", None),
+        };
+        let mut frame = scene("Fixture", &[]);
+        frame.window.bounds = Rect { x: 0., y: 0., w: 960., h: 600. };
+        let d = marker_driver(frame);
+        let mut samples = vec![scans[case].clone()];
+        if case == "moved" { samples.insert(0, scans["right"].clone()); }
+        if expected.is_some() { samples.push(scans[&format!("{case}2")].clone()); }
+        for sample in &samples {
+            assert!(sample.iter().any(|(t, _)| t.label.contains("Layers")), "{case}");
+        }
+        let reads = samples.len();
+        d.button_reads.lock().unwrap().extend(samples);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = true;
+        let phrase = if case == "left" { "to the left of" } else { side };
+        let goal = format!("Point to the circled plus {phrase} Layers visually");
+        let start = Instant::now();
+        let result = rt.run("plus".into(), goal, Origin::Local).await;
+        eprintln!("{case} queued runtime: {:?}", start.elapsed());
+        assert_marker_privacy(&d, &brain, &events);
+        assert_eq!(*d.plus_reads.lock().unwrap(), vec![side; reads], "{case}: {result:?}");
+        assert!(d.hit_checks.lock().unwrap().is_empty());
+        assert_eq!(d.monitor_or_settings_calls.load(SeqCst), 0);
+        assert!(rt.store.conversation()?.is_empty() && rt.store.history()?.is_empty());
+        let events = events.lock().unwrap();
+        assert!(!format!("{events:?} {result:?}").to_lowercase().contains("layers"));
+        let points: Vec<_> = events.iter().filter(|(name, _)| name == "icon_point").collect();
+        if let Some(mark) = expected {
+            let reply = result?;
+            assert_eq!(reply["pointOnly"], true);
+            assert_eq!(reply["visual"], true);
+            assert_eq!(reply["executed"], false);
+            assert_eq!(reply["verified"], false);
+            assert_eq!(reply["area"], if case == "left" { "middle left" } else { "center" });
+            assert!(reply["answer"].as_str().unwrap().contains(side));
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].1["rect"], serde_json::to_value(mark)?);
+        } else {
+            assert!(points.is_empty(), "{case}");
+            assert_eq!(result.unwrap_err().to_string(), "Could not confirm one circled plus beside that text. Nothing clicked.");
+        }
+    }
+    Ok(())
+}

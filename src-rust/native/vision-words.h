@@ -86,7 +86,65 @@ static CGRect rightSquare(const uint8_t *gray, int w, int h, CGRect text) {
     return CGRectMake(left, top, side, side);
 }
 
-static NSArray *pointWords(CGImageRef image, CGRect bounds, BOOL square) {
+// Values cross the rd_visual_sample ABI. Keep NO/YES for button/square probes.
+enum { PointButton, PointSquare, PlusRight, PlusLeft, PlusAbove, PlusBelow };
+
+// Expect an outlined ring and a separate centered plus on a flat background.
+// Inspect the whole strip, including intervening ink and competing candidates.
+static CGRect circledPlus(const uint8_t *gray, int w, int h, CGRect text, uint8_t mode) {
+    if (text.size.height < 10 || text.size.height > 32) return CGRectZero;
+    BOOL horizontal = mode == PlusLeft || mode == PlusRight;
+    CGFloat mid = horizontal ? CGRectGetMidY(text) : CGRectGetMidX(text);
+    int x = floor(mid)-42, y = x;
+    switch (mode) {
+        case PlusRight: x = ceil(CGRectGetMaxX(text))+1; break;
+        case PlusLeft: x = floor(CGRectGetMinX(text))-127; break;
+        case PlusAbove: y = floor(CGRectGetMinY(text))-127; break;
+        case PlusBelow: y = ceil(CGRectGetMaxY(text))+1; break;
+        default: return CGRectZero;
+    }
+    int endX = x+(horizontal ? 126 : 84), endY = y+(horizontal ? 84 : 126);
+    if (x < 1 || y < 1 || endX >= w || endY >= h) return CGRectZero;
+    int bg = gray[y*w+x], l = endX, r = x, t = endY, b = y;
+    for (int j = y; j < endY; j++) {
+        for (int i = x; i < endX; i++) {
+            if (abs(gray[j*w+i]-bg) <= 8) continue;
+            l = MIN(l,i); r = MAX(r,i);
+            t = MIN(t,j); b = MAX(b,j);
+        }
+    }
+    int side = r-l+1;
+    if (side < 24 || side > 36 || b-t+1 != side || l == x || t == y ||
+        r == endX-1 || b == endY-1 || fabs((horizontal ? t : l)+side*.5-mid) > 4)
+        return CGRectZero;
+    CGFloat gap = mode == PlusRight ? l-CGRectGetMaxX(text) :
+                  mode == PlusLeft ? CGRectGetMinX(text)-r-1 :
+                  mode == PlusAbove ? CGRectGetMinY(text)-b-1 : t-CGRectGetMaxY(text);
+    if (gap < 6 || gap > 80) return CGRectZero;
+    CGFloat radius = side*.5;
+    // Require continuous ink around the circumference, allowing the native
+    // stroke to grow with symbol size. Check every pixel in the core annulus.
+    CGFloat stroke = radius*.18;
+    for (int j = t; j <= b; j++) {
+        for (int i = l; i <= r; i++) {
+            CGFloat dx = fabs(i-l+.5-radius), dy = fabs(j-t+.5-radius);
+            CGFloat distance = hypot(dx,dy);
+            CGFloat arm = MAX(dx,dy), width = MIN(dx,dy);
+            int contrast = abs(gray[j*w+i]-bg);
+            BOOL ring = fabs(distance-(radius-stroke*.5)) <= .7;
+            BOOL cross = width <= .5 && arm <= radius*.38;
+            if (ring || cross) {
+                if (contrast < 80) return CGRectZero;
+            } else if (distance > radius+.7 || (distance < radius-stroke-1 &&
+                       (width > stroke*.5+.7 || arm > radius*.55))) {
+                if (contrast > 8) return CGRectZero;
+            }
+        }
+    }
+    return CGRectMake(l,t,side,side);
+}
+
+static NSArray *pointWords(CGImageRef image, CGRect bounds, uint8_t mode) {
     int w = (int)CGImageGetWidth(image), h = (int)CGImageGetHeight(image);
     if (w < 44 || h < 22 || w > 4096 || h > 4096 || w != bounds.size.width || h != bounds.size.height)
         return nil;
@@ -102,7 +160,7 @@ static NSArray *pointWords(CGImageRef image, CGRect bounds, BOOL square) {
     req.usesLanguageCorrection = NO;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     if (![handler performRequests:@[req] error:NULL] || req.results.count > 256) return nil;
-    if (square && req.results.count > 64) return nil;
+    if (mode != PointButton && req.results.count > 64) return nil;
     NSMutableArray *out = [NSMutableArray new];
     for (VNRecognizedTextObservation *v in req.results) {
         VNRecognizedText *text = [v topCandidates:1].firstObject;
@@ -110,9 +168,11 @@ static NSArray *pointWords(CGImageRef image, CGRect bounds, BOOL square) {
         CGRect b = v.boundingBox;
         CGRect label = CGRectMake(b.origin.x*w, (1-CGRectGetMaxY(b))*h, b.size.width*w, b.size.height*h);
         CGRect rect = CGRectZero;
-        if (text.confidence >= .8 && (!square ||
+        if (text.confidence >= .8 && (mode == PointButton ||
             [text.string rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet.invertedSet].location == NSNotFound))
-            rect = square ? rightSquare(gray.bytes, w, h, label) : buttonBorder(gray.bytes, w, h, label);
+            rect = mode == PointButton ? buttonBorder(gray.bytes, w, h, label) :
+                   mode == PointSquare ? rightSquare(gray.bytes, w, h, label) :
+                   circledPlus(gray.bytes, w, h, label, mode);
         // A missing border may still be corroborated by a native button.
         // Preserve low-confidence words for duplicate and safety checks only.
         NSDictionary *word = @{@"label":text.string, @"role":@"ocr",
