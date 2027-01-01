@@ -145,6 +145,9 @@ pub struct Frame {
     /// Local-only identity of a single visible web area.
     #[serde(skip)]
     pub page_digest: String,
+    /// Local indices of unabridged AX static values inside the web area.
+    #[serde(skip)]
+    pub document_text: Vec<usize>,
     #[serde(skip)]
     pub observation_ms: f64,
     #[serde(skip)]

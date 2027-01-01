@@ -396,6 +396,24 @@ static void checkPickedWindow(void) {
     id at = CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &pos));
     id other = CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &left));
     id extent = CFBridgingRelease(AXValueCreate(kAXValueCGSizeType, &size));
+    // Only the unabridged static value under the document is eligible for a local quote.
+    NSDictionary *row = @{@"AXRole":@"AXStaticText", @"AXValue":@"Total $42.17",
+        @"AXPosition":at, @"AXSize":extent};
+    NSDictionary *page = @{@"AXRole":@"AXWebArea", @"AXChildren":@[row,
+        @{@"AXRole":@"AXStaticText", @"AXDescription":@"Total $9.99", @"AXPosition":at, @"AXSize":extent},
+        @{@"AXRole":@"AXStaticText", @"AXValue":@"Total $8.88", @"AXPosition":other, @"AXSize":extent}]};
+    NSDictionary *result = scanned(@[page, @{@"AXRole":@"AXGroup", @"AXChildren":@[row, row]}]);
+    assert([result[@"document_text"] count] == 1);
+    assert([result[@"spans"][[result[@"document_text"][0] integerValue]][@"text"] isEqual:@"Total $42.17"]);
+    // Even a same-address child must invalidate the single-document pin.
+    NSDictionary *web = @{@"AXRole":@"AXWebArea", @"AXPosition":at, @"AXSize":extent,
+        @"AXURL":@"https://fixture.example/", @"AXChildren":@[row]};
+    assert([scanned(@[web])[@"page_digest"] length] > 0);
+    NSMutableDictionary *outer = [web mutableCopy];
+    outer[@"AXChildren"] = @[web];
+    NSDictionary *nested = scanned(@[outer]);
+    assert([nested[@"document_text"] count] == 1);
+    assert([nested[@"page_digest"] isEqual:@""]);
     NSDictionary *front = @{@"AXRole":@"AXWindow", @"AXSubrole":@"AXStandardWindow",
         @"AXPosition":at, @"AXSize":extent, @"AXTitle":@"Wrong window"};
     NSDictionary *picked = @{@"AXRole":@"AXWindow", @"AXSubrole":@"AXStandardWindow",

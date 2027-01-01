@@ -184,6 +184,7 @@ struct Tree {
     document: Option<Rect>,
     x_page: XPage,
     page_digest: String,
+    document_text: Vec<usize>,
     values: Vec<String>,
     blank_textedit: bool,
     targets: Vec<Target>,
@@ -803,6 +804,7 @@ impl Native {
         let mut mark = ax.mark();
         frame.document = ax.document;
         frame.page_digest = ax.page_digest;
+        frame.document_text = ax.document_text;
         frame.x_page = ax.x_page;
         frame.targets = ax.targets;
         frame.scene_signals = ax.scene_signals;
@@ -851,6 +853,7 @@ impl Native {
                 mark = retry.mark();
                 frame.document = retry.document;
                 frame.page_digest = retry.page_digest;
+                frame.document_text = retry.document_text;
                 frame.x_page = retry.x_page;
                 frame.targets = retry.targets;
                 frame.scene_signals = retry.scene_signals;

@@ -1534,7 +1534,14 @@ async fn scroll_to_find_needs_direct_consent_and_drive_mode() {
 
 #[tokio::test]
 async fn scroll_to_find_treats_action_words_as_literal_labels() {
-    for label in ["Click here", "Tap to Pay", "Press"] {
+    for (direction, label) in [
+        ("down", "Click here"),
+        ("down", "Tap to Pay"),
+        ("down", "Press"),
+        ("down", "View totals"),
+        ("up", "Subtotal"),
+        ("up", "Read total"),
+    ] {
         let driver = ControlledDriver::new(
             "macos",
             Frame {
@@ -1548,11 +1555,12 @@ async fn scroll_to_find_treats_action_words_as_literal_labels() {
         let result = rt
             .run(
                 "literal".into(),
-                format!("Scroll down to find the {label} button"),
+                format!("Scroll {direction} to find the {label} button"),
                 Origin::Local,
             )
             .await
             .unwrap();
+        assert_eq!(result["route"], "guide.seek");
         assert_eq!(result["verified"], true);
         assert!(driver.actions().is_empty());
         assert_eq!(brain.call_count(), 0);

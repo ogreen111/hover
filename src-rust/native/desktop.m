@@ -2109,6 +2109,8 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
         NSString *xURL = @"";
         NSString *pageDigest = @"";
         NSUInteger documentDepth = 0;
+        BOOL inDocument = NO;
+        NSMutableArray *documentText = [NSMutableArray new];
         NSMutableArray *links = [NSMutableArray new], *pageText = [NSMutableArray new];
         NSMutableArray *postEngagement = [NSMutableArray new];
         NSUInteger engagementBudget = 0;
@@ -2122,6 +2124,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
         while (stack.count > 0 && ++count <= 4000 && CFAbsoluteTimeGetCurrent() - start < .7) {
             id obj = stack.lastObject;
             [stack removeLastObject];
+            if (stack.count < documentDepth) inDocument = NO;
             NSNumber *parent = parents.lastObject;
             [parents removeLastObject];
             NSArray *v = icons ? readTogether((__bridge AXUIElementRef)obj, attributeNames())
@@ -2182,6 +2185,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
             if (!document && [role isEqualToString:@"AXWebArea"] && visible) {
                 document = box(r);
                 documentDepth = stack.count;
+                inDocument = YES;
                 if ([href hasPrefix:@"https://x.com/i/grok"] ||
                     ([href hasPrefix:@"https://x.com/"] && [href containsString:@"/status/"]))
                     xURL = href;
@@ -2268,6 +2272,10 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
                     @"editable" : @(editable)
                 }];
             } else if (label.length && spans.count < 2400) {
+                // Index actual static values under the web area, never descriptions or toolbar labels.
+                if (inDocument && visible && [role isEqual:@"AXStaticText"] &&
+                    [label isEqual:valText] && [v[4] isKindOfClass:NSString.class] && [v[4] isEqual:label])
+                    [documentText addObject:@(spans.count)];
                 [spans addObject:@{@"text" : label, @"rect" : box(r)}];
             }
             if ([v[8] isKindOfClass:NSArray.class] && ![skipChildren containsObject:role]) {
@@ -2301,6 +2309,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
             @"icon_evidence" : evidence,
             @"document" : document ?: NSNull.null,
             @"page_digest" : pageDigest,
+            @"document_text" : documentText,
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
                         @"post_engagement":postEngagement},
             @"spans" : spans,

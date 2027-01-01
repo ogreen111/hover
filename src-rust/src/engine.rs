@@ -535,6 +535,7 @@ struct Run<'a> {
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
     typed_console: bool,
+    local_total: bool,
     pause_after_click: bool,
     resume_source: Option<WindowInfo>,
     skipped_app: Option<&'static str>,
@@ -3166,6 +3167,7 @@ impl Runtime {
             finish: None,
             typed_local: false,
             typed_console: false,
+            local_total: false,
             pause_after_click: false,
             resume_source: None,
             skipped_app: None,
@@ -3296,6 +3298,13 @@ impl Runtime {
             && origin == Origin::Local
             && call_chat.is_none()
             && (entry == Entry::Standard || reviewed);
+        #[cfg(target_os = "macos")]
+        let typed_total = page::total_request(&goal);
+        #[cfg(target_os = "macos")]
+        if typed_total.is_some() {
+            ensure!(console && !reviewed && typed_total == Some(true),
+                "Type “Scroll down and tell me the total” as a separate request in Hover.");
+        }
         let interrupted = self.interrupted.lock().unwrap().take();
         let stalled = self.stalled.lock().unwrap().take();
         if let (None, Some(request)) = (direct, tasks::navigate::recovery_request(&goal)) {
@@ -3764,6 +3773,11 @@ impl Runtime {
             Some(workflow::Command::Use { request, .. }) => *request,
             _ => request,
         };
+        #[cfg(target_os = "macos")]
+        if typed_total.is_some() || page::total_request(goal).is_some() {
+            ensure!(typed_total == Some(true) && typed == goal && matches!(page_request, Some(page::Turn::Total)),
+                "Ask for the total directly in Hover.");
+        }
         if direct.is_none() && stop_request(goal) {
             if origin == Origin::Mcp {
                 self.stop();
@@ -3901,6 +3915,10 @@ impl Runtime {
             emergency,
         )?;
         let ticket = job.ticket;
+        #[cfg(target_os = "macos")]
+        {
+            job.local_total = typed_total == Some(true);
+        }
         job.typed_local = origin == Origin::Local
             && !local_voice
             && call_chat.is_none()
@@ -4289,7 +4307,7 @@ impl Runtime {
             chat.paused_site = job.paused_site.take();
             chat.incomplete_sequence = job.sequence_started
                 && !output.as_ref().is_ok_and(|value| value["verified"] == true);
-            chat.last_goal = (!chat.incomplete_sequence
+            chat.last_goal = (!job.local_total && !chat.incomplete_sequence
                 && !resume_apps
                 && brief_request.is_none()
                 && !matches!(direct, Some(DirectTool::Forecast | DirectTool::Task)))
@@ -4330,7 +4348,7 @@ impl Runtime {
                 } else {
                     resumed_goal.as_deref().unwrap_or(goal)
                 };
-                if transfer.is_none()
+                if !job.local_total && transfer.is_none()
                     && brief_request.is_none()
                     && !resume_apps
                     && !matches!(direct, Some(DirectTool::Task))
@@ -4397,6 +4415,10 @@ impl Runtime {
                 }
                 Err(e) => e.to_string(),
             };
+            // Keep the response metadata but never persist local total requests or replies.
+            if job.local_total {
+                return output;
+            }
             let saved = if output.as_ref().is_ok_and(|v| v["mode"] == "x") {
                 k.redactor.research_display(&text)
             } else {
@@ -4671,7 +4693,9 @@ impl Run<'_> {
         if matches!(phase, "changed" | "unverified" | "dispatched") {
             self.workflow_uncertain = true;
         }
-        self.engine.store.log(&entry)?;
+        if !self.local_total {
+            self.engine.store.log(&entry)?;
+        }
         self.engine.event("step", json!(entry));
         Ok(())
     }
