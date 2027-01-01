@@ -82,7 +82,7 @@ const SPEAK: &str = concat!(
     "For 'Watch this window until the Ready button or the Retry link appears', send both options in one run_desktop_task call, alone. Preserve the order, area and duration. Report which appeared without clicking. To redirect, pass 'Watch for the Done button or the Help link instead' unchanged. ",
     "For 'Click [button] in this window and expect [control]', forward the exact single request once as the only run_desktop_task call. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
-    "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
+    "After 'Two controls match', pass the caller's short type or position choice, including exclusions like 'not the link', verbatim as the only run_desktop_task call. After a verified pick, forward 'No, the other one' once if explicitly requested. Only point. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
     "Use the available tools to carry out requests. For a desktop task or follow-up, call run_desktop_task with the speaker's goal, constraints and references in their own words. Pass references to earlier actions verbatim. ",
     "If speech sounds like 'read screen' (for example 'greet screen', 'reed screen', or 'read the screen'), call inspect_screen rather than run_desktop_task. ",
@@ -1707,6 +1707,10 @@ mod tests {
     }
 
     fn navigation_targets<const N: usize>(targets: [(&str, &str); N]) -> Lab {
+        navigation_frame(targets, |_| {})
+    }
+
+    fn navigation_frame<const N: usize>(targets: [(&str, &str); N], edit: impl FnOnce(&mut crate::model::Frame)) -> Lab {
         use crate::model::{Frame, Mode, Rect, Target, WindowInfo};
         use crate::voice::tests::desktop_fixture::Tabs;
         let mut frame = Frame {
@@ -1740,6 +1744,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
+        edit(&mut frame);
         frame.index().unwrap();
         let tabs = Arc::new(Tabs {
             frame: Some(frame),
@@ -2542,6 +2547,106 @@ mod tests {
             assert!(result["error"].is_string(), "{goal}: {result}");
             assert_ne!(result["located"], true, "{goal}: {result}");
             assert_ne!(result["verified"], true, "{goal}: {result}");
+        }
+
+        #[tokio::test]
+        async fn phase207_find_corrects_once_on_the_original_pair() {
+            for (goal, first, other) in [
+                ("Okay, the link", "top right", "top left"),
+                ("Yes, the left one", "top left", "top right"),
+                ("Um, the button", "top left", "top right"),
+                ("No, the one on the left", "top left", "top right"),
+                ("not the link", "top left", "top right"),
+                ("the left button", "top left", "top right"),
+                ("the link on the right", "top right", "top left"),
+                ("the right one", "top right", "top left"),
+            ] {
+                let lab = pending().await;
+                let pick = Box::pin(desktop(&lab, "pick", goal)).await;
+                assert_eq!(pick["area"], first, "{goal}: {pick}");
+                let corrected = Box::pin(desktop(&lab, "correct", "No. The other one.")).await;
+                assert_eq!(corrected["area"], other, "{corrected}");
+                assert_eq!(corrected["verified"], true);
+                assert_eq!(corrected["hops"], 0);
+                Box::pin(refused(&lab, "No, the other one")).await;
+                assert!(no_input(lab.tabs.as_ref().unwrap(), "observed"));
+            }
+        }
+
+        #[tokio::test]
+        async fn phase207_find_rejects_ambiguous_or_compound_replies() {
+            for goal in ["No, the other one", "the link on the left", "the first button",
+                "not the link and click it", "the left or right one", "No, the left one and type hello"] {
+                let lab = pending().await;
+                Box::pin(refused(&lab, goal)).await;
+                let retry = Box::pin(desktop(&lab, "later", "the link")).await;
+                assert!(retry["error"].is_string(), "{goal}: {retry}");
+                assert!(no_input(lab.tabs.as_ref().unwrap(), "withheld"));
+            }
+        }
+
+        #[tokio::test]
+        async fn phase207_find_correction_requires_live_uninterrupted_pair() {
+            for case in ["stop", "reset", "tool", "moved", "protected", "window", "context", "bare", "compound"] {
+                let mut lab = pending().await;
+                assert_eq!(Box::pin(desktop(&lab, "pick", "the link")).await["area"], "top right");
+                match case {
+                    "stop" => lab.rt.stop(),
+                    "reset" => *phase57_chat(&lab).lock().unwrap() = Chat::default(),
+                    "tool" => { Box::pin(reply(&lab, "recall", "recall_memory", json!({"query":"codename"}))).await; }
+                    "moved" | "protected" | "window" | "context" => {
+                        let other = navigation_frame([("Preview", "AXButton"), ("Preview", "AXLink")], |f| {
+                            match case {
+                                "moved" => f.targets[0].rect.x += 12.,
+                                "protected" => f.targets[0].protected = true,
+                                "window" => f.window.id += 1,
+                                _ => f.targets[1].context = "Different row".into(),
+                            }
+                        });
+                        Arc::get_mut(&mut lab.rt).unwrap().device = other.rt.device.clone();
+                        lab.tabs = other.tabs;
+                    }
+                    "bare" => { assert!(Box::pin(desktop(&lab, "bare", "the other one")).await["error"].is_string()); }
+                    _ => { assert!(Box::pin(desktop(&lab, "extra", "No, the other one and click it")).await["error"].is_string()); }
+                }
+                Box::pin(refused(&lab, "No, the other one")).await;
+                assert!(no_input(lab.tabs.as_ref().unwrap(), "withheld"));
+            }
+        }
+
+        #[tokio::test]
+        async fn phase207_scheduled_find_correction_only_points() {
+            let mut lab = pending().await;
+            for (id, goal, area) in [
+                ("pick", "not the button", "top right"),
+                ("correct", "No, the other one", "top left"),
+            ] {
+                let call = json!({"id":id,"name":"run_desktop_task","args":{"goal":goal}});
+                lab.owner.schedule(lab.rt.clone(), &lab.id, &[call]).unwrap();
+                let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+                let result = &batch["toolResponse"]["functionResponses"][0]["response"];
+                assert_eq!(result["area"], area, "{batch}");
+                assert_eq!(result["hops"], 0);
+                assert!(lab.rt.card().is_none());
+            }
+            assert!(no_input(lab.tabs.as_ref().unwrap(), "observed"));
+        }
+
+        #[tokio::test]
+        async fn phase207_mixed_correction_consumes_the_offer_without_input() {
+            let mut lab = pending().await;
+            assert_eq!(Box::pin(desktop(&lab, "pick", "the link")).await["area"], "top right");
+            let calls = [
+                json!({"id":"other","name":"run_desktop_task","args":{"goal":"No, the other one"}}),
+                json!({"id":"extra","name":"run_desktop_task","args":{"goal":"Click Preview"}}),
+            ];
+            lab.owner.schedule(lab.rt.clone(), &lab.id, &calls).unwrap();
+            let batch = timeout(Duration::from_secs(3), lab.replies.recv()).await.unwrap().unwrap();
+            for response in batch["toolResponse"]["functionResponses"].as_array().unwrap() {
+                assert!(response["response"]["error"].is_string(), "{batch}");
+            }
+            Box::pin(refused(&lab, "No, the other one")).await;
+            assert!(no_input(lab.tabs.as_ref().unwrap(), "withheld"));
         }
 
         #[tokio::test]

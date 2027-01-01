@@ -49,7 +49,7 @@ pub(crate) fn instructions(native: bool) -> String {
     "For 'Click [button] in this window and expect [control]', keep an optional “, then find [final control]” suffix intact. Forward the exact request once as the only run_desktop_task call. The final control is for pointing only. Wait for on-screen approval and verification. Never approve, split, chain or repeat a click. ",
     "For 'Find the Search button in Notes, then find the Downloads link in Safari', forward both lookups unchanged as one standalone run_desktop_task call. Require a named button or link in each of two different apps. Never split, repeat, approve openings or click. When both locations are returned, report them in order. ",
     "For 'Open [app] and find [control] in this window', forward the exact request alone to run_desktop_task. Opening the app requires on-screen approval. Never approve, split or repeat the request. ",
-    "After 'Two controls match', pass the caller's short choice (the link, the button, the left one, the right one, the top one or the bottom one) verbatim as the only run_desktop_task call. Never choose for them. ",
+    "After 'Two controls match', pass the caller's short type or position choice, including exclusions like 'not the link', verbatim as the only run_desktop_task call. After a verified pick, forward 'No, the other one' once if explicitly requested. Only point. Never choose for them. ",
     "For 'Find ... in this window' or 'Navigate in this window to ...', forward the full request once to run_desktop_task as the only call. Preserve 'as a button' or 'as a link' and any position verbatim. These requests only point. Never add via steps or follow them with a click. During a watch or navigation review, forward 'change the target to Preview' or 'find Preview instead' verbatim as the only tool call. A correction never approves a click. Wait for the verified result. ",
         "Act on requests using the available tools as needed. Use run_desktop_task for desktop actions and follow-ups, including opening apps, browsing and shopping. ",
         "Pass start a briefing, briefing status and cancel my briefing verbatim to run_desktop_task. ",
@@ -1133,7 +1133,8 @@ impl Voice {
         if name != "run_desktop_task"
             || !args["goal"]
                 .as_str()
-                .is_some_and(crate::engine::is_voice_locator)
+                .is_some_and(|goal| crate::engine::is_voice_locator(goal)
+                    || permit.chat.lock().unwrap().is_find_answer(goal))
         {
             permit.chat.lock().unwrap().clear_find_choice();
         }
@@ -1254,13 +1255,13 @@ impl Voice {
         stopped_response: bool,
         at_start: Option<&Steering>,
     ) -> Result<()> {
-        let sender = self
+        let (sender, chat) = self
             .call
             .lock()
             .unwrap()
             .as_ref()
             .filter(|v| v.id == id)
-            .and_then(|s| s.send.clone())
+            .and_then(|s| Some((s.send.clone()?, s.chat.clone())))
             .context("Call closed")?;
         let stops = calls
             .iter()
@@ -1294,6 +1295,7 @@ impl Voice {
                     && call["args"]["goal"].as_str().is_some_and(|goal| {
                         let mut words = crate::utterance::core(goal).split_whitespace();
                         crate::engine::is_voice_locator(goal)
+                            || chat.lock().unwrap().is_find_answer(goal)
                             || words.clone().take(3).map(str::to_ascii_lowercase).eq(["help", "me", "find"])
                             || (words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("watch"))
                                 && words.clone().any(|w| w.eq_ignore_ascii_case("or")))
@@ -1310,6 +1312,11 @@ impl Voice {
                 let permit = (name != STOP)
                     .then(|| self.permit(id, call_id, name).ok())
                     .flatten();
+                if mixed_navigation {
+                    if let Some(permit) = &permit {
+                        permit.chat.lock().unwrap().clear_find_choice();
+                    }
+                }
                 let permit = if stops
                     || stopped_response
                     || ambiguous
@@ -2572,34 +2579,34 @@ mod tests {
             .unwrap()
             .iter()
             .all(|turn| turn["goal"] != goal));
-        *tabs.ids.lock().unwrap() = vec![1, 2];
-        tabs.background.store(true, Ordering::Relaxed);
-        tabs.widget_on_browser.store(false, Ordering::Relaxed);
-        let deferred = run(
-            &next,
-            "other-open",
-            "Open the first one unpinned post in a new tab.",
-        )
-        .await
-        .unwrap();
-        assert_eq!(deferred["clarification"], true);
-        assert_eq!(*tabs.ids.lock().unwrap(), [1, 2]);
-        assert_eq!(
-            run(
+        for (open_id, correction_id, answer, close_id) in [
+            ("other-open", "display-correction", "It's on the other screen display.", "close-other"),
+            ("open-bare", "bare", "the other one", "close-bare"),
+            ("open-no", "no", "No, the other one", "close-no"),
+        ] {
+            *tabs.ids.lock().unwrap() = vec![1, 2];
+            tabs.background.store(true, Ordering::Relaxed);
+            tabs.widget_on_browser.store(false, Ordering::Relaxed);
+            let deferred = run(
                 &next,
-                "display-correction",
-                "It's on the other screen display."
+                open_id,
+                "Open the first one unpinned post in a new tab.",
             )
             .await
-            .unwrap()["opened"],
-            1
-        );
-        assert_eq!(*tabs.ids.lock().unwrap(), [1, 2, 3]);
-        assert_eq!(
-            run(&next, "close-other", "Close them.").await.unwrap()["closed"],
-            1
-        );
-        assert_eq!(*tabs.ids.lock().unwrap(), [1, 2]);
+            .unwrap();
+            assert_eq!(deferred["clarification"], true);
+            assert_eq!(*tabs.ids.lock().unwrap(), [1, 2]);
+            assert_eq!(
+                run(&next, correction_id, answer).await.unwrap()["opened"],
+                1
+            );
+            assert_eq!(*tabs.ids.lock().unwrap(), [1, 2, 3]);
+            assert_eq!(
+                run(&next, close_id, "Close them.").await.unwrap()["closed"],
+                1
+            );
+            assert_eq!(*tabs.ids.lock().unwrap(), [1, 2]);
+        }
         #[cfg(all(target_os = "macos", feature = "desktop"))]
         {
             tabs.background.store(true, Ordering::Relaxed);

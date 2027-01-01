@@ -200,7 +200,7 @@ fn voice_app_pair(routes: &[Route]) -> bool {
 }
 
 pub(crate) fn is_voice_locator(goal: &str) -> bool {
-    choice(goal).is_some()
+    bare_choice(goal)
         || matches!(parse(goal), Some(Task::Navigate(routes))
         if matches!(routes.as_slice(), [route] if route.voice_locator()) || voice_app_pair(&routes))
 }
@@ -974,7 +974,7 @@ fn single(text: &str) -> Option<Task> {
     }]))
 }
 
-// One spoken follow-up can refine a point, never authorize an action.
+// One clarification and one explicit correction can only point.
 pub(in crate::engine) struct FindChoice {
     route: Route,
     proof: Box<FindProof>,
@@ -984,41 +984,89 @@ struct FindProof {
     at: Instant,
     stops: tokio::sync::watch::Receiver<()>,
     pin: Pin,
-    pair: [(Rect, String); 2],
+    pair: [(String, String); 2],
+    selected: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
 enum Choice {
     Unclear,
-    Type(&'static str),
-    Left,
-    Right,
-    Top,
-    Bottom,
+    Other,
+    Reference { role: Option<&'static str>, side: Option<&'static str>, exclude: bool },
+}
+
+// Only the original bare answers are reserved outside Find. In particular,
+// “the other one” can answer a pending browser display question.
+fn bare_choice(goal: &str) -> bool {
+    let core = crate::utterance::core(goal).to_ascii_lowercase();
+    matches!(core.as_str(),
+        "the link" | "the button" | "the left" | "left one" | "the left one"
+        | "on the left" | "the one on the left" | "the right" | "right one"
+        | "the right one" | "on the right" | "the one on the right"
+        | "the top" | "top one" | "the top one" | "the one on top"
+        | "the bottom" | "bottom one" | "the bottom one" | "the one on the bottom"
+    ) || matches!(core.strip_prefix("the ").unwrap_or(&core).split_once(' '),
+        Some(("first" | "second", "one" | "button" | "link")))
+}
+
+impl crate::engine::Chat {
+    pub(crate) fn is_find_answer(&self, goal: &str) -> bool {
+        self.find_choice.is_some() && choice(goal).is_some()
+    }
 }
 
 fn choice(goal: &str) -> Option<Choice> {
-    Some(match crate::utterance::core(goal).to_lowercase().as_str() {
-        "the link" => Choice::Type("link"),
-        "the button" => Choice::Type("button"),
-        "the left" | "left one" | "the left one" | "on the left" | "the one on the left" => {
-            Choice::Left
+    let words = goal.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let text = crate::utterance::core(&words);
+    // The general command wrapper also strips cancellation. Never treat it as assent.
+    if words.contains("never mind") || words.contains("nevermind") {
+        return None;
+    }
+    // Do not reserve standalone conversational words like “right”.
+    if !text.contains(' ') { return None; }
+    let correction = text.strip_prefix("no, ")
+        .or_else(|| text.strip_prefix("no. "))
+        .or_else(|| text.strip_prefix("no "));
+    let text = correction.unwrap_or(text);
+    if matches!(text, "the other one" | "the other") {
+        return Some(if correction.is_some() { Choice::Other } else { Choice::Unclear });
+    }
+    let exclude = text.starts_with("not ");
+    let text = text.strip_prefix("not ").unwrap_or(text);
+    let text = text.strip_prefix("the ").unwrap_or(text);
+    if let Some((prefix, _)) = text.split_once(" and ").or_else(|| text.split_once(" or ")) {
+        if matches!(prefix.split_whitespace().next(), Some("link" | "button" | "one" | "left" | "right" | "top" | "bottom" | "other")) {
+            return Some(Choice::Unclear);
         }
-        "the right" | "right one" | "the right one" | "on the right" | "the one on the right" => {
-            Choice::Right
-        }
-        "the top" | "top one" | "the top one" | "the one on top" => Choice::Top,
-        "the bottom" | "bottom one" | "the bottom one" | "the one on the bottom" => Choice::Bottom,
-        // Never interpret an ordinal as screen order or a new instruction.
-        text if matches!(
-            text.strip_prefix("the ").unwrap_or(text).split_once(' '),
-            Some(("first" | "second", "one" | "link" | "button"))
-        ) =>
-        {
-            Choice::Unclear
+    }
+    let tokens = text.split_whitespace().collect::<Vec<_>>();
+    let (role, position) = match tokens.as_slice() {
+        ["first" | "second", "one" | "link" | "button"] => return Some(Choice::Unclear),
+        ["button"] => (Some("button"), None),
+        ["link"] => (Some("link"), None),
+        [side, "button"] => (Some("button"), Some(*side)),
+        [side, "link"] => (Some("link"), Some(*side)),
+        [side] | [side, "one"] | ["on", side] | ["on", "the", side] => (None, Some(*side)),
+        [kind, "on", side] | [kind, "on", "the", side] => {
+            let role = match *kind {
+                "one" => None,
+                "link" => Some("link"),
+                "button" => Some("button"),
+                _ => return None,
+            };
+            (role, Some(*side))
         }
         _ => return None,
-    })
+    };
+    let side = match position {
+        None => None,
+        Some("left") => Some("left"),
+        Some("right") => Some("right"),
+        Some("top") => Some("top"),
+        Some("bottom") => Some("bottom"),
+        _ => return None,
+    };
+    Some(Choice::Reference { role, side, exclude })
 }
 
 const EXPIRED: &str = "Repeat Find in this window with a control type or position.";
@@ -1027,11 +1075,15 @@ pub(in crate::engine) fn resolve_find(
     goal: &str,
     pending: Option<FindChoice>,
 ) -> Result<Option<Task>> {
+    let Some(FindChoice { mut route, proof }) = pending else {
+        ensure!(!bare_choice(goal), EXPIRED);
+        return Ok(None);
+    };
     let Some(pick) = choice(goal) else {
         return Ok(None);
     };
-    let FindChoice { mut route, proof } = pending.context(EXPIRED)?;
-    ensure!(!matches!(pick, Choice::Unclear) && proof.live(), EXPIRED);
+    ensure!(!matches!(pick, Choice::Unclear) && proof.live()
+        && matches!(pick, Choice::Other) == proof.selected.is_some(), EXPIRED);
     route.follow_up = Some((proof, pick));
     Ok(Some(Task::Navigate(vec![route])))
 }
@@ -1040,18 +1092,39 @@ impl FindProof {
     fn live(&self) -> bool {
         self.at.elapsed() < Duration::from_secs(60) && !self.stops.has_changed().unwrap_or(true)
     }
+
+    fn check_frame(&self, frame: &Frame) -> Result<()> {
+        check(frame, &self.pin)?;
+        ensure!(self.live() && self.pair.iter().all(|(id, digest)| {
+            frame.find(id).is_some_and(|t| signature(t) == *digest)
+        }), EXPIRED);
+        Ok(())
+    }
 }
 
 impl Choice {
-    fn selects(self, target: &Target, other: &Target) -> bool {
-        let (a, b) = (target.rect, other.rect);
-        match self {
-            Self::Unclear => false,
-            Self::Type(role) => has_role(target, role) && !has_role(other, role),
-            Self::Left => a.x + a.w <= b.x,
-            Self::Right => b.x + b.w <= a.x,
-            Self::Top => a.y + a.h <= b.y,
-            Self::Bottom => b.y + b.h <= a.y,
+    fn select(self, pair: [&Target; 2], selected: Option<usize>) -> Option<usize> {
+        let Self::Reference { role, side, exclude } = self else {
+            return match self {
+                Self::Other => selected.map(|i| 1 - i),
+                _ => None,
+            };
+        };
+        let matches = |i: usize| {
+            let (a, b) = (pair[i].rect, pair[1 - i].rect);
+            role.is_none_or(|r| has_role(pair[i], r)) && match side {
+                None => true,
+                Some("left") => a.x + a.w <= b.x,
+                Some("right") => b.x + b.w <= a.x,
+                Some("top") => a.y + a.h <= b.y,
+                Some("bottom") => b.y + b.h <= a.y,
+                _ => false,
+            }
+        };
+        match (matches(0), matches(1)) {
+            (true, false) => Some(usize::from(exclude)),
+            (false, true) => Some(usize::from(!exclude)),
+            _ => None,
         }
     }
 }
@@ -2888,6 +2961,9 @@ impl Run<'_> {
                 "Screen access disabled."
             );
             check(&f, &pin)?;
+            if let Some((proof, _)) = &route.follow_up {
+                proof.check_frame(&f)?;
+            }
             let mut stable = false;
             let mut manual_pair = manual_before.as_ref().and_then(|_| manual_observation(&f));
             // Only the destination can finish early. A partially loaded list of
@@ -2949,6 +3025,9 @@ impl Run<'_> {
                         destination_only = true;
                     }
                     check(&fresh, &pin)?;
+                    if let Some((proof, _)) = &route.follow_up {
+                        proof.check_frame(&fresh)?;
+                    }
                     if manual_pair.is_some() && manual_pair != manual_observation(&fresh) {
                         manual_pair = None;
                     }
@@ -3081,20 +3160,13 @@ impl Run<'_> {
                 &[a, b] if visible(&f, a) && visible(&f, b) => Some([a, b]),
                 _ => None,
             };
-            if let Some((proof, pick)) = &route.follow_up {
-                let [a, b] = pair.context(EXPIRED)?;
-                check(&f, &proof.pin)?;
-                ensure!(
-                    proof.live() && proof.pair == [a, b].map(|t| (t.rect, t.role.clone())),
-                    EXPIRED
-                );
-                matches = if pick.selects(a, b) {
-                    vec![a]
-                } else if pick.selects(b, a) {
-                    vec![b]
-                } else {
-                    bail!(EXPIRED)
-                };
+            if let Some((proof, pick)) = &mut route.follow_up {
+                let pair = pair.context(EXPIRED)?;
+                ensure!(proof.live() && proof.pair.each_ref().map(|(id, _)| id) == pair.map(|t| &t.id)
+                    && self.engine.lock.live(self.ticket), EXPIRED);
+                let index = pick.select(pair, proof.selected).context(EXPIRED)?;
+                proof.selected = Some(index);
+                matches = vec![pair[index]];
             } else if self.origin == Origin::Voice
                 && route.verb == Verb::Find
                 && !redirected
@@ -3102,21 +3174,20 @@ impl Run<'_> {
             {
                 if let (Some(chat), Some([a, b])) = (self.chat, pair) {
                     ensure!(
-                        [
-                            Choice::Left,
-                            Choice::Top,
-                            Choice::Type("link"),
-                            Choice::Type("button")
-                        ]
-                        .iter()
-                        .any(|pick| pick.selects(a, b) || pick.selects(b, a)),
+                        has_role(a, "link") != has_role(b, "link")
+                            || has_role(a, "button") != has_role(b, "button")
+                            || ["left", "top"].into_iter().any(|side| {
+                                Choice::Reference { role: None, side: Some(side), exclude: false }
+                                    .select([a, b], None).is_some()
+                            }),
                         "The two controls cannot be distinguished safely."
                     );
                     let proof = Box::new(FindProof {
                         at: Instant::now(),
                         stops: self.engine.stop_events.subscribe(),
                         pin,
-                        pair: [a, b].map(|t| (t.rect, t.role.clone())),
+                        pair: [a, b].map(|t| (t.id.clone(), signature(t))),
+                        selected: None,
                     });
                     ensure!(self.engine.lock.live(self.ticket), "Stopped");
                     // A clarification rechecks the pinned window and can never reopen the app.
@@ -3157,7 +3228,7 @@ impl Run<'_> {
                         "Destination located",
                     );
                 }
-                return Ok(Outcome::Located {
+                let outcome = Outcome::Located {
                     area,
                     redirected,
                     proof: (route.recheck && !redirected && checkable(&f)
@@ -3166,7 +3237,14 @@ impl Run<'_> {
                     manual,
                     manual_note,
                     skipped_first: false,
-                });
+                };
+                // Retain the original deadline and Stop subscription, never the
+                // correction itself. Any intervening turn consumes this choice.
+                if let Some((proof, Choice::Reference { .. })) = route.follow_up.take() {
+                    ensure!(proof.live() && self.engine.lock.live(self.ticket), EXPIRED);
+                    self.chat.context(EXPIRED)?.lock().unwrap().find_choice = Some(FindChoice { route, proof });
+                }
+                return Ok(outcome);
             }
             if route.natural_across {
                 let mut message = String::from("No matching visible control. Nothing clicked.");
@@ -3479,14 +3557,17 @@ impl Run<'_> {
 #[test]
 fn phase62_expired_choice_is_rejected_before_observation() {
     let (_stop, stops) = tokio::sync::watch::channel(());
-    let Some(Task::Navigate(mut routes)) = parse("Find Preview in this window") else {
-        panic!("missing Find route");
+    let parse_find_test_route = || {
+        let Some(Task::Navigate(mut routes)) = parse("Find Preview in this window") else {
+            panic!("missing Find route");
+        };
+        routes.pop().unwrap()
     };
-    let pending = FindChoice {
-        route: routes.pop().unwrap(),
+    let pending = |selected| FindChoice {
+        route: parse_find_test_route(),
         proof: Box::new(FindProof {
             at: Instant::now() - Duration::from_secs(60),
-            stops,
+            stops: stops.clone(),
             pin: Pin {
                 window: WindowInfo::default(),
                 document: None,
@@ -3495,10 +3576,23 @@ fn phase62_expired_choice_is_rejected_before_observation() {
                 url: String::new(),
             },
             pair: Default::default(),
+            selected,
         }),
     };
-    assert!(resolve_find("the button", Some(pending)).is_err());
+    assert!(resolve_find("the button", Some(pending(None))).is_err());
+    assert!(resolve_find("No, the other one", Some(pending(Some(1)))).is_err());
     assert!(!is_voice_locator("the link instead"));
+    for goal in ["the other one", "No, the other one", "not the link", "the left button"] {
+        assert!(resolve_find(goal, None).unwrap().is_none(), "{goal}");
+        assert!(!is_voice_locator(goal), "{goal}");
+    }
+    for goal in ["Okay, the link", "Yes, the left one", "the first button"] {
+        assert!(resolve_find(goal, None).is_err(), "{goal}");
+    }
+    for goal in ["Stop, the link", "never mind, the left one", "Okay, nevermind, the link",
+                 "don't pick the button", "not not the link"] {
+        assert!(choice(goal).is_none(), "{goal}");
+    }
 }
 
 #[test]
