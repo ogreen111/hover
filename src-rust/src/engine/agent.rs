@@ -844,6 +844,7 @@ fn may_defer_visible_change(before: &Frame, action: &Action) -> bool {
     )
 }
 
+const APP_CHANGED: &str = "Focus changed. I stopped before working in a different app.";
 const MOVED: &str = "The target moved or the screen changed. I discarded the action.";
 
 /// Explain an already rejected approval. Never use this comparison to permit
@@ -1960,6 +1961,7 @@ impl Run<'_> {
         let mut remaining = requested.as_deref();
         let mut launches = HashSet::new();
         let mut expected = None;
+        let mut expected_app = None;
         let mut waits = 0;
         let mut count = 0;
         let mut submissions = 0;
@@ -2069,6 +2071,12 @@ impl Run<'_> {
                         .await?,
                 )
             };
+            // A retry can keep the same numeric IDs but report a different app.
+            // Check before exposing the new observation to the planner.
+            if let Some(frame) = &observed {
+                let app = expected_app.get_or_insert_with(|| frame.window.app.clone());
+                ensure!(*app == frame.window.app, "{APP_CHANGED}");
+            }
             if let Some((pid, id, app)) = &self.correction_pin {
                 ensure!(
                     observed.as_ref().is_some_and(|f| f.window.pid == *pid
@@ -2605,6 +2613,7 @@ impl Run<'_> {
                         let mut view = self
                             .launched_view(pid, receipt.window, c.p.pixels || c.p.thumbnails)
                             .await?;
+                        ensure!(navigation::same_app(nav.target(), &view.window.app), "{APP_CHANGED}");
                         if !c.p.pixels && !c.p.thumbnails {
                             if let Some(label) = click_directive(goal, count + 1) {
                                 let step = Step::new(format!("Click {label}"));
@@ -2616,6 +2625,7 @@ impl Run<'_> {
                     } else {
                         expected = Some((pid, receipt.window));
                     }
+                    expected_app = None; // Explicit navigation starts a new window binding.
                     launched_app = matches!(nav.destination, navigation::Destination::App(_));
                     last_verified = receipt.value["verified"] == true;
                     count += 1;
@@ -3437,6 +3447,7 @@ impl Run<'_> {
                 deadline,
                 direct_gesture,
                 |latest| {
+                    ensure!(latest.window.app == f.window.app, "{APP_CHANGED}");
                     if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some()
                     {
                         ensure!(
@@ -3903,6 +3914,7 @@ impl Run<'_> {
                 self.engine.observe(false).await?
             };
             let after = self.checked_view(frame, true)?;
+            ensure!(after.window.app == before.window.app, "{APP_CHANGED}");
             let opened = self.opened_window(&before.window, &after.window);
             ensure!(
                 opened

@@ -16,6 +16,7 @@ struct Device {
     feedback_script: Vec<&'static str>,
     feedback_calls: Mutex<Vec<(WindowInfo, FeedbackRead, usize)>>,
     feedback_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    app_reads: Mutex<VecDeque<&'static str>>,
     planner_labels: Vec<&'static str>,
     planner_peer: Option<&'static str>,
     keep_first_control: bool,
@@ -535,6 +536,17 @@ impl DesktopDriver for Device {
                 other.label = peer.into();
                 other.rect.x += 200.;
                 f.targets.push(other);
+            }
+        }
+        if let Some(app) = self.app_reads.lock().unwrap().pop_front() {
+            if app == "loading" {
+                f.targets.clear();
+                f.spans.push(Span { text: "Loading".into(), ..Default::default() });
+            } else {
+                f.window.app = app.into();
+                if let Some(target) = f.targets.first_mut() {
+                    target.rect.x += 240.;
+                }
             }
         }
         if self.keep_first_control && self.window.writes.load(SeqCst) == 1 {
@@ -3916,6 +3928,107 @@ async fn history_survives_reopening_and_respects_clear_and_origin() {
     assert_eq!(saved.len(), 30);
     assert_eq!(saved[0]["id"], "q2");
     assert!(!saved[0]["goal"].as_str().unwrap().contains("example.com"));
+}
+
+async fn phase228_second_choice(apps: &[&'static str]) {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow { stale: true, role: Some("AXButton"), ..Default::default() },
+            planner_labels: vec!["Mosaic", "Swatches", "Palette"],
+            ..Default::default()
+        },
+        vec![click("Mosaic"), click("Swatches"), click("Swatches"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    lab.plan.pause_turn.store(2, SeqCst);
+    let task = lab.start("Please click Mosaic and click Swatches and report the result", Origin::Local);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while lab.plan.histories.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(lab.clicks(), 1);
+    assert!(lab.plan.histories.lock().unwrap()[1][0].contains("Control changed"));
+    // Same PID and window ID. Shift the button after planning, before dispatch.
+    lab.d.app_reads.lock().unwrap().extend(apps);
+    lab.plan.resume.notify_one();
+    let result = task.await.unwrap();
+    assert_eq!(lab.clicks(), 1, "{result:?}");
+    assert!(result.unwrap_err().to_string().contains("Focus changed"));
+    assert_eq!(lab.plan.histories.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn phase228_changed_app_before_dispatch_stops_before_replanning() {
+    phase228_second_choice(&["Calendar", "Calendar", "Calendar"]).await;
+}
+
+#[tokio::test]
+async fn phase228_changed_app_on_replan_stays_out_of_planner() {
+    phase228_second_choice(&["Notes", "Calendar", "Calendar"]).await;
+}
+
+#[tokio::test]
+async fn phase228_changed_app_after_click_never_reaches_planner() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow { stale: true, ..Default::default() },
+            app_reads: Mutex::new(["Notes", "Notes", "Calendar", "Calendar", "Calendar", "Calendar"].into()),
+            planner_labels: vec!["Mosaic", "Swatches", "Palette"],
+            ..Default::default()
+        },
+        vec![click("Mosaic"), click("Swatches"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab.run("Please click Mosaic and click Swatches and report the result").await;
+    assert_eq!(lab.clicks(), 1, "{result:?}");
+    assert_eq!(lab.screens(), [true], "{result:?}");
+    assert!(result.unwrap_err().to_string().contains("Focus changed"));
+}
+
+#[tokio::test]
+async fn phase228_loading_launch_keeps_the_launched_app() {
+    for (first, app) in [("loading", "Notes"), ("loading", "Calendar"), ("Calendar", "Calendar")] {
+        let lab = Scenario::new(
+            Device {
+                mac_launch: true,
+                app_reads: Mutex::new([first, app, app, app].into()),
+                ..Default::default()
+            },
+            vec![launch(), click("Refresh Metrics"), done()],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run("Please open Notes then click Refresh Metrics").await;
+        assert_eq!(lab.launches(), 1);
+        if app == "Notes" {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert_eq!(lab.clicks(), 1);
+        } else {
+            assert_eq!(lab.clicks(), 0);
+            assert_eq!(lab.screens(), [false]);
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase228_explicit_launch_rebinds_the_planner() {
+    let lab = Scenario::new(
+        Device {
+            app_reads: Mutex::new(["Calendar", "Calendar", "Notes", "Notes", "Notes"].into()),
+            ..Default::default()
+        },
+        vec![wait(150), launch(), click("Refresh Metrics"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab.run("Find the metrics legend in Notes").await.unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(lab.screens(), [true; 4]);
+    assert_eq!((lab.launches(), lab.clicks()), (1, 1));
 }
 
 const LATTICE_GOAL: &str = "Please click Lattice and click Prism and report the result";

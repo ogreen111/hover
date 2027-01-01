@@ -5171,6 +5171,7 @@ impl Run<'_> {
             ensure!(
                 window.pid != 0
                     && window.id != 0
+                    && frame.window.app == window.app
                     && frame.window.title == window.title
                     && !frame.controls_capped
                     && !frame.source.contains("(partial)")
