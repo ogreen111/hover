@@ -2311,6 +2311,7 @@ mod tests {
                 fault: &'static str,
                 reads: Mutex<Vec<tokio::time::Instant>>,
                 ambiguous: Option<&'static str>,
+                narrowed: Mutex<bool>,
                 launches: Mutex<Vec<String>>,
                 observed: Mutex<Vec<String>>,
                 dispatches: Mutex<usize>,
@@ -2386,7 +2387,9 @@ mod tests {
                             _ => (),
                         }
                     }
-                    if self.ambiguous == Some(frame.window.app.as_str()) {
+                    if *self.narrowed.lock().unwrap() {
+                        frame.targets[0].rect.y = 700.;
+                    } else if self.ambiguous == Some(frame.window.app.as_str()) {
                         let mut other = frame.targets[0].clone();
                         other.rect.x = 500.;
                         frame.targets.push(other);
@@ -2490,7 +2493,8 @@ mod tests {
                         assert_eq!(result["appsCompleted"], completed, "{result}");
                         assert_eq!(result["failedApp"], app);
                         assert_eq!(result["appsTotal"], 2);
-                        assert!(lab.events.try_iter().any(|e| e["receipt"] == "find_incomplete"));
+                        let code = if completed == 0 { "find_first_ambiguous" } else { "find_second_ambiguous" };
+                        assert!(lab.events.try_iter().any(|e| e["type"] == "tool" && e["receipt"] == code));
                         assert_eq!(result["verified"], false);
                         assert_eq!(result["located"], false);
                         assert_eq!(result["receipt_only"], true);
@@ -2498,11 +2502,18 @@ mod tests {
                         assert!(answer.contains(&format!("{completed} of 2")) && answer.contains(app));
                         assert!(answer.contains("repeat Find") && answer.contains("No input"));
                         assert_eq!(answer.contains("not rechecked"), completed == 1);
+                        assert!(answer.contains("name both targets and apps") && !answer.contains("original request"), "{answer}");
+                        if completed == 0 {
+                            assert!(answer.contains("Reminders was not checked"), "{answer}");
+                            assert!(answer.contains("repeat Find for both apps") && !answer.contains("only"), "{answer}");
+                        } else {
+                            assert!(answer.contains("repeat Find for Reminders only"), "{answer}");
+                        }
                         let text = result.to_string().to_lowercase();
                         for private in ["preview", "general", "top left", "top right"] {
                             assert!(!text.contains(private), "{result}");
                         }
-                        for (id, goal) in [("choice", "the left one"), ("retry", "try again")] {
+                        for (id, goal) in [("choice", "the left one"), ("bare", "left one"), ("retry", "try again")] {
                             let retry = timeout(Duration::from_secs(3), lab.owner.tool_reply(
                                 &lab.rt, &lab.id, id, "run_desktop_task", json!({"goal":goal}),
                             )).await.unwrap();
@@ -2511,6 +2522,7 @@ mod tests {
                         assert!(lab.rt.card().is_none());
                         assert_eq!(*apps.launches.lock().unwrap(), APPS[..approved]);
                         assert_eq!(*apps.dispatches.lock().unwrap(), 0);
+                        retry_after_narrowing(&lab, &apps, completed).await;
                     } else if approved == 2 {
                         assert_eq!(result["verified"], true, "{result}");
                         assert_eq!(result["located"], true);
@@ -2523,6 +2535,60 @@ mod tests {
                         assert_eq!(result["hops"], 0);
                     } else {
                         refused(result);
+                    }
+                }
+            }
+
+            async fn retry_after_narrowing(lab: &Lab, apps: &Apps, completed: usize) {
+                *apps.narrowed.lock().unwrap() = true;
+                let single = "Find the General link in Reminders";
+                for (id, allow, start) in [("decline", false, completed), ("fresh", true, completed), ("both", true, 0)] {
+                    if id == "both" && completed == 0 {
+                        continue;
+                    }
+                    let goal = if start == 0 { NATURAL_PAIR } else { single };
+                    let expected = &APPS[start..];
+                    let approved = apps.launches.lock().unwrap().len();
+                    apps.observed.lock().unwrap().clear();
+                    let mut reviews = 0;
+                    let retry = lab.owner.tool_reply(
+                        &lab.rt, &lab.id, id, "run_desktop_task", json!({"goal":goal}),
+                    );
+                    tokio::pin!(retry);
+                    let response = timeout(Duration::from_secs(8), async {
+                        loop {
+                            tokio::select! {
+                                reply = &mut retry => break reply,
+                                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                                    if let Some(card) = lab.rt.card() {
+                                        assert!(card.label.contains(expected[reviews]));
+                                        assert_eq!(&apps.launches.lock().unwrap()[approved..], &expected[..reviews]);
+                                        assert_eq!(*apps.observed.lock().unwrap(), expected[..reviews]);
+                                        lab.rt.respond(&card.nonce, allow).unwrap();
+                                        reviews += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }).await.unwrap();
+                    assert_eq!(reviews, if allow { expected.len() } else { 1 }, "{response}");
+                    let visited = if allow { expected } else { &[] };
+                    assert_eq!(&apps.launches.lock().unwrap()[approved..], visited);
+                    assert_eq!(*apps.observed.lock().unwrap(), visited);
+                    assert_eq!(*apps.dispatches.lock().unwrap(), 0);
+                    assert!(lab.rt.card().is_none());
+                    if allow {
+                        assert_eq!(response["verified"], true, "{response}");
+                        assert_eq!(response["located"], true);
+                        assert_eq!(response["area"], "bottom right");
+                        assert!(!phase57_chat(lab).lock().unwrap().is_find_answer("left one"));
+                        if start == 0 {
+                            assert_eq!(response["areas"], json!(["bottom left", "bottom right"]));
+                        } else {
+                            assert!(response.get("areas").is_none(), "{response}");
+                        }
+                    } else {
+                        refused(&response);
                     }
                 }
             }
@@ -2561,7 +2627,9 @@ mod tests {
 
             #[tokio::test]
             async fn phase209_ambiguous_first_app_stops_before_second_review() {
-                exercise(&[PAIR], &[true], Mode::Drive, false, Some("Notes")).await;
+                for pair in [PAIR, NATURAL_PAIR] {
+                    exercise(&[pair], &[true], Mode::Drive, false, Some("Notes")).await;
+                }
             }
 
             #[tokio::test]

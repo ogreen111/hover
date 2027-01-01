@@ -15,6 +15,10 @@ const outcomes = {
   indexed: 'Firecrawl search only · Reviews unconfirmed',
   blocked: 'Store unavailable',
 }
+const findNotes = {
+  find_first_ambiguous: 'Two controls matched. No input sent. The second app was not checked. Show one match, then name both targets and apps in a new Find request.',
+  find_second_ambiguous: 'Two controls matched. No input sent. The first location was not rechecked. Show one match and repeat Find for the second app only. For both locations, name both targets and apps again.',
+}
 const names = {
   save_memory: 'Save to Memory',
   recall_memory: 'Search Memory',
@@ -131,6 +135,9 @@ export function voiceLine(event) {
     }
   }
   const code = event.receipt
+  if (event.name === 'run_desktop_task' && typeof code === 'string' && Object.hasOwn(findNotes, code)) {
+    return { ...item, tone: 'note', glyph: 'eye', text: findNotes[code] }
+  }
   const known = typeof code === 'string' && Object.hasOwn(outcomes, code) && Object.hasOwn(names, event.name)
   const note = !known || ['preview', 'generated', 'unconfirmed', 'indexed', 'blocked', 'find_incomplete'].includes(code)
   return {

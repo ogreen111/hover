@@ -126,6 +126,24 @@ test('Voice distinguishes an offline listener from a missing grant or a blocked 
   assert.match(voiceLine({ ...event, receipt: 'desktop_model_untrusted' }).text, /model/i)
 })
 
+test('Incomplete Find notes give fixed recovery guidance without audio or tool prose', () => {
+  for (const [receipt, guidance] of [
+    ['find_first_ambiguous', /second app was not checked.*name both targets and apps/i],
+    ['find_second_ambiguous', /first location was not rechecked.*second app only.*name both targets and apps/i],
+  ]) {
+    const event = { type: 'tool', ok: true, name: 'run_desktop_task', receipt,
+      answer: 'Notes Preview top left', text: 'private', summary: 'Reminders General', area: 'bottom right' }
+    const line = voiceLine(event)
+    assert.equal(line.tone, 'note')
+    assert.equal(line.glyph, 'eye')
+    assert.match(line.text, /Two controls matched.*No input sent.*one match/i)
+    assert.match(line.text, guidance)
+    assert.doesNotMatch(JSON.stringify(line), /Notes|Preview|private|General|Reminders|top left|bottom right/)
+    assert.equal(voiceLine({ ...event, name: 'save_memory' }).text, 'Tool returned a result')
+    assert.equal(voiceLine({ ...event, ok: false }).tone, 'stopped')
+  }
+})
+
 test('Transcript text, failed calls and previews cannot impersonate a confirmed write', () => {
   const stored = { type: 'tool', name: 'save_memory', ok: true, receipt: 'saved' }
   const text = voiceLine({ ...stored, type: 'text', text: 'Saved to Memory', role: 'tool', tone: 'success' })

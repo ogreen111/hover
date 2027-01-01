@@ -2610,7 +2610,12 @@ impl Run<'_> {
                 Outcome::AmbiguousAppFind => {
                     let app = current_app.context("Missing application.")?;
                     let caveat = if i == 0 { "" } else { " The earlier location was not rechecked." };
-                    let answer = format!("Find incomplete. Located {i} of {total} controls on arrival.{caveat} Two controls matched in {app}. No input was sent. Bring just one match into view and repeat Find for {app} only.");
+                    let guidance = match (i, total, apps.get(1)) {
+                        (0, 2, Some(next)) => format!("{next} was not checked. Bring just one match into view and repeat Find for both apps. Please name both targets and apps."),
+                        (1, 2, _) => format!("Bring just one match into view and repeat Find for {app} only. If you need both locations, name both targets and apps in a new Find request."),
+                        _ => format!("Bring just one match into view and repeat Find for {app} only."),
+                    };
+                    let answer = format!("Find incomplete. Located {i} of {total} controls on arrival.{caveat} Two controls matched in {app}. No input was sent. {guidance}");
                     return Ok(json!({"receipt_only":true,"verified":false,"located":false,
                         "appsCompleted":i,"appsTotal":total,"failedApp":app,"hops":hops,"answer":answer}));
                 }

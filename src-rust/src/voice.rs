@@ -505,7 +505,13 @@ fn receipt(name: &str, result: &Result<Value>) -> &'static str {
         "run_desktop_task" if v["store_unavailable"] == true => "blocked",
         "run_desktop_task" if v.get("proposed").is_some() => "preview",
         "run_desktop_task" if v["receipt_only"] == true && v["appsTotal"] == 2
-            && v["located"] == false && v["verified"] == false => "find_incomplete",
+            && v["located"] == false && v["verified"] == false => {
+                match (v["appsCompleted"].as_u64(), v["failedApp"].as_str().map(str::trim)) {
+                    (Some(0), Some(app)) if !app.is_empty() => "find_first_ambiguous",
+                    (Some(1), Some(app)) if !app.is_empty() => "find_second_ambiguous",
+                    _ => "find_incomplete",
+                }
+            }
         "run_desktop_task" if v["located"] == true => "located",
         "run_desktop_task" if v["final_effect_only"] == true => "unconfirmed",
         "run_desktop_task" if v["verified"] == true => "checked",
@@ -1837,6 +1843,32 @@ mod tests {
             .await;
         let reason = reply["error"].as_str().unwrap();
         assert!(reason.contains("Read the active window"), "{reason}");
+    }
+
+    #[test]
+    fn phase227_find_guidance_requires_valid_pair_progress() {
+        let mut result = json!({"receipt_only":true,"located":false,"verified":false,
+            "appsTotal":2,"failedApp":"Notes","answer":"untrusted"});
+        assert_eq!(receipt("run_desktop_task", &Ok(result.clone())), "find_incomplete");
+        for (count, expected) in [
+            (json!(0), "find_first_ambiguous"),
+            (json!(1), "find_second_ambiguous"),
+            (json!(2), "find_incomplete"),
+            (json!(-1), "find_incomplete"),
+            (json!(1.0), "find_incomplete"),
+            (json!("0"), "find_incomplete"),
+            (Value::Null, "find_incomplete"),
+        ] {
+            result["appsCompleted"] = count;
+            assert_eq!(receipt("run_desktop_task", &Ok(result.clone())), expected);
+        }
+        result["appsCompleted"] = json!(1);
+        for (key, value) in [("failedApp", json!(" ")), ("failedApp", Value::Null), ("appsTotal", json!(3)),
+            ("verified", json!(true)), ("located", json!(true)), ("receipt_only", json!(false))] {
+            let mut malformed = result.clone();
+            malformed[key] = value;
+            assert_ne!(receipt("run_desktop_task", &Ok(malformed)), "find_second_ambiguous");
+        }
     }
 
     #[test]
