@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+pub mod ax_probe;
+#[cfg(target_os = "macos")]
 mod vision_probe;
 mod widget_probe;
 use crate::{

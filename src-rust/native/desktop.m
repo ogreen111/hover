@@ -4269,3 +4269,68 @@ bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay,
         return ok;
     }
 }
+
+// A background-only standard window so the monitored pick uses the same
+// AXStandardWindow and sole-peer checks as a normal read-only observation.
+@interface RDProbeWindow : NSWindow
+@end
+@implementation RDProbeWindow
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+
+static bool sameProbeImage(pid_t pid) {
+    char selfPath[PROC_PIDPATHINFO_MAXSIZE], peerPath[PROC_PIDPATHINFO_MAXSIZE];
+    return pid > 1 && pid != getpid() &&
+        proc_pidpath(getpid(), selfPath, sizeof selfPath) > 0 &&
+        proc_pidpath(pid, peerPath, sizeof peerPath) > 0 && !strcmp(selfPath, peerPath);
+}
+
+// Probe processes exit directly. Cap even a stalled system AX call.
+static bool armProbeDeadline(unsigned seconds) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGALRM);
+    if (signal(SIGALRM, SIG_DFL) == SIG_ERR || pthread_sigmask(SIG_UNBLOCK, &mask, NULL)) return false;
+    alarm(seconds);
+    return true;
+}
+
+bool rd_ax_probe_ready(void) {
+    if (!armProbeDeadline(8)) return false;
+    return AXIsProcessTrusted() && CGMainDisplayID() != 0;
+}
+
+void rd_ax_fixture(void) {
+    @autoreleasepool {
+        // Bound the lifetime even if the controller dies or AppKit stalls.
+        if (!armProbeDeadline(6) || !sameProbeImage(getppid())) return;
+        NSApplication *app = NSApplication.sharedApplication;
+        if (![app setActivationPolicy:NSApplicationActivationPolicyAccessory]) return;
+        NSRect frame = NSMakeRect(80, NSMaxY(NSScreen.screens.firstObject.frame) - 370, 480, 280);
+        NSUInteger style = NSWindowStyleMaskTitled;
+        __attribute__((objc_precise_lifetime)) RDProbeWindow *window = [[RDProbeWindow alloc]
+            initWithContentRect:[NSWindow contentRectForFrameRect:frame styleMask:style]
+            styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        window.title = @"Hover AX Fixture";
+        window.ignoresMouseEvents = YES;
+        window.animationBehavior = NSWindowAnimationBehaviorNone;
+        for (NSString *name in @[@"Amber", @"Indigo"]) {
+            NSButton *button = [NSButton buttonWithTitle:name target:nil action:NULL];
+            button.frame = NSMakeRect([name isEqual:@"Amber"] ? 40 : 300, 80, 140, 36);
+            [window.contentView addSubview:button];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [window orderBack:nil];
+            [window makeMainWindow];
+        });
+        [app run];
+    }
+}
+
+char *rd_ax_fixture_read(pid_t pid) {
+    if (!sameProbeImage(pid)) return NULL;
+    // pickedWindow and the final nearlySameFrame check validate the real AX
+    // frame. The JSON bounds only echo this request.
+    return rd_ax(pid, 80, 90, 480, 280, NULL, true, true);
+}

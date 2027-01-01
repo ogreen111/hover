@@ -1,5 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(mode) = std::env::var_os("HOVER_SMOKE_AX") {
+        std::process::exit(reflexdesk::shell::ax_probe::run(mode));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if std::env::var_os("HOVER_SMOKE_VISION").is_some() && !args.is_empty() {
         std::process::exit(3);
