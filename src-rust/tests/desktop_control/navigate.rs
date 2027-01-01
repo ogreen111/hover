@@ -5093,7 +5093,8 @@ async fn route_pause_expires_without_another_review_or_click() {
 async fn phase163_correct_or_skip_once_without_reopening_apps() {
     for case in ["correct", "skip", "cancel", "stop", "focus", "dialog", "settings", "changed",
         "mode", "speech", "race", "duplicate", "unsafe", "missing", "wrong skip", "late dialog",
-        "skip cancel", "skip failure", "skip stop", "skip compound", "find compound"] {
+        "skip cancel", "skip failure", "skip stop", "skip compound", "find compound", "polite compound",
+        "comma before", "comma after", "polite find compound"] {
         let d = ControlledDriver::new("macos", safari(&["History", "Help"]));
         queue_notes(&d);
         d.front_queue.lock().unwrap().extend([(50,500); 2]);
@@ -5122,6 +5123,10 @@ async fn phase163_correct_or_skip_once_without_reopening_apps() {
         let skipping = matches!(case, "skip" | "skip cancel" | "skip failure" | "skip stop");
         let command = match case {
             "skip compound" => "skip Safari; launch Notes",
+            "polite compound" => "Please skip Safari then open Mail",
+            "polite find compound" => "Please look for History instead then click More",
+            "comma before" => "Please, skip Safari then open Mail",
+            "comma after" => "Please skip, Safari then open Mail",
             "find compound" => "Look for History instead then click More",
             "correct" => "  LOOK   for   History   instead!  ",
             _ if skipping => "  sKip   Safari? ",
@@ -5187,6 +5192,24 @@ async fn phase163_correct_or_skip_once_without_reopening_apps() {
             assert_eq!(events.lock().unwrap().iter().filter(|(_,p)| p["phase"] == "point").count(), count);
         } else {
             let error = result.unwrap_err().to_string();
+            let invalid = matches!(case, "skip compound" | "find compound" | "polite compound"
+                | "comma before" | "comma after" | "polite find compound");
+            if invalid || matches!(case, "wrong skip" | "unsafe") {
+                assert!(error.contains("Located 1 of 3 destinations."), "{error}");
+                assert!(error.contains("This recovery has ended."), "{error}");
+                assert!(!error.contains("Notes") && !error.contains("Mail") && !error.contains("History"));
+                assert_eq!(reads.load(SeqCst), 0);
+                if invalid {
+                    assert!(error.contains("Correction rejected. Only one supported correction was allowed. No click sent."), "{error}");
+                    assert!(!error.contains("Safari") && !error.contains("More"), "{error}");
+                } else if case == "wrong skip" {
+                    assert!(error.contains("Safari was the stalled app. No click sent."), "{error}");
+                    assert!(!error.contains("Correction rejected"), "{error}");
+                }
+            }
+            if case == "skip stop" {
+                assert!(error.contains("Stopped") && !error.contains("has ended"), "{error}");
+            }
             if skipping {
                 assert!(error.contains("Located 1 of 3 destinations. Safari skipped."), "{case}: {error}");
             } else if matches!(case, "cancel" | "late dialog") {
@@ -5206,7 +5229,8 @@ async fn phase163_correct_or_skip_once_without_reopening_apps() {
                 assert_eq!(d.launches(), ["Notes","Safari"]);
             }
         }
-        assert!(rt.run("again".into(), "Skip Safari".into(), Origin::Local).await.is_err());
+        let retry = rt.run("again".into(), "Skip Safari".into(), Origin::Local).await.unwrap_err();
+        assert!(retry.to_string().contains("No active route"), "{case}: {retry}");
         assert!(d.actions().is_empty());
         assert_eq!(brain.call_count(), 0);
     }
@@ -5321,6 +5345,9 @@ async fn phase163_absent_corrections_never_reach_planning() {
     let brain = ScriptedBrain::new(vec![]);
     let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
     for (i, goal) in [" Skip    Chrome! ", "Skip Google Chrome.", "Skip Safari then open Mail",
+        "Please, look for History instead", "Please look for History instead then click More",
+        "Please, skip Safari then open Mail", "Please skip, Safari then open Mail",
+        "Please skip Safari", "Please skip Safari then open Mail", "Skip Safari please then open Mail",
         "Skip Safari; click More", "skip Notes and skip Safari", "look  for History instead?",
         "Look for History instead. Open Notes", "Look for History and General instead",
         "Look for History instead then click More", "Skip\nSafari", "Look for History instead!!"]
@@ -5491,7 +5518,8 @@ async fn phase165_invalid_scoped_aliases_stop_before_read_or_planner() {
     }
 }
 
-const CORRECTIONS: [&str; 4] = [
+const CORRECTIONS: [&str; 8] = [
+    "Please skip Safari", "Please, skip Safari", "Please skip, Safari", "Please, skip, Safari",
     "Skip Safari please", "Skip, Safari", "Skip Safari now", "Look for History, instead",
 ];
 
@@ -5509,8 +5537,10 @@ async fn check_correction_variant(command: &str, expired: bool) {
     }
     let result = rt.run("resume".into(), command.into(), Origin::Local).await;
     if expired {
-        assert!(result.unwrap_err().to_string().contains("no longer available"));
-    } else if command.starts_with("Skip") {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("no longer available") && !error.contains("has ended"), "{error}");
+        assert!(!error.contains("Start a new route"));
+    } else if !command.to_ascii_lowercase().contains("look for") {
         assert_eq!(result.unwrap()["skippedApp"], "Safari");
     } else {
         assert_eq!(result.unwrap()["appsCompleted"], 2);
@@ -5524,6 +5554,7 @@ async fn check_correction_variant(command: &str, expired: bool) {
 
 #[tokio::test]
 async fn phase165_correction_variants_are_local_and_one_shot() {
+    check_correction_variant("Please, look for History instead", false).await;
     for command in CORRECTIONS {
         check_correction_variant(command, false).await;
     }
@@ -5532,8 +5563,8 @@ async fn phase165_correction_variants_are_local_and_one_shot() {
 #[tokio::test]
 #[ignore = "waits through the full 45-second app recovery window"]
 async fn expired_correction_variants_never_reach_planning() {
-    let [a, b, c, d] = CORRECTIONS.map(|command| check_correction_variant(command, true));
-    tokio::join!(a, b, c, d);
+    let [a, b, c, d, e, f, g, h] = CORRECTIONS.map(|command| check_correction_variant(command, true));
+    tokio::join!(a, b, c, d, e, f, g, h);
 }
 
 fn pending_safari() -> Frame {
@@ -5651,9 +5682,15 @@ async fn phase166_loading_offer_cannot_find_or_outlive_its_window() {
             assert_eq!(value["skippedApp"], "Safari");
         } else {
             let error = result.unwrap_err().to_string();
-            if case == "find" { assert!(error.contains("Skip Safari"), "{error}"); }
+            if matches!(case, "find" | "wrong") {
+                assert!(error.contains("only “Skip Safari” could continue") && error.contains("has ended"), "{error}");
+                assert!(!error.contains("Notes") && !error.contains("History"));
+            } else if case == "settings" {
+                assert!(error.contains("no longer available") && !error.contains("has ended"), "{error}");
+            }
         }
-        assert!(rt.run("again".into(), "Skip Safari".into(), Origin::Local).await.is_err());
+        let retry = rt.run("again".into(), "Skip Safari".into(), Origin::Local).await.unwrap_err();
+        assert!(retry.to_string().contains("No active route"), "{case}: {retry}");
         assert_eq!(events.lock().unwrap().iter().filter(|(_,v)| v["phase"] == "point").count(), 1);
         assert_eq!(d.launches(), ["Notes","Safari"]);
         assert!(d.actions().is_empty());

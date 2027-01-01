@@ -1584,7 +1584,7 @@ fn match_hint(
     format!("After the control name, use {}.", choices.join(" or "))
 }
 
-const STALE_ROUTE: &str = "That route is no longer available. Start a new route.";
+pub(in crate::engine) const STALE_ROUTE: &str = "That route is no longer available. Start a new route.";
 
 const NO_STEP: &str = "No clear next step. Specify a visible navigation button using “via”.";
 
@@ -1613,32 +1613,38 @@ pub(in crate::engine) fn recovery_request(goal: &str) -> Option<Recovery> {
             _ => Recovery::Invalid,
         });
     }
-    if !first.eq_ignore_ascii_case("skip") && !first.eq_ignore_ascii_case("look") {
+    if !first.eq_ignore_ascii_case("skip") && !first.eq_ignore_ascii_case("look")
+        && !first.eq_ignore_ascii_case("please") {
         return None;
     }
     let normalized = goal.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let core = normalized.strip_suffix(['.', '?', '!']).unwrap_or(&normalized);
     let valid = goal.len() <= 160 && !goal.chars().any(|c| c.is_control() && c != '\t');
-    if let Some(rest) = core.strip_prefix("skip ").or_else(|| core.strip_prefix("skip, ")) {
-        let rest = rest.strip_suffix(" please").or_else(|| rest.strip_suffix(" now")).unwrap_or(rest);
+    let polite = core.strip_prefix("please ").or_else(|| core.strip_prefix("please, "));
+    if matches!(polite, Some("skip" | "skip,")) { return Some(Recovery::Invalid); }
+    let correction = polite.unwrap_or(core);
+    if let Some(rest) = correction.strip_prefix("skip ").or_else(|| correction.strip_prefix("skip, ")) {
+        let name = rest.strip_suffix(" please").or_else(|| rest.strip_suffix(" now")).unwrap_or(rest);
         let application = |s: &str| match s {
             "zoom.us" => Some("zoom.us"),
             _ => navigation::application(s),
         };
-        if let Some(app) = application(rest) {
-            return Some(if valid { Recovery::Skip(app) } else { Recovery::Invalid });
+        if let Some(app) = application(name) {
+            return Some(if valid && (polite.is_none() || name == rest) {
+                Recovery::Skip(app)
+            } else { Recovery::Invalid });
         }
         // Match only a full supported name before a clause separator.
         for (at, _) in rest.match_indices([' ', ',', ';', ':', '.', '!', '?', '&', '|', '/']).take_while(|(at, _)| *at <= 32) {
             let tail = &rest[at..];
             if (!tail.starts_with(' ') || matches!(tail.split_whitespace().next(),
-                Some("and" | "then" | "or" | "instead" | "via" | "also" | "before" | "after")))
+                Some("and" | "then" | "or" | "instead" | "via" | "also" | "before" | "after" | "please" | "now")))
                 && application(&rest[..at]).is_some() {
                 return Some(Recovery::Invalid);
             }
         }
     }
-    if let Some(rest) = core.strip_prefix("look for ") {
+    if let Some(rest) = correction.strip_prefix("look for ") {
         if let Some(text) = rest.strip_suffix(" instead") {
             let text = text.strip_suffix(',').unwrap_or(text);
             return Some(if valid { Recovery::Find(text.to_owned()) } else { Recovery::Invalid });
@@ -1659,7 +1665,7 @@ struct Progress {
     skipped: Option<&'static str>,
 }
 
-const SKIP_ONLY: &str = "Only “Skip Safari” is available while Safari is loading.";
+const SKIP_ONLY: &str = "Safari was still loading, so only “Skip Safari” could continue this route. No click sent.";
 const CHANGING: &str = "The window is still changing or loading. No further clicks.";
 
 enum Stall {
@@ -1873,14 +1879,16 @@ impl Run<'_> {
             Recovery::Skip(app) if app == saved.app => None,
             Recovery::Find(text) => {
                 let identity = saved.stall.find_identity()?;
-                ensure!(!c.k.redactor.secret(goal) && !guard::injected(goal), "Use a safe control name.");
-                let change = Redirect::parse(&text, &c.k.redactor)?;
+                let invalid = "The correction did not identify one safe control. No click sent.";
+                ensure!(!c.k.redactor.secret(goal) && !guard::injected(goal), invalid);
+                let change = Redirect::parse(&text, &c.k.redactor).context(invalid)?;
                 ensure!(change.plain_find_label() && change.0.destination == text
-                    && !guard::danger(&text) && !guard::injected(&text), "Use a single safe control name.");
+                    && !guard::danger(&text) && !guard::injected(&text), invalid);
                 Some((change.0.destination, identity))
             }
+            Recovery::Invalid => bail!("Correction rejected. Only one supported correction was allowed. No click sent."),
             _ if matches!(saved.stall, Stall::Loading) => bail!(SKIP_ONLY),
-            _ => bail!("Name one control or skip the stalled app."),
+            _ => bail!("{} was the stalled app. No click sent.", saved.app),
         };
         self.engine.event("request", json!({"req_id":self.id,"controlTicket":self.ticket.to_string(),"goal":"Continue app navigation","desktop":true,"widget":false}));
         let window = &saved.window;
@@ -3863,6 +3871,29 @@ fn phase163_recovery_grammar_reserves_only_corrections() {
     }
     for goal in ["Look for  History instead!", "LOOK FOR History  instead.", "Look for History instead?"] {
         assert_eq!(recovery_request(goal), Some(Recovery::Find("history".into())));
+    }
+}
+
+#[test]
+fn phase203_polite_skip_requires_one_supported_app() {
+    for goal in ["Please skip Google Chrome!", "please  skip\tChrome", "Skip Chrome please",
+        "Please, skip Chrome", "Please skip, Chrome", "Please, skip, Chrome"] {
+        assert_eq!(recovery_request(goal), Some(Recovery::Skip("Google Chrome")));
+    }
+    for goal in ["Please, look for History instead", "Please look for History instead!"] {
+        assert_eq!(recovery_request(goal), Some(Recovery::Find("history".into())));
+    }
+    for goal in ["Please look for History instead then click More", "please skip", "please skip Safari and open Notes", "please skip Safari; click",
+        "please skip Safari please", "please skip Safari now", "please\nskip Safari",
+        "Please, skip Safari then open Mail", "Please skip, Safari then open Mail",
+        "Please, skip, Safari; open Mail", "Please, skip", "Please skip, Safari now",
+        "skip Safari please then open Mail", "please skip Safari!!"] {
+        assert_eq!(recovery_request(goal), Some(Recovery::Invalid), "{goal}");
+    }
+    for goal in ["Please skip the introduction", "Please skip Safari tips", "Please skip Chrome extensions",
+        "Please, skip Safari tips", "Please skip, Chrome extensions", "Please, look for History instead of Favorites",
+        "Please look for History"] {
+        assert_eq!(recovery_request(goal), None, "{goal}");
     }
 }
 

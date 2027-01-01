@@ -3474,7 +3474,15 @@ impl Runtime {
             return result.map_err(|err| {
                 let Some((done, total)) = job.progress else { return err };
                 let skipped = job.skipped_app.map(|app| format!(" {app} skipped.")).unwrap_or_default();
-                anyhow::anyhow!("Located {done} of {total} destinations.{skipped} Apps opened so far stay open. {err}")
+                let reason = match err.to_string().as_str() {
+                    "Stopped" => "Stopped".to_owned(),
+                    tasks::navigate::STALE_ROUTE => "That route is no longer available.".to_owned(),
+                    message => {
+                        let reason = message.strip_suffix(" Check the label and try again.").unwrap_or(message);
+                        format!("{reason} This recovery has ended.")
+                    }
+                };
+                anyhow::anyhow!("Located {done} of {total} destinations.{skipped} Apps opened so far stay open. {reason}")
             });
         }
         drop(stalled);
