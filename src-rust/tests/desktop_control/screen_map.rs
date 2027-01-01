@@ -7224,3 +7224,136 @@ async fn phase160_prime_on_last_setting_drive_or_interactive_reveal() -> Result<
     }
     Ok(())
 }
+
+fn queue_button_change(d: &ControlledDriver) {
+    let mut sample = vec![0; 96 * 96 * 3];
+    for i in 0..12 {
+        for y in 0..8 {
+            sample[y * 288..y * 288 + 18].fill(if i < 2 { 0 } else { 200 });
+        }
+        d.visual_samples.lock().unwrap().push_back(sample.clone());
+    }
+}
+
+#[tokio::test]
+async fn window_monitor_phase164_events_carry_role_never_labels_and_stop_ends_updates() {
+    let mut f = scene("PrivateApp", &[("AXButton", "PrivateDraft", 0., 0.)]);
+    f.window.title = "PrivateTitle".into();
+    f.targets[0].context = "PrivateContext".into();
+    f.targets[0].rect.h = 80.;
+    let d = marker_driver(f);
+    queue_button_change(&d);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let (result, ()) = tokio::join!(
+        rt.run("watch".into(), VISUAL_WATCH.into(), Origin::Local),
+        async {
+            for _ in 0..400 {
+                if events.lock().unwrap().iter().any(|(_, v)| {
+                    v["lastChange"] == "Change 1. Visual change in top left near a button. Total added 0, removed 0."
+                }) {
+                    rt.stop();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("No verified button location");
+        }
+    );
+    assert!(result.unwrap_err().to_string().to_lowercase().contains("stop"));
+    let progress = || events.lock().unwrap().iter().filter(|(k, _)| k == "plan_progress")
+        .map(|(_, v)| v.to_string()).collect::<Vec<_>>();
+    let trace = progress();
+    assert!(trace.iter().all(|v| !v.contains("Private")));
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    assert_eq!(progress(), trace);
+    assert_marker_privacy(&d, &brain, &events);
+}
+
+#[tokio::test]
+async fn window_monitor_phase164_first_change_reports_only_stable_safe_geometry() {
+    async fn check(case: &str, suffix: &str) {
+        let mut f = scene("Notes", &[("AXButton", "PrivateDraft", 0., 0.)]);
+        f.targets[0].rect.h = 80.;
+        if matches!(case, "outside" | "vanished") {
+            f.targets[0].rect.x = 280.;
+        }
+        if matches!(case, "neighbor" | "clipped") {
+            // Keep a valid in-scope control so an empty map cannot mask a missed veto.
+            f.targets.push(button("", "Other", 250., 80.));
+        }
+        if case == "empty" {
+            f.targets.clear();
+        }
+        if case == "neighbor" {
+            f.targets[0].rect.w = 900.;
+        }
+        if case == "clipped" {
+            f.targets[0].rect.x = -200.;
+            f.targets[0].rect.w = 300.;
+        }
+        if case == "editable" {
+            let mut field = f.targets[0].clone();
+            field.role = "AXTextField".into();
+            field.editable = true;
+            f.scene_signals.push(field);
+        }
+        let d = marker_driver(f.clone());
+        if case == "vanished" {
+            let mut text = f.targets[0].clone();
+            text.role = "AXStaticText".into();
+            text.label = "Copied".into();
+            text.rect.x = 0.;
+            f.scene_signals.push(text);
+            d.observe_queue.lock().unwrap().extend(vec![f.clone(); 3].into_iter().map(Ok));
+        }
+        if case == "moved" {
+            d.observe_queue.lock().unwrap().extend(vec![f; 10].into_iter().map(Ok));
+            d.steady_frame.lock().unwrap().targets[0].rect.x += 2.;
+        }
+        queue_button_change(&d);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        rt.prefs.write().unwrap().pixels = true;
+        let goal = format!("{FIRST_VISUAL_CHANGE} in the top left");
+        let result = rt.run("watch".into(), goal, Origin::Local).await.unwrap();
+        assert_eq!(result["answer"], format!("Change 1. Visual change in top left{suffix}. Total added 0, removed 0. Watch ended. No input sent."), "{case}");
+        assert_marker_privacy(&d, &brain, &events);
+    }
+    tokio::join!(
+        check("button", " near a button"),
+        check("outside", " outside the mapped controls"),
+        check("editable", ""),
+        check("moved", ""),
+        check("clipped", ""),
+        check("neighbor", ""),
+        check("vanished", ""),
+        check("empty", ""),
+    );
+}
+
+#[tokio::test]
+async fn window_monitor_phase164_moving_outline_keeps_detection_then_relearns() {
+    let mut f = scene("Notes", &[("AXButton", "PrivateDraft", 0., 0.)]);
+    f.targets[0].rect.h = 80.;
+    let d = marker_driver(f.clone());
+    f.targets[0].rect.w += 4.;
+    d.observe_queue.lock().unwrap().extend(vec![f; 3].into_iter().map(Ok));
+    queue_button_change(&d);
+    {
+        let mut samples = d.visual_samples.lock().unwrap();
+        samples.truncate(4);
+        samples.extend(vec![vec![0; 96 * 96 * 3]; 2]);
+    }
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    rt.prefs.write().unwrap().pixels = true;
+    let result = rt.run("watch".into(), VISUAL_WATCH.into(), Origin::Local).await;
+    assert_eq!(result.unwrap_err().to_string(), "End visual fixture");
+    let log = events.lock().unwrap();
+    let history = log.iter().rev().find_map(|(_, v)| v["recentChanges"].as_str()).unwrap();
+    assert_eq!(history, "Change 2. Visual change in top left near a button. Total added 0, removed 0.\nChange 1. Visual change in top left. Total added 0, removed 0.");
+    drop(log);
+    assert_marker_privacy(&d, &brain, &events);
+}

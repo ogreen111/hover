@@ -1,5 +1,6 @@
-// Only region names leave the watch. Samples are never attached to a Frame,
-// serialized, journaled, or sent to a provider.
+// Only fixed area and role descriptions leave the detector. Samples, changed
+// indices and control geometry stay local to the watch, never in events or storage.
+use super::{Frame, Rect};
 use anyhow::{ensure, Result};
 use std::time::{Duration, Instant};
 
@@ -19,10 +20,107 @@ const AREAS: [&str; 9] = [
 
 #[derive(Default)]
 pub(super) struct Visual {
+    points: [Vec<u16>; 9],
+    dirty: [bool; 9],
     previous: Vec<u8>,
     streak: Vec<u8>,
     baseline: Vec<u8>,
     ready: [[bool; 4]; 9],
+}
+
+fn center(window: Rect, index: usize) -> (f64, f64) {
+    (
+        window.x + ((index % SIDE) as f64 + 0.5) * window.w / SIDE as f64,
+        window.y + ((index / SIDE) as f64 + 0.5) * window.h / SIDE as f64,
+    )
+}
+
+#[derive(PartialEq)]
+pub(super) struct Cover {
+    rect: Rect,
+    // None vetoes attribution, even if a sensitive field crosses a region boundary.
+    role: Option<&'static str>,
+}
+
+pub(super) fn covers(f: &Frame, region: &str) -> Vec<Cover> {
+    let window = f.window.bounds;
+    if f.source != "Accessibility" || f.restricted {
+        return vec![Cover { rect: window, role: None }];
+    }
+    f.targets.iter().chain(&f.scene_signals).filter_map(|t| {
+        let rect = t.rect;
+        if t.protected || t.editable {
+            return Some(Cover { rect: if rect.valid() { rect } else { window }, role: None });
+        }
+        if !rect.valid() {
+            return None;
+        }
+        let role = match t.role.as_str() {
+            "AXButton" => " near a button",
+            "AXLink" => " near a link",
+            "AXImage" => " near an image",
+            "AXProgressIndicator" => " near a progress bar",
+            "AXStaticText" => " near text",
+            "AXCheckBox" => " near a checkbox",
+            "AXTab" | "AXTabButton" => " near a tab",
+            "AXSlider" => " near a slider",
+            "AXList" => " near a list",
+            "AXSwitch" | "AXMenuItem" | "AXRadioButton" | "AXPopUpButton" => " near a control",
+            "AXGroup" | "AXScrollArea" | "AXWindow" | "AXWebArea" | "AXDocument" => return None,
+            _ => return Some(Cover { rect, role: None }),
+        };
+        // A neighboring control may extend into this region. It can veto
+        // a location, but cannot lend its role to the selected area.
+        let eligible = window.contains(rect.center())
+            && (region.is_empty() || super::super::position(window, rect) == region);
+        Some(Cover { rect, role: eligible.then_some(role) })
+    }).collect()
+}
+
+pub(super) fn attribute(window: Rect, points: &[u16], before: &[Cover], after: &[Cover]) -> Option<&'static str> {
+    // Compare geometry too: identical role counts can hide moving controls.
+    let named = |c: &&Cover| c.role.is_some();
+    if !after.iter().any(|c| c.role.is_some()) || !before.iter().filter(named).eq(after.iter().filter(named)) {
+        return None;
+    }
+    let first = usize::from(*points.first()?);
+    // A single sample line may just be a border.
+    if points.iter().all(|&p| p as usize / SIDE == first / SIDE)
+        || points.iter().all(|&p| p as usize % SIDE == first % SIDE) {
+        return None;
+    }
+    let samples: Vec<_> = points.iter().map(|&p| center(window, p as usize)).collect();
+    if before.iter().chain(after).any(|c| {
+        c.role.is_none() && samples.iter().any(|&point| c.rect.contains(point))
+    }) {
+        return None;
+    }
+    // Count the union so two overlapping controls cannot double-count a point.
+    let mut covered = [false; TILE * TILE];
+    let mut smallest = f64::INFINITY;
+    let mut best = None;
+    for cover in after.iter().filter(named) {
+        let mut count = 0;
+        for (i, &point) in samples.iter().enumerate() {
+            if cover.rect.contains(point) {
+                covered[i] = true;
+                count += 1;
+            }
+        }
+        if count * 4 >= points.len() * 3 {
+            let size = cover.rect.w * cover.rect.h;
+            if size < smallest {
+                smallest = size;
+                best = cover.role;
+            } else if size == smallest && best != cover.role {
+                best = None;
+            }
+        }
+    }
+    if covered.iter().filter(|&&hit| hit).count() * 4 < points.len() {
+        return Some(" outside the mapped controls");
+    }
+    best
 }
 
 fn different(a: &[u8], b: &[u8]) -> bool {
@@ -42,10 +140,7 @@ pub(in crate::engine) fn crop(
     let mut pixels = Vec::new();
     for y in 0..SIDE {
         for x in 0..SIDE {
-            let point = (
-                window.x + (x as f64 + 0.5) * window.w / SIDE as f64,
-                window.y + (y as f64 + 0.5) * window.h / SIDE as f64,
-            );
+            let point = center(window, y * SIDE + x);
             if target.contains(point) {
                 let i = (y * SIDE + x) * 3;
                 pixels.extend_from_slice(&sample[i..i + 3]);
@@ -76,6 +171,23 @@ pub(in crate::engine) fn settled(before: &[u8], first: &[u8], second: &[u8]) -> 
 }
 
 impl Visual {
+    // The final pair of reads cannot establish that the same controls were
+    // present when we learned the baseline. Keep no history of old outlines.
+    pub(super) fn geometry_changed(&mut self) {
+        self.dirty = [true; 9];
+        // A report on this same read learned an ambiguous baseline. It
+        // cannot clear the mark when the next sample arrives.
+        for points in &mut self.points {
+            points.clear();
+        }
+    }
+
+    pub(super) fn changed_points(&self, area: &str) -> &[u16] {
+        AREAS.iter().position(|&name| name == area)
+            .filter(|&i| !self.dirty[i])
+            .map_or(&[], |i| &self.points[i])
+    }
+
     pub(super) fn observe(&mut self, sample: Vec<u8>, first_change: bool) -> Result<Vec<&'static str>> {
         ensure!(sample.len() == SIDE * SIDE * 3, "Incomplete visual sample.");
         let last = std::mem::replace(&mut self.previous, sample);
@@ -100,7 +212,12 @@ impl Visual {
                 })
             };
             let mut motion = [0usize; 4];
-            let mut updates = [0usize; 4];
+            let points = &mut self.points[index];
+            // Only a reported area relearned its baseline on the previous call.
+            if !points.is_empty() {
+                self.dirty[index] = false;
+                points.clear();
+            }
             for (part, moving) in motion.iter_mut().enumerate() {
                 for row in rows(part) {
                     for offset in row.step_by(3) {
@@ -113,12 +230,15 @@ impl Visual {
                         *moving += usize::from(moved);
                         // Ending a watch is final. Require the same pixels to
                         // persist for eight samples to reject short blinks.
-                        if first_change {
+                        let persistent = if first_change {
                             let streak = &mut self.streak[offset / 3];
                             *streak = if changed { streak.saturating_add(1) } else { 0 };
-                            updates[part] += usize::from(*streak >= 7);
+                            *streak >= 7
                         } else {
-                            updates[part] += usize::from(changed);
+                            changed
+                        };
+                        if persistent && self.ready[index][part] {
+                            points.push((offset / 3) as u16);
                         }
                     }
                 }
@@ -127,15 +247,17 @@ impl Visual {
             // parts when motion would otherwise suppress the entire area.
             let quiet = motion.iter().sum::<usize>() < 32;
             let stable = motion.map(|pixels| quiet || pixels < 8);
-            let persistent = (0..4)
-                .filter(|&part| stable[part] && self.ready[index][part])
-                .map(|part| updates[part])
-                .sum::<usize>();
+            points.retain(|&p| {
+                let p = p as usize;
+                stable[(p / SIDE % TILE) / half * 2 + (p % TILE) / half]
+            });
             // Keep the original 32-pixel threshold across the entire area.
-            if persistent >= 32 {
+            if points.len() >= 32 {
                 changed.push(*name);
                 // Relearn unsettled parts to avoid counting one transition twice.
                 self.ready[index] = [false; 4];
+            } else {
+                points.clear();
             }
             for (part, settled) in stable.into_iter().enumerate() {
                 if settled && !self.ready[index][part] {
@@ -497,6 +619,206 @@ mod activity_tests {
             let checked = at + Duration::from_millis(delay);
             assert!(watch.observe(sample.clone(), at, checked, "").is_err());
             assert!(watch.relayout(sample, at, checked).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+    use crate::model::Target;
+
+    fn fixture() -> (Frame, Vec<u16>) {
+        let mut f = Frame { source: "Accessibility".into(), ..Frame::default() };
+        f.window.bounds = Rect { x: -20., y: 5., w: 192., h: 96. };
+        f.targets.push(Target {
+            role: "AXButton".into(),
+            label: "private title secret".into(),
+            rect: Rect { x: -20., y: 5., w: 16., h: 8. },
+            ..Default::default()
+        });
+        let points = (0..8).flat_map(|y| (0..8).map(move |x| y * 96 + x)).collect();
+        (f, points)
+    }
+
+    fn suffix(f: &Frame, points: &[u16]) -> Option<&'static str> {
+        let controls = covers(f, "");
+        attribute(f.window.bounds, points, &controls, &controls)
+    }
+
+    #[test]
+    fn phase164_single_button_change_reports_role_only() {
+        let (mut f, points) = fixture();
+        assert_eq!(suffix(&f, &points), Some(" near a button"));
+        f.restricted = true;
+        assert_eq!(suffix(&f, &points), None);
+        f.restricted = false;
+        f.targets[0].rect.w = 12.;
+        assert_eq!(suffix(&f, &points), Some(" near a button"));
+        f.targets[0].rect.w = 10.;
+        assert_eq!(suffix(&f, &points), None);
+        f.targets[0].role = "AXPrivateRole".into();
+        assert_eq!(suffix(&f, &points), None);
+    }
+
+    #[test]
+    fn phase164_uncovered_change_and_split_coverage() {
+        let (mut f, points) = fixture();
+        f.targets[0].rect.w = 2.;
+        assert_eq!(suffix(&f, &points), Some(" outside the mapped controls"));
+        let mut other = f.targets[0].clone();
+        other.rect.x += 2.;
+        f.scene_signals.push(other);
+        assert_eq!(suffix(&f, &points), None);
+        assert_eq!(suffix(&f, &(0..32).collect::<Vec<_>>()), None);
+    }
+
+    #[test]
+    fn phase164_protected_or_editable_overlap_suppresses_suffix() {
+        for protected in [true, false] {
+            let (mut f, points) = fixture();
+            let mut field = f.targets[0].clone();
+            field.protected = protected;
+            field.editable = !protected;
+            field.rect.x = -6.;
+            field.rect.w = 150.;
+            f.scene_signals.push(field);
+            let c = covers(&f, "top left");
+            assert_eq!(attribute(f.window.bounds, &points, &c, &c), None);
+        }
+    }
+
+    #[test]
+    fn phase164_rect_moved_between_reads_falls_back_to_area_only() {
+        let (mut f, points) = fixture();
+        let before = covers(&f, "");
+        f.targets[0].rect.x += 1.;
+        let after = covers(&f, "");
+        assert_eq!(attribute(f.window.bounds, &points, &before, &after), None);
+    }
+
+    #[test]
+    fn phase164_nested_smallest_wins_and_equal_tie_is_ambiguous() {
+        let (mut f, points) = fixture();
+        let mut nested = f.targets[0].clone();
+        nested.role = "AXImage".into();
+        nested.rect.w = 12.;
+        f.scene_signals.push(nested);
+        assert_eq!(suffix(&f, &points), Some(" near an image"));
+        f.scene_signals[0].rect.w = 16.;
+        assert_eq!(suffix(&f, &points), None);
+    }
+
+    #[test]
+    fn phase164_regional_watch_ignores_out_of_scope_targets() {
+        let (f, _) = fixture();
+        assert!(covers(&f, "bottom right").iter().all(|c| c.role.is_none()));
+        assert_eq!(covers(&f, "top left").len(), 1);
+    }
+
+    #[test]
+    fn phase164_boundary_overlap_vetoes_but_never_names_a_neighbor() {
+        let (mut f, points) = fixture();
+        assert_eq!(attribute(f.window.bounds, &points, &[], &[]), None);
+        let mut other = f.targets[0].clone();
+        other.rect = Rect { x: 10., y: 20., w: 12., h: 5. };
+        f.targets.push(other);
+        for (x, width) in [(-20., 150.), (-120., 116.)] {
+            f.targets[0].rect.x = x;
+            f.targets[0].rect.w = width;
+            let boundary = covers(&f, "top left");
+            assert_eq!(attribute(f.window.bounds, &points, &boundary, &boundary), None, "{x}");
+            let inside = &boundary[1..];
+            assert_eq!(attribute(f.window.bounds, &points, &boundary, inside), None);
+            assert_eq!(attribute(f.window.bounds, &points, inside, &boundary), None);
+        }
+        f.targets[0].rect.y += 10.;
+        let clear = covers(&f, "top left");
+        assert_eq!(attribute(f.window.bounds, &points, &clear, &clear), Some(" outside the mapped controls"));
+        let inside = &clear[1..];
+        assert_eq!(attribute(f.window.bounds, &points, &clear, inside), Some(" outside the mapped controls"));
+    }
+
+    #[test]
+    fn phase164_outline_change_withholds_only_the_hint_until_each_area_relearns() {
+        let (_, points) = fixture();
+        for first in [false, true] {
+            let mut detector = Visual::default();
+            let mut sample = vec![0; SIDE * SIDE * 3];
+            for _ in 0..2 {
+                detector.observe(sample.clone(), first).unwrap();
+            }
+            // Geometry changes early, then stays fixed through confirmation.
+            for (offset, value, area, hint) in [
+                (0, 200, "top left", false),
+                (0, 0, "top left", true),
+                (32, 200, "top center", false),
+                (32, 0, "top center", true),
+            ] {
+                for &p in &points {
+                    sample[(p as usize + offset) * 3] = value;
+                }
+                let mut changed = Vec::new();
+                for tick in 0..if first { 8 } else { 2 } {
+                    changed.extend(detector.observe(sample.clone(), first).unwrap());
+                    if tick == 0 && offset == 0 && value == 200 {
+                        detector.geometry_changed();
+                    }
+                }
+                assert_eq!(changed, [area]);
+                assert_eq!(!detector.changed_points(area).is_empty(), hint);
+            }
+        }
+    }
+
+    #[test]
+    fn phase164_geometry_change_on_report_cannot_certify_the_next_baseline() {
+        let (f, points) = fixture();
+        for first in [false, true] {
+            let mut detector = Visual::default();
+            let mut sample = vec![0; SIDE * SIDE * 3];
+            for _ in 0..2 {
+                detector.observe(sample.clone(), first).unwrap();
+            }
+            for (report, value) in [200, 0, 200].into_iter().enumerate() {
+                for &p in &points {
+                    sample[p as usize * 3] = value;
+                }
+                let mut changed = Vec::new();
+                for _ in 0..if first { 8 } else { 2 } {
+                    changed.extend(detector.observe(sample.clone(), first).unwrap());
+                }
+                assert_eq!(changed, ["top left"]);
+                if report == 0 {
+                    detector.geometry_changed();
+                }
+                let hint = suffix(&f, detector.changed_points("top left"));
+                assert_eq!(hint, (report == 2).then_some(" near a button"), "report {report}");
+            }
+        }
+    }
+
+    #[test]
+    fn phase164_only_stable_points_survive_and_reset_clears_them() {
+        let (_, points) = fixture();
+        for first in [true, false] {
+            let mut detector = Visual::default();
+            let mut sample = vec![0; SIDE * SIDE * 3];
+            for i in 0..if first { 10 } else { 4 } {
+                if i >= 2 {
+                    for &p in &points {
+                        sample[p as usize * 3] = 200;
+                    }
+                    for y in 0..8 {
+                        sample[(y * SIDE + 16) * 3..(y * SIDE + 24) * 3].fill(if i % 2 == 0 { 100 } else { 200 });
+                    }
+                }
+                detector.observe(sample.clone(), first).unwrap();
+            }
+            assert_eq!(detector.changed_points("top left"), points);
+            detector = Visual::default();
+            assert!(detector.changed_points("top left").is_empty());
+            assert!(detector.observe(sample, first).unwrap().is_empty());
         }
     }
 }

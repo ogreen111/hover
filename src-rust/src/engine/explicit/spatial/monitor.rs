@@ -16,7 +16,7 @@ struct Changes {
 }
 
 impl Changes {
-    fn verify(&mut self, next: Scene, regions: &[&str], history: bool) {
+    fn verify(&mut self, next: Scene, regions: &[String], history: bool) {
         let Some(previous) = self.baseline.replace(next) else {
             return;
         };
@@ -169,8 +169,9 @@ impl Run<'_> {
         };
         let mut detector = visual::Visual::default();
         let quiet = mode == MonitorMode::Quiet;
+        let locate_changes = matches!(mode, MonitorMode::Visual | MonitorMode::FirstChange);
         let mut activity = visual::Activity::default();
-        let mut pending = None;
+        let mut pending: Option<(Vec<u8>, Instant, Vec<visual::Cover>)> = None;
         let mut delays = FIRST_CHANGE_DELAYS.into_iter().cycle();
         let deadline = Instant::now() + Duration::from_secs(minutes.map_or(5, |n| n * 60));
         self.engine.lock.hands_off(self.ticket);
@@ -260,7 +261,11 @@ impl Run<'_> {
                 if switched(pin.unwrap_or(front), front)? {
                     return Ok((front, None));
                 }
-                let read = device.observe_monitor(front);
+                let read = if locate_changes {
+                    device.observe_visual_monitor(front)
+                } else {
+                    device.observe_monitor(front)
+                };
                 device.release_capture();
                 let read = read.and_then(|frame| {
                     ensure!(
@@ -335,6 +340,14 @@ impl Run<'_> {
                     continue;
                 }
                 other => other?,
+            };
+            // Indexing drops partially visible controls centered outside the
+            // window. Keep only fixed roles and geometry until the sample is
+            // verified. A rejected read or a pending-sample reset drops both.
+            let covers = if locate_changes {
+                visual::covers(&frame, region)
+            } else {
+                Vec::new()
             };
             frame.index()?;
             let frame = self.engine.check_observation(frame, start)?;
@@ -450,7 +463,7 @@ impl Run<'_> {
                 let mut regions = Vec::new();
                 if quiet {
                     ensure!(self.engine.device.permissions().capture, "Screen Recording unavailable.");
-                    if let Some((sample, at)) = pending.take() {
+                    if let Some((sample, at, _)) = pending.take() {
                         if let Some((area, seconds)) = activity.observe(sample, at, Instant::now(), region)? {
                             if session.as_mut().is_some_and(|s| !s.suspend()) {
                                 continue;
@@ -461,14 +474,23 @@ impl Run<'_> {
                             return Ok(json!({"verified":true,"executed":false,"quietSeconds":seconds,
                                 "answer":format!("Last sampled pixel movement in the {area}. No movement detected for {seconds} seconds.")}));
                         }
-                        regions.extend(activity.last_movement());
+                        regions.extend(activity.last_movement().filter(|&a| region.is_empty() || a == region).map(String::from));
                     }
-                } else if let Some((sample, _)) = pending.take() {
-                    regions = detector.observe(sample, mode == MonitorMode::FirstChange)?;
+                } else if let Some((sample, _, prior)) = pending.take() {
+                    let changed = detector.observe(sample, mode == MonitorMode::FirstChange)?;
+                    // Apply this read's change after the detector clears marks
+                    // for areas relearned on the preceding observation.
+                    if prior != covers {
+                        detector.geometry_changed();
+                    }
+                    for area in changed {
+                        if region.is_empty() || region == area {
+                            let suffix = visual::attribute(original.0.bounds, detector.changed_points(area), &prior, &covers);
+                            regions.push(format!("{area}{}", suffix.unwrap_or_default()));
+                        }
+                    }
                 }
-                if !region.is_empty() {
-                    regions.retain(|&area| area == region);
-                }
+
                 let updated = changes.baseline.as_ref() != Some(&scene) || !regions.is_empty();
                 if updated {
                     if quiet {
@@ -512,7 +534,7 @@ impl Run<'_> {
                     }
                     detector = visual::Visual::default();
                     if quiet {
-                        if let Some((discarded, at)) = pending.take() {
+                        if let Some((discarded, at, _)) = pending.take() {
                             activity.relayout(discarded, at, Instant::now())?;
                         }
                         changes.baseline = None;
@@ -557,7 +579,8 @@ impl Run<'_> {
                 if Instant::now() >= deadline {
                     break;
                 }
-                pending = Some(sample?);
+                let (pixels, at) = sample?;
+                pending = Some((pixels, at, covers));
                 self.check_drive_mode()?;
                 ensure!(self.engine.lock.live(self.ticket), "Stopped");
                 let prefs = self.engine.prefs.read().unwrap();

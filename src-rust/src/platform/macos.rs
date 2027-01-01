@@ -250,6 +250,7 @@ enum Scan<'a> {
     },
     AccessibilityOnly,
     Monitor,
+    VisualMonitor,
     Icons,
     Picked(&'a WindowInfo),
     Peer(&'a WindowInfo),
@@ -376,7 +377,7 @@ fn tree(win: &WindowInfo, scan: Scan<'_>) -> Result<(Tree, f64)> {
                 b.w,
                 b.h,
                 std::ptr::null(),
-                matches!(scan, Scan::Monitor | Scan::Peer(_)),
+                matches!(scan, Scan::Monitor | Scan::VisualMonitor | Scan::Peer(_)),
                 picked,
             )
         }
@@ -655,6 +656,17 @@ impl Native {
         self.scan_window(scan, display, None, RESCANS, false)
     }
 
+    fn read_monitor(&self, scan: Scan<'_>, front: (u32, u64)) -> Result<Frame> {
+        // Another scan may have held the lock while the user switched apps.
+        let _guard = SCAN.lock().unwrap();
+        let expected = top()?;
+        ensure!(
+            (expected.pid, expected.id) == front,
+            "Focus changed. Watch stopped."
+        );
+        self.scan_window(scan, None, Some(&expected), 0, false)
+    }
+
     fn check_window_response(&self, tree: &Tree) -> Result<()> {
         if tree.application_as_window {
             self.release_capture();
@@ -852,7 +864,7 @@ impl Native {
             // Do not copy nearby (possibly off-window) labels into controls.
             // The read path checks the full scan before selecting visible text.
             ensure!(
-                !ax.unread && (!matches!(scan, Scan::Monitor | Scan::Icons) || ax.bounds.valid()),
+                !ax.unread && (!matches!(scan, Scan::Monitor | Scan::VisualMonitor | Scan::Icons) || ax.bounds.valid()),
                 super::AX_UNAVAILABLE
             );
         }
@@ -862,7 +874,10 @@ impl Native {
             grid(&mut frame);
             annotate(&mut frame);
         }
-        frame.index()?;
+        // The visual watch needs clipped rectangles before its own index pass.
+        if !matches!(scan, Scan::VisualMonitor) {
+            frame.index()?;
+        }
         let end = selected()?;
         if !same_view(&win, &end) {
             self.release_capture();
@@ -1061,6 +1076,7 @@ fn accessibility_only_never_requests_an_image_or_local_ocr() {
     .images());
     assert!(!Scan::AccessibilityOnly.images());
     assert!(!Scan::Monitor.images());
+    assert!(!Scan::VisualMonitor.images());
     let preview = Scan::Preview { confirmed: (17, 6) };
     assert!(preview.text_only() && !preview.images());
     assert!(preview.check_front(&frame.window).is_err());
@@ -1072,6 +1088,7 @@ fn accessibility_only_never_requests_an_image_or_local_ocr() {
         assert!(!preview.ocr(&frame, false));
         assert!(!preview.ocr(&frame, true));
         assert!(!Scan::Monitor.ocr(&frame, false));
+        assert!(!Scan::VisualMonitor.ocr(&frame, false));
         assert!(!Scan::Monitor.ocr(&frame, true));
         assert!(!Scan::AccessibilityOnly.ocr(&frame, false));
         assert!(!Scan::AccessibilityOnly.ocr(&frame, true));
@@ -1499,14 +1516,10 @@ impl DesktopDriver for Native {
         self.scan_window(Scan::Preview { confirmed }, None, None, 0, false)
     }
     fn observe_monitor(&self, front: (u32, u64)) -> Result<Frame> {
-        // Another scan may have held the lock while the user switched apps.
-        let _guard = SCAN.lock().unwrap();
-        let expected = top()?;
-        ensure!(
-            (expected.pid, expected.id) == front,
-            "Focus changed. Watch stopped."
-        );
-        self.scan_window(Scan::Monitor, None, Some(&expected), 0, false)
+        self.read_monitor(Scan::Monitor, front)
+    }
+    fn observe_visual_monitor(&self, front: (u32, u64)) -> Result<Frame> {
+        self.read_monitor(Scan::VisualMonitor, front)
     }
     fn observe_for_point(&self, window: &WindowInfo) -> Result<Frame> {
         let _guard = SCAN.lock().unwrap();

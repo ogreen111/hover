@@ -1149,3 +1149,11 @@ In Safety mode on Mac, type **Navigate across apps: find Search in Notes then fi
 - **Skip Safari** leaves Safari untouched and records the skip in the result.
 
 Hover requests fresh approval before opening each remaining app. The original five-click limit still applies. A correction cannot repeat a click or reopen an earlier app. Stop, another request, a changed window or settings, or an unsuccessful correction ends the offer. The offer requires a stable Accessibility view and is unavailable in Device only mode, by voice, or after a click in the stalled app.
+
+### Phase 164 — Locate a visual change
+
+On Mac, **Watch this window for visual changes** and **Watch this window for the first visual change** can report “Visual change in top left near a button.” An overlay can cover the same spot. The location alone cannot confirm what caused the change or whether a control responded.
+
+Hover compares the existing local sample with Accessibility rectangles. A hint requires a nonempty map that stayed stable from the baseline through verification. After a layout shift, the next visual change in each area still counts and establishes a fresh baseline. The smallest mapped element covering at least 75% of the stable changed points can supply a fixed role description. “Outside the mapped controls” means the mapped elements together cover less than 25% of those points. The map may be incomplete. A single sample line, ambiguous coverage, changed geometry or overlap with a known editable or protected field keeps the area-only wording. A control centered outside the selected area or window can suppress a hint where it overlaps the change. Hover never names that neighboring control. Existing safety checks can still stop the watch.
+
+The watch uses no extra capture, OCR or provider request. Labels, window titles and sample coordinates stay out of the description. Quiet, layout and screen-state watches keep their existing behavior.

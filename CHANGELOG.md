@@ -2,6 +2,10 @@
 
 All notable changes to Hover are documented here.
 
+## Unreleased
+
+- Mac visual watches can describe a change near a mapped control using its type alone, or flag a change mostly outside mapped controls.
+
 ## [0.9.25] - 2026-12-31
 
 - On Mac, both Accessibility read commands now show whether Hover found text beyond the title and controls, plus counts of controls and editable fields. Check these before approving a share.

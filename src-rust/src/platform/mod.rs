@@ -554,6 +554,11 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn observe_preview(&self, _front: (u32, u64)) -> Result<Frame> {
         anyhow::bail!("Pinned navigation preview unavailable.")
     }
+    /// Same pinned AX read, before indexing can drop partially visible controls.
+    /// The visual watch must index the result before checking or using the scene.
+    fn observe_visual_monitor(&self, front: (u32, u64)) -> Result<Frame> {
+        self.observe_monitor(front)
+    }
     fn observe_monitor(&self, _front: (u32, u64)) -> Result<Frame> {
         if self.supports().platform == "macos" {
             self.observe_accessibility()
