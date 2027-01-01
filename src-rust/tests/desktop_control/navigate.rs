@@ -7057,3 +7057,95 @@ async fn phase200_after_arrival_no_failure_can_repeat_the_leg() {
         assert_eq!(d.actions().len(), usize::from(case == "clicked"));
     }
 }
+
+async fn windowless_find_cycles(rounds: usize, late: usize) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let d = ControlledDriver::new("macos", app_view("Notes", &["Tools"]));
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|action, frame| {
+        assert_eq!(action.target.label, "Tools");
+        *frame = app_view("Notes", &["Search"]);
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    device_only_route(&rt);
+
+    // Reuse the stopped runtime. Only reset the scripted desktop between requests.
+    for round in 0..rounds {
+        for (case, samples) in [("early", 3), ("late", late), ("success", late)] {
+            *d.front.lock().unwrap() = Some((50, 500));
+            let actions = d.actions().len();
+            let launches = d.launches().len();
+            *d.steady_frame.lock().unwrap() = app_view("Notes", &["Tools"]);
+            let run = rt.run(format!("route-{round}-{case}"), REDIRECT_PAIR.into(), Origin::Local);
+            tokio::pin!(run);
+            let ready = async {
+                let click = pending_review(&rt).await;
+                {
+                    let mut queue = d.launch_queue.lock().unwrap();
+                    queue.push_back(LaunchInfo {
+                        app: "Notes".into(), pid: 50, window: 500, ..Default::default()
+                    });
+                    for _ in 0..samples {
+                        queue.push_back(LaunchInfo { app: "Calendar".into(), pid: 60, ..Default::default() });
+                    }
+                }
+                rt.respond(&click.nonce, true).unwrap();
+                let start = Instant::now();
+                while !d.launch_queue.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                start
+            };
+            let start = tokio::select! {
+                biased;
+                result = &mut run => panic!("route ended before {case}: {result:?}"),
+                start = ready => start,
+            };
+            assert_eq!(d.actions().len(), actions + 1);
+            assert_eq!(&d.launches()[launches..], ["Notes", "Calendar"]);
+            // The next launch observation would succeed even if cancellation were lost.
+            let mut calendar = app_view("Calendar", &["Today"]);
+            calendar.window.pid = 60;
+            calendar.window.id = 600;
+            *d.steady_frame.lock().unwrap() = calendar;
+            *d.front.lock().unwrap() = Some((60, 600));
+            let elapsed = if case == "success" {
+                let done = run.await?;
+                let elapsed = start.elapsed();
+                assert_eq!(done["appsCompleted"], 2);
+                assert_eq!(done["located"], true);
+                elapsed
+            } else {
+                let stop = Instant::now();
+                rt.stop();
+                let result = run.await;
+                let elapsed = stop.elapsed();
+                assert_eq!(result.unwrap_err().to_string(), "Stopped");
+                assert!(rt.card().is_none());
+                let error = rt.run(format!("resume-{round}-{case}"), RESUME_ROUTE.into(), Origin::Local)
+                    .await.unwrap_err();
+                assert_eq!(error.to_string(), "No remaining app route.");
+                elapsed
+            };
+            assert_eq!(d.actions().len(), actions + 1);
+            assert_eq!(d.launches().len(), launches + 2);
+            assert_eq!(brain.call_count(), 0);
+            eprintln!("phase214 round={round} case={case} ms={:.6}", elapsed.as_secs_f64() * 1000.0);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase214_stop_during_windowless_find_discards_route_and_allows_restart() -> Result<()> {
+    windowless_find_cycles(1, 4).await
+}
+
+// Round zero warms up each case. Report Stop-to-return and approval-to-success separately.
+#[tokio::test]
+#[ignore = "manual release timing with real launch waits, run alone with --nocapture"]
+async fn windowless_find_release_soak() -> Result<()> {
+    // Thirteen windowless observations through 9 s, then a window at 11 s.
+    windowless_find_cycles(11, 13).await
+}
