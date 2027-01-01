@@ -2614,6 +2614,31 @@ dialog dt {
   gap: 4px;
   grid-template-rows: 18px 22px minmax(54px, 1fr) 32px 36px;
 }
+.confirm-card:has(#pause-choice:not([hidden])) {
+  padding-block: 10px;
+  gap: 3px;
+  grid-template-rows: 19px 26px minmax(36px, 1fr) 32px 20px 36px;
+}
+#pause-choice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+#pause-route {
+  appearance: auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+#route-change {
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+#route-label {
+  flex: 1;
+  min-width: 0;
+}
 .confirm-card:has(.expanded) h1 {
   font-size: 17px;
   letter-spacing: -0.25px;

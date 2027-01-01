@@ -522,3 +522,59 @@ test('Phase 150 shows both apps before access and a separate one-time click', ()
   assert.equal(ui.$('#review-context').textContent, 'Hover Source')
   assert.equal(ui.$('#review-verb').textContent, 'Approve once')
 })
+
+test('Phase 162 pause belongs only to one eligible approval', async () => {
+  const ui = reviewUI(), sent = []
+  ui.send = (_, data) => sent.push(data)
+  const card = { nonce: 'first', expires: Date.now() + 45000, pauseRoute: true, steerable: true }
+  ui.displayReview(card)
+  assert.equal(ui.$('#pause-choice').hidden, false)
+  ui.$('#pause-route').checked = true
+  await ui.review(true)
+  assert.equal(sent[0].pauseRoute, true)
+  ui.displayReview({ ...card, nonce: 'next', pauseRoute: false })
+  assert.equal(ui.$('#pause-choice').hidden, true)
+  assert.equal(ui.$('#pause-route').checked, false)
+  await ui.review(true)
+  assert.equal(sent[1].pauseRoute, undefined)
+  ui.displayReview({ ...card, nonce: 'last' })
+  ui.$('[data-action="change-target"]').onclick({ isTrusted: true })
+  assert.equal(ui.$('#pause-choice').hidden, true)
+})
+
+test('Phase 162 console sends once and retires the pinned offer on teardown', async () => {
+  const ui = reviewUI(), calls = [], ended = [], tabs = []
+  Object.assign(ui, { state: { mode: 'drive', settings_id: 'local' }, connected: false,
+    ui: { tab: name => tabs.push(name) }, preferenceChange: null, currentReq: 'a', submitted: { id: 'a' }, routeOffer: undefined, notify() {},
+    dictation: { endWatch(id) { ended.push(id) } },
+    send: async (op, data) => { calls.push([op, { ...data }]); return { answer: 'Queued' } } })
+  runInNewContext(app.match(/^function routeEvent\(kind, payload\) \{\n[\s\S]*?\n\}$/m)[0], ui)
+  const form = ui.$('#route-change'), field = ui.$('#route-label')
+  const offer = { req_id: 'a', revision: 'r', settings: 'local' }
+  const event = { preventDefault() {} }
+  for (const bad of [{ req_id: 'b' }, { settings: 'other' }, { revision: '' }]) {
+    ui.routeEvent('route_steer', { ...offer, ...bad })
+    assert.equal(ui.routeOffer, undefined)
+  }
+  for (const end of ['review', 'dismiss', 'settled', 'settings', 'halt', 'state']) {
+    ui.submitted = { id: 'a' }
+    ui.routeEvent('route_steer', offer)
+    assert.deepEqual(tabs.splice(0), ['session'])
+    const submit = form.onsubmit
+    ui.routeEvent('route_steer', { ...offer, revision: 'other' })
+    ui.routeEvent('settled', { req_id: 'other' })
+    assert.equal(form.hidden, false)
+    field.value = 'General'
+    await Promise.all([submit(event), submit(event)])
+    assert.equal(form.hidden, true)
+    ui.routeEvent(end, { req_id: 'a', state: 'paused', settings_id: 'other' })
+    assert.equal(field.value, '')
+    assert.equal(ended.pop(), 'a')
+    assert.deepEqual(tabs, [])
+    ui.routeEvent('route_steer', offer)
+    assert.equal(ui.routeOffer, undefined)
+    field.value = 'old'
+    await submit(event)
+    assert.deepEqual(calls.splice(0), [['steer_route', { id: 'a', revision: 'r', settings: 'local', goal: 'General' }]])
+  }
+})

@@ -137,6 +137,7 @@ pub(super) struct ActionChecks {
     finder: Option<FinderMove>,
     pub(super) seek: bool,
     pub(super) steerable: bool,
+    pub(super) pausable: bool,
     pub(super) replan: bool,
     pub(super) direct_gesture: bool,
     joined: bool,
@@ -2756,6 +2757,7 @@ impl Run<'_> {
                         tabs: before_tabs.clone(),
                         seek: false,
                         steerable: false,
+                        pausable: false,
                         replan: false,
                         direct_gesture: false,
                         transfer: None,
@@ -3023,6 +3025,7 @@ impl Run<'_> {
             tabs,
             seek,
             steerable,
+            pausable,
             replan,
             direct_gesture,
             transfer,
@@ -3145,6 +3148,14 @@ impl Run<'_> {
                     back_until: self.finder_pair.as_ref().map(|p| p.expires),
                 };
                 self.wait_for_review(card, None, kind, None).await?
+            } else if pausable {
+                let window = Some((f.window.pid, f.window.id));
+                let (deadline, reply) = self
+                    .review_card(card, window, ReviewKind::PausableNavigation, None, Vec::new())
+                    .await?;
+                self.pause_after_click = matches!(reply, ReviewReply::ApproveAndPause);
+                ensure!(self.pause_after_click || matches!(reply, ReviewReply::Approve), "Approval required");
+                deadline
             } else {
                 self.review_with_redirect(card, steerable.then_some((f.window.pid, f.window.id)))
                     .await?
@@ -3221,6 +3232,7 @@ impl Run<'_> {
             self.prior_finish.is_some() && action.target.label.eq_ignore_ascii_case("Export");
         let area_sequence = self.reviewed_area.as_ref().map(|_| engine.lock.sequence());
         let settings_route = self.settings_route;
+        let pause_after_click = self.pause_after_click;
         let (latest, refresh) = self
             .before_input(
                 &f.window,
@@ -3260,6 +3272,9 @@ impl Run<'_> {
                         ensure!(latest.source == f.source && latest.targets == f.targets
                             && latest.content_identity() == f.content_identity()
                             && engine.preferences() == *c.p, "Finish window or settings changed. No input sent.");
+                    }
+                    if pause_after_click {
+                        ensure!(engine.preferences() == *c.p, "Settings changed. No click sent.");
                     }
                     if settings_route {
                         ensure!(
@@ -3453,7 +3468,8 @@ impl Run<'_> {
             self.finish_turn.dispatch.clone()
         });
         let expires = self.prior_finish.as_ref().map(|r| r.until);
-        let settings_sequence = self.settings_route.then_some(self.start_sequence.wrapping_add(2));
+        let settings_sequence = (settings_route || pause_after_click)
+            .then_some(self.start_sequence.wrapping_add(2));
         tokio::task::spawn_blocking(move || {
             // Recheck selection and press only the reviewed tab's own AX button.
             if let Some(expected) = tabs {

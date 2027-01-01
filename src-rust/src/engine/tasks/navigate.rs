@@ -986,6 +986,210 @@ impl Run<'_> {
     }
 }
 
+pub(in crate::engine) struct RouteSteer {
+    ticket: u64,
+    id: String,
+    revision: String,
+    settings: String,
+    sequence: u64,
+    window: (u32, u64),
+    until: Instant,
+    queued: Option<Redirect>,
+    applied: bool,
+    may_show: bool,
+    console_owned: bool,
+}
+
+impl RouteSteer {
+    fn queue(&mut self, redirect: Redirect, now: Instant) -> Result<()> {
+        ensure!(now < self.until, "Target change expired.");
+        ensure!(!self.applied && self.queued.is_none(), "A change is already queued.");
+        // End intake and give the accepted lookup its own bounded verification time.
+        self.until = now + Duration::from_secs(10);
+        self.queued = Some(redirect);
+        Ok(())
+    }
+
+    fn current(&self, e: &Runtime) -> bool {
+        e.lock.live(self.ticket)
+            && *e.mode.lock().unwrap() == Mode::Drive
+            && signature(e.preferences()) == self.settings
+            && self.sequence == e.lock.sequence()
+            && Instant::now() < self.until
+            && e.lock.live(self.ticket)
+    }
+}
+
+impl Runtime {
+    // Native focus resolution can dispatch synchronously to the main thread,
+    // which must always be able to stop this run while a probe is in flight.
+    fn checked_route<T>(&self, revision: &str, check: impl FnOnce(&mut RouteSteer) -> Result<T>) -> Result<T> {
+        let (ticket, window) = {
+            let slot = self.route_steer.lock().unwrap();
+            let offer = slot.as_ref().context("Route stopped.")?;
+            ensure!(offer.revision == revision && offer.current(self), "Target change expired.");
+            (offer.ticket, offer.window)
+        };
+        ensure!(self.device.drive_ready() && self.device.observe_front_window() == Some(window),
+            "Click sent. The window changed. No further clicks.");
+        let mut slot = self.route_steer.lock().unwrap();
+        let offer = slot.as_mut().context("Route stopped.")?;
+        ensure!(offer.ticket == ticket && offer.revision == revision && offer.current(self),
+            "Target change expired.");
+        check(offer)
+    }
+
+    pub fn claim_route_console(&self, revision: &str, owned: bool) -> bool {
+        self.checked_route(revision, |offer| {
+            ensure!(offer.may_show && !offer.applied && offer.queued.is_none(), "Already changed.");
+            offer.may_show = false;
+            offer.console_owned = owned;
+            Ok(())
+        }).is_ok()
+    }
+
+    pub fn route_console_hidden(&self, revision: &str) {
+        let mut slot = self.route_steer.lock().unwrap();
+        if let Some(offer) = slot.as_mut().filter(|o| o.revision == revision) {
+            offer.console_owned = false;
+        }
+    }
+
+    pub(in crate::engine) fn close_route(&self, ticket: Option<u64>) {
+        let old = {
+            let mut slot = self.route_steer.lock().unwrap();
+            if !slot.as_ref().is_some_and(|o| ticket.is_none_or(|t| t == o.ticket)) {
+                return;
+            }
+            slot.take().unwrap()
+        };
+        if old.console_owned {
+            self.event("route_hide", json!({"revision":old.revision}));
+        }
+    }
+
+    pub fn steer_route(
+        &self,
+        id: &str,
+        revision: &str,
+        settings: &str,
+        goal: &str,
+        spoken: bool,
+    ) -> Result<Value> {
+        let slot = self.route_steer.lock().unwrap();
+        let offer = slot.as_ref().context("No target change pending.")?;
+        ensure!(
+            offer.id == id && offer.revision == revision && offer.settings == settings,
+            "This target change expired."
+        );
+        ensure!(goal.len() <= 128 && !goal.contains(char::is_control), "Use a short control name.");
+        let command = goal.trim().to_ascii_lowercase();
+        let command = command.strip_suffix(['.', '?', '!']).unwrap_or(&command);
+        if command == "stop" {
+            ensure!(self.lock.belongs(offer.ticket), "Route stopped.");
+            self.lock.finish(offer.ticket);
+            return Ok(json!({"answer":"Route stopped. The approved click was already sent."}));
+        }
+        drop(slot);
+        ensure!(
+            !guard::danger(goal) && !guard::injected(goal),
+            "Use one safe control name."
+        );
+        let label = if spoken {
+            command.strip_prefix("change the destination to ")
+                .or_else(|| command.strip_prefix("change the target to "))
+                .or_else(|| command.strip_prefix("find ")?.strip_suffix(" instead"))
+                .or_else(|| command.strip_prefix("look for ")?.strip_suffix(" instead"))
+                .context("Say find followed by one control name and instead, or say Stop.")?
+        } else {
+            goal.trim()
+        };
+        let redirect = Redirect::parse(label, &self.secrets().redactor)?;
+        ensure!(
+            redirect.plain_find_label() && redirect.0.destination == label.to_lowercase()
+                && !guard::injected(label),
+            "Use only one plain control name."
+        );
+        self.checked_route(revision, |offer| offer.queue(redirect, Instant::now()))?;
+        Ok(json!({"queued":true,"answer":"Queued. The approved click was already sent. I'll look for the new target after the window settles. No more clicks."}))
+    }
+}
+
+impl Run<'_> {
+    fn open_route(&self, c: &Session<'_>, pin: &Pin) -> Result<()> {
+        let e = self.engine;
+        let offer = RouteSteer {
+            ticket: self.ticket,
+            id: self.id.clone(),
+            revision: Uuid::new_v4().to_string(),
+            settings: signature(c.p),
+            sequence: self.start_sequence.wrapping_add(2),
+            window: (pin.window.pid, pin.window.id),
+            until: Instant::now() + Duration::from_secs(45),
+            queued: None,
+            applied: false,
+            may_show: false,
+            console_owned: false,
+        };
+        ensure!(e.device.drive_ready() && e.device.observe_front_window() == Some(offer.window),
+            "Click sent. The window changed. No further clicks.");
+        let payload = json!({"req_id":self.id,"revision":offer.revision,"settings":offer.settings});
+        {
+            let mut slot = e.route_steer.lock().unwrap();
+            ensure!(offer.current(e), "Click sent. Route changed. No further clicks.");
+            // The only remaining paths are a visible lookup or exit. Escape still stops.
+            e.lock.hands_off(self.ticket);
+            *slot = Some(offer);
+        }
+        e.event("route_steer", payload);
+        Ok(())
+    }
+
+    async fn wait_for_target(&self, pin: &Pin) -> Result<Redirect> {
+        let e = self.engine;
+        let revision = {
+            let slot = e.route_steer.lock().unwrap();
+            slot.as_ref().filter(|o| o.ticket == self.ticket).context("Route stopped.")?.revision.clone()
+        };
+        let mut first = true;
+        loop {
+            let (change, owned, settings) = e.checked_route(&revision, |offer| {
+                let change = offer.queued.take();
+                offer.applied = change.is_some();
+                if first && !offer.applied {
+                    offer.may_show = true;
+                }
+                Ok((change, offer.console_owned, offer.settings.clone()))
+            })?;
+            if let Some(change) = change {
+                if owned {
+                    e.event("route_hide", json!({"revision":revision}));
+                    loop {
+                        let hidden = {
+                            let slot = e.route_steer.lock().unwrap();
+                            let offer = slot.as_ref().context("Route stopped.")?;
+                            ensure!(offer.revision == revision && offer.current(e), "Target change expired.");
+                            !offer.console_owned
+                        };
+                        if hidden { break; }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                e.checked_route(&revision, |_| Ok(()))?;
+                return Ok(change);
+            }
+            if first {
+                first = false;
+                e.event("route_ready", json!({"req_id":self.id,"revision":revision,"settings":settings}));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let dev = e.device.clone();
+            let window = pin.window.clone();
+            tokio::task::spawn_blocking(move || dev.check_dialog(&window)).await??;
+        }
+    }
+}
+
 struct Pin {
     window: WindowInfo,
     document: Option<Rect>,
@@ -1592,6 +1796,9 @@ impl Run<'_> {
                     });
                 }
             }
+            if self.pause_after_click {
+                answer = format!("Clicked once. Found the new target in the {area}. I left it untouched.");
+            }
             if manual_steps > 0 {
                 result["manualSteps"] = json!(manual_steps);
                 let noun = if manual_steps == 1 { "step" } else { "steps" };
@@ -1925,7 +2132,8 @@ impl Run<'_> {
             );
             ensure!(
                 !destination_only || has_destination(&f),
-                "The destination disappeared after loading. No click sent."
+                if self.pause_after_click { "Destination disappeared after the approved click. No further clicks." }
+                else { "The destination disappeared after loading. No click sent." }
             );
             self.ready().await?;
             self.check_drive_mode()?;
@@ -1937,6 +2145,21 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            if self.pause_after_click {
+                if !redirected {
+                    route = self.wait_for_target(&pin).await?.0;
+                    redirected = true;
+                    self.update_progress("running", "Click sent. Looking for the new target only");
+                    f = self.agent_observation(false, Some((pin.window.pid, pin.window.id))).await?;
+                    continue;
+                }
+                let revision = {
+                    let slot = self.engine.route_steer.lock().unwrap();
+                    slot.as_ref().filter(|o| o.ticket == self.ticket && o.applied)
+                        .context("Route stopped.")?.revision.clone()
+                };
+                self.engine.checked_route(&revision, |_| Ok(()))?;
+            }
             if let Some(role) = &route.role {
                 let literal = format!("{} as a {role}", route.destination);
                 let qualified = route
@@ -2054,6 +2277,8 @@ impl Run<'_> {
                     skipped_first: false,
                 });
             }
+            ensure!(!self.pause_after_click,
+                "The new target is not visible after the approved click. No further clicks.");
             ensure!(
                 !redirected,
                 "The new target is not visible here. The pending click was skipped."
@@ -2170,6 +2395,15 @@ impl Run<'_> {
             checks.seek = true;
             checks.replan = replan;
             checks.steerable = !matches!(route.verb, Verb::Expect | Verb::Discover);
+            checks.pausable = self.typed_console && self.origin == Origin::Local
+                && c.p.vessel == crate::settings::Vessel::Local
+                && self.mode == Mode::Drive && c.p.local_only && c.p.screen
+                && self.engine.device.supports().platform == "macos"
+                && !across && prior == 0 && used.is_empty() && !redirected
+                && route.app.is_none() && route.follow_up.is_none()
+                && matches!(route.verb, Verb::Navigate | Verb::Find)
+                && self.engine.lock.sequence() == self.start_sequence
+                && self.engine.preferences() == *c.p;
             let taken_over = match self
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
                 .await
@@ -2294,11 +2528,14 @@ impl Run<'_> {
                 self.agent_observation(false, Some((pin.window.pid, pin.window.id)))
                     .await?
             } else {
+                if self.pause_after_click {
+                    self.open_route(c, &pin)?;
+                }
                 let (verified, after) = self
                     .verify_agent_action(c, &mut f, &action, &pick, None, true)
                     .await?;
                 ensure!(
-                    after.content_identity() != f.content_identity(),
+                    (!self.pause_after_click || verified) && after.content_identity() != f.content_identity(),
                     "No verified progress. I won't click again."
                 );
                 // A changing counter or unrelated update is not evidence that
@@ -2676,4 +2913,20 @@ fn phase155_travel_chat_and_destination_boundaries() {
     for text in ["Help me get to Notifications!", "Help me get to Appearance?"] {
         assert!(matches!(parse(text), Some(Task::Navigate(_))), "{text}");
     }
+}
+
+#[test]
+fn phase162_last_instant_change_has_its_own_verification_deadline() {
+    let end = Instant::now() + Duration::from_secs(45);
+    let mut offer = RouteSteer {
+        ticket: 1, id: "test".into(), revision: "one".into(), settings: String::new(),
+        sequence: 1, window: (1, 1), until: end, queued: None, applied: false,
+        may_show: false, console_owned: false,
+    };
+    let change = || Redirect::parse("General", &guard::Redactor::default()).unwrap();
+    assert!(offer.queue(change(), end).is_err());
+    let accepted = end - Duration::from_nanos(1);
+    offer.queue(change(), accepted).unwrap();
+    assert_eq!(offer.until, accepted + Duration::from_secs(10));
+    assert!(offer.queue(change(), end).is_err());
 }

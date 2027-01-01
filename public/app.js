@@ -67,6 +67,7 @@ let noticeTimer,
   voiceEnded = '',
   voiceTurn = 0,
   currentReq = '',
+  routeOffer,
   submitted = null,
   snapshotId = 0,
   statusStep = '',
@@ -1769,6 +1770,7 @@ async function run(previewId = '', listing = '', spoken = null) {
     }
   } finally {
     if (currentReq === id) currentReq = ''
+    if (main && submitted?.routeOffered && submitted.id === id) routeEvent('settled', { req_id: id })
     if (submitted?.id === id) submitted = null
     if (main && generation === learningSession) void protect(null, refresh)
   }
@@ -1856,6 +1858,8 @@ function displayReview(card) {
   target.value = ''
   target.hidden = find.hidden = true
   approve.hidden = manual
+  $('#pause-choice').hidden = card.pauseRoute !== true
+  $('#pause-route').checked = false
   const picker = $('#window-picker')
   // A double click on a previous card must not approve the next one.
   const recheck = card.label === 'Review draft again'
@@ -1924,6 +1928,7 @@ function displayReview(card) {
   change.onclick = (e) => {
     if (!e.isTrusted || change.hidden || editingTarget || !active()) return
     editingTarget = true
+    $('#pause-choice').hidden = true
     expand(false)
     takeover.hidden = change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
     target.hidden = find.hidden = false
@@ -2002,6 +2007,7 @@ function displayReview(card) {
     $('.timer').textContent = remaining > 0 ? remaining + 's' : 'Expired'
     const locked = confirmed || remaining <= 0
     for (const b of all('button')) b.disabled = locked || b.hidden
+    $('#pause-route').disabled = locked || $('#pause-choice').hidden
     picker.disabled = !picking || locked
     approve.disabled = locked || approve.hidden || (picking && !picker.value) || performance.now() < enableAfter
     target.disabled = locked || !editingTarget
@@ -2019,6 +2025,7 @@ async function review(allow) {
   if (allow && (editingTarget || approve.hidden || approve.disabled)) return
   const picker = $('#window-picker')
   const data = { nonce: reviewId, allow }
+  if (allow && !$('#pause-choice').hidden && $('#pause-route').checked) data.pauseRoute = true
   if (allow && !picker.hidden) {
     if (!picker.value) return
     data.windowIndex = Number(picker.value)
@@ -2065,7 +2072,50 @@ function renderOverlay(kind, payload) {
     markers.replaceChildren(...nodes)
   }
 }
+function routeEvent(kind, payload) {
+  const form = $('#route-change')
+  if (kind === 'route_steer') {
+    if (routeOffer || !currentReq || currentReq !== payload.req_id || !payload.revision ||
+        submitted?.id !== currentReq || submitted.routeOffered ||
+        state?.mode !== 'drive' || state.settings_id !== payload.settings || connected || preferenceChange) return
+    submitted.routeOffered = true
+    ui.tab('session')
+    const offer = routeOffer = { id: currentReq, revision: payload.revision, settings: payload.settings, route: true }
+    const field = $('#route-label')
+    field.value = ''
+    form.hidden = false
+    field.focus()
+    form.onsubmit = async event => {
+      event.preventDefault()
+      const goal = field.value.trim()
+      if (!goal || routeOffer !== offer || currentReq !== offer.id || offer.pending || preferenceChange) return
+      offer.pending = true
+      try {
+        const { id, revision, settings } = offer
+        const result = await send('steer_route', { id, revision, settings, goal })
+        if (routeOffer === offer) {
+          form.hidden = true
+          notify(result.answer)
+        }
+      } catch (error) {
+        if (routeOffer !== offer) return
+        offer.pending = false
+        notify(String(error), true)
+      }
+    }
+  } else if (routeOffer && (kind === 'halt' ||
+      (['settled', 'review', 'dismiss'].includes(kind) && payload.req_id === routeOffer.id) ||
+      (kind === 'settings' && (payload.settings_id !== routeOffer.settings || payload.mode !== 'drive')) ||
+      (kind === 'state' && ['paused', 'idle'].includes(payload.state)))) {
+    dictation?.endWatch(routeOffer.id)
+    routeOffer = undefined
+    form.hidden = true
+    form.onsubmit = null
+    $('#route-label').value = ''
+  }
+}
 function event(kind, payload) {
+  if (main && (routeOffer || kind === 'route_steer')) routeEvent(kind, payload)
   if (kind === 'theme') return applyTheme(payload)
   if (surface === 'overlay') return renderOverlay(kind, payload)
   if (surface === 'confirm') {
@@ -2452,9 +2502,18 @@ async function init() {
     })
     dictation = localVoice({
       send, notify,
-      queued: (watch, kind) => markMonitorPending(watch, kind),
+      queued: (watch, kind) => {
+        if (!watch.route) return markMonitorPending(watch, kind)
+        watch.pending = true
+        $('#route-change').hidden = true
+      },
       run: (goal, aloud, options) => protect(null, () => run('', '', { goal, aloud, ...options })),
       ready: () => {
+        if (routeOffer && routeOffer.id === currentReq && !connected && !preferenceChange &&
+            state.mode === 'drive' && routeOffer.settings === state.settings_id)
+          return { mic: state.prefs.mic, settings: state.settings_id, watch: routeOffer,
+            label: routeOffer.pending ? 'This route only · Say Stop' :
+              'This route only · Say “Find General instead” or “Stop”. No more clicks.' }
         const watch = localVoiceWatch(true)
         if (watch?.pending) return { mic: state.prefs.mic, settings: state.settings_id, watch,
           label: 'Updating this watch · Say Stop only, or use the console Stop button immediately.' }

@@ -129,6 +129,7 @@ struct ControlledDriver {
     on_dispatch: Mutex<Option<DispatchHook>>,
     capture_revoked: std::sync::atomic::AtomicBool,
     ax_revoked: std::sync::atomic::AtomicBool,
+    on_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
@@ -161,6 +162,7 @@ impl ControlledDriver {
             on_dispatch: Mutex::new(None),
             capture_revoked: Default::default(),
             ax_revoked: Default::default(),
+            on_front: Mutex::default(),
             on_read: Mutex::new(None),
         })
     }
@@ -301,6 +303,8 @@ impl DesktopDriver for ControlledDriver {
         Ok(())
     }
     fn observe_front_window(&self) -> Option<(u32, u64)> {
+        let hook = self.on_front.lock().unwrap().take();
+        if let Some(hook) = hook { hook(); }
         self.front_queue
             .lock()
             .unwrap()

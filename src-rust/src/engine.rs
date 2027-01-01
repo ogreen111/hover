@@ -393,6 +393,7 @@ enum ReviewReply {
     Window(usize),
     Cancel,
     Approve,
+    ApproveAndPause,
     Redirect(tasks::navigate::Redirect),
     ResumeNavigation,
 }
@@ -407,6 +408,7 @@ enum ReviewKind {
     VoiceNavigation,
     FindLaunch,
     Navigation,
+    PausableNavigation,
     Manual,
 }
 
@@ -428,9 +430,12 @@ impl Pending {
         }
         if matches!(
             self.kind,
-            ReviewKind::Navigation | ReviewKind::VoiceNavigation
+            ReviewKind::Navigation | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
         ) {
             payload["steerable"] = Value::Bool(true);
+            if self.kind == ReviewKind::PausableNavigation {
+                payload["pauseRoute"] = json!(true);
+            }
             payload["takeover"] = Value::Bool(true);
         } else if let ReviewKind::Agent { back_until, .. } = self.kind {
             finder_hint(&mut payload, back_until);
@@ -509,6 +514,7 @@ struct Run<'a> {
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
     typed_console: bool,
+    pause_after_click: bool,
     start_sequence: u64,
     settings_route: bool,
     offer_correction: bool,
@@ -520,6 +526,7 @@ struct Run<'a> {
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         self.engine.lock.finish(self.ticket);
+        self.engine.close_route(Some(self.ticket));
         self.engine.close_checkpoint(self.ticket);
         self.engine.take_watch(self.ticket);
         self.engine.device.release_capture();
@@ -1939,6 +1946,7 @@ pub struct Runtime {
     markers: Mutex<Option<tasks::markers::Map>>,
     pending_watch: Mutex<Option<watch::PendingWatch>>,
     pending_area: Mutex<Option<watch::AreaOffer>>,
+    route_steer: Mutex<Option<tasks::navigate::RouteSteer>>,
     recent: Mutex<VecDeque<String>>,
     pub(crate) answer_health: answers::Health,
     finish_receipt: Mutex<Option<FinishReceipt>>,
@@ -1987,6 +1995,7 @@ impl Runtime {
             markers: Mutex::new(None),
             pending_watch: Mutex::new(None),
             pending_area: Mutex::new(None),
+            route_steer: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             answer_health: Default::default(),
             finish_receipt: Mutex::default(),
@@ -2158,6 +2167,7 @@ impl Runtime {
     }
     fn halt(&self, end_voice: bool) {
         self.lock.stop();
+        self.close_route(None);
         self.interrupted.lock().unwrap().take();
         self.clear_markers();
         self.stop_events.send_replace(());
@@ -2211,7 +2221,7 @@ impl Runtime {
             ensure!(
                 matches!(
                     item.kind,
-                    ReviewKind::Navigation | ReviewKind::VoiceNavigation
+                    ReviewKind::Navigation | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
                 ) && item.card.nonce == nonce
                     && Instant::now() < item.deadline
                     && self.lock.belongs(item.ticket)
@@ -2313,6 +2323,10 @@ impl Runtime {
         self.reply_to_review(nonce, ReviewReply::Correct(id.into(), correction))
     }
 
+    pub fn approve_and_pause(&self, nonce: &str) -> Result<()> {
+        self.reply_to_review(nonce, ReviewReply::ApproveAndPause)
+    }
+
     pub fn redirect_navigation(&self, nonce: &str, destination: &str) -> Result<()> {
         let redirect = tasks::navigate::Redirect::parse(destination, &self.secrets().redactor)?;
         self.reply_to_review(nonce, ReviewReply::Redirect(redirect))
@@ -2374,6 +2388,10 @@ impl Runtime {
                 item.kind == ReviewKind::Manual,
                 "No manual step is waiting."
             ),
+            ReviewReply::ApproveAndPause => ensure!(
+                item.kind == ReviewKind::PausableNavigation,
+                "This click cannot pause for a target."
+            ),
             ReviewReply::Approve => ensure!(
                 item.kind != ReviewKind::Manual,
                 "Manual steps cannot be approved."
@@ -2384,7 +2402,7 @@ impl Runtime {
             ReviewReply::Redirect(_) => ensure!(
                 matches!(
                     item.kind,
-                    ReviewKind::Navigation | ReviewKind::VoiceNavigation
+                    ReviewKind::Navigation | ReviewKind::PausableNavigation | ReviewKind::VoiceNavigation
                 ),
                 "This action cannot be redirected."
             ),
@@ -3110,6 +3128,7 @@ impl Runtime {
             finish: None,
             typed_local: false,
             typed_console: false,
+            pause_after_click: false,
             start_sequence: self.lock.sequence(),
             settings_route: false,
             offer_correction: false,
@@ -4638,6 +4657,7 @@ impl Run<'_> {
 
     async fn ready(&self) -> Result<()> {
         while self.engine.lock.state() == "paused" && self.engine.lock.belongs(self.ticket) {
+            ensure!(!self.pause_after_click, "Target change interrupted.");
             let lock_wait = self.engine.lock.notified();
             let rt_wait = self.engine.changed.notified();
             if self.engine.lock.state() != "paused" || !self.engine.lock.belongs(self.ticket) {
@@ -5101,7 +5121,7 @@ impl Run<'_> {
             ReviewReply::Cancel => bail!("Action cancelled"),
             ReviewReply::Redirect(redirect) => return Err(redirect.into()),
             ReviewReply::ResumeNavigation => return Err(tasks::navigate::ManualStep.into()),
-            ReviewReply::Approve | ReviewReply::Window(_) => {}
+            ReviewReply::Approve | ReviewReply::ApproveAndPause | ReviewReply::Window(_) => {}
         }
         tokio::time::timeout_at(deadline.into(), self.ready())
             .await

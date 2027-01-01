@@ -198,6 +198,7 @@ export function confirm() {
   <input id="navigation-target" aria-label="New destination" aria-describedby="reason" placeholder="Settings or Export in the top right" autocomplete="off" hidden disabled>
   <span id="window-choice" class="choice" hidden><select id="window-picker" aria-label="Window to scan locally" hidden disabled></select>${icon('caret-down')}</span>
   <div class="risk"><span id="reason" role="status">Check the request before continuing.</span><b id="risk-score"></b></div>
+  <label id="pause-choice" hidden><input type="checkbox" id="pause-route"> After this click, wait 45s for a new target · Find only</label>
   <div class="review-actions"><button data-action="cancel" class="soft" disabled>Cancel</button><button data-action="take-over" class="soft" hidden disabled>I’ll do this step</button><button data-action="resume-navigation" class="primary" hidden disabled>Resume navigation</button><button data-action="approve" class="primary" title="${pauseHint}" aria-description="${pauseHint}" disabled><span id="review-verb">Approve once</span> ${icon('arrow-right')}</button><button data-action="redirect" class="primary" hidden disabled>Find instead</button></div>
 </section>`
 }
@@ -291,13 +292,18 @@ function session() {
       <button type="button" class="quiet" id="local-hold" hidden>Keep for review</button>
       <label>Transcript<textarea id="local-transcript" rows="3" maxlength="4000"></textarea></label>
       <label class="switch-row"><span><strong>Read reply aloud</strong><small>Uses an installed English voice on this Mac.</small></span><input type="checkbox" role="switch" id="local-aloud" checked><span class="switch"></span></label>
-      <div class="button-row"><button type="button" class="quiet" id="local-cancel">Cancel</button><button type="button" id="local-submit" class="primary" disabled>Run reviewed command</button></div>
+      <div class="button-row"><button type="button" class="soft" id="local-route-stop" hidden>Stop route</button><button type="button" class="quiet" id="local-cancel">Cancel</button><button type="button" id="local-submit" class="primary" disabled>Run reviewed command</button></div>
     </form>
   </dialog>
   <form id="composer" class="composer">
      ${field('What would you like to do?')}
      <div class="command-footer">${mode}<button type="button" data-tab="connections" data-destination="permissions" class="screen-link">${icon('monitor')}<span id="model-state">Screen off</span></button>${resume}</div>
      <button class="go" title="Run task" data-action="go" aria-label="Run task">${icon('arrow-up')}</button>
+  </form>
+  <form id="route-change" hidden>
+    <p role="status">Approved click sent. Change target within 45 seconds or the route ends. No more clicks.</p>
+    <div class="button-row"><input id="route-label" aria-label="New visible target" placeholder="One visible control" autocomplete="off" maxlength="128" required>
+    <button class="primary" type="submit">Change target</button><button class="soft" type="button" data-action="stop">Stop</button></div>
   </form>
   <div class="inline-answer" id="answer" hidden></div>
   ${monitorPanel}

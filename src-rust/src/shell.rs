@@ -200,6 +200,7 @@ fn receipt_outcome(answer: Option<Receipt>) -> Result<()> {
 
 struct Desktop {
     shown_card: Mutex<Option<String>>,
+    route_console: Mutex<Option<String>>,
     place: Mutex<WidgetPlace>,
     rt: Arc<Runtime>,
     voice: Voice,
@@ -214,6 +215,15 @@ struct Desktop {
     fish_voice_change: tokio::sync::Mutex<()>,
 }
 fn show(app: &AppHandle, name: &str, focus: bool) {
+    if name == "console" {
+        if let Some(state) = app.try_state::<Desktop>() {
+            // A separately requested console now belongs to the user.
+            let previous = state.route_console.lock().unwrap().take();
+            if let Some(revision) = previous {
+                state.rt.route_console_hidden(&revision);
+            }
+        }
+    }
     if name == "widget"
         && !focus
         && app.try_state::<Desktop>().is_some_and(|state| {
@@ -780,6 +790,35 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             source_display_picker(app, None, 0);
             hide_review(app, None);
         }
+        // The dispatch notification precedes verification. Only reveal the
+        // console after the pinned window has settled and passed dialog checks.
+        "route_steer" => return,
+        "route_ready" | "route_hide" => {
+            let reveal = kind == "route_ready";
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let state = handle.state::<Desktop>();
+                let Some(revision) = payload["revision"].as_str() else { return };
+                let Some(win) = handle.get_webview_window("console") else { return };
+                if reveal {
+                    let owned = win.is_visible().is_ok_and(|visible| !visible);
+                    if !state.rt.claim_route_console(revision, owned) {
+                        return;
+                    }
+                    show(&handle, "console", true);
+                    if owned {
+                        *state.route_console.lock().unwrap() = Some(revision.to_owned());
+                    }
+                    send(&handle, "console", "route_steer", &payload);
+                } else {
+                    let owned = dismiss_card(&mut state.route_console.lock().unwrap(), Some(revision));
+                    if owned && win.hide().is_ok() && matches!(win.is_visible(), Ok(false)) {
+                        state.rt.route_console_hidden(revision);
+                    }
+                }
+            });
+            return;
+        }
         "agent_checkpoint" | "voice_asset" => {
             send(app, "widget", kind, &payload);
             return;
@@ -1210,6 +1249,8 @@ impl Desktop {
                             .and_then(|n| usize::try_from(n).ok())
                             .context("Invalid window choice")?;
                         rt.choose_window(nonce, index)?;
+                    } else if data["allow"] == true && data["pauseRoute"] == true {
+                        rt.approve_and_pause(nonce)?;
                     } else {
                         rt.respond(nonce, data["allow"] == true)?;
                     }
@@ -1477,6 +1518,16 @@ impl Desktop {
                 if m.drives_desktop() && !rt.device.permissions().monitor {
                     let _ = rt.device.monitor(rt.lock.clone());
                 }
+            }
+            "steer_route" | "local_voice_route" if label == "console" => {
+                ensure!(!self.voice.busy(), "End the voice call first");
+                return rt.steer_route(
+                    arg(&data, "id")?,
+                    arg(&data, "revision")?,
+                    arg(&data, "settings")?,
+                    arg(&data, "goal")?,
+                    op == "local_voice_route",
+                );
             }
             "local_voice_watch" if label == "console" => {
                 ensure!(!self.voice.busy(), "End the voice call first");
@@ -2270,6 +2321,7 @@ fn startup(app: &AppHandle) -> Result<()> {
     let shortcut_fallback = !wayland() && chosen.is_none() && hotkey != defaults[0];
     app.manage(Desktop {
         shown_card: Default::default(),
+        route_console: Default::default(),
         place: Mutex::new(WidgetPlace::load()),
         rt: rt.clone(),
         connections: Connections::new(vault),

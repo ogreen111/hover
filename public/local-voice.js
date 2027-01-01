@@ -139,6 +139,7 @@ export function localVoice({ send, ready, run, notify, queued }) {
     destination = check.settings
     watch = check.watch
     stopOnly = !!watch?.pending
+    get('route-stop').hidden = !watch?.route
     finish = check.finish
     auto.disabled = !!watch || !!finish
     if (watch || finish) auto.checked = false
@@ -156,6 +157,13 @@ export function localVoice({ send, ready, run, notify, queued }) {
   dialog.oncancel = cancel
   dialog.onclose = () => { if (active && !dialog.open) cancel() }
   get('cancel').onclick = cancel
+  get('route-stop').onclick = () => {
+    if (!watch?.route) return
+    const { id, revision, settings } = watch
+    cancel()
+    return send('local_voice_route', { id, revision, settings, goal: 'Stop' })
+      .catch(error => notify(String(error), true))
+  }
   stop.onclick = silence
   window.addEventListener('pagehide', cancel)
   document.addEventListener('visibilitychange', () => { if (document.hidden && (active || pending)) cancel() })
@@ -257,7 +265,7 @@ export function localVoice({ send, ready, run, notify, queued }) {
         return check.watch === original && original.id === id && original.revision === revision && check.settings === settings
       }
       cancel()
-      return send('local_voice_watch', { id, revision, settings, goal }).then(result => {
+      return send(original.route ? 'local_voice_route' : 'local_voice_watch', { id, revision, settings, goal }).then(result => {
         if (!current()) return
         if (result.queued) queued(original, result.areaChanged ? 'area' : 'state')
         notify(result.answer)

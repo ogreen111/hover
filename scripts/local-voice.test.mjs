@@ -273,6 +273,23 @@ test('reviewed Local Voice transcripts stay linked to the watch captured before 
   await field('submit').onclick()
   assert.deepEqual(calls, [['local_voice_watch', { id: 'a', revision: '5-0', settings: 'device', goal: 'Stop' }]])
   assert.deepEqual(notices, [])
+  calls.length = 0
+  watch = { id: 'a', revision: 'click', settings: 'device', route: true }
+  await record('Find General instead')
+  assert.deepEqual(calls, [])
+  await field('submit').onclick()
+  assert.deepEqual(calls.pop(), ['local_voice_route', { id: 'a', revision: 'click', settings: 'device', goal: 'Find General instead' }])
+  await record('Stop')
+  watch = { ...watch, revision: 'new' }
+  await field('submit').onclick()
+  assert.deepEqual(calls, [])
+  voice.endWatch('a')
+  field('open').onclick()
+  await field('record').onclick()
+  assert.equal(field('route-stop').hidden, false)
+  await field('route-stop').onclick()
+  assert.equal(field('voice').open, false)
+  assert.deepEqual(calls.pop(), ['local_voice_route', { id: 'a', revision: 'new', settings: 'device', goal: 'Stop' }])
 })
 
 test('Phase 151 binds a manually reviewed transcript to one current receipt', async () => {
