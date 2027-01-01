@@ -6684,3 +6684,186 @@ async fn phase198_typed_find_redirect_requires_a_fresh_review_before_launch() {
     assert!(d.launches().is_empty() && d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn phase200_missing_window_reviews_only_the_remaining_app() -> Result<()> {
+    missing_route_window("resume").await
+}
+
+#[tokio::test]
+async fn phase200_stale_or_interrupted_offer_cannot_launch() -> Result<()> {
+    tokio::try_join!(missing_route_window("title"), missing_route_window("focus"),
+        missing_route_window("other request"), missing_route_window("denied"),
+        missing_route_window("permission"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase200_no_offer_for_uncertain_or_ineligible_launch() -> Result<()> {
+    tokio::try_join!(missing_route_window("wrong app"), missing_route_window("changed pid"),
+        missing_route_window("no pid"), missing_route_window("pause"), missing_route_window("via"),
+        missing_route_window("network"), missing_route_window("stop"), missing_route_window("private"))?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "waits through the real 120-second route and 45-second review deadlines"]
+async fn remaining_route_expired_offer_or_review_cannot_launch() -> Result<()> {
+    tokio::try_join!(missing_route_window("expire"), missing_route_window("expire review"))?;
+    Ok(())
+}
+
+async fn missing_route_window(case: &str) -> Result<()> {
+    let d = ControlledDriver::new("macos", app_view("Notes", &["Tools"]));
+    *d.front.lock().unwrap() = Some((50, 500));
+    *d.on_dispatch.lock().unwrap() = Some(Box::new(|action, frame| {
+        assert_eq!(action.target.label, "Tools");
+        *frame = app_view("Notes", &["Search"]);
+    }));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    if case != "network" { device_only_route(&rt); }
+    let mut goal = REDIRECT_PAIR.to_owned();
+    if case == "via" { goal.push_str(" via View"); }
+    let (result, ()) = tokio::join!(rt.run("route".into(), goal, Origin::Local), async {
+        let click = pending_review(&rt).await;
+        let mut sample = LaunchInfo { app: "Calendar".into(), pid: 60, ..Default::default() };
+        match case {
+            "wrong app" => sample.app = "Finder".into(),
+            "changed pid" => sample.pid = 61,
+            "no pid" => sample.pid = 0,
+            "private" => sample.title = "Private Browsing".into(),
+            _ => {}
+        }
+        let mut queue = d.launch_queue.lock().unwrap();
+        queue.push_back(LaunchInfo { app: "Notes".into(), pid: 50, window: 500, ..Default::default() });
+        // Feed the entire launch verification schedule, including the 11s sample.
+        queue.push_back(sample);
+        for _ in 1..14 {
+            queue.push_back(LaunchInfo { app: "Calendar".into(), pid: 60, ..Default::default() });
+        }
+        drop(queue);
+        rt.respond(&click.nonce, true).unwrap();
+        if matches!(case, "stop" | "pause") {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while d.launches().len() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            if case == "stop" { return rt.stop(); }
+            rt.lock.pause();
+            assert!(rt.resume());
+        }
+    });
+    assert_eq!(d.launches(), ["Notes", "Calendar"], "{case}");
+    assert_eq!(d.actions().len(), 1);
+    if matches!(case, "wrong app" | "changed pid" | "no pid" | "pause" | "via" | "network" | "stop" | "private") {
+        assert!(result.is_err(), "{case}: {result:?}");
+        let error = rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local).await.unwrap_err();
+        assert_eq!(error.to_string(), "No remaining app route.", "{case}");
+        assert_eq!(d.launches().len(), 2);
+        assert_eq!(d.actions().len(), 1);
+        assert_eq!(brain.call_count(), 0);
+        return Ok(());
+    }
+    let partial = result?;
+    assert_eq!(partial["verified"], false);
+    assert_eq!(partial["located"], false);
+    assert_eq!(partial["appsCompleted"], 1);
+    assert_eq!(partial["failedApp"], "Calendar");
+    assert_eq!(partial["checkedOnArrival"], 1);
+    assert_eq!(partial["receipt_only"], true);
+    assert!(partial["answer"].as_str().unwrap().contains(RESUME_ROUTE), "{partial}");
+    assert!(partial["answer"].as_str().unwrap().contains("not rechecked"));
+    match case {
+        "title" => d.steady_frame.lock().unwrap().window.title = "Changed".into(),
+        "focus" => *d.front.lock().unwrap() = Some((50, 501)),
+        "permission" => d.capture_revoked.store(true, SeqCst),
+        "other request" => { let _ = rt.run("other".into(), "Find Search in this window".into(), Origin::Local).await; }
+        "expire" => tokio::time::sleep(std::time::Duration::from_secs(121)).await,
+        _ => {}
+    }
+    let (result, ()) = tokio::join!(rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local), async {
+        if !matches!(case, "resume" | "denied" | "expire review") { return; }
+        let card = pending_review(&rt).await;
+        assert_eq!(card.context, "Calendar");
+        assert!(!card.label.contains("Today"));
+        assert_eq!(d.launches(), ["Notes", "Calendar"]);
+        if case == "denied" { return rt.respond(&card.nonce, false).unwrap(); }
+        if case == "expire review" { return; }
+        d.launch_queue.lock().unwrap().push_back(LaunchInfo {
+            app: "Notes".into(), pid: 50, window: 500, ..Default::default()
+        });
+        *d.steady_frame.lock().unwrap() = app_view("Calendar", &["Today"]);
+        rt.respond(&card.nonce, true).unwrap();
+    });
+    if case != "resume" {
+        assert!(result.is_err(), "{case}: {result:?}");
+        assert!(rt.run("again".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err());
+        assert_eq!(d.launches().len(), 2);
+        assert_eq!(d.actions().len(), 1);
+        assert_eq!(brain.call_count(), 0);
+        return Ok(());
+    }
+    let done = result?;
+    assert_eq!(done["appsCompleted"], 1);
+    assert_eq!(done["hops"], 1);
+    assert!(rt.run("again".into(), RESUME_ROUTE.into(), Origin::Local).await.is_err());
+    assert_eq!(d.launches(), ["Notes", "Calendar", "Calendar"]);
+    assert_eq!(d.actions().len(), 1);
+    assert!(!serde_json::to_string(&(rt.store.history()?, partial, done))?.to_lowercase().contains("today"));
+    assert!(rt.store.conversation()?.is_empty());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase200_first_leg_and_voice_never_offer_resume() {
+    for origin in [Origin::Voice, Origin::Local] {
+        let mut notes = app_view("Notes", &["Tools"]);
+        notes.window.id = 0;
+        notes.window.title.clear();
+        let d = ControlledDriver::new("macos", notes);
+        let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+        device_only_route(&rt);
+        assert!(rt.run("route".into(), REDIRECT_PAIR.into(), origin).await.is_err());
+        let error = rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local).await.unwrap_err();
+        assert_eq!(error.to_string(), "No remaining app route.");
+        assert_eq!(d.launches().len(), usize::from(origin == Origin::Local));
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase200_after_arrival_no_failure_can_repeat_the_leg() {
+    for case in ["changed", "protected", "sensitive", "read", "clicked"] {
+        let d = ControlledDriver::new("macos", app_view("Calendar", &["View"]));
+        queue_notes(&d);
+        let mut frame = app_view("Calendar", &["View"]);
+        match case {
+            "changed" => frame.window.app = "Finder".into(),
+            "protected" => frame.targets[0].protected = true,
+            "sensitive" => frame.window.title = "Sign in".into(),
+            "clicked" => *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| {
+                *f = app_view("Calendar", &["Help"]);
+            })),
+            _ => {}
+        }
+        let arrival = if case == "read" { Err(anyhow::anyhow!("fixture unavailable")) } else { Ok(frame) };
+        d.observe_queue.lock().unwrap().push_back(arrival);
+        let (rt, _, _dir) = runtime_with(d.clone(), ScriptedBrain::new(vec![]), Mode::Drive, true);
+        device_only_route(&rt);
+        let goal = "Navigate across apps: find Search in Notes then find Today in Calendar via View";
+        let (result, ()) = tokio::join!(rt.run("route".into(), goal.into(), Origin::Local), async {
+            if case == "clicked" {
+                let card = pending_review(&rt).await;
+                rt.respond(&card.nonce, true).unwrap();
+            }
+        });
+        assert!(result.is_err(), "{case}: {result:?}");
+        let error = rt.run("resume".into(), RESUME_ROUTE.into(), Origin::Local).await.unwrap_err();
+        assert_eq!(error.to_string(), "No remaining app route.", "{case}");
+        assert_eq!(d.launches(), ["Notes", "Calendar"]);
+        assert_eq!(d.actions().len(), usize::from(case == "clicked"));
+    }
+}

@@ -1743,8 +1743,7 @@ pub(in crate::engine) struct LocalRoute {
 
 impl LocalRoute {
     pub(in crate::engine) fn start(routes: &[Route], generation: u64, p: &Prefs, permissions: Permissions) -> Option<Self> {
-        // Plain, typed native routes only. The redirect happens at a navigation
-        // review, so routes without an intermediate step cannot create an offer.
+        // Only plain, typed native routes with an intermediate step.
         (routes.len() >= 2 && routes.iter().any(|r| !r.via.is_empty())
             && routes.iter().all(|r| r.verb == Verb::Find && !r.recheck && !r.adaptive
                 && r.app.is_some_and(|app| !navigation::is_browser(app))
@@ -1765,11 +1764,8 @@ impl LocalRoute {
 }
 
 impl Run<'_> {
-    fn offer_route(&self, app: &'static str, window: WindowInfo, hops: usize, legs: Vec<Route>) -> bool {
+    fn offer_route(&self, sequence: u64, app: &'static str, window: WindowInfo, hops: usize, legs: Vec<Route>) -> bool {
         let Some(local) = &self.local_route else { return false };
-        // Count each approved click and the skipped review. A pause/resume,
-        // takeover or Stop adds transitions and invalidates this handoff.
-        let sequence = self.start_sequence.wrapping_add(2 * (hops as u64 + 1));
         if legs.is_empty() || legs.iter().any(|r| !r.via.is_empty())
             || !local.current(self, sequence)
             || self.engine.device.observe_front_window() != Some((window.pid, window.id))
@@ -2365,6 +2361,7 @@ impl Run<'_> {
         let apps: Vec<_> = routes.iter().filter_map(|route| route.app).collect();
         let recheck = routes[0].recheck;
         let mut proofs = Vec::new();
+        let mut anchor = None;
         let mut legs = routes.into_iter().enumerate();
         while let Some((index, mut route)) = legs.next() {
             let i = offset + index;
@@ -2419,6 +2416,22 @@ impl Run<'_> {
                         Err(error) => return Err(error),
                     }
                 };
+                if launch.missing_window && manual_steps == 0 && hops < LIMIT {
+                    if let Some((previous, window)) = anchor {
+                        // Only completed click reviews count. An interruption
+                        // or takeover adds transitions and invalidates the offer.
+                        let sequence = self.start_sequence.wrapping_add(2 * hops as u64);
+                        let remaining = std::iter::once(route).chain(legs.map(|(_, leg)| leg)).collect();
+                        ensure!(self.offer_route(sequence, previous, window, hops, remaining),
+                            "Could not verify the launched window.");
+                        self.route_offered = true;
+                        self.report(i, total, "stopped", "Could not verify the next window");
+                        let answer = format!("Located {i} of {total} destinations on arrival. Earlier locations were not rechecked. I couldn’t verify a window for {app}. Within 120 seconds, bring {previous} forward if needed and type “{RESUME}” to review opening each remaining app, starting with {app}. Earlier apps won’t be reopened.");
+                        return Ok(json!({"receipt_only":true,"verified":false,"located":false,
+                            "appsCompleted":i,"checkedOnArrival":i,"areas":areas,"failedApp":app,
+                            "hops":hops,"answer":answer}));
+                    }
+                }
                 let pid = launch
                     .pid
                     .filter(|&pid| pid != 0 && launch.window != 0)
@@ -2512,6 +2525,7 @@ impl Run<'_> {
                     areas.push(area);
                     self.report(areas.len(), total, "running", "Destination located");
                     if completed < total {
+                        anchor = current_app.zip(source);
                         continue;
                     }
                 }
@@ -2614,7 +2628,9 @@ impl Run<'_> {
             }
             if redirected && manual_steps == 0 {
                 if let (Some(app), Some(window)) = (current_app, source) {
-                    if self.offer_route(app, window, hops, legs.map(|(_, leg)| leg).collect()) {
+                    // Count each approved click and the skipped review.
+                    let sequence = self.start_sequence.wrapping_add(2 * (hops as u64 + 1));
+                    if self.offer_route(sequence, app, window, hops, legs.map(|(_, leg)| leg).collect()) {
                         self.route_offered = true;
                         answer.push_str(" Within 120 seconds, type “Resume app route” to review each unvisited app. I’ll only look for visible controls.");
                     }
