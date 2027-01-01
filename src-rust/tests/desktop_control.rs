@@ -110,6 +110,7 @@ struct ControlledDriver {
     peer_reads: AtomicUsize,
     focus_queue: Mutex<VecDeque<Result<()>>>,
     launch_queue: Mutex<VecDeque<LaunchInfo>>,
+    launch_sample: Mutex<Option<Box<dyn FnMut() -> LaunchInfo + Send>>>,
     dispatched: Mutex<Vec<Action>>,
     opened_apps: Mutex<Vec<String>>,
     tiles: Mutex<Vec<(u64, String)>>,
@@ -148,6 +149,7 @@ impl ControlledDriver {
             peer_reads: AtomicUsize::new(0),
             focus_queue: Mutex::new(VecDeque::new()),
             launch_queue: Mutex::new(VecDeque::new()),
+            launch_sample: Mutex::default(),
             dispatched: Mutex::new(Vec::new()),
             opened_apps: Mutex::new(Vec::new()),
             tiles: Mutex::new(Vec::new()),
@@ -357,6 +359,9 @@ impl DesktopDriver for ControlledDriver {
         Ok(())
     }
     fn launch_info(&self, _: Option<u32>) -> Result<LaunchInfo> {
+        if let Some(sample) = self.launch_sample.lock().unwrap().as_mut() {
+            return Ok(sample());
+        }
         if let Some(next) = self.launch_queue.lock().unwrap().pop_front() {
             return Ok(next);
         }
@@ -3997,5 +4002,109 @@ async fn phase128_rejects_malformed_conditions_and_voice_before_reading() {
         assert_eq!(d.focus_calls.load(SeqCst), 0);
         assert!(d.actions().is_empty() && d.launches().is_empty());
         assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase218_interrupted_app_plan_rechecks_before_launch_and_verification() {
+    // Reads 1 and 3 verify arrivals. Read 2 checks Calculator before opening Notes.
+    for at in [1, 2, 3] {
+        for change in [
+            "window", "app", "pid", "same", "again", "stop", "stop during recheck",
+            "empty", "wait", "wait then stop",
+        ] {
+            let delayed = matches!(change, "wait" | "wait then stop");
+            if (delayed && at != 2) || (change == "empty" && at == 2) {
+                continue;
+            }
+            let driver = ControlledDriver::new("macos", Frame::default());
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+            let paused = Arc::new(tokio::sync::Notify::new());
+            let signal = paused.clone();
+            let weak = Arc::downgrade(&rt);
+            let device = Arc::downgrade(&driver);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let count = reads.clone();
+            *driver.launch_sample.lock().unwrap() = Some(Box::new(move || {
+                let read = count.fetch_add(1, SeqCst) + 1;
+                let app = device.upgrade().unwrap().launches().pop().unwrap();
+                let pid = if app == "Calculator" { 17 } else { 23 };
+                let mut sample = LaunchInfo { app, pid, window: pid * 10, ..Default::default() };
+                if read == at + 1 {
+                    match change {
+                        "window" => sample.window += 1,
+                        "app" => sample.app = "Finder".into(),
+                        "pid" => sample.pid += 1,
+                        _ => {}
+                    }
+                }
+                // Interrupt after capture but before delivery of the old observation.
+                if read == at || (read == at + 1 && matches!(change, "again" | "stop during recheck")) {
+                    let rt = weak.upgrade().unwrap();
+                    rt.lock.pause();
+                    if delayed {
+                        signal.notify_one();
+                    } else if change == "stop" || (change == "stop during recheck" && read > at) {
+                        rt.stop();
+                    } else {
+                        assert!(rt.resume());
+                    }
+                }
+                if change == "empty" && read == at { LaunchInfo::default() } else { sample }
+            }));
+            let run = rt.run("plan".into(), "Open Calculator then open Notes".into(), Origin::Local);
+            let result = if delayed {
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => panic!("finished before pause: {result:?}"),
+                    _ = paused.notified() => {}
+                }
+                // Wait until the sampled read has returned, then span a 250 ms wakeup.
+                drop(driver.launch_sample.lock().unwrap());
+                tokio::select! {
+                    result = &mut run => panic!("finished while paused: {result:?}"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(320)) => {}
+                }
+                assert_eq!(rt.lock.state(), "paused");
+                assert_eq!(reads.load(SeqCst), 2);
+                assert_eq!(driver.launches(), ["Calculator"]);
+                if change == "wait" {
+                    assert!(rt.resume());
+                } else {
+                    rt.stop();
+                }
+                run.await
+            } else {
+                run.await
+            };
+            let verified = events.lock().unwrap().iter()
+                .filter(|(kind, data)| kind == "step" && data["phase"] == "verified").count();
+            if matches!(change, "same" | "empty" | "wait") {
+                assert_eq!(result.unwrap()["verified"], true);
+                assert_eq!(verified, 2);
+                assert_eq!(driver.launches(), ["Calculator", "Notes"]);
+                assert_eq!(reads.load(SeqCst), 4);
+            } else {
+                assert!(result.is_err(), "{at} {change}: {result:?}");
+                if change == "wait then stop" {
+                    let err = result.unwrap_err();
+                    // Runtime cancellation can win the race with the dispatch worker.
+                    assert!(matches!(err.to_string().as_str(), "Stopped" | "Stopped before launch"), "{err:#}");
+                }
+                assert_eq!(verified, usize::from(at > 1), "{at} {change}");
+                assert_eq!(driver.launches(), ["Calculator", "Notes"][..if at == 3 { 2 } else { 1 }]);
+                assert_eq!(reads.load(SeqCst), at + usize::from(!matches!(change, "stop" | "wait then stop")));
+                let resumed = rt.run("resume".into(), "Resume app plan".into(), Origin::Local).await;
+                if at == 2 && matches!(change, "window" | "app" | "pid") {
+                    assert_eq!(resumed.unwrap()["opened"], serde_json::json!(["Notes"]));
+                    assert_eq!(driver.launches(), ["Calculator", "Notes"]);
+                } else {
+                    assert!(resumed.unwrap_err().to_string().contains("No paused app plan"));
+                }
+            }
+            assert!(driver.actions().is_empty());
+            assert_eq!(brain.call_count(), 0);
+        }
     }
 }

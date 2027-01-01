@@ -575,16 +575,34 @@ impl Run<'_> {
         };
         // Running on a blocking thread must not let a cancelled request launch later.
         let dispatch = tokio::task::spawn_blocking(move || {
+            let mut sequence = lock.sequence();
             ensure!(lock.live(ticket), "Stopped before launch");
             if let Some((name, pid, window)) = previous {
-                let front = dev.launch_info(None)?;
-                ensure!(
-                    front.pid == pid
-                        && u64::from(front.window) == window
-                        && same_app(name, &front.app),
-                    FocusChanged
-                );
-                ensure!(lock.live(ticket), "Stopped before launch");
+                let check_front = || -> Result<()> {
+                    let front = dev.launch_info(None)?;
+                    ensure!(
+                        front.pid == pid
+                            && u64::from(front.window) == window
+                            && same_app(name, &front.app),
+                        FocusChanged
+                    );
+                    Ok(())
+                };
+                check_front()?;
+                // Resume restores the same ticket. Retry only the observation,
+                // never a launch or a recovery authorization.
+                if !lock.live(ticket) || lock.sequence() != sequence {
+                    ensure!(recovery.is_none(), "App handoff interrupted.");
+                    while lock.paused_ticket(ticket) {
+                        if let Some(deadline) = until {
+                            ensure!(Instant::now() < deadline, "Watch expired before launch.");
+                        }
+                        sequence = lock.wait_change(sequence, Duration::from_millis(250));
+                    }
+                    sequence = lock.sequence();
+                    ensure!(lock.live(ticket), "Stopped before launch");
+                    check_front()?;
+                }
             }
             if let Some(win) = recovery {
                 dev.check_dialog(&win)?;
@@ -600,6 +618,9 @@ impl Run<'_> {
                     && lock.live(ticket) && lock.sequence() == recovery_sequence
                     && until.is_some_and(|deadline| Instant::now() < deadline),
                     "The resumed route changed.");
+            }
+            if previous.is_some() {
+                ensure!(lock.live(ticket) && lock.sequence() == sequence, "App handoff interrupted.");
             }
             match destination {
                 Destination::Url(url) if post_browser.is_some() => dev.open_post(&url, browser),
@@ -667,6 +688,7 @@ impl Run<'_> {
                     .filter(|_| can_read)
                     .map(|i: &crate::platform::LaunchInfo| i.pid)
             });
+            let sequence = engine.lock.sequence();
             let result = tokio::time::timeout(
                 Duration::from_millis(750),
                 tokio::task::spawn_blocking(move || match post_browser {
@@ -676,10 +698,48 @@ impl Run<'_> {
                 }),
             )
             .await;
-            let Ok(Ok(Ok(info))) = result else {
+            let Ok(Ok(Ok(mut info))) = result else {
                 missing_window = false;
                 continue;
             };
+            if !web && !matches!(handoff, Handoff::Single)
+                && (!engine.lock.live(ticket) || engine.lock.sequence() != sequence)
+            {
+                // The launch already happened. A mismatch here must not
+                // create a resumable FocusChanged error for this leg.
+                self.ready().await?;
+                self.check_drive_mode()?;
+                ensure!(!guard::private_window(&WindowInfo {
+                    app: info.app.clone(),
+                    title: info.title.clone(),
+                    ..Default::default()
+                }), "Private window excluded. I won’t inspect or repeat the launch.");
+                // A cold start may have no window to pin yet. Only use the
+                // remaining observation slots, never retry the launch.
+                if info.pid == 0 || info.window == 0 {
+                    missing_window = false;
+                    continue;
+                }
+                let sequence = engine.lock.sequence();
+                let dev = engine.device.clone();
+                let lock = engine.lock.clone();
+                let fresh = tokio::time::timeout(
+                    Duration::from_millis(750),
+                    tokio::task::spawn_blocking(move || {
+                        ensure!(lock.live(ticket), "Stopped before verification");
+                        dev.launch_info(None)
+                    }),
+                )
+                .await
+                .context("App verification timed out.")???;
+                ensure!(
+                    engine.lock.live(ticket) && engine.lock.sequence() == sequence
+                        && info.pid == fresh.pid && info.window == fresh.window
+                        && same_app(&info.app, &fresh.app),
+                    "The app window changed during verification."
+                );
+                info = fresh;
+            }
             // A second browser can take focus while a slow page loads. Don't
             // read its document or let the planner continue in that process.
             if read.is_some_and(|pid| info.pid != 0 && pid != info.pid) {
