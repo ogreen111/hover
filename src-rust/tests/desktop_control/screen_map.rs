@@ -6185,13 +6185,15 @@ fn visual_button(x: f64) -> (Target, Option<Rect>) {
 
 #[tokio::test]
 async fn phase153_highlights_only_one_stable_button() -> Result<()> {
-    for ax in [false, true] {
-        let mut f = scene("Fixture", &[]);
-        if ax {
-            f.targets.push(button("", "Refresh", 200., 120.));
-        }
-        let d = marker_driver(f);
-        let target = visual_button(200.);
+    for inset in [0., 1., 2., 3.] {
+        let d = marker_driver(scene("Fixture", &[("AXButton", "Refresh", 200., 120.)]));
+        let mut target = visual_button(200.);
+        let expected = target.1.unwrap();
+        let border = target.1.as_mut().unwrap();
+        border.x += inset;
+        border.y += inset;
+        border.w -= 2. * inset;
+        border.h -= 2. * inset;
         let mut other = visual_button(500.);
         other.0.label = "PrivateDraft".into();
         let words = vec![target.clone(), other];
@@ -6211,7 +6213,7 @@ async fn phase153_highlights_only_one_stable_button() -> Result<()> {
         assert!(d.button_reads.lock().unwrap().is_empty());
         assert_eq!(reply["executed"], false);
         assert_eq!(reply["located"], true);
-        assert_eq!(reply["visual"], !ax);
+        assert_eq!(reply["visual"], false);
         assert!(!reply.to_string().contains("PrivateDraft"));
         assert_eq!(d.focus_calls.load(SeqCst), 1);
         assert_marker_privacy(&d, &brain, &events);
@@ -6221,7 +6223,10 @@ async fn phase153_highlights_only_one_stable_button() -> Result<()> {
             .filter(|(kind, _)| kind == "icon_point")
             .collect();
         assert_eq!(hints.len(), 1);
-        assert_eq!(hints[0].1["rect"], serde_json::to_value(target.1)?);
+        assert_eq!(hints[0].1["rect"], serde_json::to_value(expected)?);
+        let hits = d.hit_checks.lock().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|t| t.rect == expected && !t.id.is_empty()));
     }
     Ok(())
 }
@@ -6249,7 +6254,7 @@ async fn phase153_refuses_ambiguous_unsafe_or_changed_evidence() {
         "protected",
         "partial",
     ] {
-        let first = scene("Fixture", &[]);
+        let first = scene("Fixture", &[("AXButton", "Refresh", 200., 120.)]);
         let mut second = first.clone();
         let mut next = vec![visual_button(200.)];
         match case {
@@ -6275,11 +6280,7 @@ async fn phase153_refuses_ambiguous_unsafe_or_changed_evidence() {
             "clipped" => next[0] = visual_button(-5.),
             "wrong ax" => second.targets.push(button("", "Other", 200., 120.)),
             "duplicate ax" => second.targets.push(button("", "Refresh", 500., 120.)),
-            "context" => {
-                let mut t = button("", "Refresh", 200., 120.);
-                t.context = "Grant access".into();
-                second.targets.push(t);
-            }
+            "context" => second.targets[0].context = "Grant access".into(),
             "title" => second.window.title = "Other".into(),
             "wrong text" => next[0].0.label = "Refresh now".into(),
             "changed border" => next[0].1.as_mut().unwrap().w += 1.,
@@ -6382,7 +6383,7 @@ async fn phase153_rejects_nonliteral_or_unconsented_requests_before_capture() {
 #[tokio::test]
 async fn phase153_stop_or_consent_loss_between_reads_prevents_overlay() {
     for stop in [true, false] {
-        let d = marker_driver(scene("Fixture", &[]));
+        let d = marker_driver(scene("Fixture", &[("AXButton", "Refresh", 200., 120.)]));
         d.button_reads
             .lock()
             .unwrap()
@@ -6630,7 +6631,7 @@ async fn window_monitor_phase156_plain_layout_stays_typed_only() {
 #[tokio::test]
 async fn phase157_reviewed_local_voice_points_once_without_replay() -> Result<()> {
     for label in ["Refresh", "Help"] {
-        let d = marker_driver(scene("Fixture", &[]));
+        let d = marker_driver(scene("Fixture", &[("AXButton", label, 200., 120.)]));
         let mut target = visual_button(200.);
         target.0.label = label.into();
         d.button_reads
@@ -6765,7 +6766,7 @@ async fn phase157_rejects_unreviewed_or_unconsented_requests_before_reads() {
 #[tokio::test]
 async fn phase157_local_voice_stops_between_visual_reads() {
     for case in ["stop", "focus", "capture", "pixels"] {
-        let d = marker_driver(scene("Fixture", &[]));
+        let d = marker_driver(scene("Fixture", &[("AXButton", "Refresh", 200., 120.)]));
         d.button_reads
             .lock()
             .unwrap()
@@ -6852,4 +6853,211 @@ async fn window_monitor_phase158_only_stop_survives_an_update_on_the_same_ticket
         assert!(result.is_err());
         assert_marker_privacy(&d, &brain, &events);
     }
+}
+
+#[tokio::test]
+async fn phase159_native_button_needs_stable_ocr_and_two_hits() {
+    for voice in [false, true] {
+        for case in [
+            "native",
+            "inset",
+            "beyond tolerance",
+            "no indexed hit",
+            "absent",
+            "static",
+            "missing role",
+            "lost hit",
+            "covered",
+            "duplicate",
+            "moved",
+            "drift",
+            "low confidence",
+            "off center",
+            "changed border",
+            "conflicting label",
+            "child",
+            "child with border",
+            "sibling hit",
+            "outside button",
+            "outside border",
+            "mismatched child",
+            "status",
+            "missing signal role",
+            "static only",
+        ] {
+            let visual = matches!(
+                case,
+                "inset"
+                    | "beyond tolerance"
+                    | "no indexed hit"
+                    | "child with border"
+                    | "outside border"
+                    | "static only"
+            );
+            let mut frame = scene("Fixture", &[]);
+            let mut hit = button("", "Refresh", 200., 120.);
+            if case == "missing role" {
+                hit.role.clear();
+            } else if case == "static" {
+                hit.role = "AXStaticText".into();
+            }
+            if !matches!(case, "no indexed hit" | "absent" | "static only") {
+                frame.targets.push(hit.clone());
+            }
+            if matches!(
+                case,
+                "child"
+                    | "child with border"
+                    | "sibling hit"
+                    | "outside button"
+                    | "outside border"
+                    | "mismatched child"
+                    | "status"
+                    | "missing signal role"
+                    | "static only"
+            ) {
+                let mut signal = visual_button(200.).0;
+                signal.role = "AXStaticText".into();
+                match case {
+                    "outside button" => signal.rect.x = 199.,
+                    "outside border" => signal.rect.x = 201.,
+                    "mismatched child" => signal.label = "Reload".into(),
+                    "status" => signal.role = "AXStatus".into(),
+                    "missing signal role" => signal.role.clear(),
+                    _ => (),
+                }
+                if matches!(
+                    case,
+                    "child" | "child with border" | "sibling hit" | "static only"
+                ) {
+                    frame.spans.push(Span {
+                        text: signal.label.clone(),
+                        rect: signal.rect,
+                    });
+                }
+                frame.scene_signals.push(signal);
+            }
+            if case == "duplicate" {
+                frame.targets.push(button("", "Refresh", 500., 120.));
+            }
+            let mut second = frame.clone();
+            if case == "moved" {
+                second.targets[0].rect.x += 1.;
+            } else if case == "conflicting label" {
+                second.targets[0].label = "Reload".into();
+            }
+            let d = marker_driver(frame.clone());
+            d.observe_queue
+                .lock()
+                .unwrap()
+                .extend([Ok(frame.clone()), Ok(frame), Ok(second)]);
+            if matches!(case, "covered" | "sibling hit") {
+                *d.covered.lock().unwrap() = Some("Refresh".into());
+            }
+            if case == "lost hit" {
+                let weak = Arc::downgrade(&d);
+                let mut reads = 0;
+                *d.on_read.lock().unwrap() = Some(Box::new(move || {
+                    reads += 1;
+                    if reads == 3 {
+                        *weak.upgrade().unwrap().covered.lock().unwrap() = Some("Refresh".into());
+                    }
+                }));
+            }
+            let mut first = visual_button(200.);
+            if !visual {
+                first.1 = None;
+            } else if matches!(
+                case,
+                "inset" | "beyond tolerance" | "outside border" | "child with border"
+            ) {
+                let inset = if case == "beyond tolerance" { 4. } else { 2. };
+                let rect = first.1.as_mut().unwrap();
+                rect.x += inset;
+                rect.y += inset;
+                rect.w -= 2. * inset;
+                rect.h -= 2. * inset;
+            }
+            let mut next = first.clone();
+            match case {
+                "drift" => next.0.label = "Reload".into(),
+                "low confidence" => next.0.context = "uncertain".into(),
+                "off center" => next.0.rect.x += 10.,
+                "changed border" => next.1 = visual_button(200.).1,
+                _ => (),
+            }
+            d.button_reads
+                .lock()
+                .unwrap()
+                .extend([vec![first], vec![next]]);
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+            watch_voice_settings(&rt);
+            rt.prefs.write().unwrap().pixels = true;
+            let result = if voice {
+                rt.run_local_voice("hint".into(), POINT_VISUALLY.into())
+                    .await
+            } else {
+                rt.run("hint".into(), POINT_VISUALLY.into(), Origin::Local)
+                    .await
+            };
+            let success = matches!(case, "native" | "inset" | "child" | "child with border");
+            assert_eq!(result.is_ok(), success, "{case} {voice} {result:?}");
+            if let Ok(reply) = result {
+                assert_eq!(reply["executed"], false);
+                assert_eq!(reply["pointOnly"], true);
+                let hits = d.hit_checks.lock().unwrap();
+                assert_eq!(hits.len(), 2);
+                assert!(hits.iter().all(|t| t.rect == hit.rect && !t.id.is_empty()));
+            } else if case == "sibling hit" {
+                assert_eq!(d.hit_checks.lock().unwrap().len(), 1);
+            } else if matches!(case, "no indexed hit" | "static only") {
+                assert!(d.hit_checks.lock().unwrap().is_empty());
+            }
+            assert_eq!(
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k == "icon_point")
+                    .count(),
+                usize::from(success),
+                "{case}"
+            );
+            assert_marker_privacy(&d, &brain, &events);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase159_stale_second_native_read_cannot_point() {
+    let d = marker_driver(scene("Fixture", &[("AXButton", "Refresh", 200., 120.)]));
+    let mut reads = 0;
+    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+        reads += 1;
+        if reads == 3 {
+            std::thread::sleep(std::time::Duration::from_millis(5050));
+        }
+    }));
+    let mut word = visual_button(200.);
+    word.1 = None;
+    d.button_reads
+        .lock()
+        .unwrap()
+        .extend([vec![word.clone()], vec![word]]);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    watch_voice_settings(&rt);
+    rt.prefs.write().unwrap().pixels = true;
+    let reply = rt
+        .run("stale".into(), POINT_VISUALLY.into(), Origin::Local)
+        .await;
+    assert!(reply.is_err());
+    assert_eq!(d.hit_checks.lock().unwrap().len(), 1);
+    assert!(!events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(k, _)| k == "icon_point"));
+    assert_marker_privacy(&d, &brain, &events);
 }

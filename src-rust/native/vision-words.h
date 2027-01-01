@@ -81,7 +81,10 @@ static NSArray *buttonWords(CGImageRef image, CGRect bounds) {
         CGRect b = v.boundingBox;
         CGRect label = CGRectMake(b.origin.x*w, (1-CGRectGetMaxY(b))*h, b.size.width*w, b.size.height*h);
         CGRect rect = text.confidence >= .8 ? buttonBorder(gray.bytes, w, h, label) : CGRectZero;
+        // A missing border may still be corroborated by a native button.
+        // Preserve low-confidence words for duplicate and safety checks only.
         NSDictionary *word = @{@"label":text.string, @"role":@"ocr",
+            @"context":text.confidence >= .8 ? @"" : @"uncertain",
             @"rect":box(CGRectOffset(label, bounds.origin.x, bounds.origin.y))};
         [out addObject:@[word, CGRectIsEmpty(rect) ? NSNull.null :
             box(CGRectOffset(rect, bounds.origin.x, bounds.origin.y))]];

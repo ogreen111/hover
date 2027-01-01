@@ -151,7 +151,7 @@ fn button_match(
     words: &[(Target, Option<Rect>)],
     label: &str,
     redactor: &guard::Redactor,
-) -> Result<(Rect, Rect, Option<Target>)> {
+) -> Result<(Rect, Option<Rect>, Target)> {
     let wanted = visual_phrase::normalized(label);
     let exact = |s: &str| visual_phrase::normalized(s) == wanted;
     // Decorations and longer captions can create ambiguity. Only the
@@ -166,18 +166,49 @@ fn button_match(
     ensure!(!needle.is_empty(), POINT_BLOCK);
     let contains_label = |s: &str| tokens(s).windows(needle.len()).any(|w| w == needle);
     let mut matches = words.iter().filter(|(t, _)| contains_label(&t.label));
-    let (word, border) = matches.next().context(POINT_BLOCK)?;
-    let border = border.context(POINT_BLOCK)?;
+    let (word, detected) = matches.next().context(POINT_BLOCK)?;
+    // OCR can locate a label, but cannot establish that a badge is a button.
+    // Always hit-test the actual indexed AX frame, never an inferred border.
+    let button = frame
+        .targets
+        .iter()
+        .find(|t| exact(&t.label))
+        .context(POINT_BLOCK)?;
     ensure!(
-        exact(&word.label)
+        word.context.is_empty()
+            && exact(&word.label)
             && matches.next().is_none()
-            && inside(word.rect, border)
-            && inside(border, frame.window.bounds)
-            && (44.0..=320.0).contains(&border.w)
-            && (22.0..=72.0).contains(&border.h),
+            && !button.id.is_empty()
+            && button.role == "AXButton"
+            && button.is_button_or_link()
+            && inside(word.rect, button.rect)
+            && inside(button.rect, frame.window.bounds)
+            && (44.0..=320.0).contains(&button.rect.w)
+            && (22.0..=72.0).contains(&button.rect.h),
         POINT_BLOCK
     );
-    let overlaps = |r| platform::covers(r, border, true, false, false);
+    if let Some(border) = *detected {
+        ensure!(
+            inside(word.rect, border)
+                && inside(border, frame.window.bounds)
+                && (44.0..=320.0).contains(&border.w)
+                && (22.0..=72.0).contains(&border.h)
+                && (button.rect.x - border.x).abs() <= 3.
+                && (button.rect.y - border.y).abs() <= 3.
+                && (button.rect.w - border.w).abs() <= 6.
+                && (button.rect.h - border.h).abs() <= 6.,
+            POINT_BLOCK
+        );
+    } else {
+        // Standard native bezels often lack a solid border.
+        let (x, y) = button.rect.center();
+        let (tx, ty) = word.rect.center();
+        ensure!((x - tx).abs() <= 6. && (y - ty).abs() <= 5., POINT_BLOCK);
+    }
+    let overlaps = |r| {
+        platform::covers(r, button.rect, true, false, false)
+            || detected.is_some_and(|border| platform::covers(r, border, true, false, false))
+    };
     let mut text = String::new();
     for (t, _) in words {
         ensure!(
@@ -206,36 +237,36 @@ fn button_match(
             POINT_BLOCK
         );
     }
-    let mut ax = None;
     for t in &frame.targets {
-        if contains_label(&t.label) || overlaps(t.rect) {
+        ensure!(
+            std::ptr::eq(t, button) || (!contains_label(&t.label) && !overlaps(t.rect)),
+            POINT_BLOCK
+        );
+    }
+    // A monitor scan can report the same button caption as a span and as
+    // static text. Neither representation can supply the button itself.
+    let caption = |text: &str, rect: Rect| {
+        exact(text)
+            && inside(rect, button.rect)
+            && detected.is_none_or(|border| inside(rect, border))
+    };
+    for signal in &frame.scene_signals {
+        if contains_label(&signal.label) || overlaps(signal.rect) {
             ensure!(
-                ax.is_none()
-                    && exact(&t.label)
-                    && t.role == "AXButton"
-                    && t.is_button_or_link()
-                    && inside(word.rect, t.rect)
-                    && inside(t.rect, frame.window.bounds)
-                    && (t.rect.x - border.x).abs() <= 3.
-                    && (t.rect.y - border.y).abs() <= 3.
-                    && (t.rect.w - border.w).abs() <= 6.
-                    && (t.rect.h - border.h).abs() <= 6.,
+                signal.role == "AXStaticText"
+                    && !signal.editable
+                    && !signal.protected
+                    && caption(&signal.label, signal.rect),
                 POINT_BLOCK
             );
-            ax = Some(t.clone());
         }
     }
-    for (text, rect) in frame.spans.iter().map(|s| (s.text.as_str(), s.rect)).chain(
-        frame
-            .scene_signals
-            .iter()
-            .map(|t| (t.label.as_str(), t.rect)),
-    ) {
-        if contains_label(text) || overlaps(rect) {
-            ensure!(exact(text) && inside(rect, border), POINT_BLOCK);
+    for span in &frame.spans {
+        if contains_label(&span.text) || overlaps(span.rect) {
+            ensure!(caption(&span.text, span.rect), POINT_BLOCK);
         }
     }
-    Ok((word.rect, border, ax))
+    Ok((word.rect, *detected, button.clone()))
 }
 
 #[test]
@@ -247,6 +278,7 @@ fn phase153_decorated_duplicates_block_but_never_select() {
         h: 36.,
     };
     let mut f = Frame::default();
+    f.window.id = 1;
     f.window.bounds = Rect {
         x: 0.,
         y: 0.,
@@ -268,6 +300,14 @@ fn phase153_decorated_duplicates_block_but_never_select() {
     let check = |f: &Frame, words: &[_]| {
         button_match(f, words, "Refresh", &guard::Redactor::default()).is_ok()
     };
+    assert!(!check(&f, std::slice::from_ref(&good)));
+    f.targets.push(Target {
+        role: "AXButton".into(),
+        label: "Refresh".into(),
+        rect,
+        ..Default::default()
+    });
+    f.index().unwrap();
     assert!(check(&f, std::slice::from_ref(&good)));
     for label in [
         "Refresh…",
@@ -288,7 +328,7 @@ fn phase153_decorated_duplicates_block_but_never_select() {
         other.role = "AXButton".into();
         f.targets.push(other);
         assert!(!check(&f, std::slice::from_ref(&good)), "{label}");
-        f.targets.clear();
+        f.targets.pop();
     }
 }
 
@@ -365,15 +405,15 @@ impl Run<'_> {
             .await??;
             check()?;
             let evidence = button_match(&frame, &words, label, &keys.redactor)?;
-            let rect = evidence.2.as_ref().map_or(evidence.1, |t| t.rect);
+            let rect = evidence.2.rect;
             let device = engine.device.clone();
             let window = frame.window.clone();
-            let ax = evidence.2.clone();
+            let target = evidence.2.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 device.check_dialog(&window)?;
-                if let Some(target) = ax {
-                    device.check_gesture_target(&window, &target)?;
-                }
+                device
+                    .check_gesture_target(&window, &target)
+                    .map_err(|_| anyhow::anyhow!(POINT_BLOCK))?;
                 ensure!(
                     device.observe_front_window() == Some((window.pid, window.id))
                         && device.point_visible(&window, rect),
@@ -392,7 +432,7 @@ impl Run<'_> {
                     json!({"req_id":self.id,"phase":"point","rect":rect}),
                 );
                 return Ok(
-                    json!({"located":true,"executed":false,"pointOnly":true,"visual":evidence.2.is_none(),
+                    json!({"located":true,"executed":false,"pointOnly":true,"visual":false,
                     "area":area,"answer":format!("Look in the {area} of the window. No input sent.")}),
                 );
             }

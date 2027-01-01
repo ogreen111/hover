@@ -116,6 +116,7 @@ struct ControlledDriver {
     visual_samples: Mutex<VecDeque<Vec<u8>>>,
     on_warmup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     button_reads: Mutex<VecDeque<Vec<(Target, Option<Rect>)>>>,
+    hit_checks: Mutex<Vec<Target>>,
     monitor_frame: Mutex<Option<Frame>>,
     preview_reads: AtomicUsize,
     pixel_reads: AtomicUsize,
@@ -146,6 +147,7 @@ impl ControlledDriver {
             visual_samples: Mutex::default(),
             on_warmup: Mutex::default(),
             button_reads: Mutex::default(),
+            hit_checks: Mutex::default(),
             monitor_frame: Mutex::default(),
             preview_reads: AtomicUsize::new(0),
             pixel_reads: AtomicUsize::new(0),
@@ -214,6 +216,7 @@ impl DesktopDriver for ControlledDriver {
         }])
     }
     fn check_gesture_target(&self, _: &WindowInfo, target: &Target) -> Result<()> {
+        self.hit_checks.lock().unwrap().push(target.clone());
         anyhow::ensure!(
             self.covered.lock().unwrap().as_ref() != Some(&target.label),
             "Covered control"
