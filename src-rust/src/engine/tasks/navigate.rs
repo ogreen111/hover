@@ -2134,6 +2134,7 @@ fn manual_observation(f: &Frame) -> Option<String> {
 }
 
 enum Outcome {
+    AmbiguousAppFind,
     Stalled(WindowInfo, Stall),
     Located {
         area: &'static str,
@@ -2550,6 +2551,13 @@ impl Run<'_> {
             let target = (across && route.role.is_none()).then(|| signature(&route.destination));
             let locating = self.locate_control(c, route, f, hops + manual_steps, across, &areas, &mut replans);
             let (area, redirected, steps, manual, skipped_first) = match Box::pin(locating).await? {
+                Outcome::AmbiguousAppFind => {
+                    let app = current_app.context("Missing application.")?;
+                    let caveat = if i == 0 { "" } else { " The earlier location was not rechecked." };
+                    let answer = format!("Find incomplete. Located {i} of {total} controls on arrival.{caveat} Two controls matched in {app}. No input was sent. Bring just one match into view and repeat Find for {app} only.");
+                    return Ok(json!({"receipt_only":true,"verified":false,"located":false,
+                        "appsCompleted":i,"appsTotal":total,"failedApp":app,"hops":hops,"answer":answer}));
+                }
                 Outcome::Stalled(window, stall) => {
                     let failure = if matches!(stall, Stall::Loading) { CHANGING } else { NO_STEP };
                     let app = current_app.context("Missing application.")?;
@@ -3173,6 +3181,11 @@ impl Run<'_> {
                 && used.is_empty()
             {
                 if let (Some(chat), Some([a, b])) = (self.chat, pair) {
+                    // A window-only clarification cannot carry the reviewed app route.
+                    if across {
+                        ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                        return Ok(Outcome::AmbiguousAppFind);
+                    }
                     ensure!(
                         has_role(a, "link") != has_role(b, "link")
                             || has_role(a, "button") != has_role(b, "button")

@@ -10,6 +10,7 @@ const outcomes = {
   checked: 'Desktop steps checked',
   inspected: 'Screen inspected',
   located: 'Control located. No input sent.',
+  find_incomplete: 'Find incomplete. Two controls matched. No input sent.',
   research: 'Firecrawl sources ready',
   indexed: 'Firecrawl search only · Reviews unconfirmed',
   blocked: 'Store unavailable',
@@ -131,7 +132,7 @@ export function voiceLine(event) {
   }
   const code = event.receipt
   const known = typeof code === 'string' && Object.hasOwn(outcomes, code) && Object.hasOwn(names, event.name)
-  const note = !known || ['preview', 'generated', 'unconfirmed', 'indexed', 'blocked'].includes(code)
+  const note = !known || ['preview', 'generated', 'unconfirmed', 'indexed', 'blocked', 'find_incomplete'].includes(code)
   return {
     ...item,
     tone: note ? 'note' : 'success',

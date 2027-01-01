@@ -2306,6 +2306,7 @@ mod tests {
 
             #[derive(Default)]
             struct Apps {
+                ambiguous: Option<&'static str>,
                 launches: Mutex<Vec<String>>,
                 observed: Mutex<Vec<String>>,
                 dispatches: Mutex<usize>,
@@ -2364,6 +2365,11 @@ mod tests {
                         }],
                         ..Default::default()
                     };
+                    if self.ambiguous == Some(frame.window.app.as_str()) {
+                        let mut other = frame.targets[0].clone();
+                        other.rect.x = 500.;
+                        frame.targets.push(other);
+                    }
                     frame.index()?;
                     Ok(frame)
                 }
@@ -2374,11 +2380,11 @@ mod tests {
             }
 
             async fn run(goals: &[&str], decisions: &[bool]) {
-                exercise(goals, decisions, Mode::Drive, false).await;
+                exercise(goals, decisions, Mode::Drive, false, None).await;
             }
 
-            async fn exercise(goals: &[&str], decisions: &[bool], mode: Mode, switch: bool) {
-                let apps = Arc::new(Apps::default());
+            async fn exercise(goals: &[&str], decisions: &[bool], mode: Mode, switch: bool, ambiguous: Option<&'static str>) {
+                let apps = Arc::new(Apps { ambiguous, ..Default::default() });
                 let mut lab = lab_with(apps.clone(), true);
                 *lab.rt.mode.lock().unwrap() = mode;
                 let calls: Vec<_> = goals.iter().enumerate().map(|(i, goal)| {
@@ -2421,7 +2427,34 @@ mod tests {
                 assert_eq!(replies.len(), goals.len());
                 for reply in replies {
                     let result = &reply["response"];
-                    if approved == 2 {
+                    if let Some(app) = ambiguous {
+                        assert!(!phase57_chat(&lab).lock().unwrap().is_find_answer("the left one"));
+                        let completed = approved - 1;
+                        assert_eq!(result["appsCompleted"], completed, "{result}");
+                        assert_eq!(result["failedApp"], app);
+                        assert_eq!(result["appsTotal"], 2);
+                        assert!(lab.events.try_iter().any(|e| e["receipt"] == "find_incomplete"));
+                        assert_eq!(result["verified"], false);
+                        assert_eq!(result["located"], false);
+                        assert_eq!(result["receipt_only"], true);
+                        let answer = result["answer"].as_str().unwrap();
+                        assert!(answer.contains(&format!("{completed} of 2")) && answer.contains(app));
+                        assert!(answer.contains("repeat Find") && answer.contains("No input"));
+                        assert_eq!(answer.contains("not rechecked"), completed == 1);
+                        let text = result.to_string().to_lowercase();
+                        for private in ["preview", "general", "top left", "top right"] {
+                            assert!(!text.contains(private), "{result}");
+                        }
+                        for (id, goal) in [("choice", "the left one"), ("retry", "try again")] {
+                            let retry = timeout(Duration::from_secs(3), lab.owner.tool_reply(
+                                &lab.rt, &lab.id, id, "run_desktop_task", json!({"goal":goal}),
+                            )).await.unwrap();
+                            refused(&retry);
+                        }
+                        assert!(lab.rt.card().is_none());
+                        assert_eq!(*apps.launches.lock().unwrap(), APPS[..approved]);
+                        assert_eq!(*apps.dispatches.lock().unwrap(), 0);
+                    } else if approved == 2 {
                         assert_eq!(result["verified"], true, "{result}");
                         assert_eq!(result["located"], true);
                         assert_eq!(result["area"], "top right");
@@ -2456,6 +2489,16 @@ mod tests {
             }
 
             #[tokio::test]
+            async fn phase209_ambiguous_first_app_stops_before_second_review() {
+                exercise(&[PAIR], &[true], Mode::Drive, false, Some("Notes")).await;
+            }
+
+            #[tokio::test]
+            async fn phase209_ambiguous_second_app_preserves_only_progress() {
+                exercise(&[NATURAL_PAIR], &[true, true], Mode::Drive, false, Some("Reminders")).await;
+            }
+
+            #[tokio::test]
             async fn phase125_reviews_each_app_before_launch_and_stops_on_denial() {
                 run(&[PAIR], &[true, true]).await;
                 run(&[PAIR], &[false]).await;
@@ -2465,9 +2508,9 @@ mod tests {
             #[tokio::test]
             async fn phase125_requires_safety_before_both_launches() {
                 for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Yolo] {
-                    exercise(&[PAIR], &[], mode, false).await;
+                    exercise(&[PAIR], &[], mode, false, None).await;
                 }
-                exercise(&[PAIR], &[true, true], Mode::Drive, true).await;
+                exercise(&[PAIR], &[true, true], Mode::Drive, true, None).await;
             }
 
             #[tokio::test]

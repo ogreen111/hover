@@ -504,6 +504,8 @@ fn receipt(name: &str, result: &Result<Value>) -> &'static str {
         "run_desktop_task" if v["search_only"] == true => "indexed",
         "run_desktop_task" if v["store_unavailable"] == true => "blocked",
         "run_desktop_task" if v.get("proposed").is_some() => "preview",
+        "run_desktop_task" if v["receipt_only"] == true && v["appsTotal"] == 2
+            && v["located"] == false && v["verified"] == false => "find_incomplete",
         "run_desktop_task" if v["located"] == true => "located",
         "run_desktop_task" if v["final_effect_only"] == true => "unconfirmed",
         "run_desktop_task" if v["verified"] == true => "checked",
