@@ -17,6 +17,7 @@ struct Device {
     feedback_calls: Mutex<Vec<(WindowInfo, FeedbackRead, usize)>>,
     feedback_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     planner_labels: Vec<&'static str>,
+    planner_peer: Option<&'static str>,
     keep_first_control: bool,
     visual_case: &'static str,
     area_reads: AtomicUsize,
@@ -525,6 +526,13 @@ impl DesktopDriver for Device {
         }
         if let Some(label) = self.planner_labels.get(self.window.writes.load(SeqCst)) {
             f.targets[0].label = (*label).into();
+            if f.targets[0].role.starts_with("AX") { f.source = "Accessibility".into(); }
+            if let Some(peer) = self.planner_peer.filter(|_| self.window.writes.load(SeqCst) == 1) {
+                let mut other = f.targets[0].clone();
+                other.label = peer.into();
+                other.rect.x += 200.;
+                f.targets.push(other);
+            }
         }
         if self.keep_first_control && self.window.writes.load(SeqCst) == 1 {
             // The view changes, but the original control is still present.
@@ -3662,6 +3670,144 @@ async fn phase206_confirmed_click_does_not_erase_earlier_scroll_uncertainty() {
     let error = lab.run("Scroll down and click Pricing and press Tab and click Prism").await.unwrap_err().to_string();
     assert!(error.contains("unconfirmed"), "{error}");
     assert_eq!((lab.screens().len(), lab.clicks(), lab.launches()), (3, 2, 0));
+}
+
+#[tokio::test]
+async fn phase206b_wrong_second_control_cannot_complete_the_sequence() {
+    for early in [true, false] {
+        let mut moves = vec![click("Contour")];
+        if early { moves.push(done()); }
+        // Even a planner naming the requested label can point at the wrong ID.
+        moves.extend([click(if early { "Glaze" } else { "Inlay" }), done()]);
+        let lab = Scenario::new(
+            Device {
+                window: TestWindow { stale: true, ..Default::default() },
+                planner_labels: vec!["Contour", "Glaze", "Palette"],
+                ..Default::default()
+            },
+            moves, screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run("Please click Contour and click Inlay and report the result").await;
+        assert_eq!(lab.clicks(), 1, "early={early} {result:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("next requested control"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn phase206b_named_clicks_cannot_be_replaced_by_other_input() {
+    for substitute in [launch(), hotkey("tab"), click("Prism")] {
+        let lab = Scenario::steps(TestWindow::default(), vec![substitute, done()]);
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run("Please click Prism and tap Refresh Metrics and report the result").await;
+        assert!(result.is_err());
+        assert_eq!(lab.screens().len(), 1);
+        assert_eq!((lab.clicks(), lab.launches()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn phase206b_unconfirmed_key_stops_before_another_turn() {
+    let lab = Scenario::steps(
+        TestWindow { stale: true, ..Default::default() },
+        vec![hotkey("tab"), done(), click("Refresh Metrics")],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let error = lab.run("Press Tab and click Refresh Metrics").await.unwrap_err().to_string();
+    assert!(error.contains("unconfirmed"), "{error}");
+    assert_eq!((lab.screens().len(), lab.clicks()), (2, 1));
+}
+
+#[tokio::test]
+async fn phase206c_qualified_click_cannot_fall_back_to_a_different_row() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow { stale: true, ..Default::default() },
+            planner_labels: vec!["Mailbox", "Preview", "Message"],
+            ..Default::default()
+        },
+        vec![click("Mailbox"), click("Preview"), done()], screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab.run("Please click Mailbox and click Preview in the Drafts row and report the result").await;
+    assert_eq!(lab.clicks(), 0, "{result:?}");
+    assert!(result.unwrap_err().to_string().contains("qualifier"));
+}
+
+#[tokio::test]
+async fn phase206c_wait_does_not_consume_a_requested_control() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow { stale: true, ..Default::default() },
+            planner_labels: vec!["Map", "Legend", "Scale"],
+            ..Default::default()
+        },
+        vec![click("Map"), wait(150), click("Legend"), done()], screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab.run("Please click Map and click Legend please").await.unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!((lab.screens().len(), lab.clicks()), (4, 2));
+}
+
+#[tokio::test]
+async fn phase206d_shorter_label_cannot_replace_the_requested_control() {
+    for (wanted, shorter, peer) in [
+        ("Start Now", "Start", None),
+        ("Start Now please", "Start", Some("Start Now")),
+        ("Start Now", "Start", Some("Start Now")),
+        ("Show Results", "Show", Some("Show Results")),
+        ("Continue Please", "Continue", Some("Continue Please")),
+    ] {
+        let lab = Scenario::new(
+            Device {
+                window: TestWindow { stale: true, ..Default::default() },
+                planner_labels: vec!["Panel", shorter, "Summary"],
+                planner_peer: peer,
+                ..Default::default()
+            },
+            vec![click("Panel"), click(shorter), done()], screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run(&format!("Please click Panel and click {wanted}")).await;
+        assert_eq!(lab.clicks(), 1, "{wanted} {result:?}");
+        assert!(result.unwrap_err().to_string().contains("next requested control"));
+    }
+}
+
+#[tokio::test]
+async fn phase206d_exact_native_controls_keep_their_identity() {
+    for (label, role) in [("Start Now", "AXButton"), ("OK", "AXButton"), ("Grid", "AXCheckBox")] {
+        let lab = Scenario::new(
+            Device {
+                window: TestWindow { role: Some(role), stale: true, ..Default::default() },
+                planner_labels: vec!["Panel", label, "Summary"],
+                ..Default::default()
+            },
+            vec![click("Panel"), click(label), done()], screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run(&format!("Please click Panel and click {label} please")).await.unwrap();
+        assert_eq!(result["verified"], true);
+        assert_eq!(lab.clicks(), 2);
+    }
+}
+
+#[tokio::test]
+async fn phase206d_a_label_alone_does_not_make_a_native_row_actionable() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow { role: Some("AXRow"), stale: true, ..Default::default() },
+            planner_labels: vec!["Panel", "Grid"],
+            ..Default::default()
+        },
+        vec![click("Panel"), done()], screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let error = lab.run("Please click Panel and click Grid please").await.unwrap_err().to_string();
+    assert!(error.contains("next requested control"), "{error}");
+    assert_eq!(lab.clicks(), 0);
 }
 
 #[tokio::test]

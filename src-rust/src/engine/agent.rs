@@ -362,6 +362,30 @@ fn short_literal(text: &str) -> bool {
     !text.is_empty() && text.len() <= 64 && !RESERVED.is_match(text)
 }
 
+// The incremental planner also receives click lists with a polite prefix
+// or a final reporting clause. Keep the user's order independent of its plan.
+fn requested_clicks(goal: &str) -> Option<Vec<Step>> {
+    let goal = navigation::without_prefix(goal).to_lowercase();
+    if goal.contains(['\n', '\r']) { return None; }
+    let goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Strip a single polite suffix. Cascading tail removal can turn
+    // "Start Now please" into "Start" or remove "OK" entirely.
+    let core = goal.trim_end_matches(['.', '!', '?']);
+    let task = core.strip_suffix(" please").unwrap_or(core).trim_end_matches(',');
+    let task = [" and then ", " then ", " and "].iter().find_map(|separator| {
+        let (steps, tail) = task.rsplit_once(separator)?;
+        matches!(crate::utterance::tail(tail), "report" | "report back" | "report the result" | "report the results"
+            | "tell me what happened").then_some(steps.trim_end_matches(','))
+    }).unwrap_or(task);
+    let mut steps = click_sequence(task)?;
+    for step in &mut steps {
+        // A separate sentence or comma clause can introduce a different action.
+        if step.goal.contains([',', '.', '!', '?']) { return None; }
+        step.click = Some(ClickBinding::ExactLabel);
+    }
+    Some(steps)
+}
+
 /// The `done`-th directive of the request, when the whole request is free of
 /// conditions and that directive is a plain click or tap. Returns its label.
 fn click_directive(goal: &str, done: usize) -> Option<String> {
@@ -1926,6 +1950,14 @@ impl Run<'_> {
             "Request between one and ten repetitions."
         );
         let mut replans = 0;
+        let requested = requested_clicks(goal);
+        if let Some(steps) = &requested {
+            // A bare label cannot prove the row or section the user named.
+            ensure!(!steps.iter().any(|step| [" button for ", " button on ", " on the ", " in the "]
+                .iter().any(|q| step.goal.contains(q))),
+                "Cannot verify the control qualifier. Name each control by its exact label. No input sent.");
+        }
+        let mut remaining = requested.as_deref();
         let mut launches = HashSet::new();
         let mut expected = None;
         let mut waits = 0;
@@ -2086,6 +2118,7 @@ impl Run<'_> {
             // conditional requests still use the incremental planner.
             if let Some(view) = clean.as_ref().filter(|view| {
                 turn == 1
+                    && remaining.is_none()
                     && view.jpeg.is_empty()
                     && !view.source.contains("(partial)")
                     && goal
@@ -2333,6 +2366,11 @@ impl Run<'_> {
                     "Check the window before requesting another action."
                 );
             }
+            if let Some(steps) = remaining {
+                ensure!(matches!(mv, AgentMove::Done { .. } | AgentMove::Clarify { .. } | AgentMove::Wait { .. })
+                    || (!steps.is_empty() && matches!(mv, AgentMove::Click { double: false, .. })),
+                    "Only the requested clicks may be sent, in order.");
+            }
             let (mut step, hint, choice) = match mv {
                 AgentMove::Clarify { question } => {
                     let question = short(&c.k.redactor.display(question.trim()), 320);
@@ -2379,7 +2417,9 @@ impl Run<'_> {
                         minimum <= 1 || actions.values().any(|&n| n >= minimum),
                         "The execution model stopped before completing the requested repetitions."
                     );
-                    let needed = required_actions_for(goal, submissions, launched_app);
+                    let needed = requested.as_ref().map_or_else(
+                        || required_actions_for(goal, submissions, launched_app), Vec::len,
+                    );
                     if count < needed
                         && (unconfirmed > 0 || last_scroll.is_some() || !last_verified || unresolved.is_some())
                     {
@@ -2413,6 +2453,7 @@ impl Run<'_> {
                     }
                     ensure!(count >= needed,
                         "The execution model stopped before completing all requested steps. Check the current window.");
+                    ensure!(remaining.is_none_or(|steps| steps.is_empty()), "Requested clicks unconfirmed.");
                     if let Some(review) = &self.reviewed_area {
                         return Ok(json!({"answer":review.feedback,"steps":count,"verified":false}));
                     }
@@ -2724,6 +2765,30 @@ impl Run<'_> {
                 }
                 prepared => prepared?,
             };
+            if let Some(steps) = remaining {
+                let mut next = steps.first().context("No further click requested.")?.clone();
+                // A visible literal label takes precedence over a polite suffix.
+                if steps.len() == 1 {
+                    let literal = format!("{} please", next.goal);
+                    let words = goal.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                    if words.trim_end_matches(['.', '!', '?']).ends_with(&literal) {
+                        let mut full = next.clone();
+                        full.goal = literal;
+                        if !full.pending_click(&f).is_ok_and(|targets| targets.is_empty()) {
+                            next = full;
+                        }
+                    }
+                }
+                let target = &action.target;
+                let native = f.source == "Accessibility" && !target.protected && !target.editable
+                    && matches!(target.role.as_str(), "AXCheckBox" | "AXRadioButton" | "AXSwitch"
+                        | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXTab" | "AXDisclosureTriangle");
+                ensure!(matches!(action.gesture, Gesture::Click)
+                    && complete_scan(&f) && (target.is_button_or_link() || native)
+                    && next.click_candidates(&f).is_ok_and(|targets|
+                        matches!(targets.as_slice(), [t] if *t == target)),
+                    "Could not verify the next requested control. Completed {count} of {} clicks. No further input sent.", count + steps.len());
+            }
             // Only the original front Chrome window can supply this evidence.
             let chrome_close =
                 cfg!(target_os = "macos") && close_tab && f.window.app == "Google Chrome";
@@ -2973,6 +3038,10 @@ impl Run<'_> {
                 submissions += 1;
             }
             last_verified = verified_change && !area_pending;
+            if let Some(steps) = remaining {
+                ensure!(last_verified, "Requested click unconfirmed. Check the window. Do not repeat the input.");
+                remaining = Some(&steps[1..]);
+            }
             // Planner scrolls use lines. Pixel scrolling is a separate local page command.
             // Even a newly opened window cannot establish how far a scroll moved.
             if matches!(action.gesture, Gesture::Scroll { .. }) {
@@ -4056,6 +4125,42 @@ mod tests {
         );
         assert_eq!(required_actions("Type hello and press Tab", 1), 2);
         assert_eq!(required_actions("Click Next then press Enter", 1), 2);
+    }
+
+    #[test]
+    fn phase206b_only_unconditional_click_lists_bind_the_planner() {
+        for goal in [
+            "Please click Map and tap Legend, then report the results.",
+            "Click Map and then click Legend",
+            "Could you tap Map; click Legend and report back",
+        ] {
+            assert_eq!(requested_clicks(goal).unwrap().len(), 2, "{goal}");
+        }
+        for goal in [
+            "Click Map and click Legend if shown",
+            "Click Map and click Legend then press Tab",
+            "Open Maps then click Map and click Legend",
+            "Click Map and report the result",
+            "Find the map and describe its legend",
+        ] {
+            assert!(requested_clicks(goal).is_none(), "{goal}");
+        }
+    }
+
+    #[test]
+    fn phase206c_polite_tails_preserve_controls_and_mixed_actions_stay_mixed() {
+        for suffix in [" please", ", please?", " and report the results now", " and report the results please"] {
+            let steps = requested_clicks(&format!("Click Map and tap Legend{suffix}")).unwrap();
+            assert_eq!(steps[1].goal, "tap legend");
+        }
+        for label in ["Start Now", "Pay Right Now", "Confirm OK", "Show Thanks", "Save For Me"] {
+            let steps = requested_clicks(&format!("Click Map and click {label} please")).unwrap();
+            assert_eq!(steps[1].goal, format!("click {}", label.to_lowercase()));
+        }
+        assert_eq!(requested_clicks("Click Map and click OK").unwrap()[1].goal, "click ok");
+        for suffix in [". Type a note", ", type a note", ". Press Enter", ", paste text"] {
+            assert!(requested_clicks(&format!("Click Map and tap Legend{suffix}")).is_none());
+        }
     }
 
     #[test]
