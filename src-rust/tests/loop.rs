@@ -15,6 +15,9 @@ use tokio::time::{sleep, Duration};
 #[derive(Default)]
 struct TestWindow {
     writes: AtomicUsize,
+    shift_on_second_read: bool,
+    switch_app_from: Option<usize>,
+    dispatches: std::sync::Mutex<Vec<(String, String)>>,
     interrupt_scan: std::sync::Mutex<Option<Arc<Interlock>>>,
     chrome: bool,
     tab_reads: AtomicUsize,
@@ -130,6 +133,15 @@ impl DesktopDriver for TestWindow {
                 .encode_image(&image::RgbImage::new(280, 180))
                 .unwrap();
             f.jpeg = STANDARD.encode(data);
+        }
+        if self.shift_on_second_read || self.switch_app_from.is_some() {
+            let scan = self.reads.fetch_add(1, SeqCst) + 1;
+            if self.shift_on_second_read && scan == 2 {
+                self.moved.store(true, SeqCst);
+            }
+            if self.switch_app_from.is_some_and(|from| scan >= from) {
+                f.window.app = "Calendar".into();
+            }
         }
         if self.ticking {
             f.spans.push(Span {
@@ -269,7 +281,7 @@ impl DesktopDriver for TestWindow {
         }
         Ok(if self.stale { vec![7, 18] } else { vec![7, 32] })
     }
-    fn dispatch(&self, _: &WindowInfo, _: &Action, l: &Interlock, t: u64) -> Result<()> {
+    fn dispatch(&self, window: &WindowInfo, action: &Action, l: &Interlock, t: u64) -> Result<()> {
         if self.reject_once.swap(false, SeqCst) {
             return Err(reflexdesk::platform::BeforeInput(anyhow::anyhow!(
                 "Focus changed before dispatch"
@@ -278,12 +290,17 @@ impl DesktopDriver for TestWindow {
         }
         ensure!(!self.chrome, "No generic input for a named tab");
         ensure!(l.live(t), "Stopped");
+        self.dispatches
+            .lock()
+            .unwrap()
+            .push((window.app.clone(), action.target.label.clone()));
         self.writes.fetch_add(1, SeqCst);
         ensure!(!self.partial_dispatch, "Release failed");
         Ok(())
     }
 }
 struct Decisions {
+    seen_apps: std::sync::Mutex<Vec<String>>,
     classifying: tokio::sync::Notify,
     calls: AtomicUsize,
     delay: u64,
@@ -334,6 +351,10 @@ impl Brain for Decisions {
             assert!(frame.jpeg.is_empty())
         }
         assert!(frame.field_values.is_empty());
+        self.seen_apps
+            .lock()
+            .unwrap()
+            .push(frame.window.app.clone());
         self.calls.fetch_add(1, SeqCst);
         sleep(Duration::from_millis(self.delay)).await;
         Ok(Pick {
@@ -363,6 +384,7 @@ impl Lab {
         let temp = tempfile::tempdir().unwrap();
         let d = Arc::new(win);
         let b = Arc::new(Decisions {
+            seen_apps: Default::default(),
             flag_feedback: Default::default(),
             classifying: Default::default(),
             calls: AtomicUsize::new(0),
@@ -833,6 +855,94 @@ async fn a_new_window_from_the_same_app_is_a_result() {
         let result = lab.start(Origin::Local).await.unwrap();
         assert_eq!(result.is_ok(), works, "{result:?}");
         assert_eq!(lab.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn phase229_relook_stays_in_the_original_app() {
+    // Read 2 checks the original pick. Read 3 chooses again after the shift.
+    for switch in [None, Some(2), Some(3)] {
+        let lab = Lab::new(
+            TestWindow {
+                shift_on_second_read: true,
+                switch_app_from: switch,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.start(Origin::Local).await.unwrap();
+        let seen = lab.b.seen_apps.lock().unwrap();
+        let sent = lab.d.dispatches.lock().unwrap();
+        if switch.is_some() {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Target window changed"));
+            assert_eq!(*seen, ["Notes"]);
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert_eq!(*seen, ["Notes", "Notes"]);
+            assert_eq!(*sent, [("Notes".into(), "Refresh Metrics".into())]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase229_next_step_never_uses_another_apps_feedback() {
+    let lab = Lab::new(
+        TestWindow {
+            followup: Some("Preview"),
+            switch_app_from: Some(3),
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let result = lab
+        .rt
+        .run(
+            "seq".into(),
+            "Click Refresh Metrics, then click Preview.".into(),
+            Origin::Local,
+        )
+        .await;
+    let seen = lab.b.seen_apps.lock().unwrap();
+    let sent = lab.d.dispatches.lock().unwrap();
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("verification stopped"));
+    assert_eq!(*seen, ["Notes"]);
+    assert_eq!(*sent, [("Notes".into(), "Refresh Metrics".into())]);
+}
+
+#[tokio::test]
+async fn phase229_wrong_app_cannot_verify_a_click() {
+    for opens_window in [false, true] {
+        let lab = Lab::new(
+            TestWindow {
+                opens_window,
+                lists_windows: true,
+                stale: true,
+                result: true,
+                switch_app_from: Some(3),
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let result = lab.start(Origin::Local).await.unwrap();
+        let seen = lab.b.seen_apps.lock().unwrap();
+        let sent = lab.d.dispatches.lock().unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("verification stopped"));
+        assert_eq!(*seen, ["Notes"]);
+        assert_eq!(*sent, [("Notes".into(), "Refresh Metrics".into())]);
     }
 }
 

@@ -5253,8 +5253,9 @@ impl Run<'_> {
         self.ready().await?;
         let after = self.engine.observe(pixels).await?;
         ensure!(
-            (after.window.id == expected.id && after.window.pid == expected.pid)
-                || self.opened_window(expected, &after.window),
+            after.window.app == expected.app
+                && ((after.window.id == expected.id && after.window.pid == expected.pid)
+                    || self.opened_window(expected, &after.window)),
             "Input sent. Focus changed, so verification stopped."
         );
         ensure!(
@@ -6366,9 +6367,10 @@ impl Run<'_> {
                     !f.restricted && !guard::private_window(&f.window),
                     "Protected window excluded"
                 );
+                let (id, pid, app) =
+                    owner.get_or_insert_with(|| (f.window.id, f.window.pid, f.window.app.clone()));
                 ensure!(
-                    owner.get_or_insert((f.window.id, f.window.pid))
-                        == &(f.window.id, f.window.pid),
+                    *id == f.window.id && *pid == f.window.pid && *app == f.window.app,
                     "Target window changed. Start a new task."
                 );
                 self.check_instructions(&f, false)?;
@@ -6547,6 +6549,10 @@ impl Run<'_> {
                 let started = Instant::now();
                 let ready = self
                     .before_input(&raw, &f.page_digest, &action, deadline, false, |latest| {
+                        ensure!(
+                            latest.window.app == raw.app,
+                            "Target window changed. Start a new task."
+                        );
                         // Nothing was reviewed and nothing was sent, so read
                         // the window again and choose again. An approved or
                         // risky action still stops.
@@ -6823,7 +6829,7 @@ impl Run<'_> {
                         .all(|t| !t.label.eq_ignore_ascii_case(&action.target.label));
                 previous = Some(title);
                 if self.opened_window(&latest.window, &after.window) {
-                    owner = Some((after.window.id, after.window.pid));
+                    *id = after.window.id;
                 }
                 cached = Some(after);
                 break;
