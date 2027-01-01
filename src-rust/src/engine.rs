@@ -1111,7 +1111,7 @@ fn mentions_view(text: &str) -> bool {
     VIEW.is_match(text)
 }
 
-fn needs_initial_screen(goal: &str, planning: &PlanningContext) -> bool {
+fn needs_initial_screen(goal: &str, planning: &PlanningContext, standalone: bool) -> bool {
     let command = crate::navigation::without_prefix(goal);
     let text = command
         .trim()
@@ -1146,6 +1146,19 @@ fn needs_initial_screen(goal: &str, planning: &PlanningContext) -> bool {
         || small_talk(&text)
         || discovery::web_task(goal)
         || looks_like_image_request(goal)
+    {
+        return false;
+    }
+    // Bare nouns can name fields in the active window. Require explicit definition
+    // wording except for distinctive process names and their compounds.
+    static DEFINITION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^what(?: is|['’]s) (?:the definition of [a-z]{3,}|",
+            r"[a-z]*(?:synthesis|osmosis|evaporation))$"
+        )).unwrap()
+    });
+    if standalone && planning.prior_turns.is_empty() && planning.saved_workflow.is_none()
+        && DEFINITION.is_match(&text) && !mentions_view(&text)
     {
         return false;
     }
@@ -5979,7 +5992,11 @@ impl Run<'_> {
         // A request that starts by opening a destination verifies that launch
         // separately. Ordinary follow-ups must stay on the confirmed window,
         // including retries, ordered clicks and the incremental planner.
-        let needs_view = needs_initial_screen(goal, &self.planning);
+        let needs_view = needs_initial_screen(
+            goal,
+            &self.planning,
+            self.standalone_answer && self.mode != Mode::Background && c.p.screen,
+        );
         if needs_view || !agent::starts_at_destination(goal) {
             self.bind_confirmed_window();
         }
@@ -7132,6 +7149,44 @@ mod asset_tests {
     }
 
     #[test]
+    fn phase220_standalone_definitions_do_not_need_window_context() {
+        for voice in [false, true] {
+            let context = preview::Context { voice, ..Default::default() };
+            for goal in [
+                "What is photosynthesis?", "What is evaporation?", "What’s chemosynthesis?",
+                "Please, what is osmosis?", "What's the definition of gravity?",
+                "What is the definition of magnetism?", "What is electroosmosis?",
+            ] {
+                assert!(!preview::preview(goal, context).reads_screen, "{goal}");
+            }
+            for term in [
+                "priority", "quantity", "severity", "capacity", "duration", "destination",
+                "registration", "validation", "humidity", "visibility", "precipitation",
+                "elevation", "orientation", "notification", "configuration", "location",
+                "security", "activity", "accessibility", "identity", "analytics", "statistics",
+                "utilization", "gravity", "magnetism",
+            ] {
+                let goal = format!("What's {term}?");
+                assert!(preview::preview(&goal, context).reads_screen, "{goal}");
+            }
+        }
+        let mut planning = PlanningContext::default();
+        for goal in [
+            "What is this?", "Which option is better?", "What is my location?",
+            "What is the total?", "What is highlighted?", "What is next?", "What is?",
+            "What is a", "What is better?", "What is happening?", "What is selected?",
+            "What is osmosis on this page?", "What is osmosis versus evaporation?",
+            "What is osmosis? Click Save", "What is osmosis and then type it",
+            "What is the definition of this?", "What is your priority?",
+        ] {
+            assert!(needs_initial_screen(goal, &planning, true), "{goal}");
+        }
+        assert!(needs_initial_screen("What is osmosis?", &planning, false));
+        planning.prior_turns.push(json!({"kind":"reply"}));
+        assert!(needs_initial_screen("What is osmosis?", &planning, true));
+    }
+
+    #[test]
     fn context_is_bounded_and_questions_do_not_trigger_actions() {
         let mut chat = Chat::default();
         for i in 0..6 {
@@ -7183,13 +7238,14 @@ mod asset_tests {
         ));
         assert!(!screen_question("Look at this page and click next"));
         let planning = PlanningContext::default();
-        assert!(!needs_initial_screen("Hi, how are you?", &planning));
+        assert!(!needs_initial_screen("Hi, how are you?", &planning, true));
         assert!(!needs_initial_screen(
             "Open https://example.com then click Next",
             &planning,
+            true,
         ));
-        assert!(needs_initial_screen("Open the visible results", &planning));
-        assert!(needs_initial_screen("Which option is better?", &planning));
+        assert!(needs_initial_screen("Open the visible results", &planning, true));
+        assert!(needs_initial_screen("Which option is better?", &planning, true));
         for general in [
             "Why is the sky blue?",
             "Explain quantum tunnelling",
@@ -7198,7 +7254,7 @@ mod asset_tests {
             "hey how's it going",
             "Good morning!",
         ] {
-            assert!(!needs_initial_screen(general, &planning), "{general}");
+            assert!(!needs_initial_screen(general, &planning, true), "{general}");
         }
         for in_view in [
             "Why is this failing?",
@@ -7207,7 +7263,7 @@ mod asset_tests {
             "Write a reply to this email",
             "hey, click Save",
         ] {
-            assert!(needs_initial_screen(in_view, &planning), "{in_view}");
+            assert!(needs_initial_screen(in_view, &planning, true), "{in_view}");
         }
         for phrase in [
             "Write an image prompt",

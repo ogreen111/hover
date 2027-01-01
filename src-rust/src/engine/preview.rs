@@ -259,7 +259,7 @@ pub fn preview(request: &str, context: Context) -> Preview {
     if ordered.is_some() {
         return fixed("click.sequence", "");
     }
-    let reads_screen = needs_initial_screen(goal, &PlanningContext::default());
+    let reads_screen = needs_initial_screen(goal, &PlanningContext::default(), true);
     if let Some((lane, plan)) = local_route(goal) {
         return Preview {
             route: lane_name(lane, plan),
