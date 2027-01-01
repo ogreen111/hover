@@ -8,6 +8,7 @@ enum Verb {
     Navigate,
     Find,
     Take,
+    Locate,
     Expect,
     Discover,
     Settings,
@@ -355,9 +356,59 @@ fn window_alias(text: &str, core: &str) -> Option<Task> {
     Some(Task::Navigate(routes))
 }
 
+fn location_question(text: &str, core: &str) -> Option<Task> {
+    let first = core.split_whitespace().next()?.to_ascii_lowercase();
+    if !matches!(first.as_str(), "show" | "where" | "i") {
+        return None;
+    }
+    let request = core.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let rest = ["show me where ", "where do i find ", "where would i find ",
+        "i can't find ", "i can’t find ", "i cannot find "]
+        .iter().find_map(|prefix| request.strip_prefix(prefix))?;
+    let (head, tail) = rest.split_once("in this window")?;
+    if (!head.is_empty() && !head.ends_with(' ')) || tail.starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    let invalid = Task::Invalid("Ask where one visible control is in this window.");
+    let (name, area) = match (head.trim_end().rsplit_once(" in the "), tail) {
+        (Some((name, area)), "") => (name, Some(area)),
+        (None, "") => (head.trim_end(), None),
+        (None, suffix) if suffix.starts_with(" in the ") => (head.trim_end(), suffix.strip_prefix(" in the ")),
+        _ => return Some(invalid),
+    };
+    let name = if request.starts_with("show me where ") {
+        let Some(label) = name.strip_suffix(" is") else { return Some(invalid) };
+        label
+    } else { name };
+    let name = name.strip_prefix("the ").unwrap_or(name);
+    let (label, role) = match name.rsplit_once(' ') {
+        Some((label, role @ ("button" | "link"))) => (label, format!(" as a {role}")),
+        _ => (name, String::new()),
+    };
+    if text.contains(char::is_control) || guard::Redactor::default().secret(text)
+        || invalid_route_label(label) || guard::danger(label) || navigation::application(label).is_some()
+        || label.contains(" in ") || label.contains(" as a ") || label.ends_with(" checkbox")
+        || label.split_whitespace().any(|w| matches!(w, "or" | "instead")) {
+        return Some(invalid);
+    }
+    let mut position = String::new();
+    if let Some(area) = area {
+        let area = area.replace('-', " ");
+        if !explicit::REGIONS.iter().flatten().any(|&r| r == area) {
+            return Some(invalid);
+        }
+        position = format!(" in the {area}");
+    }
+    let Some(Task::Navigate(mut routes)) = single(&format!("Take me to {label}{role}{position} in this window"))
+        else { return Some(invalid) };
+    if !routes[0].via.is_empty() { return Some(invalid); }
+    routes[0].verb = Verb::Locate;
+    Some(Task::Navigate(routes))
+}
+
 pub(super) fn parse(text: &str) -> Option<Task> {
     let core = crate::utterance::core(text);
-    if let Some(task) = window_alias(text, core) {
+    if let Some(task) = location_question(text, core).or_else(|| window_alias(text, core)) {
         return Some(task);
     }
     if core.split_whitespace().next()?.eq_ignore_ascii_case("help") {
@@ -1871,6 +1922,9 @@ impl Run<'_> {
                         || (self.mode == Mode::Drive && voice_app_pair(&routes)))),
             "Type navigation requests directly in Hover."
         );
+        if routes.iter().any(|r| r.verb == Verb::Locate) {
+            ensure!(self.typed_console && !across && previous.is_none(), "Type location questions directly in Hover.");
+        }
         if routes[0].recheck {
             ensure!(self.typed_console && self.origin == Origin::Local && previous.is_none()
                 && c.p.local_only && c.p.vessel == crate::settings::Vessel::Local
@@ -2745,9 +2799,9 @@ impl Run<'_> {
                 !has_destination(&f),
                 "Only the window title matched. Bring the control into view."
             );
-            // A spoken Find can only point. Never offer a disclosure click.
+            // Location questions and spoken Find can only point.
             ensure!(
-                self.origin != Origin::Voice || route.verb != Verb::Find,
+                route.verb != Verb::Locate && (self.origin != Origin::Voice || route.verb != Verb::Find),
                 "No matching visible control. Check the label and try again."
             );
             ensure!(
@@ -3403,6 +3457,46 @@ fn phase163_recovery_grammar_reserves_only_corrections() {
     }
     for goal in ["Look for  History instead!", "LOOK FOR History  instead.", "Look for History instead?"] {
         assert_eq!(recovery_request(goal), Some(Recovery::Find("history".into())));
+    }
+}
+
+#[test]
+fn phase173_location_questions_match_take_routes() {
+    for (goal, target) in [
+        ("Show me where Preferences is in this window", "Preferences"),
+        ("Can you show me where Preferences is in the top left in this window?", "Preferences in the top left"),
+        ("Show me where the Preferences button is in this window in the top left", "Preferences as a button in the top left"),
+        ("Where do I find Preferences in this window?", "Preferences"),
+        ("Where would I find the Downloads link in this window?", "Downloads as a link"),
+        ("I can't find Preferences in this window", "Preferences"),
+        ("I can’t find Preferences in this window.", "Preferences"),
+        ("I cannot find Preferences in this window", "Preferences"),
+    ] {
+        let Some(Task::Navigate(routes)) = parse(goal) else { panic!("{goal}") };
+        let Some(Task::Navigate(expected)) = single(&format!("Take me to {target} in this window")) else { panic!("{target}") };
+        let [r] = routes.as_slice() else { panic!("{goal}") };
+        assert!(r.verb == Verb::Locate && r.app.is_none() && !r.adaptive && r.via.is_empty());
+        assert_eq!(r.destination, expected[0].destination);
+        assert_eq!(r.region, expected[0].region);
+        assert_eq!(r.role, expected[0].role);
+        assert!(!r.allows_voice(Mode::Drive));
+    }
+    for goal in ["Show me where the Pricing link is", "Show me where the pricing is on this site",
+        "Don't show me where Preferences is in this window", "Where do I find a good drone on Amazon",
+        "I can't find my keys", "Where do I find Preferences in this windowless room"] {
+        assert!(parse(goal).is_none(), "{goal}");
+    }
+    for goal in ["Show me where Delete is in this window", "Show me where Preferences in this window",
+        "Show me where Settings or Help is in this window", "I cannot find Settings instead in this window",
+        "Where do I find Preferences in this window via Tools", "I can't find click Save in this window",
+        "I cannot find Safari in this window", "Show me where Preferences in Safari is in this window",
+        "Where do I find “Save As…” in this window", "Where would I find \"Export\" in this window",
+        "Show me where Pref\nerences is in this window", "I can't find canary-fictional in this window",
+        "I can't find Preferences in the sidebar in this window", "I cannot find Preferences in this window, don't click it",
+        "Show me where Preferences is in this window and click it", "Where do I find Preferences in this window then open it",
+        "Where do I find Settings in this window in the top right in the top left",
+        "Where do I find the Preferences checkbox in this window"] {
+        assert!(matches!(parse(goal), Some(Task::Invalid(_))), "{goal}");
     }
 }
 

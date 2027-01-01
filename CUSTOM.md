@@ -1203,3 +1203,9 @@ Type **pause the desktop task** in the composer or say that exact phrase in a ca
 Bare **pause**, **stop** and **cancel** still stop the task. Double Escape still stops it too. MCP uses stop semantics. “Pause the guide” keeps its separate meaning. The pause itself leaves idle, already paused and pending approval states alone. It also skips hands-off work such as text answers and direct browser launches. Approval deadlines keep running. It cannot undo input already sent, and an interrupted gesture can end the task.
 
 In realtime calls, Hover holds a provider Stop for up to 500 ms while waiting for the matching transcript. A successful pause within that window handles the held Stop as part of the same request. If the deadline wins, Hover stops the task and ignores a late pause transcript. A failed pause shows a notice and leaves any provider Stop in force. A Stop arriving after the transcript also counts as part of that pause only while the original task is still paused and the event identifies the first active response to that utterance. An unidentified or different response, a new utterance, or a resumed or replacement task retains normal Stop behavior. Other actions proposed alongside the pause are discarded.
+
+## Phase 173 — Ask where a control is in this window
+
+In the typed console, try “Show me where Preferences is in this window”, “Where do I find the Downloads link in this window?” or “I can’t find Preferences in this window”. You can specify a button or link and a region, such as “in the top left”, before or after “in this window”.
+
+Hover checks the current window for one visible match. If the target is missing or ambiguous, it stops without offering to open a menu. These questions never launch an app, click a control or add a voice command.

@@ -5359,6 +5359,41 @@ async fn phase163_skip_alias_consumes_only_the_matching_app() {
 }
 
 #[tokio::test]
+async fn phase173_location_questions_point_without_planner_or_input() {
+    for goal in ["Show me where Preferences is in this window",
+        "Can you show me where Preferences is in the top left in this window?",
+        "Show me where the Preferences button is in this window in the top left",
+        "Where do I find Preferences in this window?", "Where would I find the Downloads link in this window?",
+        "I can't find Preferences in this window", "I can’t find Preferences in this window.",
+        "I cannot find Preferences in this window"] {
+        let mut frame = view(&["Preferences", "Downloads"]);
+        frame.targets[1].role = "AXLink".into();
+        let d = ControlledDriver::new("macos", frame);
+        let result = navigate(d.clone(), goal, false).await;
+        assert!(result.is_ok_and(|v| v["located"] == true), "{goal}");
+        assert!(d.actions().is_empty());
+    }
+    let d = ControlledDriver::new("macos", view(&["More"]));
+    let result = navigate(d.clone(), "Where do I find Preferences in this window?", true).await;
+    assert!(result.unwrap_err().to_string().contains("No matching visible control"));
+    assert!(d.actions().is_empty());
+}
+
+#[tokio::test]
+async fn phase173_invalid_location_questions_stop_before_read() {
+    for goal in ["Show me where Delete is in this window", "Where do I find A or B in this window",
+        "I can't find Preferences in this window via Tools", "I cannot find Safari in this window",
+        "Where would I find \"Export\" in this window", "Show me where Pref\nerences is in this window",
+        "I can't find canary-fictional in this window", "Where do I find Settings in this window and click it",
+        "Show me where Settings is in this window, don't click it"] {
+        let d = ControlledDriver::new("macos", view(&["Settings"]));
+        *d.on_read.lock().unwrap() = Some(Box::new(|| panic!("unexpected observation")));
+        assert!(navigate(d.clone(), goal, false).await.is_err(), "{goal}");
+        assert!(d.actions().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn phase165_reviewed_aliases_never_plan_or_click_the_destination() {
     for goal in ["Go to Preferences in this window", "Okay, could you get me to Preferences in this window please?",
         "Bring me to Preferences in this window", "Head to Preferences in this window",
