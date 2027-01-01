@@ -31,7 +31,7 @@ pub(super) enum Query {
 }
 
 static RELATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)^(?:the\s+)?(icon|button)\s+(?:to\s+the\s+)?(right\s+of|left\s+of|above|below|under)\b(.*)$").unwrap()
+    Regex::new(r"(?is)^(?:the\s+)?(icon|button)\s+(?P<immediate>immediately\s+)?(?:to\s+the\s+)?(?P<side>right\s+of|left\s+of|above|below|under)\b(?P<anchor>.*)$").unwrap()
 });
 
 // A reference alone is neither a lookup nor permission to inspect the screen.
@@ -51,29 +51,54 @@ pub(super) fn relative(text: &str) -> Option<Result<Query, &'static str>> {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    let request = [
-        "point to ",
-        "where is ",
-        "where's ",
-        "where’s ",
-        "highlight ",
-        "show me ",
-    ]
-    .iter()
-    .find_map(|lead| lower.strip_prefix(lead))?;
+    let which;
+    let (request, extended) = if let Some(rest) = lower.strip_prefix("show me which ") {
+        let (role, relation) = rest.split_once(" is ")?;
+        if !matches!(role, "button" | "icon") {
+            return None;
+        }
+        which = format!("{role} {relation}");
+        (which.as_str(), true)
+    } else if let Some(rest) = ["point out ", "point at ", "where can i find ", "find "]
+        .iter()
+        .find_map(|lead| lower.strip_prefix(lead))
+    {
+        (rest, true)
+    } else {
+        let rest = ["point to ", "where is ", "where's ", "where’s ", "highlight ", "show me "]
+            .iter()
+            .find_map(|lead| lower.strip_prefix(lead))?;
+        (rest, false)
+    };
     let m = RELATION.captures(request)?;
-    let Some(anchor) = ANCHOR.captures(m[3].trim()) else {
+    // An explicit current window can precede or follow a recognized area.
+    // Consume it at most once; never treat another app as part of the label.
+    let target = m["anchor"].trim();
+    let local = target.strip_suffix(" in this window");
+    let Some(anchor) = ANCHOR.captures(local.unwrap_or(target)) else {
         return Some(Err("Specify one visible text label."));
     };
-    if anchor[1]
-        .split_whitespace()
-        .any(|word| matches!(word, "and" | "then" | "click" | "press" | "launch" | "tap"))
+    let mut label = &anchor[1];
+    if local.is_none() {
+        label = label.strip_suffix(" in this window").unwrap_or(label);
+    }
+    // A final word such as "In" in "Sign In" has no scope after it.
+    if label.split_whitespace().rev().skip(1).any(|word| matches!(word,
+        "in" | "at" | "on" | "from" | "within" | "inside" | "using" | "via" | "across"
+    )) {
+        return Some(Err("Ask about one visible label in this window."));
+    }
+    let extended = extended || m.name("immediate").is_some();
+    if label.split_whitespace().any(|word| {
+        matches!(word, "and" | "then" | "click" | "press" | "launch" | "tap")
+            || extended && matches!(word, "or" | "open" | "type" | "drag")
+    }) || extended && (guard::danger(label) || guard::injected(label))
     {
         return Some(Err("Ask for one icon without additional actions."));
     }
     Some(Ok(Query::Relative {
-        label: anchor[1].trim().into(),
-        side: match &m[2] {
+        label: label.trim().into(),
+        side: match &m["side"] {
             "right of" => "right of",
             "left of" => "left of",
             "above" => "above",
@@ -453,6 +478,33 @@ mod icon_tests {
             assert!(!adjacent(anchor, at(-1., 0.), side));
             assert!(!adjacent(anchor, at(5., 21.), side));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phase221_relative_lookups_keep_literal_anchors_and_scope() {
+    use super::tasks::{parse, Task};
+    for request in [
+        "Where can I find the icon left of Reports?", "Point out the icon left of Reports",
+        "Find the button left of Reports", "Where is the icon immediately left of Reports?",
+        "Show me which button is left of Reports", "Point at the icon left of Reports",
+    ] {
+        assert!(matches!(parse(request), Some(Task::Guide(_))), "{request}");
+        let Some(Ok(Query::Relative { label, side, .. })) = relative(crate::utterance::core(request))
+            else { panic!("{request}") };
+        assert_eq!((label.as_str(), side), ("reports", "left of"));
+    }
+    assert!(matches!(relative("Point to the icon below Sign In"),
+        Some(Ok(Query::Relative { label, .. })) if label == "sign in"));
+    assert!(matches!(relative("Point to the icon below Open"),
+        Some(Ok(Query::Relative { label, .. })) if label == "open"));
+    assert!(matches!(relative("Find the icon below the Reports label"),
+        Some(Ok(Query::Relative { label, .. })) if label == "the reports label"));
+    assert!(matches!(parse("Find the Print button in both Preview and TextEdit"), Some(Task::Navigate(_))));
+    for text in ["Click the icon below Reports", "Don't point at the icon below Reports",
+        "The icon immediately below Reports", "Search the web for the icon below Reports"] {
+        assert!(relative(crate::utterance::core(text)).is_none(), "{text}");
     }
 }
 

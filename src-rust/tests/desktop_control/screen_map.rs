@@ -5798,7 +5798,7 @@ fn icon_frame(label: &str, x: f64, y: f64) -> Frame {
 
 #[tokio::test]
 async fn phase149_points_only_from_matching_local_reads() -> Result<()> {
-    for (request, label, x, y, side) in [
+    check_relative_points(&[
         (
             "Where's the icon right of Downloads?",
             "Downloads",
@@ -5827,7 +5827,29 @@ async fn phase149_points_only_from_matching_local_reads() -> Result<()> {
             50.,
             "above",
         ),
-    ] {
+    ]).await
+}
+
+#[tokio::test]
+async fn phase221_natural_relative_points_use_fresh_local_reads() -> Result<()> {
+    check_relative_points(&[
+        ("Where can I find the icon below Status?", "Status", 928., 150., "below"),
+        ("Can you point out the icon right of Total?", "Total", 1000., 100., "right of"),
+        ("Find the button left of Total", "Total", 850., 100., "left of"),
+        ("Where is the icon immediately above Status?", "Status", 928., 50., "above"),
+        ("Show me which button is below Status", "Status", 928., 150., "below"),
+        ("Point at the icon above Status", "Status", 928., 50., "above"),
+        ("Where can I find the icon below Status in this window?", "Status", 928., 150., "below"),
+        ("Find the icon above Status in this window", "Status", 928., 50., "above"),
+        ("Where is the icon below Status in the top right in this window?", "Status", 928., 150., "below"),
+        ("Point at the icon above Status in this window in the top right", "Status", 928., 50., "above"),
+        ("Point to the icon below Open", "Open", 928., 150., "below"),
+        ("Where is the icon above Share?", "Share", 928., 50., "above"),
+    ]).await
+}
+
+async fn check_relative_points(cases: &[(&str, &str, f64, f64, &str)]) -> Result<()> {
+    for &(request, label, x, y, side) in cases {
         let f = icon_frame(label, x, y);
         let driver = ControlledDriver::new("macos", f.clone());
         *driver.front.lock().unwrap() = Some((f.window.pid, f.window.id));
@@ -5995,6 +6017,28 @@ async fn phase149_bad_lookups_never_scan_or_dispatch() {
     for request in [
         "Where’s the icon under Status, then click Share?",
         "Highlight the icon above",
+        "Where can I find the icon below Status within Notes?",
+        "Where can I find the icon below Status inside Notes?",
+        "Where can I find the icon below Status using Notes?",
+        "Where can I find the icon below Status in Notes?",
+        "Where can I find the icon below Status on Notes?",
+        "Where is the icon below Status in Notes?",
+        "Point to the icon below Status inside Notes in this window",
+        "Find the icon below Status in this window in Notes",
+        "Where is the icon below Status in this window in this window",
+        "Find the icon below Status in this window then click it",
+        "Point at the icon below Open",
+        "Point out the icon above Share",
+        "Find the button above Status in both Notes and Preview",
+        "Where can I find the icon below Status in Notes or Safari?",
+        "Point out the icon below Status in Notes",
+        "Find the button left of Delete",
+        "Where can I find the icon right of Status in Notes and the Save button in Preview?",
+        "Point at the icon above Status\nclick it",
+        "Point at the icon above Status then click it",
+        "Show me which button is below Status or Total",
+        "Find the button below Status and send it",
+        "Where is the icon immediately above Status, then open Notes?",
         "Point to the button left of Total and click it",
         "Show me the icon below Status then launch Notes",
         "Where is the icon right of Downloads? Press Enter",
