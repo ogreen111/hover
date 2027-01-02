@@ -13,6 +13,10 @@ use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Default)]
 struct Device {
+    choice_case: Mutex<&'static str>,
+    choice_trace: Mutex<Vec<(String, String, i32)>>,
+    loading_reads: AtomicUsize,
+    flax_selected: AtomicBool,
     feedback_script: Vec<&'static str>,
     feedback_calls: Mutex<Vec<(WindowInfo, FeedbackRead, usize)>>,
     feedback_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -252,6 +256,25 @@ impl DesktopDriver for Device {
         if let Some(release) = self.release_dispatch.lock().unwrap().take() {
             self.during_dispatch.notify_one();
             release.recv_timeout(Duration::from_secs(3))?;
+        }
+        let state = *self.choice_case.lock().unwrap();
+        if !state.is_empty() {
+            let x = action.target.rect.x as i32;
+            self.choice_trace.lock().unwrap().push((
+                action.target.label.clone(),
+                action.target.id.clone(),
+                x,
+            ));
+            if self.window.writes.load(SeqCst) == 1 && matches!(action.gesture, Gesture::Click) {
+                self.flax_selected.store(
+                    match state {
+                        "stable" | "brief" | "recover" | "synonym" => x == 18,
+                        "relocated" => x == 258,
+                        _ => false,
+                    },
+                    SeqCst,
+                );
+            }
         }
         self.window.dispatch(w, action, lock, t)
     }
@@ -909,6 +932,36 @@ impl DesktopDriver for Device {
                 }
             }
         }
+        let case = *self.choice_case.lock().unwrap();
+        if case == "plan" && self.window.writes.load(SeqCst) == 0 {
+            let mut other = f.targets[0].clone();
+            other.label = "Ochre".into();
+            other.rect.x += 240.;
+            f.targets.push(other);
+        }
+        if self.window.writes.load(SeqCst) == 1 {
+            match case {
+                "relocated" => f.targets[0].rect.x += 240.,
+                kind @ ("brief" | "missing")
+                    if self.loading_reads.fetch_add(1, SeqCst)
+                        < if kind == "brief" { 1 } else { 2 } =>
+                {
+                    f.targets.clear();
+                    f.spans.push(Span {
+                        text: "Loading".into(),
+                        ..Default::default()
+                    });
+                }
+                "duplicate" => {
+                    let mut peer = f.targets[0].clone();
+                    peer.rect.x += 240.;
+                    f.targets.push(peer);
+                }
+                "reuse" | "renamed" => f.targets[0].label = "Ochre".into(),
+                "protected" => f.targets[0].protected = true,
+                _ => (),
+            }
+        }
         Ok(f)
     }
     fn open_app(&self, app: &str) -> Result<()> {
@@ -1414,9 +1467,22 @@ impl Brain for Script {
         &self,
         _: &Session<'_>,
         _: &str,
-        _: &Frame,
+        frame: &Frame,
         planning: &PlanningContext,
     ) -> Result<Vec<Step>> {
+        if frame.targets.first().is_some_and(|t| t.label == "Dapple") {
+            if frame.targets.len() == 1 {
+                anyhow::bail!("Expected one button per step. Name the controls in order.");
+            }
+            return Ok(frame
+                .targets
+                .iter()
+                .map(|t| Step {
+                    click: Some(ClickBinding::ExactLabel),
+                    ..Step::new(format!("Click {}", t.label))
+                })
+                .collect());
+        }
         if let Some(workflow) = &planning.saved_workflow {
             anyhow::bail!("Exact-label planner received {}", workflow.name);
         }
@@ -1463,11 +1529,28 @@ impl Brain for Script {
     async fn choose(
         &self,
         _: &Session<'_>,
-        _: &Frame,
-        _: &Step,
+        frame: &Frame,
+        step: &Step,
         _: Option<&str>,
         _: bool,
     ) -> Result<Pick> {
+        if matches!(step.goal.as_str(), "Click Dapple" | "Click Ochre") {
+            let t = frame
+                .targets
+                .iter()
+                .find(|t| step.goal == format!("Click {}", t.label))
+                .unwrap();
+            return Ok(Pick {
+                choice: t.id.clone(),
+                confidence: 0.97,
+                external: 0.,
+                injection: 0.,
+                previous: 1.,
+                clarity: 2.,
+                usage: Usage::default(),
+                model: "planner".into(),
+            });
+        }
         anyhow::bail!("Invalid element hint")
     }
 }
@@ -12298,5 +12381,173 @@ async fn phase213d_clear_during_receipt_question_retires_answer_and_token() {
         assert!(lab.rt.card().is_none());
         assert_eq!(lab.d.observations.load(SeqCst), reads);
         assert_eq!((lab.clicks(), lab.screens().len()), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn phase232_same_window_choice_survives_replanning() {
+    for pause in [false, true] {
+        for case in [
+            "stable",
+            "relocated",
+            "brief",
+            "missing",
+            "duplicate",
+            "reuse",
+            "renamed",
+            "early",
+            "recover",
+            "synonym",
+            "protected",
+            "stop",
+        ] {
+            let lab = Scenario::new(
+                Device {
+                    window: TestWindow {
+                        stale: true,
+                        role: Some("AXButton"),
+                        ..Default::default()
+                    },
+                    choice_case: Mutex::new("initial"),
+                    planner_labels: vec!["Dapple", "Flax", "Canvas"],
+                    ..Default::default()
+                },
+                match case {
+                    "renamed" => vec![
+                        click("Dapple"),
+                        click("Flax"),
+                        click("Ochre"),
+                        done(),
+                        done(),
+                    ],
+                    "synonym" => vec![click("Show swatches"), click("Select linen"), done()],
+                    "recover" => vec![click("Dapple"), done(), click("Flax"), done()],
+                    "early" => vec![click("Dapple"), done(), done()],
+                    "stable" | "brief" => vec![click("Dapple"), click("Flax"), done()],
+                    _ => vec![
+                        click("Dapple"),
+                        click("Flax"),
+                        click("Flax"),
+                        done(),
+                        done(),
+                        done(),
+                    ],
+                },
+                screen(),
+            );
+            lab.rt.select_mode(Mode::Yolo, false).unwrap();
+            lab.plan.pause_turn.store(2, SeqCst);
+            let goal = if pause {
+                "Please open Dapple, and then choose Flax, please?"
+            } else {
+                "Open Dapple then choose Flax and report the result"
+            };
+            let task = lab.start(goal, Origin::Local);
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while lab.plan.histories.lock().unwrap().len() < 2 {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(lab.clicks(), 1);
+            if pause {
+                lab.rt.lock.event(false);
+                assert_eq!(lab.rt.lock.state(), "paused");
+            }
+            *lab.d.choice_case.lock().unwrap() = case;
+            if case == "stop" {
+                lab.rt.stop();
+            } else if pause {
+                assert!(lab.rt.resume());
+            }
+            lab.plan.resume.notify_one();
+            let result = tokio::time::timeout(Duration::from_secs(8), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let success = matches!(
+                case,
+                "stable" | "brief" | "relocated" | "recover" | "synonym"
+            );
+            let trace = lab.d.choice_trace.lock().unwrap().clone();
+            let mut expected = vec![("Dapple".to_owned(), "el_001".to_owned(), 18)];
+            if success {
+                expected.push((
+                    "Flax".to_owned(),
+                    "el_001".to_owned(),
+                    if case == "relocated" { 258 } else { 18 },
+                ));
+            }
+            assert_eq!(trace, expected, "{pause} {case} {result:?}");
+            assert_eq!(lab.d.flax_selected.load(SeqCst), success);
+            if success {
+                assert_eq!(result.unwrap()["verified"], true);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(!error.contains("Unexpected planner turn"), "{case}");
+            }
+            assert_eq!(lab.launches(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase232_open_choice_checks_the_first_click_but_preserves_launches() {
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        vec![click("Refresh Metrics"), done()],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab
+        .run("Open Dapple then choose Flax and report the result")
+        .await;
+    assert!(result.is_err());
+    assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        vec![launch(), click("Refresh Metrics"), done()],
+    );
+    let result = lab
+        .run("Please open Notes then choose Refresh Metrics")
+        .await
+        .unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!((lab.launches(), lab.clicks()), (1, 1));
+}
+
+#[tokio::test]
+async fn phase232_visible_plan_cannot_substitute_a_different_option() {
+    for goal in [
+        "Open Dapple then choose Flax",
+        "Open Dapple then choose Ochre",
+    ] {
+        let lab = Scenario::new(
+            Device {
+                window: TestWindow {
+                    stale: true,
+                    role: Some("AXButton"),
+                    ..Default::default()
+                },
+                choice_case: Mutex::new("plan"),
+                planner_labels: vec!["Dapple", "Ochre", "Canvas"],
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run(goal).await;
+        if goal.ends_with("Ochre") {
+            assert_eq!(lab.clicks(), 2);
+            assert_eq!(result.unwrap()["verified"], true);
+            continue;
+        }
+        assert_eq!(lab.clicks(), 0, "{result:?}");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("did not match the request"));
     }
 }

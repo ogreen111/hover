@@ -417,6 +417,34 @@ fn requested_clicks(goal: &str) -> Option<Vec<Step>> {
     Some(steps)
 }
 
+// An open/choose request can also begin with a real app launch. These
+// constraints apply only if the incremental planner proposes a click first.
+fn open_choice(goal: &str) -> Option<Vec<Step>> {
+    if goal.contains(['\n', '\r']) {
+        return None;
+    }
+    let words = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = navigation::without_prefix(&words).to_lowercase();
+    let task = words.strip_prefix("open ")?;
+    let (first, last) = [
+        " and then choose ",
+        " then choose ",
+        " and choose ",
+        ", choose ",
+    ]
+    .iter()
+    .find_map(|sep| task.split_once(sep))?;
+    let first = first.strip_suffix(',').unwrap_or(first).trim_end();
+    let steps = requested_clicks(&format!("click {first} then click {last}"))?;
+    (steps.len() == 2
+        && steps.iter().all(|step| {
+            step.goal.strip_prefix("click ").is_some_and(|label| {
+                short_literal(label) && !label.contains(" for ") && !label.contains(" from ")
+            })
+        }))
+    .then_some(steps)
+}
+
 /// The `done`-th directive of the request, when the whole request is free of
 /// conditions and that directive is a plain click or tap. Returns its label.
 fn click_directive(goal: &str, done: usize) -> Option<String> {
@@ -1989,6 +2017,7 @@ impl Run<'_> {
                 .iter().any(|q| step.goal.contains(q))),
                 "Cannot verify the control qualifier. Name each control by its exact label. No input sent.");
         }
+        let choice_steps = open_choice(goal);
         let mut remaining = requested.as_deref();
         let mut launches = HashSet::new();
         let mut expected = None;
@@ -2190,6 +2219,15 @@ impl Run<'_> {
                         .iter()
                         .all(|s| s.click == Some(ClickBinding::ExactLabel));
                 if bound {
+                    if let Some(pair) = &choice_steps {
+                        ensure!(
+                            steps
+                                .iter()
+                                .map(|s| s.goal.to_lowercase())
+                                .eq(pair.iter().map(|s| s.goal.as_str())),
+                            "The proposed controls did not match the request. No input sent."
+                        );
+                    }
                     engine.event("plan",json!({"req_id":self.id,"steps":steps.iter().map(|s|c.k.redactor.display(&s.goal)).collect::<Vec<_>>()}));
                     return self.desktop(c, DesktopPlan::Steps(&steps), observed).await;
                 }
@@ -2405,6 +2443,9 @@ impl Run<'_> {
                     "Check the window before requesting another action."
                 );
             }
+            if count == 0 && remaining.is_none() && matches!(mv, AgentMove::Click { .. }) {
+                remaining = choice_steps.as_deref();
+            }
             if let Some(steps) = remaining {
                 ensure!(matches!(mv, AgentMove::Done { .. } | AgentMove::Clarify { .. } | AgentMove::Wait { .. })
                     || (!steps.is_empty() && matches!(mv, AgentMove::Click { double: false, .. })),
@@ -2456,8 +2497,9 @@ impl Run<'_> {
                         minimum <= 1 || actions.values().any(|&n| n >= minimum),
                         "The execution model stopped before completing the requested repetitions."
                     );
-                    let needed = requested.as_ref().map_or_else(
-                        || required_actions_for(goal, submissions, launched_app), Vec::len,
+                    let needed = remaining.map_or_else(
+                        || required_actions_for(goal, submissions, launched_app),
+                        |steps| count + steps.len(),
                     );
                     if count < needed
                         && (unconfirmed > 0 || last_scroll.is_some() || !last_verified || unresolved.is_some())
@@ -4168,6 +4210,34 @@ mod tests {
         );
         assert_eq!(required_actions("Type hello and press Tab", 1), 2);
         assert_eq!(required_actions("Click Next then press Enter", 1), 2);
+    }
+
+    #[test]
+    fn phase232_open_choice_binds_only_two_plain_labels() {
+        for goal in [
+            "Open Dapple then choose Flax",
+            "  Please  open Dapple,  and then  choose Flax, please?",
+            "Open Dapple, then choose Flax and report the result",
+            "Open Dapple and choose Flax then report back",
+            "Could you open Dapple, choose Flax and tell me what happened",
+        ] {
+            let steps = open_choice(goal).unwrap_or_else(|| panic!("{goal}"));
+            assert_eq!(steps[0].goal, "click dapple");
+            assert_eq!(steps[1].goal, "click flax");
+        }
+        for goal in [
+            "Open Dapple then choose Flax if available",
+            "Open Dapple then choose Flax in the other row",
+            "Open Dapple then choose Flax from the top row",
+            "Open Dapple then choose Flax and click Apply",
+            "Open Dapple then choose Flax. Press Enter",
+            "Open Dapple then choose Flax, type a note",
+            "Open Dapple then choose Flax or Ochre",
+            "Open Dapple then choose Flax and report the result then type a note",
+            "Open Notes then click Refresh Metrics",
+        ] {
+            assert!(open_choice(goal).is_none(), "{goal}");
+        }
     }
 
     #[test]
