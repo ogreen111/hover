@@ -17,6 +17,7 @@ enum Verb {
 pub(in crate::engine) struct Route {
     app: Option<&'static str>,
     verb: Verb,
+    window_question: bool,
     natural_across: bool,
     pub(super) adaptive: bool,
     recheck: bool,
@@ -714,7 +715,13 @@ pub(super) fn parse(text: &str) -> Option<Task> {
             {
                 return Some(invalid);
             }
-            return single(&format!("Find {label}{position} in this window")).or(Some(invalid));
+            let Some(Task::Navigate(mut routes)) =
+                single(&format!("Find {label}{position} in this window"))
+            else {
+                return Some(invalid);
+            };
+            routes[0].window_question = true;
+            return Some(Task::Navigate(routes));
         }
     }
     if core
@@ -1013,6 +1020,7 @@ fn single(text: &str) -> Option<Task> {
     Some(Task::Navigate(vec![Route {
         app,
         verb,
+        window_question: false,
         natural_across: false,
         adaptive: false,
         recheck: false,
@@ -3478,7 +3486,9 @@ impl Run<'_> {
             );
             // Location questions and spoken Find can only point.
             ensure!(
-                route.verb != Verb::Locate && (self.origin != Origin::Voice || route.verb != Verb::Find),
+                !route.window_question
+                    && route.verb != Verb::Locate
+                    && (self.origin != Origin::Voice || route.verb != Verb::Find),
                 "No matching visible control. Check the label and try again."
             );
             ensure!(

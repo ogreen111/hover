@@ -4424,6 +4424,7 @@ async fn phase95_final_location_identifies_the_final_control() {
 async fn phase118_window_questions_point_without_discovery_or_launch() {
     for goal in [
         "Where’s Preferences in this window?",
+        "Where's Preferences in this window?",
         "Where is the Preferences in this window?",
         "Where can I find Preferences in this window?",
     ] {
@@ -8690,6 +8691,43 @@ async fn phase268_discovery_review_can_end_with_a_read_only_find() {
 }
 
 #[tokio::test]
+async fn phase274_window_questions_never_offer_discovery() {
+    for (goal, labels) in [
+        ("Where is Preferences in this window?", &["More"][..]),
+        ("Where’s Preferences in this window?", &["More"]),
+        ("Where's Preferences in this window?", &["More"]),
+        ("Where can I find Preferences in this window?", &["More"]),
+        (
+            "Where is Review queue in this window?",
+            &["Expand Review", "More options"],
+        ),
+        (
+            "Where is Atlas ledger in this window?",
+            &["Show Atlas", "More"],
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", view(labels));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::select! {
+            r = rt.run("question".into(), goal.into(), Origin::Local) => r,
+            card = pending_review(&rt) => panic!("{goal} proposed {}", card.label),
+        };
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("No matching visible control"),
+            "{goal}"
+        );
+        assert!(rt.card().is_none());
+        assert!(!events.lock().unwrap().iter().any(|(k, _)| k == "review"));
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn phase270_plain_find_stops_before_competing_disclosures() {
     for (goal, labels, target) in [
         (
@@ -8703,7 +8741,7 @@ async fn phase270_plain_find_stops_before_competing_disclosures() {
             "Atlas ledger",
         ),
         (
-            "Where is Review queue in this window?",
+            "Find Review queue in the top left in this window",
             ["Expand Review", "More options"],
             "Review queue",
         ),
