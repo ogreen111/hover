@@ -8948,3 +8948,130 @@ async fn phase272_ambiguous_find_only_offers_manual_location() {
         assert!(d.actions().is_empty() && d.launches().is_empty());
     }
 }
+
+#[tokio::test]
+async fn phase276_fresh_question_after_a_named_path_or_duplicate_correction() {
+    use std::time::Duration;
+    for case in [
+        "ended",
+        "missing",
+        "swapped",
+        "manual",
+        "pause",
+        "same area",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Collections"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        let mut after = view(&["Meadow index", "More"]);
+        after.targets[0].rect.x = 900.;
+        if matches!(case, "manual" | "pause" | "same area") {
+            after.targets.push(button("", "Meadow index", 900., 620.));
+            if case == "same area" {
+                after.targets[2].rect.y = 140.;
+                after.targets[2].role = "AXLink".into();
+            }
+            after.index().unwrap();
+        }
+        if case == "swapped" {
+            after.window.id += 1;
+        }
+        let next = after.clone();
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |_, f| *f = next.clone()));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        let mut goal = "Navigate in this window to Orchard board via Collections".to_owned();
+        if case == "missing" {
+            goal.push_str(" then Views");
+        }
+        let manual = matches!(case, "manual" | "same area");
+        let steer = async {
+            let card = pending_review(&rt).await;
+            assert_eq!(card.label, "Collections");
+            if manual {
+                rt.take_over_navigation(&card.nonce).unwrap();
+                *d.steady_frame.lock().unwrap() = after;
+                let nonce = rt.card().unwrap().nonce;
+                assert!(rt
+                    .resume_and_find(&nonce, "Meadow index in the top right")
+                    .is_err());
+                rt.resume_and_find(&nonce, "Meadow index").unwrap();
+            } else if case == "pause" {
+                rt.approve_and_pause(&card.nonce).unwrap();
+                loop {
+                    let ready = events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(k, _)| k == "route_ready")
+                        .cloned();
+                    if let Some((_, p)) = ready {
+                        let submit = |label| {
+                            rt.steer_route(
+                                "path",
+                                p["revision"].as_str().unwrap(),
+                                p["settings"].as_str().unwrap(),
+                                label,
+                                false,
+                            )
+                        };
+                        assert!(submit("Meadow index in the top right").is_err());
+                        submit("Meadow index").unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                rt.respond(&card.nonce, true).unwrap();
+            }
+            std::future::pending::<()>().await
+        };
+        let error = tokio::select! {
+            r = rt.run("path".into(), goal, Origin::Local) => r.unwrap_err().to_string(),
+            _ = steer => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("stalled {case}"),
+        };
+        assert!(!error.contains("Meadow") && !error.contains("Orchard"));
+        assert!(rt.card().is_none());
+        if case == "swapped" {
+            assert!(error.contains("window changed") && !error.contains("Where is"));
+        } else if case == "same area" {
+            assert!(error.contains("Number the controls") && !error.contains("as a"));
+        } else {
+            let suffix = if manual || case == "pause" {
+                " in the top right"
+            } else {
+                ""
+            };
+            let question = format!("Where is X in this window{suffix}?");
+            assert!(
+                error.contains("new question") && error.contains(&question),
+                "{case}: {error}"
+            );
+            for (id, q) in [
+                (
+                    "wrong",
+                    "Where is Meadow index in this window in the bottom left?".to_owned(),
+                ),
+                (
+                    "hidden",
+                    "Where is Orchard board in this window?".to_owned(),
+                ),
+                ("fresh", question.replace('X', "Meadow index")),
+            ] {
+                let r = tokio::select! {
+                    r = rt.run(id.into(), q, Origin::Local) => r,
+                    _ = pending_review(&rt) => panic!("unexpected review"),
+                };
+                if id == "fresh" {
+                    assert_eq!(r.unwrap()["area"], "top right");
+                } else {
+                    assert!(r.is_err());
+                }
+            }
+        }
+        assert_eq!(d.actions().len(), usize::from(!manual));
+        assert!(d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+    }
+}

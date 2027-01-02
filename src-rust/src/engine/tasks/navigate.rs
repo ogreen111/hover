@@ -1701,6 +1701,7 @@ fn match_hint(
     candidates: &[&Target],
     role: Option<&str>,
     region: Option<&str>,
+    fresh: bool,
 ) -> String {
     let mut choices = Vec::new();
     for &area in explicit::REGIONS.iter().flatten() {
@@ -1708,13 +1709,20 @@ fn match_hint(
             .iter()
             .filter(|t| explicit::position(f.window.bounds, t.rect) == area);
         if local.next().is_some_and(|t| visible(f, t)) && local.next().is_none() {
+            if fresh {
+                choices.push(format!("“Where is X in this window in the {area}?”"));
+                continue;
+            }
             choices.push(match role {
                 Some(kind) => format!("“as a {kind} in the {area}”"),
                 None => format!("“in the {area}”"),
             });
         }
     }
-    if choices.is_empty() && candidates.len() > 1 {
+    if fresh && !choices.is_empty() {
+        return format!("Check the intended window. Type a new question like {} Replace X with the visible control name.", choices.join(" or "));
+    }
+    if !fresh && choices.is_empty() && candidates.len() > 1 {
         for role in ["button", "link"] {
             let mut typed = candidates.iter().filter(|t| has_role(t, role));
             if typed.next().is_some_and(|t| visible(f, t)) && typed.next().is_none() {
@@ -3082,6 +3090,8 @@ impl Run<'_> {
             source: f.source.clone(),
             url: f.x_page.url.clone(),
         };
+        let typed_window =
+            self.typed_console && self.origin == Origin::Local && !across && route.app.is_none();
         let mut redirected = false;
         let mut used = Vec::new();
         let mut manual = 0;
@@ -3395,7 +3405,16 @@ impl Run<'_> {
                 ensure!(
                     matches.len() == 1 && visible(&f, target),
                     "Destination ambiguous or clipped. {}",
-                    match_hint(&f, &matches, route.role.as_deref(), route.region.as_deref())
+                    match_hint(
+                        &f,
+                        &matches,
+                        route.role.as_deref(),
+                        route.region.as_deref(),
+                        typed_window
+                            && matches.len() > 1
+                            && redirected
+                            && (verifying.is_some() || self.pause_after_click),
+                    )
                 );
                 if route.after_expect.is_some() {
                     return self
@@ -3474,7 +3493,7 @@ impl Run<'_> {
             ensure!(
                 candidates.is_empty(),
                 "The destination is in a different region. {}",
-                match_hint(&f, &candidates, route.role.as_deref(), None)
+                match_hint(&f, &candidates, route.role.as_deref(), None, false)
             );
             ensure!(
                 route.role.is_none(),
@@ -3515,10 +3534,15 @@ impl Run<'_> {
                 !replan || *replans < REPLAN_LIMIT,
                 "Reached the two-step replanning limit. No further clicks."
             );
-            ensure!(
-                route.via.is_empty() || wanted.is_some() || replan,
-                "The requested path ended without revealing the destination."
-            );
+            let reviewed_path = typed_window && !route.via.is_empty() && used.len() > manual;
+            const FRESH: &str = "Check the intended window. If the control is visible, type a new question like “Where is X in this window?” Replace X with its visible name. I’ll only point.";
+            if !route.via.is_empty() && wanted.is_none() && !replan {
+                const END: &str = "The requested path ended without revealing the destination.";
+                if reviewed_path {
+                    bail!("{END} {FRESH}");
+                }
+                bail!(END);
+            }
             let topic = route.destination.split_once(' ').map(|(first, _)| first);
             let targeted = |t: &Target| {
                 matches!(t.role.as_str(), "AXButton" | "button") && topic.is_some_and(|word| word.chars().count() >= 4
@@ -3556,6 +3580,9 @@ impl Run<'_> {
                 if let Ok(identity) = recovery_identity(&f) {
                     return Ok(Outcome::Stalled(f.window, Stall::Missing(identity)));
                 }
+            }
+            if next.is_none() && named.is_some() && reviewed_path {
+                bail!("The next named button is missing. {FRESH}");
             }
             let t = next.context(if route.verb == Verb::Discover {
                     "No clear way to reveal it. Bring the control into view."
