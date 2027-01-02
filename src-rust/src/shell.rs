@@ -696,6 +696,7 @@ fn hide_review(app: &AppHandle, nonce: Option<String>) {
     let _ = app.run_on_main_thread(move || {
         let state = handle.state::<Desktop>();
         if dismiss_card(&mut state.shown_card.lock().unwrap(), nonce.as_deref()) {
+            send(&handle, "confirm", "dismiss", &json!({"nonce":nonce}));
             hide(&handle, "confirm");
             hide(&handle, "overlay");
         }
@@ -1248,6 +1249,10 @@ impl Desktop {
                 "card" => Ok(json!(rt.card_payload())),
                 "take_over_navigation" => {
                     rt.take_over_navigation(arg(&data, "nonce")?)?;
+                    Ok(json!({"acked":true}))
+                }
+                "resume_and_find" => {
+                    rt.resume_and_find(arg(&data, "nonce")?, arg(&data, "destination")?)?;
                     Ok(json!({"acked":true}))
                 }
                 "resume_navigation" => {

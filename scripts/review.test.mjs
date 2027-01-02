@@ -233,7 +233,7 @@ test('Manual navigation requires a trusted action and a fresh waiting card befor
   ui.tick()
   assert.equal(ui.reviewExpires, manual.expires)
   assert.match($('#reason').textContent, /same window.*resume/i)
-  for (const button of [approve, change, takeover]) {
+  for (const button of [approve, takeover]) {
     assert.equal(button.hidden, true)
     assert.equal(button.disabled, true)
   }
@@ -588,4 +588,102 @@ test('Manual guidance stays on the replacement card and cannot approve a step', 
   assert.equal(ui.$('[data-action="resume-navigation"]').hidden, false)
   ui.displayReview({ ...navigation, nonce: 'next' })
   assert.equal(ui.$('#reason').textContent, navigation.reason)
+})
+
+test('Manual retarget needs a trusted Resume and find click and keeps the original deadline', async () => {
+  const ui = reviewUI()
+  const { $ } = ui
+  const sent = []
+  ui.send = (op, data) => {
+    sent.push([op, { ...data }])
+    if (sent.length === 1) throw returnToWindow
+  }
+  ui.displayReview(manual)
+  const change = $('[data-action="change-target"]')
+  const find = $('[data-action="redirect"]')
+  const target = $('#navigation-target')
+  assert.equal(change.hidden, false)
+  change.onclick(trusted)
+  assert.equal(find.textContent, 'Resume and find')
+  assert.equal($('[data-action="resume-navigation"]').hidden, true)
+  assert.equal($('[data-action="cancel"]').disabled, false)
+  for (let i = 0; i < 2; i++) {
+    target.value = 'Font Size'
+    target.oninput(trusted)
+    await target.onkeydown({ ...trusted, key: 'Enter', preventDefault() {} })
+    await find.onclick({ isTrusted: false })
+    await ui.review(true)
+    assert.equal(sent.length, i)
+    await find.onclick(trusted)
+    assert.equal(target.value, '')
+    assert.equal(ui.reviewExpires, manual.expires)
+    if (!i) assert.match($('#reason').textContent, /original window/)
+  }
+  await find.onclick(trusted)
+  assert.deepEqual(sent, Array(2).fill(['resume_and_find', { nonce: manual.nonce, destination: 'Font Size' }]))
+})
+
+test('Manual target is cleared on cancel or timeout without submitting it', async () => {
+  for (const cancel of [true, false]) {
+    const ui = reviewUI()
+    const sent = []
+    ui.send = (op, data) => sent.push([op, { ...data }])
+    ui.displayReview(manual)
+    ui.$('[data-action="change-target"]').onclick(trusted)
+    const target = ui.$('#navigation-target')
+    target.value = 'Help'
+    target.oninput(trusted)
+    if (cancel) await ui.review(false)
+    else ui.reviewExpires = 0
+    ui.tick()
+    await ui.$('[data-action="redirect"]').onclick(trusted)
+    assert.equal(target.value, '')
+    assert.deepEqual(sent, cancel ? [['review', { nonce: manual.nonce, allow: false }]] : [])
+  }
+})
+
+test('Back discards a manual change without resuming or extending the card', async () => {
+  const ui = reviewUI()
+  const sent = []
+  ui.send = (op, data) => sent.push([op, { ...data }])
+  ui.displayReview(manual)
+  const change = ui.$('[data-action="change-target"]')
+  const resume = ui.$('[data-action="resume-navigation"]')
+  const target = ui.$('#navigation-target')
+  const reason = ui.$('#reason').textContent
+  change.onclick(trusted)
+  assert.equal(change.textContent, 'Back')
+  target.value = 'Font Size'
+  target.oninput(trusted)
+  const submit = ui.$('[data-action="redirect"]').onclick
+  const back = change.onclick
+  back({ isTrusted: false })
+  assert.equal(target.value, 'Font Size')
+  back(trusted)
+  assert.equal(target.value, '')
+  assert.equal(target.hidden, true)
+  assert.equal(ui.$('#reason').textContent, reason)
+  assert.equal(ui.reviewId, manual.nonce)
+  assert.equal(ui.reviewExpires, manual.expires)
+  assert.equal(resume.hidden, false)
+  await submit(trusted)
+  change.onclick(trusted)
+  target.value = 'Help'
+  target.oninput(trusted)
+  await submit(trusted)
+  back(trusted)
+  assert.equal(target.value, 'Help')
+  change.onclick(trusted)
+  await ui.review(true)
+  assert.deepEqual(sent, [])
+  await resume.onclick(trusted)
+  assert.deepEqual(sent, [['resume_navigation', { nonce: manual.nonce }]])
+  ui.displayReview({ ...manual, nonce: 'new' })
+  change.onclick(trusted)
+  target.value = 'Help'
+  target.oninput(trusted)
+  back(trusted)
+  await submit(trusted)
+  assert.equal(target.value, 'Help')
+  assert.equal(sent.length, 1)
 })

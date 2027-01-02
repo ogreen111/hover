@@ -67,15 +67,39 @@ impl Redirect {
         let label = rest.strip_prefix("find ").or_else(|| rest.strip_prefix("look for "))
             .and_then(|s| s.strip_suffix(['.', '!']).unwrap_or(s).strip_suffix(" instead"))
             .context(INVALID)?;
+        Self::checked_label(label, text, redactor, INVALID)
+    }
+
+    pub(in crate::engine) fn manual_find(text: &str, redactor: &guard::Redactor) -> Result<Self> {
+        const INVALID: &str = "Use one short visible control name.";
+        ensure!(
+            text.len() <= 80 && text.is_ascii() && !text.contains(char::is_control),
+            "{INVALID}"
+        );
+        let mut target =
+            Self::checked_label(&text.trim().to_ascii_lowercase(), text, redactor, INVALID)?;
+        target.0.verb = Verb::Locate;
+        Ok(target)
+    }
+
+    fn checked_label(
+        label: &str,
+        text: &str,
+        redactor: &guard::Redactor,
+        invalid: &'static str,
+    ) -> Result<Self> {
         ensure!(
             label.len() <= 80 && label.split(' ').all(|word| {
                 word.starts_with(|c: char| c.is_ascii_alphanumeric())
                     && word.chars().all(|c| c.is_ascii_alphanumeric() || "-'_".contains(c))
             }) && !guard::danger(label) && !guard::injected(label) && !redactor.secret(text),
-            "{INVALID}"
+            "{invalid}"
         );
         let target = Self::parse(label, redactor)?;
-        ensure!(target.plain_find_label() && target.0.destination == label, "{INVALID}");
+        ensure!(
+            target.plain_find_label() && target.0.destination == label,
+            "{invalid}"
+        );
         Ok(target)
     }
 
@@ -148,12 +172,18 @@ async fn during_verification<T>(
     Ok(value)
 }
 
-impl std::fmt::Display for ManualStep {
+#[derive(Debug)]
+pub(in crate::engine) struct ManualResume(
+    pub(in crate::engine) ManualStep,
+    pub(in crate::engine) Option<Redirect>,
+);
+
+impl std::fmt::Display for ManualResume {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Navigation step handed to the user.")
     }
 }
-impl std::error::Error for ManualStep {}
+impl std::error::Error for ManualResume {}
 
 impl Route {
     pub(in crate::engine) fn after_watch(
@@ -2543,7 +2573,7 @@ impl Run<'_> {
                         let remaining = std::iter::once(route).chain(legs.map(|(_, leg)| leg)).collect();
                         ensure!(self.offer_route(sequence, previous, window, hops, remaining),
                             "Could not verify the launched window.");
-                        self.route_offered = true;
+                        self.suppress_route_replay = true;
                         self.report(i, total, "stopped", "Could not verify the next window");
                         let answer = format!("Located {i} of {total} destinations on arrival. Earlier locations were not rechecked. I couldn’t verify a window for {app}. Within 120 seconds, bring {previous} forward if needed and type “{RESUME}” to review opening each remaining app, starting with {app}. Earlier apps won’t be reopened.");
                         return Ok(json!({"receipt_only":true,"verified":false,"located":false,
@@ -2683,7 +2713,11 @@ impl Run<'_> {
             if self.resume_source.is_some() {
                 return Ok(recovered_result(&Progress { areas, hops, replans, skipped }, total));
             }
-            let mut answer = format!("Found the destination in the {area}. I left it untouched.");
+            let mut answer = if self.suppress_route_replay && redirected {
+                format!("Found the new target in the {area}. I left it untouched.")
+            } else {
+                format!("Found the destination in the {area}. I left it untouched.")
+            };
             let mut result = json!({"verified":true,"located":true,"hops":hops,"redirected":redirected,"area":area});
             if discover {
                 result["clicked"] = json!(hops > 0);
@@ -2781,7 +2815,7 @@ impl Run<'_> {
                     // Count each approved click and the skipped review.
                     let sequence = self.start_sequence.wrapping_add(2 * (hops as u64 + 1));
                     if self.offer_route(sequence, app, window, hops, legs.map(|(_, leg)| leg).collect()) {
-                        self.route_offered = true;
+                        self.suppress_route_replay = true;
                         answer.push_str(" Within 120 seconds, type “Resume app route” to review each unvisited app. I’ll only look for visible controls.");
                     }
                 }
@@ -3342,7 +3376,7 @@ impl Run<'_> {
                     None,
                     Some(target.rect),
                 )?;
-                if !across {
+                if !across && !self.suppress_route_replay {
                     self.report(
                         used.len() + 1,
                         used.len() + 1,
@@ -3379,6 +3413,10 @@ impl Run<'_> {
                 "Destination not visible. Resumed routes never click.");
             ensure!(!self.pause_after_click,
                 "The new target is not visible after the approved click. No further clicks.");
+            ensure!(
+                !self.suppress_route_replay,
+                "The new target is not visible here. No further input was sent."
+            );
             ensure!(
                 !redirected,
                 "The new target is not visible here. The pending click was skipped."
@@ -3514,6 +3552,7 @@ impl Run<'_> {
                 && matches!(route.verb, Verb::Navigate | Verb::Find)
                 && self.engine.lock.sequence() == self.start_sequence
                 && self.engine.preferences() == *c.p;
+            let named = wanted.is_some();
             self.manual_review = verifying.zip(sequence);
             let result = self
                 .execute_agent_action(c, &mut f, &step, &pick, &action, checks)
@@ -3582,7 +3621,15 @@ impl Run<'_> {
                     });
                     bail!("{error} Within 45 seconds, type “{PREVIEW}” for a read-only check.")
                 }
-                Err(error) if error.is::<ManualStep>() => Some(error.downcast::<ManualStep>()?),
+                Err(error) if error.is::<ManualResume>() => {
+                    let ManualResume(step, target) = error.downcast::<ManualResume>()?;
+                    if let Some(target) = target {
+                        self.suppress_route_replay = true;
+                        route = target.0;
+                        redirected = true;
+                    }
+                    Some(step)
+                }
                 Err(error) => {
                     let redirect = error.downcast::<Redirect>()?;
                     // Only a valid redirect from the new review can reach
@@ -3615,7 +3662,7 @@ impl Run<'_> {
             }
             if replan {
                 *replans += 1;
-            } else if wanted.is_some() {
+            } else if named {
                 next_named += 1;
             }
             used.push(label);

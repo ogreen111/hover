@@ -2083,7 +2083,7 @@ function displayReview(card) {
   const findLaunch = card.findLaunch === true
   const correcting = card.correctable === true
   change.textContent = correcting ? 'Change step' : 'Change target'
-  find.textContent = correcting ? 'Apply change' : findLaunch ? 'Review change' : 'Find instead'
+  find.textContent = manual ? 'Resume and find' : correcting ? 'Apply change' : findLaunch ? 'Review change' : 'Find instead'
   const canGoBack = () => correcting && card.finderBack === true && Date.now() < card.finderBackExpires
   const backHint = 'Enter a constraint or type “Go back” to review Finder Back once.'
   const constraintHint = 'Skip this action and give the local model one constraint. Review the next action separately.'
@@ -2095,8 +2095,8 @@ function displayReview(card) {
   if (canGoBack()) setTimeout(expireBack, card.finderBackExpires - Date.now())
   target.placeholder = correcting
     ? canGoBack() ? 'Change or Go back' : 'Sort by lowest price'
-    : findLaunch ? 'Control name only' : 'Settings or Export in the top right'
-  change.hidden = manual || picking || (!correcting && card.steerable !== true)
+    : manual || findLaunch ? 'Control name only' : 'Settings or Export in the top right'
+  change.hidden = picking || (!manual && !correcting && card.steerable !== true)
   takeover.hidden = manual || picking || card.takeover !== true
   resume.hidden = !manual
   target.value = ''
@@ -2169,15 +2169,39 @@ function displayReview(card) {
   let destination = ''
   const valid = () => destination !== '' && destination === target.value.trim() &&
     (correcting ? new TextEncoder().encode(target.value).length <= 128 : !/(^|\s)via(\s|$)/i.test(destination))
-  change.onclick = (e) => {
+  change.onclick = function edit(e) {
     if (!e.isTrusted || change.hidden || editingTarget || !active()) return
     editingTarget = true
     $('#pause-choice').hidden = true
     expand(false)
-    takeover.hidden = change.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
+    resume.hidden = takeover.hidden = details.hidden = context.hidden = score.hidden = approve.hidden = true
+    change.hidden = !manual
     target.hidden = find.hidden = false
     $('#action-title').textContent = $('#action-title').title = change.textContent
-    $('#reason').textContent = correcting
+    if (manual) {
+      const reason = $('#reason').textContent
+      change.textContent = 'Back'
+      find.onclick = function submit(event) {
+        if (find.onclick === submit) return redirect(event)
+      }
+      change.onclick = function back(event) {
+        if (!event.isTrusted || !active() || change.onclick !== back) return
+        target.value = destination = ''
+        editingTarget = false
+        target.hidden = find.hidden = true
+        resume.hidden = context.hidden = false
+        details.hidden = !card.details
+        change.textContent = 'Change target'
+        change.onclick = edit
+        $('#action-title').textContent = $('#action-title').title = plain(card.label)
+        $('#reason').textContent = reason
+        tick()
+        change.focus()
+      }
+    }
+    $('#reason').textContent = manual
+      ? 'Find one visible control in this window. No clicks. The old route ends.'
+      : correcting
       ? canGoBack() ? backHint : constraintHint
       : findLaunch
         ? 'Enter a new name for the same app, control type and area. Review the change before opening the app.'
@@ -2208,12 +2232,20 @@ function displayReview(card) {
     confirmed = true
     tick()
     try {
-      if (correcting) await send('correct_agent', { req_id: card.req_id, nonce: card.nonce, text: destination })
+      if (manual) {
+        const data = { nonce: card.nonce, destination }
+        target.value = destination = ''
+        await send('resume_and_find', data)
+      } else if (correcting) await send('correct_agent', { req_id: card.req_id, nonce: card.nonce, text: destination })
       else await send('redirect_navigation', { nonce: card.nonce, destination })
     } catch (error) {
       if (reviewId !== card.nonce) return
       confirmed = false
-      $('#reason').textContent = correcting
+      $('#reason').textContent = manual
+        ? error === 'Return to the original window, then select Resume navigation.'
+          ? 'Return to the original window and enter the control name again.'
+          : 'Use one safe visible control name or cancel.'
+        : correcting
         ? typeof error === 'string' && error.includes('Finder') ? error : 'Change declined. Use one non-sensitive constraint within 128 UTF-8 bytes or cancel.'
         : findLaunch
           ? 'Enter just the control name. Leave out the app, type and area.'
@@ -2236,7 +2268,7 @@ function displayReview(card) {
   target.onkeydown = (e) => {
     if (e.key !== 'Enter' || e.isComposing) return
     e.preventDefault()
-    if (!e.repeat) return redirect(e)
+    if (!manual && !e.repeat) return redirect(e)
   }
   clearInterval(reviewTimer)
   function tick() {
@@ -2256,7 +2288,10 @@ function displayReview(card) {
     approve.disabled = locked || approve.hidden || (picking && !picker.value) || performance.now() < enableAfter
     target.disabled = locked || !editingTarget
     find.disabled = target.disabled || !valid()
-    if (remaining <= 0) clearInterval(reviewTimer)
+    if (remaining <= 0) {
+      if (manual) target.value = destination = ''
+      clearInterval(reviewTimer)
+    }
   }
   picker.onchange = picking ? tick : null
   reviewTimer = setInterval(tick, 200)
@@ -2277,6 +2312,7 @@ async function review(allow) {
   picker.disabled = true
   confirmed = true
   const nonce = reviewId
+  if (!allow && editingTarget) $('#navigation-target').value = ''
   all('button, #navigation-target').forEach((b) => (b.disabled = true))
   try {
     await send('review', data)
@@ -2364,6 +2400,10 @@ function event(kind, payload) {
   if (surface === 'overlay') return renderOverlay(kind, payload)
   if (surface === 'confirm') {
     if (kind === 'review') displayReview(payload)
+    if (kind === 'dismiss' && (!payload.nonce || payload.nonce === reviewId)) {
+      confirmed = true
+      $('#navigation-target').value = ''
+    }
     return
   }
   switch (kind) {

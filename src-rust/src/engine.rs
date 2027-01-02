@@ -445,6 +445,7 @@ enum ReviewReply {
     Redirect(tasks::navigate::Redirect),
     ManualWait(Instant, oneshot::Receiver<ReviewReply>),
     ResumeNavigation,
+    ResumeAndFind(tasks::navigate::Redirect),
 }
 
 #[derive(PartialEq)]
@@ -590,7 +591,7 @@ struct Run<'a> {
     typed_console: bool,
     local_total: bool,
     local_route: Option<tasks::navigate::LocalRoute>,
-    route_offered: bool,
+    suppress_route_replay: bool,
     pause_after_click: bool,
     resume_source: Option<WindowInfo>,
     skipped_app: Option<&'static str>,
@@ -2361,6 +2362,15 @@ impl Runtime {
     }
 
     pub fn resume_navigation(&self, nonce: &str) -> Result<()> {
+        self.resume_manual(nonce, ReviewReply::ResumeNavigation)
+    }
+
+    pub fn resume_and_find(&self, nonce: &str, destination: &str) -> Result<()> {
+        let target = tasks::navigate::Redirect::manual_find(destination, &self.secrets().redactor)?;
+        self.resume_manual(nonce, ReviewReply::ResumeAndFind(target))
+    }
+
+    fn resume_manual(&self, nonce: &str, reply: ReviewReply) -> Result<()> {
         // Leave the original card and deadline intact on a focus mismatch.
         // The resumed task checks again before reading the window.
         let window = {
@@ -2382,7 +2392,7 @@ impl Runtime {
             self.device.observe_front_window() == Some(window),
             "Return to the original window, then select Resume navigation."
         );
-        self.reply_to_review(nonce, ReviewReply::ResumeNavigation)
+        self.reply_to_review(nonce, reply)
     }
 
     fn close_checkpoint(&self, ticket: u64) -> Option<Correction> {
@@ -2562,7 +2572,7 @@ impl Runtime {
                 "Invalid window choice"
             ),
             _ if !item.windows.is_empty() => bail!("Select a window first"),
-            ReviewReply::ResumeNavigation => ensure!(
+            ReviewReply::ResumeNavigation | ReviewReply::ResumeAndFind(_) => ensure!(
                 item.kind == ReviewKind::Manual,
                 "No manual step is waiting."
             ),
@@ -3315,7 +3325,7 @@ impl Runtime {
             typed_console: false,
             local_total: false,
             local_route: None,
-            route_offered: false,
+            suppress_route_replay: false,
             pause_after_click: false,
             resume_source: None,
             skipped_app: None,
@@ -4470,7 +4480,9 @@ impl Runtime {
                 "{receipt} Check the window before retrying. {err}"
             ));
         }
-        if let Some((done, total)) = job.progress {
+        if job.suppress_route_replay && output.as_ref().is_ok_and(|v| v["redirected"] == true) {
+            job.update_progress("stopped", "Original route stopped. New target located.");
+        } else if let Some((done, total)) = job.progress {
             // Refusing a card can cancel the task future before it sees the refusal.
             // The first completed step checks the group. Each subsequent step verifies one write.
             if filling_fields && done > 1 && done < total {
@@ -4571,13 +4583,15 @@ impl Runtime {
                 self.event("voice_result", result);
             }
         }
-        // Only a published continuation owns the remaining labels. Never replay
-        // the interrupted sequence or put its pending legs in chat or workflows.
-        if job.route_offered {
-            let mut chat = self.chat.lock().unwrap();
-            chat.last_goal = None;
-            chat.workflow_ready = false;
-            chat.incomplete_sequence = true;
+        // A continuation or manual retarget retires the original route.
+        // Never replay it or put its pending legs in chat or workflows.
+        if job.suppress_route_replay {
+            if let Some(chat) = chat {
+                let mut chat = chat.lock().unwrap();
+                chat.last_goal = None;
+                chat.workflow_ready = false;
+                chat.incomplete_sequence = true;
+            }
             return output;
         }
         if let Some(chat) = chat.filter(|_| !workflow_control) {
@@ -5533,12 +5547,20 @@ impl Run<'_> {
                 let reply = tokio::time::timeout_at(until.into(), manual)
                     .await
                     .context("Manual step timed out")??;
-                return match reply {
-                    ReviewReply::ResumeNavigation => Err(tasks::navigate::ManualStep(until).into()),
+                let target = match reply {
+                    ReviewReply::ResumeNavigation => None,
+                    ReviewReply::ResumeAndFind(target) => Some(target),
                     _ => bail!("Action cancelled"),
                 };
+                return Err(tasks::navigate::ManualResume(
+                    tasks::navigate::ManualStep(until),
+                    target,
+                )
+                .into());
             }
-            ReviewReply::ResumeNavigation => bail!("No manual step is waiting."),
+            ReviewReply::ResumeNavigation | ReviewReply::ResumeAndFind(_) => {
+                bail!("No manual step is waiting.")
+            }
             ReviewReply::Approve | ReviewReply::ApproveAndPause | ReviewReply::Window(_) => {}
         }
         tokio::time::timeout_at(deadline.into(), self.ready())

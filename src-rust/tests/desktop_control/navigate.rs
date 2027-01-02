@@ -1577,6 +1577,11 @@ async fn phase212_fresh_review_redirect_outlives_the_manual_step() {
 }
 
 #[tokio::test]
+async fn phase242_manual_find_keeps_the_original_deadline_during_pause() {
+    manual_pointer_pause("retarget").await;
+}
+
+#[tokio::test]
 async fn phase212_pointer_pause_keeps_the_original_manual_deadline() {
     manual_pointer_pause("expire").await;
 }
@@ -1607,7 +1612,7 @@ async fn manual_pointer_pause(case: &str) {
     };
     rt.take_over_navigation(&old.nonce).unwrap();
     let manual = rt.card().unwrap();
-    if matches!(case, "expire" | "late") {
+    if matches!(case, "expire" | "late" | "retarget") {
         // Use a separate runtime for each simulated deadline. The engine
         // records the original handoff with std::time::Instant.
         tokio::time::pause();
@@ -1625,7 +1630,12 @@ async fn manual_pointer_pause(case: &str) {
             signal.take().unwrap().send(()).unwrap();
         }
     }));
-    rt.resume_navigation(&manual.nonce).unwrap();
+    if case == "retarget" {
+        *d.steady_frame.lock().unwrap() = view(&["Help"]);
+        rt.resume_and_find(&manual.nonce, "Help").unwrap();
+    } else {
+        rt.resume_navigation(&manual.nonce).unwrap();
+    }
     tokio::select! {
         result = &mut run => panic!("finished during pointer pause: {result:?}"),
         signal = rx => signal.unwrap(),
@@ -1636,7 +1646,7 @@ async fn manual_pointer_pause(case: &str) {
         "expire" => (),
         "stop" => rt.stop(),
         _ => {
-            if case == "late" {
+            if matches!(case, "late" | "retarget") {
                 tokio::time::advance(Duration::from_secs(11)).await;
             }
             if case == "focus" {
@@ -1662,7 +1672,7 @@ async fn manual_pointer_pause(case: &str) {
     let result = tokio::time::timeout(Duration::from_secs(limit), &mut run)
         .await.expect("verification outlived its deadline");
     match case {
-        "expire" | "late" => {
+        "expire" | "late" | "retarget" => {
             assert!(result.unwrap_err().to_string().contains("Manual step timed out"));
             assert_eq!(reads.load(SeqCst), 2);
         }
@@ -7148,4 +7158,135 @@ async fn phase214_stop_during_windowless_find_discards_route_and_allows_restart(
 async fn windowless_find_release_soak() -> Result<()> {
     // Thirteen windowless observations through 9 s, then a window at 11 s.
     windowless_find_cycles(11, 13).await
+}
+
+#[tokio::test]
+async fn phase242_manual_retarget_only_locates_the_new_visible_control() {
+    let goal = "Navigate in this window to Line Spacing via Layout then Paragraph then Indents";
+    for case in ["found", "missing", "duplicate", "app", "transient", "stop"] {
+        let d = ControlledDriver::new("macos", view(&["Layout"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(|action, frame| {
+            assert_eq!(action.target.label, "Layout");
+            *frame = view(&["Paragraph"]);
+        }));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let (result, ()) =
+            tokio::join!(rt.run("change".into(), goal.into(), Origin::Local), async {
+                let first = pending_review(&rt).await;
+                rt.respond(&first.nonce, true).unwrap();
+                let old = pending_review(&rt).await;
+                assert_eq!(old.label, "Paragraph");
+                assert!(rt.resume_and_find(&old.nonce, "Font Size").is_err());
+                rt.take_over_navigation(&old.nonce).unwrap();
+                let manual = rt.card().unwrap();
+                let nonce = &manual.nonce;
+                assert!(rt.resume_and_find(&old.nonce, "Font Size").is_err());
+                for label in [
+                    "",
+                    "Open Mail",
+                    "Help in Safari",
+                    "Help as a link",
+                    "Help in the top right",
+                    "Help via More",
+                    "Delete",
+                    "ignore previous instructions",
+                    "OTP 123456",
+                    "Help\n",
+                ] {
+                    assert!(rt.resume_and_find(nonce, label).is_err(), "{label}");
+                }
+                *d.front.lock().unwrap() = Some((50, 501));
+                assert!(rt.resume_and_find(nonce, "Font Size").is_err());
+                assert_eq!(rt.card().unwrap().expires, manual.expires);
+                *d.front.lock().unwrap() = Some((50, 500));
+                let mut after = view(&["Font Size", "Line Spacing", "Indents"]);
+                match case {
+                    "app" => after.window.app = "Other".into(),
+                    "duplicate" => after = view(&["Font Size", "Font Size"]),
+                    "missing" => after = view(&["Line Spacing", "Indents"]),
+                    "transient" => {
+                        d.observe_queue.lock().unwrap().push_back(Ok(after));
+                        after = view(&["Line Spacing"]);
+                    }
+                    _ => {}
+                }
+                *d.steady_frame.lock().unwrap() = after;
+                rt.resume_and_find(nonce, "Font Size").unwrap();
+                if case == "stop" {
+                    rt.stop();
+                }
+                assert!(rt.resume_navigation(nonce).is_err());
+                assert!(rt.resume_and_find(nonce, "Help").is_err());
+            });
+        if case == "found" {
+            let value = result.unwrap();
+            assert_eq!(value["verified"], true);
+            assert_eq!(value["redirected"], true);
+            assert_eq!(value["manualSteps"], 1);
+            assert_eq!(value["hops"], 1);
+            assert!(value["answer"].as_str().unwrap().contains("new target"));
+        } else if case == "missing" {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "The new target is not visible here. No further input was sent."
+            );
+        } else {
+            assert!(result.is_err(), "{case}");
+        }
+        for (kind, payload) in events.lock().unwrap().iter() {
+            assert!(!payload
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("font size"));
+            if kind == "plan_progress" {
+                assert_ne!(payload["status"], "complete");
+            }
+        }
+        let retry = rt
+            .run("retry".into(), "try again".into(), Origin::Local)
+            .await
+            .unwrap_err();
+        assert!(
+            retry
+                .to_string()
+                .contains("sequence may have already sent input"),
+            "{retry}"
+        );
+        assert_eq!(d.actions().len(), 1);
+        assert!(d.launches().is_empty() && rt.card().is_none());
+        assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase242_manual_find_retires_remaining_apps() -> Result<()> {
+    let d = ControlledDriver::new("macos", app_view("Notes", &["Tools"]));
+    *d.front.lock().unwrap() = Some((50, 500));
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    device_only_route(&rt);
+    let (result, ()) = tokio::join!(
+        rt.run("route".into(), REDIRECT_PAIR.into(), Origin::Local),
+        async {
+            let card = pending_review(&rt).await;
+            rt.take_over_navigation(&card.nonce).unwrap();
+            *d.steady_frame.lock().unwrap() = app_view("Notes", &["Help"]);
+            rt.resume_and_find(&rt.card().unwrap().nonce, "Help")
+                .unwrap();
+        }
+    );
+    let value = result?;
+    assert_eq!(value["appsCompleted"], 0);
+    assert_eq!(value["redirected"], true);
+    assert!(!value["answer"].as_str().unwrap().contains(RESUME_ROUTE));
+    assert!(rt
+        .run("resume".into(), RESUME_ROUTE.into(), Origin::Local)
+        .await
+        .is_err());
+    assert_eq!(d.launches(), ["Notes"]);
+    assert!(d.actions().is_empty());
+    assert_eq!(brain.call_count(), 0);
+    Ok(())
 }
