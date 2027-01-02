@@ -8555,3 +8555,78 @@ async fn window_monitor_phase231_pending_restore_counts_down_without_an_offer() 
         }
     }
 }
+
+#[tokio::test]
+async fn phase292_show_me_requires_two_matching_native_controls() {
+    for voice in [false, true] {
+        for case in [
+            "button",
+            "link",
+            "duplicate",
+            "absent",
+            "wrong role",
+            "protected",
+            "moved",
+            "unstable",
+        ] {
+            let mut f = phase13_window();
+            f.targets = vec![button("", "Amber", 120., 254.)];
+            let goal = if case == "link" {
+                f.targets[0].role = "AXLink".into();
+                "Show me the Amber link"
+            } else {
+                "Show me the amber button."
+            };
+            match case {
+                "duplicate" => f.targets.push(button("", "Amber", 380., 254.)),
+                "absent" => f.targets[0].label = "Indigo".into(),
+                "wrong role" => f.targets[0].role = "AXLink".into(),
+                "protected" => f.targets[0].protected = true,
+                _ => {}
+            }
+            f.index().unwrap();
+            let mut frames = VecDeque::from([Ok(f.clone())]);
+            if matches!(case, "moved" | "unstable") {
+                f.targets[0].rect.x = 380.;
+                frames.push_back(Ok(f.clone()));
+                if case == "unstable" {
+                    f.targets[0].rect.x = 500.;
+                }
+            }
+            let expected = f.targets[0].rect;
+            let driver = ControlledDriver::new("macos", f);
+            *driver.observe_queue.lock().unwrap() = frames;
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+            let result = if voice {
+                watch_voice_settings(&rt);
+                rt.run_local_voice("voice".into(), goal.into()).await
+            } else {
+                rt.run("typed".into(), goal.into(), Origin::Local).await
+            };
+            let points: Vec<_> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, v)| k == "step" && v["phase"] == "point")
+                .map(|(_, v)| v["rect"].clone())
+                .collect();
+            assert_eq!(brain.call_count(), 0, "{case} {voice} {result:?}");
+            assert!(driver.actions().is_empty() && driver.launches().is_empty());
+            assert_eq!(driver.pixel_reads.load(SeqCst), 0);
+            if matches!(case, "button" | "link" | "moved") {
+                let reply = result.unwrap();
+                assert_eq!(reply["route"], "desktop.task");
+                assert_eq!(reply["verified"], true);
+                assert!(events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(kind, event)| kind == "trace" && event["route"] == "desktop.task"));
+                assert_eq!(points, [serde_json::json!(expected)]);
+            } else {
+                assert!(result.is_err() && points.is_empty(), "{case} {result:?}");
+            }
+        }
+    }
+}

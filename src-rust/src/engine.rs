@@ -3885,6 +3885,17 @@ impl Runtime {
             });
         let resolved_reply = find_reply.is_some() || reply_task.is_some();
         let task = find_reply.or(reply_task).or_else(|| tasks::parse(typed));
+        let show = if task.is_none()
+            && origin == Origin::Local
+            && matches!(entry, Entry::Standard | Entry::LocalVoice)
+            && direct.is_none()
+        {
+            explicit::spatial::plain_show(typed)
+        } else {
+            None
+        };
+        let plain_show = show.is_some();
+        let task = task.or(show);
         let filling_fields = matches!(&task, Some(tasks::Task::Fill(_)));
         let direct = if task.is_some() {
             ensure!(
@@ -3942,7 +3953,7 @@ impl Runtime {
         // classifier what the request is. A confident answer is restated in
         // the spelling a local procedure accepts and handled exactly as if
         // the user had typed that. Nothing new can be done this way.
-        let first_look = if resolved_reply {
+        let first_look = if resolved_reply || plain_show {
             preview::task_preview(task.as_ref().context("Missing follow-up task")?)
         } else {
             preview::preview(
@@ -4352,14 +4363,18 @@ impl Runtime {
                 json!({"req_id":job.id,"controlTicket":ticket.to_string(),"goal":k.redactor.display(if let Some(t)=task.as_ref(){t.label()}else if resumed.is_some() { typed } else { goal }),"desktop":desktop,"widget":widget}),
             );
         }
-        let seen = preview::preview(
-            goal,
-            preview::Context {
-                pending_batch: resumed_post_request.is_some(),
-                voice: origin == Origin::Voice,
-                fish_voice: false,
-            },
-        );
+        let seen = if plain_show {
+            first_look.clone()
+        } else {
+            preview::preview(
+                goal,
+                preview::Context {
+                    pending_batch: resumed_post_request.is_some(),
+                    voice: origin == Origin::Voice,
+                    fish_voice: false,
+                },
+            )
+        };
         // Boxed: this future is large and would otherwise sit on the caller's stack.
         let mut output = crate::trace::scope(trace.clone(), Box::pin(async { tokio::select! {biased;
             _=self.cancelled(ticket)=>Err(anyhow::anyhow!("Stopped")),
@@ -4545,6 +4560,11 @@ impl Runtime {
                     _ => executor,
                 }
             );
+        }
+        if plain_show {
+            if let Ok(reply) = &mut output {
+                reply["route"] = json!(seen.route);
+            }
         }
         if origin != Origin::Mcp {
             self.event(

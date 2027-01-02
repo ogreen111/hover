@@ -648,9 +648,13 @@ pub(in crate::engine) fn plan(text: &str) -> Option<Task> {
 }
 
 pub(in crate::engine) fn map_query(query: Query) -> Task {
+    simple_guide(query, None)
+}
+
+fn simple_guide(query: Query, label: Option<String>) -> Task {
     Task::Guide(Guide {
         app: None,
-        label: None,
+        label,
         region: String::new(),
         watch: Watch::Off,
         next: Default::default(),
@@ -662,6 +666,27 @@ pub(in crate::engine) fn map_query(query: Query) -> Task {
         successor: None,
         query,
     })
+}
+
+// Keep this separate from scoped navigation and the OCR-capable point grammar.
+pub(in crate::engine) fn plain_show(text: &str) -> Option<Task> {
+    let request = crate::utterance::core(text).to_ascii_lowercase();
+    let label = request.strip_prefix("show me the ")?;
+    let name = label
+        .strip_suffix(" button")
+        .or_else(|| label.strip_suffix(" link"))?;
+    if text.contains(char::is_control)
+        || !safe_control(label)
+        || name.split_whitespace().any(|word| {
+            matches!(
+                word,
+                "and" | "or" | "then" | "via" | "in" | "at" | "button" | "link"
+            )
+        })
+    {
+        return None;
+    }
+    Some(simple_guide(Query::All, Some(label.to_owned())))
 }
 
 pub(in crate::engine) fn parse(text: &str) -> Option<Task> {
@@ -1801,6 +1826,30 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use crate::model::Rect;
+
+    #[test]
+    fn phase292_only_plain_control_requests_use_the_local_guide() {
+        for text in [
+            "Open Notes then show me the Amber button",
+            "Show me the Amber button in this window",
+            "Show me the Amber link in Safari",
+            "Show me where the Amber button is",
+            "Show me how to use the Amber button",
+            "Show me the Amber button and click it",
+            "Show me the Amber button then click the Indigo link",
+            "Show me the Amber or Indigo button",
+            "Show me the Amber\nbutton",
+            "Show me the Amber checkbox",
+            "Show me the weather",
+        ] {
+            assert!(plain_show(text).is_none(), "{text}");
+        }
+        assert!(matches!(
+            plain_show("Show me the Save As button"),
+            Some(Task::Guide(g)) if g.app.is_none() && !g.visual
+                && g.label.as_deref() == Some("save as button")
+        ));
+    }
 
     #[test]
     fn phase138_alert_preserves_label_words_and_unrelated_requests() {
