@@ -200,17 +200,7 @@ impl Run<'_> {
         let goal = match request {
             BriefRequest::Goal(goal) => goal,
             BriefRequest::Latest => Goal::Latest,
-            BriefRequest::Search(topic) => {
-                ensure!(
-                    !topic.is_empty()
-                        && topic.len() <= 200
-                        && !topic.contains(char::is_control)
-                        && !guard::injected(topic)
-                        && (self.origin == Origin::Local || brief_goal::public_topic(topic)),
-                    "Enter a short public research topic."
-                );
-                Goal::Search(topic)
-            }
+            BriefRequest::Search(topic) => Goal::Search(topic),
         };
         let previous = chat.lock().unwrap().prepared_brief.clone();
         // Decide once so an expiring checkpoint cannot turn reuse into a paid search.
@@ -218,8 +208,31 @@ impl Run<'_> {
             Goal::Search(topic) => previous.as_ref().filter(|pin| pin.matches(topic)),
             _ => None,
         };
+        // A new preparation supersedes the old draft even if validation or
+        // desktop access fails. A same-topic retry still owns its pinned result.
+        if self.mode == Mode::Drive
+            && reuse.is_none()
+            && matches!(
+                goal,
+                Goal::Latest | Goal::Search(_) | Goal::InvalidPreparation
+            )
+        {
+            self.ready().await?;
+            self.check_drive_mode()?;
+            chat.lock().unwrap().prepared_brief = None;
+        }
+        if let BriefRequest::Search(topic) = request {
+            ensure!(
+                !topic.is_empty()
+                    && topic.len() <= 200
+                    && !topic.contains(char::is_control)
+                    && !guard::injected(topic)
+                    && (self.origin == Origin::Local || brief_goal::public_topic(topic)),
+                "Enter a short public research topic."
+            );
+        }
         let mut steps = match goal {
-            Goal::Invalid => bail!(
+            Goal::Invalid | Goal::InvalidPreparation => bail!(
                 "Prepare a research brief about one public topic, put that brief in TextEdit, or discard that brief."
             ),
             Goal::Search(topic) => {
@@ -281,8 +294,9 @@ impl Run<'_> {
             let pin = previous.context("Prepare a brief first.")?;
             return self.deliver_brief(c, pin, goal, Selection::Brief).await;
         }
-        // A failed replacement must never leave an unrelated brief ready to deliver.
-        chat.lock().unwrap().prepared_brief = None;
+        if reuse.is_some() {
+            chat.lock().unwrap().prepared_brief = None;
+        }
         let (data, topic) = match goal {
             Goal::Latest if self.origin == Origin::Voice => {
                 let id = chat

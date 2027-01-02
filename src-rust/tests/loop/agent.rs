@@ -7692,6 +7692,118 @@ mod prepared_briefs {
     }
 
     #[tokio::test]
+    async fn phase239_failed_replacement_cannot_deliver_previous_brief() {
+        let long = format!("Research {} and draft a brief in TextEdit", "b".repeat(201));
+        let replacements = [
+            "Prepare a research brief about electric vehicles and send it",
+            "Could you create a research brief on example.org, please?",
+            "Prepare a research brief about electric\nvehicles",
+            long.as_str(),
+            SEARCH_BRIEF,
+            LATEST_BRIEF,
+        ];
+        for replacement in replacements {
+            let lab = brief_lab(Origin::Local, RAIN);
+            let prepared = lab
+                .rt
+                .run("prepare".into(), PREPARE.into(), Origin::Local)
+                .await
+                .unwrap();
+            assert_eq!(prepared["prepared"], true);
+            if matches!(replacement, SEARCH_BRIEF | LATEST_BRIEF) {
+                lab.rt.prefs.write().unwrap().screen = false;
+            }
+            let err = lab
+                .rt
+                .run("replace".into(), replacement.into(), Origin::Local)
+                .await
+                .unwrap_err();
+            if matches!(replacement, SEARCH_BRIEF | LATEST_BRIEF) {
+                assert!(err.to_string().contains("Enable desktop access"));
+                lab.rt.prefs.write().unwrap().screen = true;
+            }
+            let mut job = lab.start(DELIVER, Origin::Local);
+            tokio::select! {
+                out = &mut job => assert!(out.unwrap().unwrap_err().to_string().contains("Prepare a brief first"), "{replacement}"),
+                _ = lab.review() => panic!("Unexpected review after {replacement}"),
+            }
+            assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+            assert!(lab.d.transfers.lock().unwrap().is_empty());
+            assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase239_only_drive_preparation_replaces_a_brief() {
+        let invalid = "Create a research brief on example.org";
+        for (mode, request) in [
+            (Mode::DryRun, SEARCH),
+            (Mode::Guide, invalid),
+            (Mode::Drive, "Put that brief in Notes"),
+            (Mode::Drive, "Combine that brief with both selections"),
+            (Mode::Drive, "Discard that brief and open Mail"),
+            (Mode::Drive, DELIVER),
+        ] {
+            let lab = brief_lab(Origin::Local, RAIN);
+            lab.rt
+                .run("prepare".into(), PREPARE.into(), Origin::Local)
+                .await
+                .unwrap();
+            *lab.rt.mode.lock().unwrap() = mode;
+            lab.rt.prefs.write().unwrap().screen = false;
+            let result = lab
+                .rt
+                .run("attempt".into(), request.into(), Origin::Local)
+                .await;
+            assert_eq!(result.is_ok(), mode == Mode::DryRun, "{request}");
+            lab.rt.prefs.write().unwrap().screen = true;
+            *lab.rt.mode.lock().unwrap() = Mode::Drive;
+            let job = lab.start(DELIVER, Origin::Local);
+            let card = lab.review().await;
+            assert!(card.details.contains(RAIN));
+            lab.rt.stop();
+            assert!(lab.rt.respond(&card.nonce, true).is_err());
+            assert!(job.await.unwrap().is_err());
+            assert_eq!((lab.launches(), lab.clicks()), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase239_successful_replacement_reviews_only_the_new_result() {
+        let expected = "example.org: Sunny skies across the valley.";
+        let lab = brief_device(
+            Origin::Local,
+            RAIN,
+            Device {
+                text_result: Some(expected),
+                ..Default::default()
+            },
+        );
+        lab.rt
+            .run("prepare".into(), PREPARE.into(), Origin::Local)
+            .await
+            .unwrap();
+        lab.rt.results.lock().unwrap().insert(reflexdesk::research::Dataset {
+            mode: "search".into(),
+            pages: 1,
+            rows: vec![serde_json::json!({"source":"https://example.org/b","summary":"Sunny skies across the valley."})],
+        },Origin::Local).unwrap();
+        lab.rt
+            .run("replace".into(), PREPARE.into(), Origin::Local)
+            .await
+            .unwrap();
+        let job = lab.start(DELIVER, Origin::Local);
+        let card = lab.review().await;
+        assert!(card.details.contains(expected) && !card.details.contains(RAIN));
+        lab.rt.respond(&card.nonce, true).unwrap();
+        assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+        assert_eq!(
+            *lab.d.transfers.lock().unwrap(),
+            [("TextEdit".into(), expected.into(), false)]
+        );
+    }
+
+    #[tokio::test]
     async fn brief_checkpoint_fails_closed_without_fallback() {
         for action in ["discard", "clear", "expire", "replace"] {
             let lab = brief_lab(Origin::Local, RAIN);

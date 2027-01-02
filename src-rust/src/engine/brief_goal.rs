@@ -9,6 +9,7 @@ pub(super) enum Goal<'a> {
     Deliver,
     Combine(&'static str),
     Discard,
+    InvalidPreparation,
     Invalid,
 }
 
@@ -45,7 +46,7 @@ pub(super) fn public_topic(topic: &str) -> bool {
 
 pub(super) fn parse(text: &str) -> Option<Goal<'_>> {
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:(?:prepare|create)\s+a\s+(?:research\s+)?brief|(?:put|continue|discard|combine)\s+(?:that|the)\s+brief)\b").unwrap()
+        Regex::new(r"^(?:(prepare|create)\s+a\s+(?:research\s+)?brief|(?:put|continue|discard|combine)\s+(?:that|the)\s+brief)\b").unwrap()
     });
 
     static SEARCH: LazyLock<Regex> = LazyLock::new(|| {
@@ -62,9 +63,13 @@ pub(super) fn parse(text: &str) -> Option<Goal<'_>> {
 
     let command = utterance::core(text);
     let lower = command.to_ascii_lowercase();
-    PREFIX.find(&lower)?;
+    let invalid = if PREFIX.captures(&lower)?.get(1).is_some() {
+        Goal::InvalidPreparation
+    } else {
+        Goal::Invalid
+    };
     if text.contains(char::is_control) {
-        return Some(Goal::Invalid);
+        return Some(invalid);
     }
 
     if let Some(caps) = COMBINE.captures(&lower) {
@@ -84,7 +89,7 @@ pub(super) fn parse(text: &str) -> Option<Goal<'_>> {
             .and_then(|caps| caps.get(1))
             .map(|topic| topic.as_str())
             .filter(|topic| public_topic(topic))
-            .map_or(Goal::Invalid, Goal::Search),
+            .map_or(invalid, Goal::Search),
     })
 }
 
@@ -178,7 +183,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse(&format!("Prepare a research brief about {topic}")),
-                Some(Invalid),
+                Some(InvalidPreparation),
                 "{topic}"
             );
         }
@@ -209,13 +214,17 @@ mod tests {
         ] {
             assert_eq!(
                 parse(&format!("Prepare a research brief on {topic}")),
-                Some(Invalid),
+                Some(InvalidPreparation),
                 "{topic:?}"
             );
         }
         for text in [
             "Prepare a research brief for rain",
             "Prepare a brief from the latest research and send it",
+        ] {
+            assert_eq!(parse(text), Some(InvalidPreparation), "{text}");
+        }
+        for text in [
             "Put that brief in Notes",
             "Continue the brief",
             "Discard that brief and open Mail",
@@ -229,7 +238,7 @@ mod tests {
         let topic = "é".repeat(60);
         let command = format!("Create a research brief about {topic}");
         assert_eq!(parse(&command), Some(Search(&topic)));
-        assert_eq!(parse(&format!("{command}x")), Some(Invalid));
+        assert_eq!(parse(&format!("{command}x")), Some(InvalidPreparation));
         assert_eq!(parse("Research rain and draft a brief in TextEdit"), None);
         assert_eq!(parse("Draft the latest research in TextEdit"), None);
     }
