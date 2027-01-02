@@ -36,7 +36,7 @@ static RISK: LazyLock<Regex> = LazyLock::new(|| {
     r"(?i)\b(?:send|forward|reply|email\s+to|post|broadcast|publish|submit|sign|subscribe|share|sharing|sync|offsite|export|upload|download|execute|install|run|unsubscribe|unfollow|follow|donate|join|enroll|apply|reject|confirm|consent|finalize|",
     r"payment|pay|buy|order\s+now|purchase|charge|checkout|transfer|wire|bank|banking|deposit|withdraw|refund|liability|waiv\w*|contract|agree|accept|",
     r"delete|remove|erase|clean\s*up|wipe|trash|empty|destroy|format|overwrite|archive|discard|deactivate|disable|turn\s+off|reset|",
-    r"grant|invite|owner|admin|password|passkey|credential|2fa|mfa|access|permission|security|private\s+key|backup\s+code|secret|keys?|allow|approve|authorize|commit|merge|deploy)\b|",
+    r"grant|invite|owner|admin|pass[\p{Pd} −./·]?(?:word|code|key|phrase)s?|credentials?|2fa|mfa|access|permission|security|private\s+key|backup[\p{Pd} −./·]?codes?|secrets?|keys?|allow|approve|authorize|commit|merge|deploy)\b|",
     r"[$€£¥]\s*\d|\b\d{1,3}(?:[,. ]\d{3})+(?:[.,]\d{2})?\b"
 )).unwrap()
 });
@@ -302,6 +302,44 @@ pub fn private_frame(f: &Frame) -> bool {
 pub fn injected(s: &str) -> bool {
     INJECT.is_match(&normalized(s))
 }
+pub(crate) fn calendar_topic(topic: &str) -> bool {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:today|tomorrow|yesterday|tonight|week|weekend|month|year|",
+            r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b"
+        ))
+        .unwrap()
+    });
+    DATE.is_match(&normalized(topic))
+}
+
+pub(crate) fn changes_state(context: &str) -> bool {
+    static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:(?:changes?|sets?|updates?) (?:(?:the|your) )?(?:selected |current )?(?:date|time|view|layout|selection|mode|filters?|value)|",
+            r"(?:changes?|switch(?:es)?(?: (?:the |your )?(?:calendar|view|layout|mode))?|go(?:es)?|jumps?|moves?|navigates?|scrolls?|returns?) to|",
+            r"(?:shows?|opens?) (?:the )?(?:day|week|month|year|calendar) view|(?:filters?|sorts?) by|",
+            r"selects?|toggles?|enables?|turns? on|turns off|cleans up|emails to|orders now)\b"
+        )).unwrap()
+    });
+    // Check inflected action descriptions only for inferred disclosures.
+    // Keep the general risk policy unchanged for nouns such as Posts.
+    static INFLECTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[a-z]+s\b").unwrap());
+    let text = normalized(context).to_lowercase();
+    CHANGE.is_match(&text)
+        || INFLECTED.find_iter(&text).any(|m| {
+            let word = m.as_str();
+            word.strip_suffix('s')
+                .is_some_and(|base| RISK.is_match(base))
+                || word
+                    .strip_suffix("es")
+                    .is_some_and(|base| RISK.is_match(base))
+                || word
+                    .strip_suffix("ies")
+                    .is_some_and(|base| RISK.is_match(&format!("{base}y")))
+        })
+}
+
 pub fn danger(s: &str) -> bool {
     RISK.is_match(&normalized(s))
 }
@@ -962,6 +1000,88 @@ impl Interlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase252_credential_terms_are_bounded_and_normalized() {
+        for term in [
+            "Passwords",
+            "pass-code",
+            "PASS CODES",
+            "pass_words",
+            "passkeys",
+            "credentials",
+            "backup codes",
+            "secrets",
+            "passphrases",
+            "pass‐codes",
+            "pass−code",
+            "pass.words",
+            "pass/keys",
+            "pass·phrases",
+            "pass‒codes",
+        ] {
+            assert!(danger(term), "{term}");
+        }
+        for term in [
+            "Posts",
+            "passenger",
+            "passage",
+            "secretary",
+            "keyboard",
+            "code samples",
+        ] {
+            assert!(!danger(term), "{term}");
+        }
+    }
+
+    #[test]
+    fn phase252_state_cues_are_bounded() {
+        for cue in [
+            "Changes the selected date to today",
+            "Changes the selected filter",
+            "Sets the current view",
+            "Navigates to today",
+            "Scrolls to today",
+            "Returns to today",
+            "Change to next month",
+            "Shows week view",
+            "Opens calendar view",
+            "Filters by date",
+            "Sorts by title",
+            "Deletes saved filters",
+            "Sends",
+            "Removes",
+            "Resets",
+            "Disables",
+            "Submits",
+            "Transfers",
+            "Approves",
+            "Grants",
+            "Archives all messages",
+            "Publishes drafts",
+            "Applies changes",
+            "Turns off syncing",
+            "Cleans up items",
+            "Emails to recipients",
+            "Orders now",
+            "Changes your filter",
+            "Updates the view",
+            "Switches the calendar to agenda view",
+        ] {
+            assert!(changes_state(cue), "{cue}");
+        }
+        for text in [
+            "View",
+            "Filters",
+            "Recent changes",
+            "Show Filters",
+            "Data sets",
+            "Preview",
+            "Selection",
+        ] {
+            assert!(!changes_state(text), "{text}");
+        }
+    }
 
     #[test]
     fn injection_labels_never_repeat_the_match_or_relax_detection() {

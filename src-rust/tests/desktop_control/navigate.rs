@@ -7836,3 +7836,194 @@ async fn phase250_topic_does_not_override_named_or_read_only_routes() {
     assert!(d.actions().is_empty() && rt.card().is_none());
     assert_eq!(brain.call_count(), 0);
 }
+
+#[tokio::test]
+async fn phase252_mixed_adaptive_topic_budget() {
+    for first in ["Tools", "More", "Show sidebar"] {
+        let start = app_view("Notes", &[first]);
+        let d = ControlledDriver::new("macos", start.clone());
+        queue_visit(&d, start);
+        let driver = Arc::downgrade(&d);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+            *f = match a.target.label.as_str() {
+                "Show sidebar" => app_view("Notes", &["More"]),
+                "Tools" | "More" => {
+                    let found = app_view("Notes", &["Search"]);
+                    driver
+                        .upgrade()
+                        .unwrap()
+                        .observe_queue
+                        .lock()
+                        .unwrap()
+                        .extend([Ok(found.clone()), Ok(found.clone()), Ok(found)]);
+                    safari(&["More", "Show Filters"])
+                }
+                "Show Filters" => safari(&["Filters panel"]),
+                _ => panic!("unexpected action"),
+            };
+        }));
+        let goal = "Navigate adaptively across apps: find Search in Notes via Tools then find Filters panel in Safari";
+        let result = run_route(d.clone(), goal, true, &["Notes", "Safari"]).await;
+        let actions: Vec<_> = d.actions().into_iter().map(|a| a.target.label).collect();
+        let found = d.steady_frame.lock().unwrap().targets[0].label == "Filters panel";
+        assert_eq!(found, result.is_ok());
+        if first == "Show sidebar" {
+            assert_eq!(actions, ["Show sidebar", "More"]);
+            assert!(result.unwrap_err().to_string().contains("replanning limit"));
+        } else {
+            assert_eq!(actions, [first, "Show Filters"]);
+            let r = result.unwrap();
+            assert_eq!(r["replans"], if first == "Tools" { 1 } else { 2 });
+            assert_eq!(r["appsCompleted"], 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase252_voice_missing_link() {
+    for entry in ["typed", "local voice", "voice"] {
+        let d = ControlledDriver::new(
+            "macos",
+            safari(&["Downloads panel", "More", "Show Downloads"]),
+        );
+        queue_notes(&d);
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        if entry == "local voice" {
+            device_only_route(&rt);
+        }
+        let goal = "Find the Search button in Notes and the Downloads panel link in Safari";
+        let mut reviews = vec![];
+        let result = tokio::select! {
+            r = async {
+                if entry == "local voice" {rt.run_local_voice("voice".into(), goal.into()).await}
+                else if entry == "voice" {rt.run("voice".into(),goal.into(),Origin::Voice).await}
+                else {rt.run("typed".into(), goal.into(), Origin::Local).await}
+            } => r,
+            _ = async {
+                for _ in 0..600 {
+                    if let Some(card) = rt.card() {
+                        reviews.push(card.label.clone());
+                        rt.respond(&card.nonce,true).unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => panic!("stalled"),
+        };
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty() && result.is_err());
+        if entry == "typed" {
+            assert_eq!(d.launches(), ["Notes", "Safari"]);
+            assert_eq!(reviews.len(), 2);
+            assert!(result.unwrap_err().to_string().contains("Nothing clicked"));
+        } else {
+            assert!(reviews.is_empty() && d.launches().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase252_inferred_topic_safety() {
+    // Nearby spans can veto a click, but cannot prove a disclosure.
+    // The two legitimate Today cases must stop just like their identical peers.
+    for (topic, context, reveals, allowed) in [
+        ("Filters", "", true, true),
+        ("Layout", "Current view", true, true),
+        ("Columns", "Recent changes", true, true),
+        ("Filters", "Publishes drafts", false, false),
+        ("Filters", "Archives all messages", false, false),
+        ("Filters", "Changes your filter", false, false),
+        ("Layout", "Updates the view", false, false),
+        (
+            "Layout",
+            "Switches the calendar to agenda view",
+            false,
+            false,
+        ),
+        ("Mondays", "", false, false),
+        ("Weeks", "", false, false),
+        ("Today", "Reveal summary section", true, false),
+        ("Today", "Reveal summary section", false, false),
+        ("Today", "Change selected date to today", false, false),
+        ("Today", "", true, false),
+        ("Today", "", false, false),
+        ("Tomorrow", "", false, false),
+        ("Today’s", "", false, false),
+        ("Tomorrow's", "", false, false),
+        ("Week", "", false, false),
+        ("Month", "", false, false),
+        ("Wednesday", "", false, false),
+        ("Filters", "Changes the selected filter", false, false),
+        ("Filters", "Deletes saved filters", false, false),
+        ("Filters", "Filters by date", false, false),
+        ("Layout", "Sets the current view", false, false),
+        ("Layout", "Opens calendar view", false, false),
+        ("Layout", "Show pass·codes", false, false),
+        ("Yesterday", "", false, false),
+        ("Filters", "Delete account", false, false),
+        ("Filters", "Change selected date to today", false, false),
+        ("Layout", "Switch to grid view", false, false),
+        ("Layout", "Show pass-codes", false, false),
+        ("Password", "", false, false),
+        ("Passwords", "", false, false),
+        ("Passcode", "", false, false),
+        ("Passcodes", "", false, false),
+        ("Pass words", "", false, false),
+        ("Pass-code", "", false, false),
+        ("Credentials", "", false, false),
+    ] {
+        for across in [false, true] {
+            let label = format!("Show {topic}");
+            let target = format!("{topic} summary");
+            let goal = if across {
+                format!("Navigate across apps: find Search in Notes then find {target} in Safari")
+            } else {
+                format!("Help me find {target} in this window")
+            };
+            let mut frame = safari(&["More", &label]);
+            frame.targets[1].context = context.into();
+            let d = ControlledDriver::new("macos", frame);
+            if across {
+                queue_notes(&d);
+            }
+            let shown = target.clone();
+            *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+                assert_eq!(a.gesture, Gesture::Click);
+                *f = if a.target.label == "More" {
+                    safari(&["Unrelated"])
+                } else if reveals {
+                    safari(&[&shown])
+                } else {
+                    safari(&["Changed selection"])
+                };
+            }));
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+            let mut reviews = vec![];
+            let result = tokio::select! {
+                r = rt.run("context".into(), goal, Origin::Local) => r,
+                _ = async {
+                    for _ in 0..600 {
+                        if let Some(card) = rt.card() {
+                            assert!(reviews.is_empty() && d.actions().is_empty());
+                            reviews.push(card.label.clone());
+                            rt.respond(&card.nonce,true).unwrap();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => panic!("stalled"),
+            };
+            let actions: Vec<_> = d.actions().into_iter().map(|a| a.target.label).collect();
+            let found = d.steady_frame.lock().unwrap().targets[0].label == target;
+            assert_eq!(brain.call_count(), 0);
+            assert_eq!(reviews, actions);
+            assert_eq!(found, result.is_ok());
+            assert_eq!(
+                actions,
+                allowed.then_some(label).as_slice(),
+                "{topic} {context} {across}"
+            );
+            assert_eq!(found, allowed, "{topic} {context} {across}");
+        }
+    }
+}
