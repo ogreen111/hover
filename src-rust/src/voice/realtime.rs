@@ -338,6 +338,9 @@ fn committed(response: &Value) -> Vec<Value> {
 // A caller interruption or a returned result always gets a fresh reply.
 #[derive(Default)]
 struct Delivery {
+    pending_continuations: usize,
+    call_rounds: std::collections::HashMap<String, String>,
+    counted_rounds: std::collections::HashSet<String>,
     waiting: std::collections::HashSet<String>,
     spoken: bool,
     quiet: Option<String>,
@@ -350,11 +353,32 @@ impl Delivery {
                 .filter_map(|v| v["id"].as_str().map(str::to_owned)),
         );
     }
-    fn sent(&mut self, event: &Value) {
-        if event["item"]["type"] == "function_call_output" {
-            if let Some(id) = event["item"]["call_id"].as_str() {
-                self.waiting.remove(id);
+    fn sent(&mut self, events: &[Value]) {
+        // A round can span several sends, or share a send with other rounds.
+        // Anonymous outputs can only be grouped within this batch.
+        let mut anonymous = false;
+        for event in events {
+            if event["type"] == "response.create" {
+                self.pending_continuations = self.pending_continuations.saturating_add(1);
             }
+            if event["item"]["type"] == "function_call_output" {
+                let round = event["item"]["call_id"].as_str().and_then(|id| {
+                    self.waiting.remove(id);
+                    self.call_rounds.remove(id)
+                });
+                if let Some(round) = round {
+                    if !self.call_rounds.values().any(|other| other == &round)
+                        && self.counted_rounds.insert(round)
+                    {
+                        self.pending_continuations = self.pending_continuations.saturating_add(1);
+                    }
+                } else {
+                    anonymous = true;
+                }
+            }
+        }
+        if anonymous {
+            self.pending_continuations = self.pending_continuations.saturating_add(1);
         }
     }
     fn accepts(&mut self, frame: &Value) -> bool {
@@ -424,6 +448,11 @@ struct Captions {
     // A local resume can retire the card before ASR or the provider replies.
     utterance: Option<String>,
     generation: Option<u64>,
+    // Outer None means no outstanding speech. Inner None means manual mode.
+    unanswered_since: Option<Option<u64>>,
+    superseded: bool,
+    matched_stop: bool,
+    seen_responses: std::collections::HashSet<String>,
     seen_speech: std::collections::HashSet<String>,
     unbound_speech: bool,
     interruption: Option<Value>,
@@ -461,13 +490,25 @@ fn speech_packet(frame: &Value) -> Result<&str> {
         .context("Invalid speech packet")
 }
 impl Captions {
+    fn begin_speech(&mut self, generation: Option<u64>) {
+        // Once two utterances could own the next response, even a named
+        // response cannot tell us which one it answered. Keep the oldest
+        // generation until disconnect, including supersession before takeover.
+        self.matched_stop = false;
+        self.superseded |= self.unanswered_since.is_some();
+        self.unanswered_since.get_or_insert(generation);
+    }
+
     fn speech_refusal(&self, rt: &Runtime) -> Option<&'static str> {
         self.utterance.as_ref()?;
         if self.unbound_speech {
             return Some(UNBOUND_ACTION);
         }
-        (self.generation.is_none() || self.generation != rt.voice_generation())
-            .then_some(MANUAL_ACTION)
+        let current = rt.voice_generation();
+        if self.superseded && self.unanswered_since != Some(current) {
+            return Some(UNBOUND_ACTION);
+        }
+        (self.generation.is_none() || self.generation != current).then_some(MANUAL_ACTION)
     }
 
     fn captioned(&self) -> bool {
@@ -503,8 +544,19 @@ impl Captions {
     }
     // An item and the final response can report the same call on opposite
     // sides of a speech boundary. Retire the ID for the entire session.
-    fn first_call(&mut self, call: &Value) -> bool {
-        call["id"].as_str().is_some_and(|cid| self.seen_calls.insert(cid.to_owned()))
+    fn first_call(&mut self, call: &Value, source: Option<&str>) -> bool {
+        let Some(id) = call["id"].as_str() else {
+            return false;
+        };
+        if !self.seen_calls.insert(id.to_owned()) {
+            return false;
+        }
+        if let Some(round) = source.filter(|r| !r.trim().is_empty()) {
+            self.delivery
+                .call_rounds
+                .insert(id.to_owned(), round.to_owned());
+        }
+        true
     }
     fn original_response(&self, id: Option<&str>) -> bool {
         !self.response_ended && id.is_some_and(|r| {
@@ -623,9 +675,24 @@ impl Captions {
             self.held_desktop_calls.extend(calls);
             return Ok(());
         }
-        let refusal = self
+        let mut refusal = self
             .speech_refusal(rt)
             .filter(|_| calls.iter().any(|call| call["name"] == "run_desktop_task"));
+        if refusal == Some(UNBOUND_ACTION) {
+            if calls.len() == 1
+                && matches!(
+                    Interruption::from_call(&calls[0]),
+                    Some(Interruption::Silence | Interruption::UnclearStop)
+                )
+            {
+                refusal = None;
+            } else if calls
+                .iter()
+                .any(|call| Interruption::from_call(call) != Some(Interruption::Stop))
+            {
+                rt.event("notice", json!({"message":UNBOUND_ACTION}));
+            }
+        }
         self.apply_spoken_image_ratio(&mut calls);
         owner.schedule_batch(
             rt.clone(),
@@ -760,7 +827,7 @@ impl Captions {
             // Preserve ordinary anonymous lifecycle events, but never let an
             // unbound tool completion (even a duplicate) end the active reply.
             if stale || !calls.is_empty() {
-                calls.retain(|call| self.first_call(call));
+                calls.retain(|call| self.first_call(call, source));
                 if !calls.is_empty() {
                     // A later anonymous reply cannot prove which turn sent the
                     // call. A new connection isolates the retry from old frames.
@@ -783,6 +850,23 @@ impl Captions {
                 return Ok(false);
             }
         }
+        // A completion can be replayed, and a continuation can arrive
+        // between speech and its reply. Neither establishes ownership.
+        let distinct = source
+            .is_some_and(|r| !r.trim().is_empty() && self.seen_responses.insert(r.to_owned()));
+        if kind == "response.created" && source.is_none() && self.unanswered_since.is_some() {
+            // A later named start might just continue this anonymous reply.
+            self.delivery.pending_continuations =
+                self.delivery.pending_continuations.saturating_add(1);
+        }
+        if kind == "response.created" && distinct {
+            // One distinct start can account for at most one pending reply.
+            if self.delivery.pending_continuations > 0 {
+                self.delivery.pending_continuations -= 1;
+            } else if self.matched_stop && !self.superseded {
+                self.unanswered_since = None;
+            }
+        }
         let was_quiet = self.delivery.quiet.is_some();
         if !self.delivery.accepts(frame) {
             return Ok(false);
@@ -803,6 +887,8 @@ impl Captions {
         };
         match kind {
             "input_audio_buffer.speech_started" => {
+                let generation = rt.voice_generation();
+                self.begin_speech(generation);
                 // Only a distinct utterance can release the refusal. A response
                 // boundary (including a follow-up tool) is not new speech.
                 if self.utterance.as_deref() != Some(item) {
@@ -812,7 +898,7 @@ impl Captions {
                     self.generation = if self.unbound_speech {
                         None
                     } else {
-                        rt.voice_generation()
+                        generation
                     };
                     self.steering = if self.generation.is_some() {
                         owner.steering(rt, id)
@@ -864,6 +950,9 @@ impl Captions {
                         if !manual || !unseen {
                             return Ok(false);
                         }
+                        self.begin_speech(None);
+                    } else if !self.unbound_speech {
+                        self.matched_stop = true;
                     }
                     if manual {
                         self.unbound_speech = false;
@@ -875,6 +964,8 @@ impl Captions {
                     self.workflow_input = owner
                         .workflow_for_turn(id)
                         .map(|request| (item.to_owned(), request));
+                } else if rt.voice_generation().is_none() {
+                    self.begin_speech(None);
                 }
                 send(json!({"type":"mode","mode":"thinking"}));
             }
@@ -1010,7 +1101,9 @@ impl Captions {
             "response.output_item.done" => {
                 // Dispatch completed function_call items immediately instead of
                 // waiting for the spoken acknowledgement to finish at response.done.
-                if let Some(call) = addressable_call(&frame["item"]).filter(|c| self.first_call(c)) {
+                if let Some(call) =
+                    addressable_call(&frame["item"]).filter(|c| self.first_call(c, source))
+                {
                     self.dispatched = true;
                     let same = self.original_response(source);
                     self.dispatch_batch(owner, rt, id, vec![call], same)?;
@@ -1048,7 +1141,7 @@ impl Captions {
                 }
                 let mut calls = committed(response);
                 let had_dispatched = std::mem::take(&mut self.dispatched);
-                calls.retain(|call| self.first_call(call));
+                calls.retain(|call| self.first_call(call, source));
                 if calls.is_empty() {
                     if !had_dispatched
                         && self.local_task.is_none()
@@ -1259,11 +1352,13 @@ impl Voice {
                         Some(turn) = unplayed_rx.recv() => {
                             if !turn.is_cancelled() {
                                 state.rereading = Some(false);
-                                for event in read_aloud() {
+                                let events = read_aloud();
+                                for event in &events {
                                     timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Text(event.to_string().into())))
                                         .await
                                         .context("Voice send timed out")??;
                                 }
+                                state.delivery.sent(&events);
                             }
                         }
                         _ = keepalive.tick() => {
@@ -1350,12 +1445,13 @@ impl Voice {
                                         task_reply = Some((text, state.workflow_turn.clone()));
                                     }
                                 }
-                                for event in outbound(&value)?{
+                                let events = outbound(&value)?;
+                                for event in &events {
                                     timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Text(event.to_string().into())))
                                         .await
                                         .context("Voice send timed out")??;
-                                    state.delivery.sent(&event);
                                 }
+                                state.delivery.sent(&events);
                             }
                         }
                         Some(value) = audio_rx.recv() => {
@@ -2034,6 +2130,14 @@ mod tests {
             lab.feed(state,json!({"type":"response.done","response":{"id":id,"status":"completed","output":output}})).unwrap();
         }
 
+        fn created(lab: &Lab, state: &mut Captions, id: &str) {
+            lab.feed(
+                state,
+                json!({"type":"response.created","response":{"id":id}}),
+            )
+            .unwrap();
+        }
+
         #[tokio::test]
         async fn realtime_review_speech_cannot_outlive_takeover() {
             for case in [
@@ -2042,6 +2146,7 @@ mod tests {
                 let mut lab = fixture(Speech::FishRealtime);
                 let mut state = Captions::default();
                 utter(&lab, &mut state, "original", Some(ROUTE));
+                created(&lab, &mut state, "r0");
                 let mut calls = vec![call("route", ROUTE)];
                 if case == "queued" {
                     calls.push(call("queued", NAV));
@@ -2137,13 +2242,324 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn unanswered_speech_crossing_takeover_requires_a_new_call() {
+            let mut failures = Vec::new();
+            for case in [
+                "duplicate",
+                "empty",
+                "item",
+                "mid",
+                "reused",
+                "anonymous-old",
+                "wrong-stop",
+                "cancelled",
+                "failed",
+                "output",
+                "read",
+                "delayed",
+                "missing",
+                "held",
+                "done",
+                "before",
+                "manual",
+                "anonymous",
+                "after",
+                "repeat",
+                "stop-only",
+                "no-create",
+                "review",
+            ] {
+                let mut lab = fixture(Speech::FishRealtime);
+                let mut state = Captions::default();
+                utter(&lab, &mut state, "route", Some(ROUTE));
+                if !matches!(case, "duplicate" | "empty" | "item" | "missing") {
+                    created(&lab, &mut state, "r0");
+                }
+                if case == "item" {
+                    lab.feed(&mut state, json!({"type":"response.output_item.done","response_id":"r0","item":call("route",ROUTE)})).unwrap();
+                } else {
+                    done(&lab, &mut state, "r0", vec![call("route", ROUTE)]);
+                }
+                let old = card(&lab).await;
+                match case {
+                    "mid" | "wrong-stop" | "reused" => {
+                        lab.feed(
+                            &mut state,
+                            json!({"type":"input_audio_buffer.speech_started","item_id":"a"}),
+                        )
+                        .unwrap();
+                        if case == "wrong-stop" {
+                            lab.feed(&mut state, json!({"type":"input_audio_buffer.speech_stopped","item_id":"other"})).unwrap();
+                        }
+                        created(&lab, &mut state, "rf");
+                        lab.feed(
+                            &mut state,
+                            json!({"type":"input_audio_buffer.speech_stopped","item_id":"a"}),
+                        )
+                        .unwrap();
+                        transcript(&lab, &mut state, "a", FIND);
+                    }
+                    "stop-only" => (),
+                    "delayed" => utter(&lab, &mut state, "a", None),
+                    _ => utter(&lab, &mut state, "a", Some(FIND)),
+                }
+                match case {
+                    "duplicate" | "item" => {
+                        done(&lab, &mut state, "r0", vec![call("route", ROUTE)])
+                    }
+                    "reused" => created(&lab, &mut state, "rf"),
+                    "anonymous-old" => {
+                        created(&lab, &mut state, "");
+                        created(&lab, &mut state, "rf");
+                    }
+                    "empty" => done(&lab, &mut state, "r0", vec![]),
+                    "cancelled" | "failed" => {
+                        created(&lab, &mut state, "");
+                        lab.feed(
+                            &mut state,
+                            json!({"type":"response.done","response":{"id":"rf","status":case}}),
+                        )
+                        .unwrap();
+                    }
+                    "read" | "output" => {
+                        let event = if case == "read" {
+                            read_aloud()[2].clone()
+                        } else {
+                            json!({"item":{"type":"function_call_output","call_id":"route"}})
+                        };
+                        state.delivery.sent(&[event]);
+                        created(&lab, &mut state, "rf");
+                    }
+                    "missing" => created(&lab, &mut state, "ra0"),
+                    _ => (),
+                }
+                if case == "before" {
+                    utter(&lab, &mut state, "other", Some(FIND));
+                }
+                let manual = take(&lab, &old);
+                if case == "stop-only" {
+                    lab.feed(
+                        &mut state,
+                        json!({"type":"input_audio_buffer.speech_stopped"}),
+                    )
+                    .unwrap();
+                } else if case == "manual" {
+                    utter(&lab, &mut state, "other", Some(FIND));
+                }
+                lab.rt.resume_and_find(&manual, "Preview").unwrap();
+                check_route(&replies(&mut lab).await[0]["response"]);
+                lab.events.try_iter().for_each(drop);
+                let fresh = "Find Preview in this window";
+                if case == "repeat" {
+                    utter(&lab, &mut state, "a", Some(FIND));
+                }
+                utter(
+                    &lab,
+                    &mut state,
+                    "b",
+                    (!matches!(case, "held" | "delayed")).then_some(fresh),
+                );
+                if case == "delayed" {
+                    lab.feed(
+                        &mut state,
+                        json!({"type":"input_audio_buffer.speech_stopped","item_id":"a"}),
+                    )
+                    .unwrap();
+                    transcript(
+                        &lab,
+                        &mut state,
+                        "a",
+                        "Open every link on this page in a new tab.",
+                    );
+                    assert!(state.local_task.is_none());
+                    assert_eq!(state.transcribing.as_deref(), Some("b"));
+                    transcript(&lab, &mut state, "b", fresh);
+                }
+                if case == "after" {
+                    done(&lab, &mut state, "rb", vec![]);
+                }
+                if !matches!(case, "anonymous" | "no-create") {
+                    created(&lab, &mut state, "ra");
+                }
+                if case == "held" {
+                    lab.feed(&mut state, json!({"type":"response.output_item.done","response_id":"ra","item":call("late",FIND)})).unwrap();
+                    assert_eq!(state.held_desktop_calls.len(), 1);
+                    transcript(&lab, &mut state, "b", fresh);
+                } else {
+                    let source = if case == "anonymous" { "" } else { "ra" };
+                    let goal = if case == "review" { ROUTE } else { FIND };
+                    done(&lab, &mut state, source, vec![call("late", goal)]);
+                }
+                if replies(&mut lab).await[0]["response"]["error"] != UNBOUND_ACTION {
+                    failures.push(case);
+                    continue;
+                }
+                utter(&lab, &mut state, "retry", Some(fresh));
+                done(&lab, &mut state, "retry", vec![call("retry", fresh)]);
+                assert_eq!(
+                    replies(&mut lab).await[0]["response"]["error"],
+                    UNBOUND_ACTION
+                );
+                if case == "held" {
+                    done(
+                        &lab,
+                        &mut state,
+                        "retry",
+                        vec![call("quiet", "stop speaking")],
+                    );
+                    assert!(replies(&mut lab).await[0]["response"]["answer"].is_string());
+                    done(
+                        &lab,
+                        &mut state,
+                        "retry",
+                        vec![call("stop", "Stop the desktop task")],
+                    );
+                    assert_eq!(replies(&mut lab).await[0]["response"]["stopped"], true);
+                }
+                let events: Vec<_> = lab.events.try_iter().collect();
+                assert!(events.iter().any(|e| e["message"] == UNBOUND_ACTION));
+                assert!(!events
+                    .iter()
+                    .any(|e| e["type"] == "tool_started" || e["ok"] == true));
+                silent(&lab);
+            }
+            assert!(
+                failures.is_empty(),
+                "unbound responses accepted: {failures:?}"
+            );
+            let mut lab = fixture(Speech::FishRealtime);
+            let mut state = Captions::default();
+            utter(&lab, &mut state, "a", Some(FIND));
+            done(&lab, &mut state, "ra", vec![call("late", FIND)]);
+            assert_eq!(replies(&mut lab).await[0]["response"]["verified"], true);
+            utter(&lab, &mut state, "ordinary", Some(FIND));
+            done(&lab, &mut state, "", vec![call("ordinary", FIND)]);
+            assert_eq!(replies(&mut lab).await[0]["response"]["verified"], true);
+        }
+
+        #[tokio::test]
+        async fn continuations_and_speech_need_separate_response_starts() {
+            for (read, starts, recover) in [
+                (false, vec!["output", "output"], false),
+                (true, vec!["output", "read"], false),
+                (true, vec!["output", "output", "read"], false),
+                (false, vec!["output", "speech"], true),
+                (true, vec!["output", "read", "speech"], true),
+            ] {
+                let mut lab = fixture(Speech::FishRealtime);
+                let mut state = Captions::default();
+                utter(&lab, &mut state, "route", Some(ROUTE));
+                created(&lab, &mut state, "r0");
+                done(&lab, &mut state, "r0", vec![call("route", ROUTE)]);
+                let old = card(&lab).await;
+                utter(&lab, &mut state, "b", Some(FIND));
+                state
+                    .delivery
+                    .sent(&[json!({"item":{"type":"function_call_output","call_id":"prior"}})]);
+                if read {
+                    state.delivery.sent(&read_aloud());
+                }
+                for id in &starts {
+                    created(&lab, &mut state, id);
+                }
+                let manual = take(&lab, &old);
+                lab.rt.resume_and_find(&manual, "Preview").unwrap();
+                check_route(&replies(&mut lab).await[0]["response"]);
+                let fresh = "Find Preview in this window";
+                utter(&lab, &mut state, "c", Some(fresh));
+                created(&lab, &mut state, "rc");
+                done(&lab, &mut state, "rc", vec![call("next", fresh)]);
+                let reply = &replies(&mut lab).await[0]["response"];
+                if recover {
+                    assert_eq!(reply["verified"], true, "{starts:?} {reply}");
+                    assert_eq!(reply["area"], "top right");
+                } else {
+                    assert_eq!(reply["error"], UNBOUND_ACTION, "{starts:?} {reply}");
+                }
+                silent(&lab);
+            }
+        }
+
+        #[tokio::test]
+        async fn one_continuation_per_response_round_across_takeover() {
+            for (rounds, split) in [
+                (1, true),
+                (1, false),
+                (2, true),
+                (2, false),
+                (0, true),
+                (0, false),
+            ] {
+                let mut lab = fixture(Speech::FishRealtime);
+                let mut state = Captions::default();
+                utter(&lab, &mut state, "route", Some(ROUTE));
+                created(&lab, &mut state, "r0");
+                done(&lab, &mut state, "r0", vec![call("route", ROUTE)]);
+                let old = card(&lab).await;
+                let mut results = Vec::new();
+                for (index, key) in ["first", "second"].into_iter().enumerate() {
+                    if rounds == 0 {
+                        results.push(json!({"id":key,"response":{"ok":true}}));
+                        continue;
+                    }
+                    let source = if rounds == 1 { "both" } else { key };
+                    if index == 0 || rounds == 2 {
+                        created(&lab, &mut state, source);
+                    }
+                    lab.feed(&mut state, json!({"type":"response.output_item.done","response_id":source,"item":call(key,"stop speaking")})).unwrap();
+                    let response = replies(&mut lab).await;
+                    assert_eq!(response[0]["id"], key);
+                    if rounds == 1 && split {
+                        // The first output can leave before the next item arrives.
+                        let events =
+                            outbound(&json!({"toolResponse":{"functionResponses":response}}))
+                                .unwrap();
+                        state.delivery.sent(&events);
+                    } else {
+                        results.extend(response);
+                    }
+                }
+                if rounds == 0 {
+                    state.delivery.started(&results);
+                }
+                for batch in results.chunks(if split { 1 } else { 2 }) {
+                    let events =
+                        outbound(&json!({"toolResponse":{"functionResponses":batch}})).unwrap();
+                    state.delivery.sent(&events);
+                }
+                assert_eq!(state.delivery.waiting.len(), 1);
+                assert!(state.delivery.waiting.contains("route"));
+                created(&lab, &mut state, "continuation");
+                utter(&lab, &mut state, "a", Some(FIND));
+                created(&lab, &mut state, "ra");
+                let manual = take(&lab, &old);
+                lab.rt.resume_and_find(&manual, "Preview").unwrap();
+                check_route(&replies(&mut lab).await[0]["response"]);
+                let fresh = "Find Preview in this window";
+                utter(&lab, &mut state, "b", Some(fresh));
+                created(&lab, &mut state, "rb");
+                done(&lab, &mut state, "rb", vec![call("fresh", fresh)]);
+                let reply = &replies(&mut lab).await[0]["response"];
+                if rounds == 2 || (rounds == 0 && split) {
+                    assert_eq!(reply["error"], UNBOUND_ACTION);
+                } else {
+                    assert_eq!(reply["verified"], true, "{reply}");
+                    assert_eq!(reply["area"], "top right");
+                }
+                silent(&lab);
+            }
+        }
+
+        #[tokio::test]
         async fn delayed_stop_frame_cannot_lend_fresh_speech_to_old_links() {
             let mut lab = fixture(Speech::FishRealtime);
             let mut state = Captions::default();
             utter(&lab, &mut state, "route", Some(ROUTE));
+            created(&lab, &mut state, "r0");
             done(&lab, &mut state, "r0", vec![call("route", ROUTE)]);
             let old = card(&lab).await;
             utter(&lab, &mut state, "a", None);
+            created(&lab, &mut state, "ra");
             let manual = take(&lab, &old);
             lab.rt.resume_and_find(&manual, "Preview").unwrap();
             check_route(&replies(&mut lab).await[0]["response"]);
@@ -6385,11 +6801,11 @@ mod tests {
         assert!(stream.accepts(&begin("first")));
         assert!(stream.accepts(&packet("first")));
         assert!(stream.accepts(&note("first")));
-        stream.sent(&result("a"));
-        stream.sent(&result("other"));
+        stream.sent(&[result("a")]);
+        stream.sent(&[result("other")]);
         assert!(stream.accepts(&begin("repeat")));
         assert!(!stream.accepts(&packet("repeat")));
-        stream.sent(&result("b"));
+        stream.sent(&[result("b")]);
         assert!(!stream.accepts(&packet("repeat")));
         assert!(!stream.accepts(&note("repeat")));
         assert!(stream.accepts(&json!({"type":"response.done"})));
