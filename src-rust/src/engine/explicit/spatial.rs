@@ -193,14 +193,18 @@ fn same_document_geometry(before: &Frame, after: &Frame) -> bool {
     }
 }
 
-fn safe_control(label: &str) -> bool {
+fn control_shape(label: &str) -> bool {
     static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^[\p{L}\p{N}][\p{L}\p{N} &'_-]{0,79} (?:button|link|tab|checkbox|switch|menu item)$",
         )
         .unwrap()
     });
-    CONTROL.is_match(label) && !guard::danger(label) && !guard::injected(label)
+    CONTROL.is_match(label)
+}
+
+fn safe_control(label: &str) -> bool {
+    control_shape(label) && !guard::danger(label) && !guard::injected(label)
 }
 
 fn scoped_control(label: &str) -> Option<(&str, String)> {
@@ -678,13 +682,19 @@ pub(in crate::engine) fn again(text: &str) -> bool {
     q.eq_ignore_ascii_case("where is it") || q.eq_ignore_ascii_case("where is it now")
 }
 
+enum PointLabel {
+    Plain(String),
+    Repeated,
+    Corrected(String),
+}
+
 pub(in crate::engine) struct Point {
     generation: u64,
     voice: bool,
     until: std::time::Instant,
     pin: (u32, u64),
     context: String,
-    label: String,
+    label: PointLabel,
 }
 
 impl Point {
@@ -705,8 +715,12 @@ impl Point {
             until: std::time::Instant::now() + Duration::from_secs(30),
             pin: (frame.window.pid, frame.window.id),
             context,
-            label: label.to_owned(),
+            label: PointLabel::Plain(label.to_owned()),
         }))
+    }
+
+    pub(in crate::engine) fn can_correct(&self, generation: u64) -> bool {
+        self.valid(generation, false) && !matches!(self.label, PointLabel::Corrected(_))
     }
 
     pub(in crate::engine) fn valid(&self, generation: u64, voice: bool) -> bool {
@@ -727,16 +741,58 @@ fn point_context(f: &Frame) -> Option<String> {
 }
 
 pub(in crate::engine) fn repeat_task(point: Option<&Point>) -> Task {
-    match point {
-        Some(p) => simple_guide(Query::All, Some(p.label.clone())),
-        None => Task::Invalid(NAME_CONTROL),
+    match point.map(|p| &p.label) {
+        Some(PointLabel::Plain(label) | PointLabel::Corrected(label)) => {
+            simple_guide(Query::All, Some(label.clone()))
+        }
+        _ => Task::Invalid(NAME_CONTROL),
     }
+}
+
+pub(in crate::engine) const RESEND: &str =
+    "Check the spelling and resend “Show me the NAME button” or “Show me the NAME link”.";
+
+const GUARDED: &str = "I can’t point to a guarded control. Nothing was clicked.";
+
+pub(in crate::engine) fn correction(text: &str, recent: bool) -> Option<Task> {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:no|nope|sorry|oops|actually|oh|wait)[\s,.!]+)+").unwrap()
+    });
+    static MALFORMED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)^i\s+meant\b.*\b(?:button|link)\b").unwrap());
+    let mut core = crate::utterance::core(text);
+    while let Some(prefix) = PREFIX.find(core) {
+        core = crate::utterance::lead(&core[prefix.end()..]);
+    }
+    let phrase = core.to_ascii_lowercase();
+    if let Some(label) = phrase.strip_prefix("i meant the ") {
+        if (label.ends_with(" button") || label.ends_with(" link")) && control_shape(label) {
+            if guard::danger(label) || guard::injected(label) {
+                return Some(Task::Invalid(GUARDED));
+            }
+            return Some(control_guide(text, label).unwrap_or(Task::Invalid(RESEND)));
+        }
+    }
+    (recent && MALFORMED.is_match(&phrase)).then_some(Task::Invalid(RESEND))
+}
+
+pub(in crate::engine) fn show_request(text: &str) -> Option<Task> {
+    plain_show(text).or_else(|| {
+        let request = crate::utterance::core(text).to_ascii_lowercase();
+        let label = request.strip_prefix("show me the ")?;
+        ((label.ends_with(" button") || label.ends_with(" link"))
+            && (guard::danger(label) || guard::injected(label)))
+        .then_some(Task::Invalid(GUARDED))
+    })
 }
 
 // Keep this separate from scoped navigation and the OCR-capable point grammar.
 pub(in crate::engine) fn plain_show(text: &str) -> Option<Task> {
     let request = crate::utterance::core(text).to_ascii_lowercase();
-    let label = request.strip_prefix("show me the ")?;
+    control_guide(text, request.strip_prefix("show me the ")?)
+}
+
+fn control_guide(text: &str, label: &str) -> Option<Task> {
     let name = label
         .strip_suffix(" button")
         .or_else(|| label.strip_suffix(" link"))?;
@@ -1129,7 +1185,7 @@ impl Run<'_> {
             self.bind_confirmed_window();
         }
         let mut expected = self.confirmed_window.as_ref().map(|pin| (pin.pid, pin.id));
-        let repeat = self.point.take();
+        let mut repeat = self.point.take();
         if let Some(point) = &repeat {
             ensure!(
                 expected.is_none_or(|pin| pin == point.pin),
@@ -1633,13 +1689,26 @@ impl Run<'_> {
                             && before.window.bounds == f.window.bounds
                             && locate(before, label, &guide.region)? == Some(b)
                         {
-                            if let Some(point) = &repeat {
+                            if let Some(mut point) = repeat.take() {
                                 let generation =
                                     self.engine.remaining_route.lock().unwrap().generation;
                                 ensure!(
                                     point.valid(generation, self.chat.is_none()),
                                     "{NAME_CONTROL}"
                                 );
+                                // Keep the original expiry. A repeat permits only a typed
+                                // correction, never another repeat or a second correction.
+                                if self.point_generation.is_some() {
+                                    point.generation = generation;
+                                    point.label = PointLabel::Corrected(label.to_owned());
+                                    self.point = Some(point);
+                                } else if !point.voice
+                                    && matches!(point.label, PointLabel::Plain(_))
+                                {
+                                    point.generation = generation;
+                                    point.label = PointLabel::Repeated;
+                                    self.point = Some(point);
+                                }
                             } else if let Some(generation) = self.point_generation {
                                 if self.engine.device.supports().platform == "macos" {
                                     self.point = Point::verified(
@@ -1959,13 +2028,31 @@ mod tests {
             until: std::time::Instant::now() + Duration::from_secs(30),
             pin: (1, 2),
             context: String::new(),
-            label: "Amber button".into(),
+            label: PointLabel::Plain("Amber button".into()),
         };
+        assert!(point.can_correct(5));
         assert!(point.valid(5, false));
         assert!(!point.valid(6, false));
         assert!(!point.valid(5, true));
         point.until = std::time::Instant::now();
+        assert!(!point.can_correct(5));
         assert!(!point.valid(5, false));
+    }
+
+    #[test]
+    fn phase304_unrelated_conversation_is_not_a_correction() {
+        for text in [
+            "I meant the blue sky",
+            "I meant the link between these ideas",
+            "Open Notes then show me the Amber button",
+            "What if I meant the Amber link?",
+        ] {
+            assert!(correction(text, false).is_none(), "{text}");
+        }
+        assert!(matches!(
+            correction("Oh, I meant the Actually Blue button", true),
+            Some(Task::Guide(g)) if g.label.as_deref() == Some("actually blue button")
+        ));
     }
 
     #[test]

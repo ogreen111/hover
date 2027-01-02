@@ -3493,15 +3493,16 @@ impl Runtime {
             && call_chat.is_none()
             && matches!(entry, Entry::Standard | Entry::LocalVoice)
             && direct.is_none();
-        let (generation, remaining, repeat, point) = {
+        let (generation, remaining, recent_point, point) = {
             let mut slot = self.remaining_route.lock().unwrap();
-            let repeat = local_point && slot.recent_point && explicit::spatial::again(&goal);
+            let recent_point = local_point && slot.recent_point;
             let point = slot.point.take();
             // Keep only a non-identifying refusal marker after consumption or interruption.
             slot.recent_point = point.is_some();
             let (generation, remaining) = slot.take();
-            (generation, remaining, repeat, point)
+            (generation, remaining, recent_point, point)
         };
+        let repeat = recent_point && explicit::spatial::again(&goal);
         let widget = entry == Entry::Widget;
         let local_voice = matches!(entry, Entry::LocalVoice | Entry::ReviewedFinish(_));
         ensure!(
@@ -3906,8 +3907,17 @@ impl Runtime {
             if repeat && explicit::spatial::again(typed) {
                 prior = point.filter(|p| p.valid(generation, local_voice));
                 Some(explicit::spatial::repeat_task(prior.as_deref()))
+            } else if let Some(correction) = explicit::spatial::correction(&goal, recent_point) {
+                prior = point.filter(|p| !local_voice && p.can_correct(generation));
+                Some(
+                    if prior.is_some() || matches!(correction, tasks::Task::Invalid(_)) {
+                        correction
+                    } else {
+                        tasks::Task::Invalid(explicit::spatial::RESEND)
+                    },
+                )
             } else {
-                explicit::spatial::plain_show(typed)
+                explicit::spatial::show_request(typed)
             }
         } else {
             None
@@ -4233,7 +4243,7 @@ impl Runtime {
             job.local_total = typed_total == Some(true);
         }
         job.point = prior;
-        job.point_generation = plain_show.then_some(generation);
+        job.point_generation = (plain_show && !repeat).then_some(generation);
         job.typed_local = origin == Origin::Local
             && !local_voice
             && call_chat.is_none()
@@ -4589,7 +4599,7 @@ impl Runtime {
         if plain_show {
             if let Ok(reply) = &mut output {
                 reply["route"] = json!(seen.route);
-                if !repeat && reply["located"] == true && reply["verified"] == true {
+                if reply["located"] == true && reply["verified"] == true {
                     let mut slot = self.remaining_route.lock().unwrap();
                     if slot.generation == generation && self.lock.live(ticket) {
                         slot.point = job.point.take();
