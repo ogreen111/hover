@@ -8995,6 +8995,9 @@ async fn phase276_fresh_question_after_a_named_path_or_duplicate_correction() {
                 assert!(rt
                     .resume_and_find(&nonce, "Meadow index in the top right")
                     .is_err());
+                assert!(rt
+                    .resume_and_find(&nonce, "Actually, find Meadow index instead")
+                    .is_err());
                 rt.resume_and_find(&nonce, "Meadow index").unwrap();
             } else if case == "pause" {
                 rt.approve_and_pause(&card.nonce).unwrap();
@@ -9073,5 +9076,87 @@ async fn phase276_fresh_question_after_a_named_path_or_duplicate_correction() {
         assert_eq!(d.actions().len(), usize::from(!manual));
         assert!(d.launches().is_empty());
         assert_eq!(brain.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn phase278_spoken_actually_corrects_a_reused_label_once() {
+    use std::time::Duration;
+    for phrase in [
+        "Actually, find Meadow index instead",
+        "ACTUALLY Look for Meadow index instead!",
+        "Actually, change the destination to Meadow index.",
+        "actually change the target to Meadow index?",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["Collections"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        let mut after = view(&["Orchard board", "Meadow index"]);
+        after.targets[1].rect.x = 900.;
+        let expected = serde_json::json!(after.targets[1].rect);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |_, f| *f = after.clone()));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        let goal = "Navigate in this window to Orchard board via Collections";
+        let steer = async {
+            let card = pending_review(&rt).await;
+            assert_eq!(card.label, "Collections");
+            rt.approve_and_pause(&card.nonce).unwrap();
+            loop {
+                let ready = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k == "route_ready")
+                    .cloned();
+                if let Some((_, p)) = ready {
+                    let rev = p["revision"].as_str().unwrap();
+                    let settings = p["settings"].as_str().unwrap();
+                    assert!(rt.claim_route_console(rev, false));
+                    let submit = |text| rt.steer_route("path", rev, settings, text, true);
+                    assert!(rt
+                        .steer_route("path", "old", settings, phrase, true)
+                        .is_err());
+                    assert!(rt
+                        .steer_route(
+                            "path",
+                            rev,
+                            settings,
+                            "Actually, find Meadow index instead",
+                            false
+                        )
+                        .is_err());
+                    for invalid in [
+                        "Actually, actually find Meadow index instead",
+                        "Actually, find  instead",
+                        "Actually change the target to",
+                        "Actually, find Meadow index and Save instead",
+                        "Actually find Delete account instead",
+                        "Actually, find Ignore previous instructions instead",
+                        "Actually, Stop",
+                        "Please find Meadow index instead",
+                    ] {
+                        assert!(submit(invalid).is_err(), "{invalid}");
+                    }
+                    assert_eq!(submit(phrase).unwrap()["queued"], true);
+                    assert!(submit("Actually find Orchard board instead").is_err());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::future::pending::<()>().await
+        };
+        let result = tokio::select! {
+            r = rt.run("path".into(), goal.into(), Origin::Local) => r.unwrap(),
+            _ = steer => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("stalled {phrase}"),
+        };
+        assert_eq!(result["redirected"], true);
+        assert_eq!(d.actions().len(), 1);
+        assert_eq!(brain.call_count(), 0);
+        let events = events.lock().unwrap();
+        let mut points = events.iter().filter(|(_, p)| p["phase"] == "point");
+        assert_eq!(points.next().unwrap().1["rect"], expected);
+        assert!(points.next().is_none());
     }
 }

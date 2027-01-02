@@ -1442,6 +1442,10 @@ impl Runtime {
             "Use one safe control name."
         );
         let label = if spoken {
+            let command = command
+                .strip_prefix("actually, ")
+                .or_else(|| command.strip_prefix("actually "))
+                .unwrap_or(command);
             command.strip_prefix("change the destination to ")
                 .or_else(|| command.strip_prefix("change the target to "))
                 .or_else(|| command.strip_prefix("find ")?.strip_suffix(" instead"))
