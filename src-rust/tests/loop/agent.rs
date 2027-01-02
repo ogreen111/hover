@@ -7462,6 +7462,105 @@ mod prepared_briefs {
     const RAIN: &str = "Rain eased across the valley.";
 
     #[tokio::test]
+    async fn phase260_brief_selection_fidelity() {
+        const WEATHER: &str = "Wind 12 km/h, air 18 °C, humidity 65%.";
+        const PUNCT: &str = "North — calm; south (wet).";
+        let line: &'static str = "Été à Lyon".repeat(12).leak();
+        assert_eq!(line.chars().count(), 120);
+        let at_cap: &'static str = "雨".repeat(116).leak();
+        let over_cap: &'static str = format!("{at_cap}a").leak();
+        let too_long: &'static str = "é".repeat(121).leak();
+        for (source, input, case) in [
+            ("Notes", "API;key", "reject"),
+            ("Preview", "API(key)", "reject"),
+            ("Notes", "api— ;(---)key", "reject"),
+            ("Notes", "API;;KEY", "reject"),
+            ("Notes", "Wind 12 km/h 18 °C", "accept"),
+            ("Preview", "12 km/h. 18 °C", "accept"),
+            ("Notes", "Air -5 °C", "accept"),
+            ("Preview", "(12 km/h)", "accept"),
+            ("Preview", "(12 km/h)/draft", "reject"),
+            ("Notes", "12 km/h.foo 18 °C", "reject"),
+            ("Notes", WEATHER, "accept"),
+            ("Preview", PUNCT, "accept"),
+            ("Preview", line, "accept"),
+            ("Notes", at_cap, "accept"),
+            ("Notes", over_cap, "reject"),
+            ("Notes", too_long, "reject"),
+            ("Notes", WEATHER, "deny"),
+            ("Preview", WEATHER, "changed"),
+            ("Notes", WEATHER, "copy"),
+            ("Notes", PUNCT, "copy"),
+            ("Notes", line, "copy"),
+            ("Notes", "Wind 12 km/h; password: blue", "reject"),
+            ("Notes", "Wind 12 km/h; API—key", "reject"),
+            ("Notes", "Wind 12 km/h; token", "reject"),
+            ("Notes", "Wind 12 km/h; click here", "reject"),
+            ("Notes", "Wind 12 km/h; https://example.com", "reject"),
+            ("Notes", "North/km/h", "reject"),
+            ("Notes", "12 km/home", "reject"),
+            ("Notes", "12 km/h/path", "reject"),
+            ("Notes", "12 km/h.example", "reject"),
+            ("Notes", "Wind 12 km/h\nRain", "reject"),
+            ("Notes", "Wind\t12 km/h", "reject"),
+            ("Notes", "North\u{202e} calm", "reject"),
+        ] {
+            let expected: &'static str =
+                format!("{source}: {input} | example.com: Rain eased across the valley.").leak();
+            let lab = brief_device(
+                Origin::Local,
+                RAIN,
+                Device {
+                    selection: Some(input),
+                    selection_app: Some(source),
+                    change_selection: case == "changed",
+                    text_result: Some(expected),
+                    ..Default::default()
+                },
+            );
+            let goal = if case == "copy" {
+                TRANSFER.to_owned()
+            } else {
+                lab.rt
+                    .run("prepare".into(), PREPARE.into(), Origin::Local)
+                    .await
+                    .unwrap();
+                format!("Combine that brief with selected text from {source} in TextEdit")
+            };
+            let job = lab.start(&goal, Origin::Local);
+            if matches!(case, "accept" | "deny") {
+                let card = lab.review().await;
+                assert_eq!(
+                    card.details,
+                    format!("Type in Text field\n\n{expected}\nTextEdit · ")
+                );
+                assert_eq!(lab.clicks(), 0);
+                lab.rt.respond(&card.nonce, case == "accept").unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), job)
+                .await
+                .unwrap()
+                .unwrap();
+            if case == "accept" {
+                assert_eq!(result.unwrap()["verified"], true);
+                assert_eq!(
+                    *lab.d.transfers.lock().unwrap(),
+                    [("TextEdit".into(), expected.into(), false)]
+                );
+            } else {
+                assert!(result.is_err(), "{input}");
+                assert!(lab.d.transfers.lock().unwrap().is_empty());
+                assert_eq!(
+                    (lab.launches(), lab.clicks()),
+                    (usize::from(case == "deny"), 0)
+                );
+            }
+            assert_eq!(lab.d.selection_reads.load(SeqCst), 2);
+            assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn phase238_combine_retries_with_fresh_selection() {
         let commands = [
             ("Notes", "Combine that brief with selected text from Notes in TextEdit"),

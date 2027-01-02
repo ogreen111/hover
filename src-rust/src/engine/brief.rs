@@ -438,7 +438,7 @@ impl Run<'_> {
             );
         }
         let source = if let brief_goal::Goal::Combine(app) = goal {
-            let selected = self.read_selection(c, app).await?;
+            let selected = self.read_brief_selection(c, app).await?;
             text = format!("{app}: {selected} | {text}");
             ensure!(
                 text.len() <= 400 && clean(&selected, &c.k.redactor) && !c.k.redactor.secret(&text),

@@ -370,17 +370,56 @@ fn textedit_literal<'a>(goal: &'a str, f: &Frame) -> Option<(&'a str, String)> {
     (short_literal(text) && !guard::injected(text)).then(|| (text, area.id.clone()))
 }
 
-/// Quoted text in `new_textedit` explicitly delimits the string, so ordinary
-/// prose words ("to", "my", "and") and basic punctuation are allowed while
-/// secrets, credentials and unsafe command words remain excluded.
-fn quoted_literal(text: &str) -> bool {
+fn sensitive_literal(text: &str) -> bool {
     static SENSITIVE_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)\b(?:clipboard|password|passcode|secret|token|credential|api[ _-]?key)\b",
         )
         .unwrap()
     });
-    !text.is_empty() && text.len() <= 120 && !SENSITIVE_WORDS.is_match(text)
+    SENSITIVE_WORDS.is_match(text)
+}
+
+/// Quoted text in `new_textedit` explicitly delimits the string, so ordinary
+/// prose words ("to", "my", "and") and basic punctuation are allowed while
+/// secrets, credentials and unsafe command words remain excluded.
+fn quoted_literal(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 120 && !sensitive_literal(text)
+}
+
+enum SelectionUse {
+    Organizer,
+    TextEdit,
+    Brief,
+}
+
+fn brief_selection(text: &str) -> bool {
+    static API_KEY: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bapi[\W_]+key\b").unwrap());
+    static UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:^|[ (])(-?[0-9]+(?:\.[0-9]+)?(?: km/h| °C|%))(?:$|[ ,;)!?]|\.(?: |$))",
+        )
+        .unwrap()
+    });
+    if text.is_empty()
+        || text.chars().count() > 120
+        || sensitive_literal(text)
+        || API_KEY.is_match(text)
+    {
+        return false;
+    }
+    let plain = |ch: char| ch.is_alphanumeric() || " ,.!?'’:-—;()".contains(ch);
+    let mut rest = text;
+    while let Some(captures) = UNIT.captures(rest) {
+        let unit = captures.get(1).unwrap();
+        if !rest[..unit.start()].chars().all(plain) {
+            return false;
+        }
+        // Leave the separator available to the following measurement.
+        rest = &rest[unit.end()..];
+    }
+    rest.chars().all(plain)
 }
 
 fn short_literal(text: &str) -> bool {
@@ -1311,10 +1350,14 @@ impl Run<'_> {
         self.engine
             .event("desktop", json!({"req_id":self.id,"mode":self.mode}));
         if destination == Destination::TextEdit {
-            let text = self.read_selection(c, source).await?;
+            let (_, text) = self
+                .checked_selection(c, source, SelectionUse::TextEdit, None)
+                .await?;
             return self.write_document(c, source, text).await;
         }
-        let (window, text) = self.checked_selection(c, source, false, None).await?;
+        let (window, text) = self
+            .checked_selection(c, source, SelectionUse::Organizer, None)
+            .await?;
         let item = match destination {
             Destination::Note => OrganizerItem::Note(text),
             Destination::Reminder => OrganizerItem::Reminder(text),
@@ -1323,7 +1366,7 @@ impl Run<'_> {
         let label = format!("Copy selection from {source} to a new {target}");
         let (context, details, deadline) = self.review_item(c, &label, &item).await?;
         let (_, current) = self
-            .checked_selection(c, source, false, Some(&window))
+            .checked_selection(c, source, SelectionUse::Organizer, Some(&window))
             .await?;
         ensure!(current == details, "Selection changed. No item created.");
         self.check_drive_mode()?;
@@ -1331,19 +1374,22 @@ impl Run<'_> {
         self.write_item(&item, context, 3, deadline).await
     }
 
-    pub(super) async fn read_selection(
+    pub(super) async fn read_brief_selection(
         &mut self,
         c: &Session<'_>,
         source: &'static str,
     ) -> Result<String> {
-        Ok(self.checked_selection(c, source, true, None).await?.1)
+        Ok(self
+            .checked_selection(c, source, SelectionUse::Brief, None)
+            .await?
+            .1)
     }
 
     async fn checked_selection(
         &mut self,
         c: &Session<'_>,
         source: &'static str,
-        textedit: bool,
+        usage: SelectionUse,
         expected: Option<&WindowInfo>,
     ) -> Result<(WindowInfo, String)> {
         let frame = self.agent_observation(false, None).await?;
@@ -1361,6 +1407,7 @@ impl Run<'_> {
             "Focus an unprotected {source} document and select a short line first."
         );
         let dev = self.engine.device.clone();
+        let textedit = !matches!(usage, SelectionUse::Organizer);
         let (window, text) = tokio::task::spawn_blocking(move || -> Result<_> {
             ensure!(
                 !textedit || dev.textedit_stopped(),
@@ -1374,14 +1421,17 @@ impl Run<'_> {
             Ok((frame.window, text))
         })
         .await??;
+        let valid = match usage {
+            SelectionUse::Brief => brief_selection(&text),
+            _ => {
+                quoted_literal(&text)
+                    && text
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || " ,.!?'’:-".contains(ch))
+            }
+        };
         ensure!(
-            quoted_literal(&text)
-                && text.trim() == text
-                && !c.k.redactor.secret(&text)
-                && !guard::injected(&text)
-                && text
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() || " ,.!?'’:-".contains(ch)),
+            valid && text.trim() == text && !c.k.redactor.secret(&text) && !guard::injected(&text),
             "Select a short, single line of plain text without sensitive information."
         );
         Ok((window, text))
@@ -4243,6 +4293,19 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase260_brief_rejects_key_separators_before_delivery() {
+        for text in [
+            "API;key",
+            "API(key)",
+            "API—key",
+            "api— ;(---)key",
+            "API;;KEY",
+        ] {
+            assert!(!brief_selection(text), "{text}");
+        }
+    }
 
     #[test]
     fn phase145_literal_content_is_not_a_finish_request() {
