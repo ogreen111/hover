@@ -8556,3 +8556,135 @@ async fn phase258_final_disclosure_veto_offers_one_read_only_correction() {
         assert_eq!(brain.call_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn phase268_discovery_review_can_end_with_a_read_only_find() {
+    for case in [
+        "direct", "hidden", "second", "manual", "resume", "limit", "voice",
+    ] {
+        let d = ControlledDriver::new("macos", view(&["More", "Catalog"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |action, frame| {
+            *frame = match action.target.label.as_str() {
+                "More" if case == "second" => view(&["Expand Advanced", "Catalog"]),
+                "Expand Advanced" if case == "limit" => view(&["Show sidebar"]),
+                _ => panic!("unexpected disclosure in {case}"),
+            };
+        }));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        let run = async {
+            if case == "voice" {
+                rt.run_local_voice("voice".into(), PHASE95_GOAL.into())
+                    .await
+            } else {
+                rt.run("typed".into(), PHASE95_GOAL.into(), Origin::Local)
+                    .await
+            }
+        };
+        let review = async {
+            if case == "voice" {
+                return;
+            }
+            let first = pending_review(&rt).await;
+            assert!(rt.approve_and_pause(&first.nonce).is_err());
+            let card = rt.card_payload().unwrap();
+            assert_eq!(card["steerable"], true);
+            assert_eq!(card["takeover"], true);
+            assert!(card.get("pauseRoute").is_none());
+            assert!(rt
+                .redirect_navigation(&first.nonce, "Help via Tools")
+                .is_err());
+            if matches!(case, "manual" | "resume" | "limit") {
+                rt.take_over_navigation(&first.nonce).unwrap();
+                let manual = rt.card().unwrap();
+                assert!(rt.respond(&first.nonce, true).is_err());
+                assert!(rt.redirect_navigation(&first.nonce, "Catalog").is_err());
+                assert!(rt.resume_and_find(&manual.nonce, "Delete").is_err());
+                *d.steady_frame.lock().unwrap() = match case {
+                    "resume" => view(&["Advanced Settings"]),
+                    "limit" => view(&["Expand Advanced"]),
+                    _ => view(&["New target"]),
+                };
+                if case == "manual" {
+                    rt.resume_and_find(&manual.nonce, "New target").unwrap();
+                } else {
+                    rt.resume_navigation(&manual.nonce).unwrap();
+                    if case == "limit" {
+                        let second = pending_review(&rt).await;
+                        assert_eq!(second.label, "Expand Advanced");
+                        rt.respond(&second.nonce, true).unwrap();
+                    }
+                }
+            } else if case == "second" {
+                rt.respond(&first.nonce, true).unwrap();
+                let second = pending_review(&rt).await;
+                assert_eq!(second.label, "Expand Advanced");
+                assert!(rt.take_over_navigation(&first.nonce).is_err());
+                rt.redirect_navigation(&second.nonce, "Catalog").unwrap();
+            } else {
+                let target = if case == "hidden" {
+                    "Absent"
+                } else {
+                    "Catalog"
+                };
+                rt.redirect_navigation(&first.nonce, target).unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(run, review)
+        })
+        .await
+        .unwrap();
+        let clicks = usize::from(matches!(case, "second" | "limit"));
+        assert_eq!(d.actions().len(), clicks, "{case}");
+        assert!(rt.card().is_none() && d.launches().is_empty());
+        assert_eq!(brain.call_count(), 0);
+        if case == "limit" {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("two-step replanning limit"));
+        } else if case == "voice" {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Type navigation requests directly"));
+        } else if case == "resume" {
+            let value = result.unwrap();
+            assert_eq!(value["redirected"], false);
+            assert_eq!(value["manualSteps"], 1);
+            assert_eq!(value["clicked"], false);
+        } else {
+            if case == "hidden" {
+                assert!(result.unwrap_err().to_string().contains("not visible"));
+            } else {
+                let value = result.unwrap();
+                assert_eq!(value["redirected"], true);
+                assert_eq!(value["hops"], clicks);
+                assert_eq!(value["clicked"], clicks > 0);
+                let answer = value["answer"].as_str().unwrap();
+                assert!(answer.contains("new target"), "{answer}");
+                assert_eq!(answer.contains("clicked one"), clicks == 1);
+                if case == "manual" {
+                    assert_eq!(value["manualSteps"], 1);
+                }
+            }
+            for (kind, event) in events.lock().unwrap().iter() {
+                if kind == "plan_progress" {
+                    assert_ne!(event["status"], "complete");
+                    assert!(event["completed"].as_u64().unwrap() <= clicks as u64);
+                }
+            }
+            let retry = rt
+                .run("retry".into(), "try again".into(), Origin::Local)
+                .await;
+            assert!(retry
+                .unwrap_err()
+                .to_string()
+                .contains("sequence may have already sent input"));
+            assert_eq!(d.actions().len(), clicks);
+        }
+    }
+}

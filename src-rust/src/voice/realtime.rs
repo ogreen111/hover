@@ -5298,6 +5298,36 @@ mod tests {
             }
 
             #[tokio::test]
+            async fn phase268_voice_discovery_keeps_standard_review() {
+                let device = Arc::new(Disclosure(Menu::default(), 1));
+                let lab = lab_with(device.clone(), true);
+                *lab.rt.mode.lock().unwrap() = Mode::Drive;
+                let chat = phase57_chat(&lab);
+                let review = async {
+                    loop {
+                        if let Some(card) = lab.rt.card() {
+                            let payload = lab.rt.card_payload().unwrap();
+                            for key in ["steerable", "takeover", "pauseRoute"] {
+                                assert!(payload.get(key).is_none());
+                            }
+                            assert!(lab.rt.redirect_navigation(&card.nonce, "Catalog").is_err());
+                            assert!(lab.rt.take_over_navigation(&card.nonce).is_err());
+                            lab.rt.respond(&card.nonce, false).unwrap();
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let (result, ()) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(lab.rt.voice_desktop(FIND, &chat), review)
+                })
+                .await
+                .unwrap();
+                assert!(result.is_err());
+                assert_eq!(device.0.clicks.load(SeqCst), 0);
+            }
+
+            #[tokio::test]
             async fn phase111_reviews_only_the_needed_disclosure() {
                 let calls = [task("find", FIND)];
                 check(Mode::Drive, 1, &[true], &calls).await;

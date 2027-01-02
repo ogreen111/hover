@@ -3582,7 +3582,12 @@ impl Run<'_> {
             let mut checks = agent::ActionChecks::default();
             checks.seek = true;
             checks.replan = replan;
-            checks.steerable = self.resume_source.is_none() && !matches!(route.verb, Verb::Expect | Verb::Discover);
+            checks.steerable = self.resume_source.is_none()
+                && match route.verb {
+                    Verb::Expect => false,
+                    Verb::Discover => self.typed_console && self.origin == Origin::Local,
+                    _ => true,
+                };
             checks.pausable = self.typed_console && self.origin == Origin::Local
                 && c.p.vessel == crate::settings::Vessel::Local
                 && self.mode == Mode::Drive && c.p.local_only && c.p.screen
@@ -3675,6 +3680,7 @@ impl Run<'_> {
                     // Only a valid redirect from the new review can reach
                     // this branch. Its target starts with fresh observations.
                     verifying = None;
+                    self.suppress_route_replay |= route.verb == Verb::Discover;
                     route = redirect.0;
                     redirected = true;
                     if across {
