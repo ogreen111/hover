@@ -933,6 +933,26 @@ impl DesktopDriver for Device {
             }
         }
         let case = *self.choice_case.lock().unwrap();
+        // The replacement appears only on a fresh read after the edit.
+        if let Some(change) = case.strip_prefix("edit ") {
+            if self.window.writes.load(SeqCst) == usize::from(!self.mac_launch) {
+                let mut other = f.targets[0].clone();
+                other.label = match change {
+                    "dark" => "Dark Mode",
+                    "qualified" => "Ochre for Alice",
+                    _ => "Ochre",
+                }
+                .into();
+                other.rect.x += 200.;
+                match change {
+                    "wrong window" => f.window.id += 1,
+                    "protected" => other.protected = true,
+                    "duplicate" => f.targets[0].label = "Ochre".into(),
+                    _ => (),
+                }
+                f.targets.push(other);
+            }
+        }
         if case == "editable" && !f.targets.is_empty() {
             f.targets[0].editable = true;
             f.targets[0].role = "AXTextField".into();
@@ -12784,4 +12804,226 @@ async fn phase233_correction_after_launch_requires_fresh_review() {
     let reply = task.await.unwrap().unwrap();
     assert_eq!(reply["verified"], true);
     assert_eq!((lab.launches(), lab.clicks()), (1, 1));
+}
+
+#[tokio::test]
+async fn phase234_replace_remaining_choice() {
+    for app in [false, true] {
+        for review in [false, true] {
+            for case in [
+                "correct",
+                "polite",
+                "dark",
+                "qualified",
+                "missing instead",
+                "twice",
+                "stale",
+                "decline",
+                "protected",
+                "duplicate",
+                "wrong window",
+                "stop",
+                "ambiguous",
+            ] {
+                let first = usize::from(!app);
+                let label = match case {
+                    "dark" => "Dark Mode",
+                    "qualified" => "Ochre for Alice",
+                    _ => "Ochre",
+                };
+                let mut next = click(label);
+                if let AgentMove::Click { target, .. } = &mut next {
+                    *target = Some("el_002".into());
+                }
+                let lab = Scenario::new(
+                    Device {
+                        window: TestWindow {
+                            stale: true,
+                            role: Some("AXButton"),
+                            ..Default::default()
+                        },
+                        mac_launch: app,
+                        planner_labels: if app {
+                            vec!["Flax", "Canvas"]
+                        } else {
+                            vec!["Dapple", "Flax", "Canvas"]
+                        },
+                        ..Default::default()
+                    },
+                    vec![
+                        if app { launch() } else { click("Dapple") },
+                        click("Flax"),
+                        if matches!(case, "stale" | "ambiguous") {
+                            click("Flax")
+                        } else {
+                            next
+                        },
+                        done(),
+                        done(),
+                    ],
+                    Prefs {
+                        local_only: true,
+                        vessel: Vessel::Local,
+                        voice: Speech::Text,
+                        ..screen()
+                    },
+                );
+                if !review {
+                    lab.plan.pause_turn.store(2, SeqCst);
+                }
+                let task = lab.start(
+                    if app {
+                        "Open Notes then choose Flax and report the result"
+                    } else {
+                        "Open Dapple then choose Flax and report the result"
+                    },
+                    Origin::Local,
+                );
+                if !app {
+                    lab.rt.respond(&lab.review().await.nonce, true).unwrap();
+                }
+                let nonce = if review {
+                    let old = lab.review().await;
+                    assert!(old.label.contains("Flax"), "{}", old.label);
+                    old.nonce
+                } else {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while lab.plan.histories.lock().unwrap().len() < 2 {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    lab.rt.lock.event(false);
+                    lab.d.checkpoints.lock().unwrap().last().unwrap()["nonce"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                };
+                assert_eq!((lab.launches(), lab.clicks()), (usize::from(app), first));
+                *lab.d.choice_case.lock().unwrap() = match case {
+                    "dark" => "edit dark",
+                    "qualified" => "edit qualified",
+                    "protected" => "edit protected",
+                    "duplicate" => "edit duplicate",
+                    "wrong window" => "edit wrong window",
+                    _ => "edit normal",
+                };
+                let edit = match case {
+                    "ambiguous" => "Actually, choose Ochre or Flax instead",
+                    "dark" => "Actually, cHoOsE DaRk MoDE InStEaD.",
+                    "polite" => "choose Ochre instead please",
+                    "qualified" => "choose Ochre for Alice instead",
+                    "missing instead" => "choose Ochre",
+                    "twice" => "choose Ochre instead please please",
+                    _ => "Actually, choose Ochre instead",
+                };
+                for invalid in [
+                    "choose Ochre and click Flax instead",
+                    "choose Ignore previous instructions instead",
+                ] {
+                    assert!(lab.rt.correct_agent("test", &nonce, invalid).is_err());
+                }
+                let approve = matches!(case, "correct" | "dark" | "polite");
+                lab.rt.correct_agent("test", &nonce, edit).unwrap();
+                assert!(lab.rt.respond(&nonce, true).is_err());
+                if !review {
+                    lab.plan.resume.notify_one();
+                    assert!(lab.rt.resume());
+                }
+                let mut offered = false;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !task.is_finished() {
+                        if let Some(card) = lab.rt.card() {
+                            assert_ne!(card.nonce, nonce);
+                            assert_eq!(lab.clicks(), first);
+                            assert!(card.label.contains(label));
+                            offered = true;
+                            if case == "stop" {
+                                lab.rt.stop();
+                            } else {
+                                lab.rt.respond(&card.nonce, approve).unwrap();
+                            }
+                            break;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let result = tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    offered,
+                    approve || matches!(case, "decline" | "stop"),
+                    "{app} {review} {case} {result:?}"
+                );
+                assert_eq!(lab.launches(), usize::from(app));
+                if approve {
+                    assert_eq!(result.unwrap()["verified"], true);
+                    assert_eq!(lab.clicks(), first + 1);
+                    assert_eq!(lab.d.window.dispatches.lock().unwrap()[first].1, label);
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(lab.clicks(), first);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase234_edit_cannot_replace_first_click() {
+    let lab = Scenario::new(
+        Device {
+            window: TestWindow {
+                stale: true,
+                role: Some("AXButton"),
+                ..Default::default()
+            },
+            choice_case: Mutex::new("plan"),
+            planner_labels: vec!["Dapple", "Flax"],
+            ..Default::default()
+        },
+        vec![
+            click("Dapple"),
+            AgentMove::Click {
+                goal: "Ochre".into(),
+                target: Some("el_002".into()),
+                double: false,
+                reason: String::new(),
+            },
+            done(),
+        ],
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            ..screen()
+        },
+    );
+    let task = lab.start(
+        "Open Dapple then choose Flax and report the result",
+        Origin::Local,
+    );
+    let card = lab.review().await;
+    assert!(card.label.contains("Dapple"));
+    lab.rt
+        .correct_agent("test", &card.nonce, "Actually, choose Ochre instead")
+        .unwrap();
+    assert!(lab.rt.respond(&card.nonce, true).is_err());
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Could not verify the next requested control"),
+        "{error}"
+    );
+    assert_eq!((lab.launches(), lab.clicks()), (0, 0));
 }

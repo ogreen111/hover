@@ -2019,6 +2019,38 @@ impl Run<'_> {
         }
         let choice_steps = open_choice(goal);
         let mut remaining = requested.as_deref();
+        // Only a verified first click or launch leaves one step of this pair.
+        // The edit changes the exact label check, never the planner's action.
+        let mut replacement = None;
+        let replace_choice =
+            |edit: &Correction, pending: Option<&[Step]>| -> Result<Option<String>> {
+                if choice_steps.is_none() || !matches!(pending, Some([_])) {
+                    return Ok(None);
+                }
+                let text = edit.0.to_lowercase();
+                let Some(choice) = text.strip_prefix("choose ") else {
+                    return Ok(None);
+                };
+                let choice = choice.strip_suffix(['.', '!', '?']).unwrap_or(choice);
+                let choice = choice.strip_suffix(" please").unwrap_or(choice);
+                let label = choice
+                    .strip_suffix(" instead")
+                    .context("Use choose LABEL instead.")?;
+                let reserved = [
+                    "for", "from", "via", "with", "as", "by", "under", "choose", "select",
+                    "launch", "type", "tap", "please",
+                ];
+                ensure!(
+                    short_literal(label)
+                        && label.split(' ').all(|word| {
+                            !word.is_empty()
+                                && word.chars().all(char::is_alphanumeric)
+                                && !reserved.contains(&word)
+                        }),
+                    "Name one plain replacement label."
+                );
+                Ok(Some(format!("click {label}")))
+            };
         let mut launches = HashSet::new();
         let mut expected = None;
         let mut expected_app = None;
@@ -2388,6 +2420,7 @@ impl Run<'_> {
                     // A late planner result, including a launch, loses to an accepted edit.
                     if let Some(correction) = engine.close_checkpoint(self.ticket) {
                         let w = &observed.as_ref().unwrap().window;
+                        replacement = replace_choice(&correction, remaining)?;
                         expected = Some(self.apply_correction(w, correction, &mut history));
                         continue;
                     }
@@ -2874,8 +2907,10 @@ impl Run<'_> {
             };
             if let Some(steps) = remaining {
                 let mut next = steps.first().context("No further click requested.")?.clone();
-                // A visible literal label takes precedence over a polite suffix.
-                if steps.len() == 1 {
+                if let Some(goal) = &replacement {
+                    next.goal.clone_from(goal);
+                } else if steps.len() == 1 {
+                    // A visible literal label takes precedence over a polite suffix.
                     let literal = format!("{} please", next.goal);
                     let words = goal.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
                     if words.trim_end_matches(['.', '!', '?']).ends_with(&literal) {
@@ -3047,6 +3082,7 @@ impl Run<'_> {
                 Err(error) if error.is::<Correction>() => {
                     let correction = error.downcast::<Correction>()?;
                     *sent -= 1;
+                    replacement = replace_choice(&correction, remaining)?;
                     expected = Some(self.apply_correction(&f.window, correction, &mut history));
                     continue;
                 }
