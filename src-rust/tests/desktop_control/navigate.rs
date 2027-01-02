@@ -7558,3 +7558,281 @@ async fn phase247_changed_cross_app_disclosures() {
         }
     }
 }
+
+#[tokio::test]
+async fn phase249_topic_disclosure_transfer() {
+    for (topic, suffix, verb) in [
+        ("Filters", "panel", "Show"),
+        ("Layout", "grid", "Expand"),
+        ("Columns", "list", "Show"),
+        ("Palette", "picker", "Expand"),
+    ] {
+        let destination = format!("{topic} {suffix}");
+        let disclosure = format!("{verb} {topic}");
+        let other = format!("{} {topic}", if verb == "Show" { "Expand" } else { "Show" });
+        for case in [
+            "topic",
+            "unrelated",
+            "decoy",
+            "many",
+            "ambiguous",
+            "unsafe",
+            "ambiguous decoy",
+            "unsafe decoy",
+            "clipped decoy",
+            "static",
+            "static peer",
+            "late competitor",
+            "late danger",
+            "late disappearance",
+            "focus",
+            "deny",
+            "generic",
+            "generic focus",
+            "generic deny",
+            "generics",
+            "visible",
+        ] {
+            for across in [false, true] {
+                let goal = if across {
+                    format!("Navigate across apps: find Today in Calendar then find {destination} in Preview")
+                } else {
+                    format!("Help me find {destination} in this window")
+                };
+                let labels: Vec<&str> = match case {
+                    "unrelated" => vec!["Show Archive"],
+                    "decoy" => vec!["More", &disclosure],
+                    "many" => vec!["More", &disclosure, "Show sidebar"],
+                    "ambiguous" => vec![&disclosure, &other],
+                    "ambiguous decoy" => vec![&disclosure, &other, "More"],
+                    "unsafe decoy" | "clipped decoy" => vec![&disclosure, "More"],
+                    "static peer" => vec![&disclosure, &other],
+                    "generic" | "generic focus" | "generic deny" => vec!["More"],
+                    "generics" => vec!["More", "Show sidebar"],
+                    "visible" => vec![&destination, &disclosure],
+                    _ => vec![&disclosure],
+                };
+                let window = sample_window("Preview", "Synthetic", 60, 600);
+                let mut frame = app_view("Preview", &labels);
+                if case == "visible" {
+                    frame.targets[0].rect.x = 960.;
+                }
+                frame.window = window.clone();
+                if case.starts_with("unsafe") {
+                    frame.targets[0].context = "Delete account".into();
+                }
+                match case {
+                    "clipped decoy" => frame.targets[0].rect.x = -2.,
+                    "static" => frame.targets[0].role = "AXStaticText".into(),
+                    "static peer" => frame.targets[1].role = "AXStaticText".into(),
+                    _ => (),
+                }
+                let d = ControlledDriver::new("macos", frame);
+                if across {
+                    queue_visit(&d, app_view("Calendar", &["Today"]));
+                }
+                let target = destination.clone();
+                let reveal = if case.starts_with("generic ") || case == "generic" {
+                    "More".to_owned()
+                } else {
+                    disclosure.clone()
+                };
+                *d.on_dispatch.lock().unwrap() = Some(Box::new(move |action, f| {
+                    assert_eq!(action.gesture, Gesture::Click);
+                    assert_eq!(f.window, window);
+                    assert!(f.targets.contains(&action.target));
+                    let shown = if action.target.label == reveal {
+                        target.as_str()
+                    } else {
+                        "Unrelated content"
+                    };
+                    *f = app_view("Preview", &[shown]);
+                    f.targets[0].rect.x = 960.;
+                    f.window = window.clone();
+                }));
+                let brain = ScriptedBrain::new(vec![]);
+                let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+                let mut reviews = vec![];
+                let result = tokio::select! {
+                    r = rt.run("topic".into(), goal.clone(), Origin::Local) => r,
+                    _ = async {
+                        loop {
+                            if let Some(card) = rt.card() {
+                                assert!(reviews.is_empty());
+                                assert!(d.actions().is_empty());
+                                reviews.push(card.label.clone());
+                                {
+                                    let mut f = d.steady_frame.lock().unwrap();
+                                    match case {
+                                        "late competitor" => f.targets.push(button("", &other, 350., 48.)),
+                                        "late danger" => f.targets[0].context = "Delete account".into(),
+                                        "late disappearance" => f.targets.clear(),
+                                        _ if case.ends_with("focus") => f.window.id += 1,
+                                        _ => (),
+                                    }
+                                    if case.starts_with("late ") {
+                                        f.index().unwrap();
+                                    }
+                                }
+                                rt.respond(&card.nonce, !case.ends_with("deny")).unwrap();
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    } => unreachable!(),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(6)) => panic!("{goal} {case} stalled"),
+                };
+                assert_eq!(brain.call_count(), 0);
+                assert!(rt.card().is_none());
+                let actions: Vec<_> = d.actions().into_iter().map(|a| a.target.label).collect();
+                let end = d.steady_frame.lock().unwrap();
+                let found = end
+                    .targets
+                    .iter()
+                    .any(|t| t.label == destination && t.rect.x == 960.);
+                assert_eq!(end.window.app, "Preview");
+                assert_eq!(
+                    d.launches(),
+                    if across {
+                        vec!["Calendar", "Preview"]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert!(d.observe_queue.lock().unwrap().is_empty());
+                assert!(d.launch_queue.lock().unwrap().is_empty());
+                let mut progress: Vec<_> = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k == "plan_progress")
+                    .map(|(_, v)| {
+                        (
+                            v["completed"].as_u64().unwrap(),
+                            v["total"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect();
+                progress.dedup();
+                // Score against the fixture, not the provider receipt. More opens
+                // unrelated content except in the generic-only positive control.
+                let generic = matches!(case, "generic" | "generic focus" | "generic deny");
+                let expected = if generic {
+                    Some("More")
+                } else if case.starts_with("late ")
+                    || matches!(
+                        case,
+                        "topic" | "decoy" | "many" | "focus" | "deny" | "static peer"
+                    )
+                {
+                    Some(disclosure.as_str())
+                } else {
+                    None
+                };
+                let interrupted =
+                    case.starts_with("late ") || case.ends_with("deny") || case.ends_with("focus");
+                let wanted = case == "visible" || (expected.is_some() && !interrupted);
+                assert_eq!(reviews, expected.as_slice(), "{goal} {case}");
+                let clicks = expected.filter(|_| !interrupted);
+                assert_eq!(actions, clicks.as_slice(), "{goal} {case}");
+                assert_eq!(found, wanted, "{goal} {case}");
+                assert_eq!(found, result.is_ok(), "{goal} {case} {result:?}");
+                if across {
+                    let mut steps = vec![(0, 2), (1, 2)];
+                    if found {
+                        steps.push((2, 2));
+                    }
+                    assert_eq!(progress, steps);
+                } else if found {
+                    let count = 1 + actions.len() as u64;
+                    assert_eq!(progress.last(), Some(&(count, count)));
+                } else {
+                    assert!(progress.iter().all(|(done, _)| *done == 0));
+                }
+                match result {
+                    Ok(r) => {
+                        assert_eq!(r["verified"], true);
+                        assert_eq!(r["located"], true);
+                        assert_eq!(r["hops"], actions.len());
+                        assert_eq!(r["area"], "top right");
+                        let answer = r["answer"].as_str().unwrap();
+                        assert!(answer.contains("top right") && answer.contains("untouched"));
+                        if across {
+                            assert_eq!(r["appsCompleted"], 2);
+                            assert_eq!(r["areas"], serde_json::json!(["top left", "top right"]));
+                            assert!(answer.contains("1. top left. 2. top right."));
+                        } else {
+                            assert_eq!(r["clicked"], !actions.is_empty());
+                            assert_eq!(
+                                answer.contains("clicked one disclosure"),
+                                !actions.is_empty()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let reason = e.to_string();
+                        if case.ends_with("deny") && !reviews.is_empty() {
+                            assert_eq!(reason, "Stopped");
+                        } else if across {
+                            assert!(reason.contains("Located 1 of 2 destinations"), "{reason}");
+                        }
+                        if case.ends_with("focus") && !reviews.is_empty() {
+                            assert!(reason.contains("Focus changed"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase250_topic_does_not_override_named_or_read_only_routes() {
+    let d = ControlledDriver::new("macos", safari(&["Show Filters"]));
+    queue_notes(&d);
+    let goal =
+        "Navigate across apps: find Search in Notes then find Filters panel in Safari via Tools";
+    let err = run_route(d.clone(), goal, true, &["Notes", "Safari"])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("No clear next step"), "{err}");
+    assert!(d.actions().is_empty());
+
+    let d = ControlledDriver::new("macos", view(&["Show Filters"]));
+    let err = navigate(
+        d.clone(),
+        "Where do I find Filters panel in this window?",
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("No matching visible control"),
+        "{err}"
+    );
+    assert!(d.actions().is_empty());
+
+    let d = ControlledDriver::new("macos", safari(&["Show Filters"]));
+    queue_notes(&d);
+    let brain = ScriptedBrain::new(vec![]);
+    let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+    let goal = "Where can I find Search in Notes and the Filters panel in Safari?";
+    let reviews = async {
+        for app in ["Notes", "Safari"] {
+            let card = pending_review(&rt).await;
+            assert!(card.label.contains(app));
+            rt.respond(&card.nonce, true).unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        tokio::join!(
+            rt.run("readonly".into(), goal.into(), Origin::Local),
+            reviews
+        )
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().to_string().contains("Nothing clicked"));
+    assert_eq!(d.launches(), ["Notes", "Safari"]);
+    assert!(d.actions().is_empty() && rt.card().is_none());
+    assert_eq!(brain.call_count(), 0);
+}

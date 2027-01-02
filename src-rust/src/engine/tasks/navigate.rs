@@ -3472,7 +3472,9 @@ impl Run<'_> {
                 matches!(t.role.as_str(), "AXButton" | "button") && topic.is_some_and(|word| word.chars().count() >= 4
                     && matches!(name(t).split_once(' '), Some(("show" | "expand", rest)) if rest == word))
             };
-            let prefer_topic = route.verb == Verb::Discover && f.targets.iter().any(targeted);
+            let prefer_topic = (route.verb == Verb::Discover
+                || (across && route.verb == Verb::Find && route.via.is_empty()))
+                && f.targets.iter().any(targeted);
             let mut candidates = f.targets.iter().filter(|t| {
                 if prefer_topic {
                     return targeted(t);
