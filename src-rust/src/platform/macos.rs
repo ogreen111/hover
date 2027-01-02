@@ -192,6 +192,7 @@ struct Tree {
     document_text: Vec<usize>,
     values: Vec<String>,
     blank_textedit: bool,
+    inexact_text_area: bool,
     targets: Vec<Target>,
     spans: Vec<Span>,
     secure: bool,
@@ -876,6 +877,7 @@ impl Native {
         frame.spans = ax.spans;
         frame.field_values = ax.values;
         frame.blank_textedit = ax.blank_textedit;
+        frame.inexact_text_area = ax.inexact_text_area;
         if private_frame(&frame) {
             self.release_capture();
             bail!("Incognito or private window excluded");
@@ -923,6 +925,7 @@ impl Native {
                 frame.spans = retry.spans;
                 frame.field_values = retry.values;
                 frame.blank_textedit = retry.blank_textedit;
+                frame.inexact_text_area = retry.inexact_text_area;
             }
         }
         frame.controls_capped = mark == Tree::CAPPED;

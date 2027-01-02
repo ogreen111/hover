@@ -105,6 +105,7 @@ struct Device {
     typed: AtomicBool,
     transfers: Mutex<Vec<(String, String, bool)>>,
     text_result: Option<&'static str>,
+    inexact_text_area: bool,
     pending_post_frames: AtomicUsize,
     leave_after_first: bool,
     /// How many times another app is in front while Grok writes its reply.
@@ -751,6 +752,7 @@ impl DesktopDriver for Device {
             if self.typed.load(SeqCst) {
                 if let Some(value) = self.text_result {
                     f.field_values.push(value.into());
+                    f.inexact_text_area = self.inexact_text_area;
                 }
             }
         }
@@ -7069,6 +7071,21 @@ async fn phase7_transfer_refuses_unreviewed_reads() {
         assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
         assert_eq!((lab.launches(), lab.clicks()), (0, 0));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase262_trimmed_readback_cannot_verify_a_matching_transfer() {
+    let lab = launch_edit(Device {
+        selection: Some("hello from Hover"),
+        inexact_text_area: true,
+        ..Default::default()
+    });
+    let job = lab.start(TRANSFER, Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!((lab.launches(), lab.clicks()), (1, 1));
 }
 
 #[cfg(target_os = "macos")]

@@ -2247,6 +2247,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
         BOOL changed = NO;
         BOOL dropped = NO;
         BOOL blankTextEdit = NO;
+        BOOL inexactTextArea = NO;
         CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         while (stack.count > 0 && ++count <= 4000 && CFAbsoluteTimeGetCurrent() - start < .7) {
             id obj = stack.lastObject;
@@ -2321,6 +2322,11 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
                     isEqual:@"com.apple.TextEdit"]) {
                 blankTextEdit = !browserAddress(attribute((__bridge AXUIElementRef)win, @"AXDocument")).length;
             }
+            // validText only trims and truncates. Keep the bounded value for secret
+            // scanning, but never mistake it for exact TextEdit readback.
+            if (visible && [role isEqual:@"AXTextArea"] && [v[4] isKindOfClass:NSString.class] &&
+                [v[4] length] != valText.length)
+                inexactTextArea = YES;
             // Values are inspected locally for secrets and never enter the model index.
             if (editable && visible && valText.length) {
                 [values addObject:valText];
@@ -2492,6 +2498,7 @@ static char *scanAX(int pid, double x, double y, double w, double h, const char 
             @"spans" : spans,
             @"values" : values,
             @"blank_textedit" : @(blankTextEdit),
+            @"inexact_text_area" : @(inexactTextArea),
             @"secure" : @(secure),
             @"changed" : @(changed),
             @"root_busy" : @(rootBusy),

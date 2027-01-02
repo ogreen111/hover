@@ -370,6 +370,22 @@ static NSDictionary *scanned(NSArray *children) {
     rd_free(raw);
     return tree;
 }
+static void checkTextAreaReadback(void) {
+    NSString *limit = [@"" stringByPaddingToLength:1600 withString:@"x" startingAtIndex:0];
+    NSString *padded = [[@"" stringByPaddingToLength:2000 withString:@" " startingAtIndex:0]
+        stringByAppendingString:@"password: synthetic"];
+    for (NSString *raw in @[@"", @"North  South", @"North\nSouth", limit, @"North South\n",
+                            @" North South", @"North South ", @"\tNorth South", @" \t",
+                            [limit stringByAppendingString:@"x"], padded]) {
+        NSDictionary *tree = scanned(@[@{@"AXRole":@"AXTextArea", @"AXValue":raw}]);
+        NSString *bounded = validText(raw);
+        assert([tree[@"inexact_text_area"] boolValue] == ![raw isEqual:bounded]);
+        assert([tree[@"values"] isEqual:(bounded.length ? @[bounded] : @[])]);
+        assert(![tree[@"blank_textedit"] boolValue]);
+    }
+    NSDictionary *field = scanned(@[@{@"AXRole":@"AXTextField", @"AXValue":@" North "}]);
+    assert(![field[@"inexact_text_area"] boolValue] && [field[@"values"] isEqual:@[@"North"]]);
+}
 static void checkProgress(void) {
     NSArray *expected = @[@"progress:0", @"progress:25", @"progress:50", @"progress:75", @"progress:100"];
     for (int i = 0; i <= 4; i++) {
@@ -623,6 +639,7 @@ static void checkIcons(void) {
 }
 static void checkScanLimits(void) {
     accessibilityGranted = true;
+    checkTextAreaReadback();
     checkIcons();
     checkProgress();
     checkPickedWindow();

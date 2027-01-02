@@ -2247,6 +2247,7 @@ impl Run<'_> {
                     field_values: f.field_values.clone(),
                     field_digest: f.field_digest.clone(),
                     blank_textedit: f.blank_textedit,
+                    inexact_text_area: f.inexact_text_area,
                     visual_digest: f.visual_digest.clone(),
                     restricted: f.restricted,
                     previous_click_removed: f.previous_click_removed,
@@ -4201,6 +4202,7 @@ impl Run<'_> {
                 || identity == original
                 || expected.as_ref().is_some_and(|digest| {
                     !complete_scan(&after)
+                        || after.inexact_text_area
                         || &after.field_digest != digest
                         || textedit_area(&after).is_none_or(|area| area.rect != action.target.rect)
                 })

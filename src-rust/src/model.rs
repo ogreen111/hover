@@ -158,6 +158,8 @@ pub struct Frame {
     #[serde(skip)]
     pub blank_textedit: bool,
     #[serde(skip)]
+    pub inexact_text_area: bool,
+    #[serde(skip)]
     pub visual_digest: String,
     /// Set by the runtime only on an observed, same-window transition.
     #[serde(skip)]
