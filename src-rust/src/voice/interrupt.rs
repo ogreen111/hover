@@ -1,10 +1,14 @@
 // These controls can cancel work or redirect a single pending target. They cannot start a task.
 use super::*;
 
+pub(super) const CHOICE_REFUSAL: &str =
+    "I can’t change that choice by voice. Check the current task before continuing.";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Interruption {
     Stop,
     UnclearStop,
+    UnsupportedChoice,
     Pause,
     Silence,
     TimeLeft,
@@ -53,7 +57,8 @@ pub(crate) fn is_correction(text: &str, active: bool) -> bool {
     matches!(
         Interruption::parse_for(text, active),
         Some(
-            Interruption::WatchStatus
+            Interruption::UnsupportedChoice
+                | Interruption::WatchStatus
                 | Interruption::Watch(_)
                 | Interruption::Destination(_)
                 | Interruption::Target(_)
@@ -99,6 +104,15 @@ impl Interruption {
         }
         if matches!(command, "pause the guide" | "resume the guide") || command.starts_with("skip step ") {
             return Some(Self::Watch(command.to_owned()));
+        }
+        // An explicit replacement can arrive after the original task has ended.
+        // It is never a new task or a redirect of a watch or navigation review.
+        if command
+            .strip_prefix("choose ")
+            .and_then(|s| s.strip_suffix(" instead"))
+            .is_some_and(|label| !label.trim().is_empty())
+        {
+            return Some(Self::UnsupportedChoice);
         }
         // A delayed region change must never start a new desktop task.
         if let Some(area) = command
@@ -198,6 +212,7 @@ impl Interruption {
             json!({"type":"interrupt","id":id,"playbackOnly":self == Self::Silence}),
         );
         match (self, steering) {
+            (Self::UnsupportedChoice, _) => Ok(json!({"error":CHOICE_REFUSAL})),
             (Self::Silence, _) => {
                 Ok(json!({"answer":"Speech interrupted. Keep listening without replying."}))
             }

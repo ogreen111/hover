@@ -418,6 +418,7 @@ struct Captions {
     seen_calls: std::collections::HashSet<String>,
     dispatched: bool,
     stopped_response: bool,
+    rejected_choice: bool,
     interruption: Option<Value>,
     response_id: Option<String>,
     retired: std::collections::HashSet<String>,
@@ -507,6 +508,23 @@ impl Captions {
     ) -> Result<()> {
         if calls.is_empty() {
             return Ok(());
+        }
+        // Keep the refusal across split replies until the next utterance.
+        // The batch path still honors Stop and retires every sibling ID.
+        if self.transcribing.is_none() {
+            self.rejected_choice |= self.interruption.is_none()
+                && calls.iter().any(|call| {
+                    Interruption::from_call(call) == Some(Interruption::UnsupportedChoice)
+                });
+            if self.rejected_choice {
+                return owner.schedule_batch(
+                    rt.clone(),
+                    id,
+                    &calls,
+                    Some(interrupt::CHOICE_REFUSAL),
+                    Some(&self.steering),
+                );
+            }
         }
         // A provider Stop can race the transcript or its asynchronous cancel.
         // Ambiguous replies and changed tasks retain normal stop semantics.
@@ -759,6 +777,7 @@ impl Captions {
                         || !self.delivery.waiting.is_empty());
                 self.first_response = None;
                 self.transcribing = Some(item.to_owned());
+                self.rejected_choice = false;
                 self.abandon_pending(owner, rt, id)?;
                 self.voice_change = None;
                 self.interruption = None;
@@ -810,6 +829,7 @@ impl Captions {
                         // but only the original snapshot can authorize a redirect.
                         let active = self.steering.active() || owner.steering(rt, id).active();
                         if let Some(control) = Interruption::parse_for(text, active) {
+                            self.rejected_choice = control == Interruption::UnsupportedChoice;
                             let outcome =
                                 owner.transcribed_control(rt, id, control, &self.steering)?;
                             if let Some(message) = outcome["error"].as_str() {
@@ -3117,7 +3137,24 @@ mod tests {
                 _: &str,
                 _: &PlanningContext,
             ) -> Result<(Lane, bool)> {
-                unreachable!()
+                assert_eq!(self.button, Some("Dapple"));
+                Ok((Lane::DesktopReflex, true))
+            }
+            async fn next_move(
+                &self,
+                _: &Session<'_>,
+                _: &str,
+                _: &[String],
+                frame: Option<&Frame>,
+                _: &PlanningContext,
+            ) -> Result<crate::providers::AgentMove> {
+                let t = &frame.unwrap().targets[0];
+                Ok(crate::providers::AgentMove::Click {
+                    goal: t.label.clone(),
+                    target: Some(t.id.clone()),
+                    double: false,
+                    reason: String::new(),
+                })
             }
             async fn plan(
                 &self,
@@ -3146,6 +3183,150 @@ mod tests {
                     usage: Default::default(),
                     model: "fixture".into(),
                 })
+            }
+        }
+
+        #[tokio::test]
+        async fn phase235_spoken_choice_cannot_start_or_approve_work() {
+            for case in ["pending", "declined", "stop"] {
+                let menu = Arc::new(Menu {
+                    button: Some("Dapple"),
+                    ..Default::default()
+                });
+                let mut lab = lab_with(menu.clone(), true);
+                let rt = Arc::get_mut(&mut lab.rt).unwrap();
+                rt.brain = menu.clone();
+                *rt.mode.lock().unwrap() = Mode::Drive;
+                rt.prefs.write().unwrap().reflex = false;
+                let check = async {
+                    let run = lab.owner.tool(
+                        &lab.rt,
+                        &lab.id,
+                        "pair",
+                        "run_desktop_task",
+                        json!({"goal":"Open Dapple then choose Preferences and report the result"}),
+                    );
+                    tokio::pin!(run);
+                    let card = loop {
+                        tokio::select! {
+                            done = &mut run => panic!("ended before second review {done:?}"),
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        }
+                        if let Some(card) = lab.rt.card() {
+                            if menu.clicks.load(SeqCst) == 0 {
+                                assert!(card.label.contains("Dapple"));
+                                lab.rt.respond(&card.nonce, true).unwrap();
+                            } else {
+                                assert!(card.label.contains("Preferences"));
+                                break card;
+                            }
+                        }
+                    };
+                    let mut state = Captions::default();
+                    lab.feed(
+                        &mut state,
+                        json!({"type":"input_audio_buffer.speech_started","item_id":"edit"}),
+                    )
+                    .unwrap();
+                    if case == "declined" {
+                        lab.rt.respond(&card.nonce, false).unwrap();
+                        assert!((&mut run).await.is_err());
+                    }
+                    // The provider only repeats the old click, without echoing the edit.
+                    let mut output = vec![
+                        json!({"type":"function_call","call_id":"old","name":"run_desktop_task","arguments":json!({"goal":"Click Preferences"}).to_string()}),
+                    ];
+                    if case == "stop" {
+                        output.push(json!({"type":"function_call","call_id":"stop","name":STOP,"arguments":"{}"}));
+                    }
+                    let done = json!({"type":"response.done","response":{"status":"completed","output":output}});
+                    if case != "pending" {
+                        lab.feed(&mut state, done.clone()).unwrap();
+                    }
+                    let edit = if case == "pending" {
+                        "Actually, choose Ochre instead"
+                    } else {
+                        "Choose Dark Mode instead please!"
+                    };
+                    let transcript = json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"edit","transcript":edit});
+                    lab.feed(&mut state, transcript.clone()).unwrap();
+                    lab.feed(&mut state, transcript).unwrap();
+                    if case == "pending" {
+                        lab.feed(&mut state, done).unwrap();
+                    }
+                    assert_eq!(
+                        lab.events
+                            .try_iter()
+                            .filter(|event| event["message"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("by voice")))
+                            .count(),
+                        1
+                    );
+                    let reply = lab.replies.recv().await.unwrap();
+                    let answers = &reply["toolResponse"]["functionResponses"];
+                    assert!(answers[0]["response"]["error"].is_string());
+                    if case == "declined" {
+                        let late = json!({"id":"late","name":"run_desktop_task","args":{"goal":"Click Preferences"}});
+                        state
+                            .dispatch_batch(&lab.owner, &lab.rt, &lab.id, vec![late], false)
+                            .unwrap();
+                        let late = lab.replies.recv().await.unwrap();
+                        assert!(
+                            late["toolResponse"]["functionResponses"][0]["response"]["error"]
+                                .is_string()
+                        );
+                        assert!(!lab.kinds().iter().any(|k| k == "tool_started"));
+                    }
+                    if case == "stop" {
+                        assert_eq!(answers[1]["response"]["stopped"], true);
+                        assert!(lab.rt.respond(&card.nonce, true).is_err());
+                    } else if case == "pending" {
+                        assert_eq!(lab.rt.card().unwrap().nonce, card.nonce);
+                        lab.rt.respond(&card.nonce, false).unwrap();
+                    }
+                    if case != "declined" {
+                        assert!(run.await.is_err());
+                    }
+                    assert!(lab.rt.card().is_none());
+                    assert_eq!(menu.clicks.load(SeqCst), 1);
+                };
+                timeout(Duration::from_secs(5), check).await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn phase235_choice_tool_rejects_both_sibling_orders() {
+            for reverse in [false, true] {
+                let menu = Arc::new(Menu {
+                    button: Some("Dapple"),
+                    ..Default::default()
+                });
+                let mut lab = lab_with(menu.clone(), true);
+                Arc::get_mut(&mut lab.rt).unwrap().brain = menu.clone();
+                let task = |id: &str, goal: &str| json!({"id":id,"name":"run_desktop_task","args":{"goal":goal}});
+                let mut calls = [
+                    task("edit", "Actually, choose Ochre instead."),
+                    task("click", "Click Dapple"),
+                ];
+                if reverse {
+                    calls.reverse();
+                }
+                lab.owner.schedule(lab.rt.clone(), &lab.id, &calls).unwrap();
+                let batch = timeout(Duration::from_secs(3), lab.replies.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let answers = batch["toolResponse"]["functionResponses"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(answers.len(), 2);
+                assert!(
+                    answers.iter().all(|a| a["response"]["error"].is_string()),
+                    "{batch}"
+                );
+                assert!(!lab.kinds().iter().any(|k| k == "tool_started"));
+                assert_eq!(menu.clicks.load(SeqCst), 0);
             }
         }
 
@@ -4339,7 +4520,19 @@ mod tests {
                 .unwrap();
             assert!(state.interruption.as_ref().unwrap()["error"].is_string());
             assert_eq!(lab.rt.card().unwrap().nonce, card.nonce);
+            lab.feed(&mut state, start("unsupported")).unwrap();
+            lab.feed(
+                &mut state,
+                end("unsupported", "Actually, choose Preview instead"),
+            )
+            .unwrap();
+            assert_eq!(
+                state.interruption.as_ref().unwrap()["error"],
+                interrupt::CHOICE_REFUSAL
+            );
+            assert_eq!(lab.rt.card().unwrap().nonce, card.nonce);
             lab.feed(&mut state, start("new")).unwrap();
+            assert!(!state.rejected_choice);
             lab.feed(&mut state, end("old", "Find More instead"))
                 .unwrap();
             assert_eq!(lab.rt.card().unwrap().nonce, card.nonce);
