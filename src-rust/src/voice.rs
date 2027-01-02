@@ -655,6 +655,8 @@ struct Call {
     realtime_voice: Option<mpsc::Sender<realtime::VoiceUpdate>>,
     rtc: Option<Arc<duplex::Interaction>>,
     seen: HashMap<String, CancellationToken>,
+    // Gemini has no trusted utterance boundary across tool frames or reconnects.
+    gemini_choice_blocked: Option<bool>,
     chat: Arc<Mutex<Chat>>,
     ready: bool,
     // Every tool in progress holds a clone. A long task is not an idle call.
@@ -679,6 +681,7 @@ impl Drop for Opening<'_> {
         }
     }
 }
+const GEMINI_CHOICE_REFUSAL: &str = "I can’t change that choice by voice. Check any pending review. End this call and start a new call to use tools again. Stop is still available.";
 const CANCELLED_ACTION: &str = "The user cancelled this action.";
 const STOP: &str = "pause_or_stop_agent";
 struct Permit {
@@ -1047,6 +1050,29 @@ impl Voice {
             _working: call.working.clone(),
         })
     }
+    // Inspect only to refuse. Even a duplicate ID or extra argument must not
+    // turn a later frame into permission for a different action.
+    fn gemini_choice(&self, rt: &Runtime, id: &str, replacement: bool) -> Option<&'static str> {
+        let mut state = self.call.lock().unwrap();
+        let call = state.as_mut().filter(|call| call.id == id)?;
+        let blocked = call.gemini_choice_blocked.as_mut()?;
+        if replacement && !*blocked {
+            *blocked = true;
+            drop(state);
+            rt.event("notice", json!({"message":GEMINI_CHOICE_REFUSAL}));
+        } else if !*blocked {
+            return None;
+        }
+        Some(GEMINI_CHOICE_REFUSAL)
+    }
+
+    fn choice_edit(name: &str, args: &Value) -> bool {
+        name == "run_desktop_task"
+            && args["goal"].as_str().is_some_and(|goal| {
+                Interruption::parse_for(goal, false) == Some(Interruption::UnsupportedChoice)
+            })
+    }
+
     fn gemini_frame(
         &self,
         rt: &Arc<Runtime>,
@@ -1106,6 +1132,9 @@ impl Voice {
         name: &str,
         args: Value,
     ) -> Result<Value> {
+        if Self::choice_edit(name, &args) {
+            self.gemini_choice(rt, id, true);
+        }
         let name = if Interruption::tool(name, &args) == Some(Interruption::Stop) {
             STOP
         } else {
@@ -1153,6 +1182,9 @@ impl Voice {
             rt.stop_task();
             rt.cancel_pending_browser(&permit.chat);
             return Ok(json!({"stopped":true}));
+        }
+        if let Some(reason) = self.gemini_choice(rt, id, false) {
+            return Ok(json!({"error":reason}));
         }
         if self
             .restriction
@@ -1253,7 +1285,11 @@ impl Voice {
     // Reserve IDs synchronously, before reading another server frame. A
     // cancellation can arrive while a prior tool is still awaiting review.
     fn schedule(&self, rt: Arc<Runtime>, id: &str, calls: &[Value]) -> Result<()> {
-        self.schedule_batch(rt, id, calls, None, None)
+        let replacement = calls
+            .iter()
+            .any(|call| Self::choice_edit(call["name"].as_str().unwrap_or(""), &call["args"]));
+        let blocked = self.gemini_choice(&rt, id, replacement);
+        self.schedule_batch(rt, id, calls, blocked, None)
     }
 
     fn schedule_batch(
@@ -1427,6 +1463,8 @@ impl Voice {
             realtime_voice: None,
             rtc: None,
             seen: HashMap::new(),
+            gemini_choice_blocked: matches!(which, Speech::Gemini | Speech::Gemini4)
+                .then_some(false),
             chat: Arc::default(),
             ready: false,
             working: Arc::default(),
@@ -2720,6 +2758,7 @@ mod tests {
             realtime_voice: None,
             rtc: None,
             seen: HashMap::new(),
+            gemini_choice_blocked: None,
             chat: Arc::default(),
             ready: true,
             working: Arc::default(),

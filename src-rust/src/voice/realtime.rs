@@ -1696,6 +1696,13 @@ mod tests {
         lab_with(Arc::new(crate::platform::Native), false)
     }
     fn lab_with(device: Arc<dyn crate::platform::DesktopDriver>, screen: bool) -> Lab {
+        lab_for_voice(device, screen, Speech::FishRealtime)
+    }
+    fn lab_for_voice(
+        device: Arc<dyn crate::platform::DesktopDriver>,
+        screen: bool,
+        voice: Speech,
+    ) -> Lab {
         use crate::{engine::Network, settings::Prefs};
         let dir = tempfile::tempdir().unwrap();
         let (tx, events) = std::sync::mpsc::channel();
@@ -1705,7 +1712,7 @@ mod tests {
                 device,
                 Keys::default(),
                 Prefs {
-                    voice: Speech::FishRealtime,
+                    voice,
                     screen,
                     embedding: false,
                     ..Prefs::default()
@@ -1722,9 +1729,7 @@ mod tests {
             .unwrap(),
         );
         let owner = Voice::default();
-        let mut opening = owner
-            .reserve(&rt, Speech::FishRealtime, Uuid::new_v4())
-            .unwrap();
+        let mut opening = owner.reserve(&rt, voice, Uuid::new_v4()).unwrap();
         let id = opening.id.clone();
         let (send, replies) = mpsc::channel(8);
         {
@@ -3184,6 +3189,206 @@ mod tests {
                     model: "fixture".into(),
                 })
             }
+        }
+
+        async fn gemini_result(lab: &mut Lab) -> Value {
+            let batch = timeout(Duration::from_secs(3), lab.replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            batch["toolResponse"]["functionResponses"][0]["response"].clone()
+        }
+
+        fn gemini_lab(voice: Speech) -> (Lab, Arc<Menu>) {
+            let menu = Arc::new(Menu {
+                button: Some("Dapple"),
+                ..Default::default()
+            });
+            let mut lab = lab_for_voice(menu.clone(), true, voice);
+            let rt = Arc::get_mut(&mut lab.rt).unwrap();
+            rt.brain = menu.clone();
+            *rt.mode.lock().unwrap() = Mode::Drive;
+            (lab, menu)
+        }
+
+        fn gemini(lab: &Lab, value: Value) {
+            lab.owner
+                .gemini_frame(&lab.rt, &lab.id, &value, &Keys::default())
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn phase236_gemini_split_choice() {
+            let (mut lab, menu) = gemini_lab(Speech::Gemini);
+            let edit = task("edit", "Actually, choose Ochre instead");
+            gemini(&lab, json!({"toolCall":{"functionCalls":[edit]}}));
+            let refused = gemini_result(&mut lab).await;
+            assert!(refused["error"].as_str().unwrap().contains("new call"));
+            for key in ["immediate", "complete", "partial", "reconnect", "edit"] {
+                match key {
+                    "complete" => gemini(&lab, json!({"serverContent":{"turnComplete":true}})),
+                    "partial" => gemini(
+                        &lab,
+                        json!({"serverContent":{"inputTranscription":{"text":"click Dapple"}}}),
+                    ),
+                    "reconnect" => {
+                        lab.owner.set_link(&lab.id, false).unwrap();
+                        lab.owner.set_link(&lab.id, true).unwrap();
+                    }
+                    _ => (),
+                }
+                gemini(
+                    &lab,
+                    json!({"toolCall":{"functionCalls":[task(key,"Click Dapple")]}}),
+                );
+                assert!(gemini_result(&mut lab).await["error"].is_string());
+            }
+            let direct = lab
+                .owner
+                .tool_reply(
+                    &lab.rt,
+                    &lab.id,
+                    "direct",
+                    "run_desktop_task",
+                    json!({"goal":"Click Dapple"}),
+                )
+                .await;
+            assert_eq!(direct, refused);
+            assert_eq!(menu.clicks.load(SeqCst), 0);
+            let events = lab.events.try_iter().collect::<Vec<_>>();
+            assert!(!events.iter().any(|v| v["type"] == "tool_started"));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|v| v["message"] == refused["error"])
+                    .count(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn phase236_gemini_review_survives_until_stop_or_cancellation() {
+            for end in ["stop", "nested", "cancel"] {
+                let (mut lab, menu) = gemini_lab(Speech::Gemini4);
+                gemini(
+                    &lab,
+                    json!({"toolCall":{"functionCalls":[task("first","Click Dapple")]}}),
+                );
+                let card = timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let Some(card) = lab.rt.card() {
+                            break card;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let edit = "Choose Dark Mode instead please!";
+                // An unusable tool ID or extra field must not leave the sibling authorized.
+                if end == "cancel" {
+                    lab.owner
+                        .tool_reply(
+                            &lab.rt,
+                            &lab.id,
+                            "first",
+                            "run_desktop_task",
+                            json!({"goal":edit}),
+                        )
+                        .await;
+                } else {
+                    gemini(
+                        &lab,
+                        json!({"toolCall":{"functionCalls":[{"name":"run_desktop_task","args":{"goal":edit,"extra":true}}]}}),
+                    );
+                    assert!(gemini_result(&mut lab).await["error"].is_string());
+                }
+                gemini(
+                    &lab,
+                    json!({"toolCall":{"functionCalls":[task("later","Click Dapple")]}}),
+                );
+                assert!(gemini_result(&mut lab).await["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("new call"));
+                assert_eq!(lab.rt.card().unwrap().nonce, card.nonce);
+                if end == "cancel" {
+                    gemini(&lab, json!({"toolCallCancellation":{"ids":["first"]}}));
+                } else {
+                    let stop = if end == "stop" {
+                        json!({"id":"s","name":STOP,"args":{}})
+                    } else {
+                        task("s", "Stop")
+                    };
+                    gemini(
+                        &lab,
+                        json!({"toolCall":{"functionCalls":[stop,task("other","Click Dapple")]}}),
+                    );
+                    assert_eq!(gemini_result(&mut lab).await["stopped"], true);
+                }
+                timeout(Duration::from_secs(3), async {
+                    while lab.rt.card().is_some() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(lab.rt.respond(&card.nonce, true).is_err());
+                assert_eq!(menu.clicks.load(SeqCst), 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn phase236_queued_gemini_action_checks_refusal_before_starting() {
+            let (mut lab, menu) = gemini_lab(Speech::Gemini);
+            // No await between the two frames. The first ID is reserved but
+            // its Tokio task has not started on this single-threaded runtime.
+            gemini(
+                &lab,
+                json!({"toolCall":{"functionCalls":[task("queued","Click Dapple")]}}),
+            );
+            gemini(
+                &lab,
+                json!({"toolCall":{"functionCalls":[task("edit","Choose Ochre instead")]}}),
+            );
+            for _ in 0..2 {
+                assert!(gemini_result(&mut lab).await["error"].is_string());
+            }
+            assert!(!lab.kinds().iter().any(|kind| kind == "tool_started"));
+            assert_eq!(menu.clicks.load(SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn phase236_only_a_fresh_gemini_call_recovers() {
+            let (mut lab, menu) = gemini_lab(Speech::Gemini);
+            let edit = task("edit", "Choose Ochre instead");
+            let frame = json!({"toolCall":{"functionCalls":[edit]}});
+            gemini(&lab, frame.clone());
+            assert!(gemini_result(&mut lab).await["error"].is_string());
+            let old = lab.id.clone();
+            assert!(lab.owner.close_id(&old));
+            let mut opening = lab
+                .owner
+                .reserve(&lab.rt, Speech::Gemini, Uuid::new_v4())
+                .unwrap();
+            lab.id = opening.id.clone();
+            let (tx, rx) = mpsc::channel(2);
+            lab.replies = rx;
+            lab.owner.call.lock().unwrap().as_mut().unwrap().send = Some(tx);
+            lab.owner.set_link(&lab.id, true).unwrap();
+            opening.connected = true;
+            drop(opening);
+            assert!(lab
+                .owner
+                .gemini_frame(&lab.rt, &old, &frame, &Keys::default())
+                .is_err());
+            *lab.rt.mode.lock().unwrap() = Mode::DryRun;
+            gemini(
+                &lab,
+                json!({"toolCall":{"functionCalls":[task("fresh","Click Dapple")]}}),
+            );
+            assert_eq!(gemini_result(&mut lab).await["proposed"], "Dapple");
+            assert_eq!(menu.clicks.load(SeqCst), 0);
         }
 
         #[tokio::test]
