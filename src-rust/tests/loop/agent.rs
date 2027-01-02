@@ -933,6 +933,13 @@ impl DesktopDriver for Device {
             }
         }
         let case = *self.choice_case.lock().unwrap();
+        if case == "editable" && !f.targets.is_empty() {
+            f.targets[0].editable = true;
+            f.targets[0].role = "AXTextField".into();
+        }
+        if case == "launch protected" && self.window.writes.load(SeqCst) == 0 {
+            f.targets[0].protected = true;
+        }
         if case == "plan" && self.window.writes.load(SeqCst) == 0 {
             let mut other = f.targets[0].clone();
             other.label = "Ochre".into();
@@ -12550,4 +12557,231 @@ async fn phase232_visible_plan_cannot_substitute_a_different_option() {
             .to_string()
             .contains("did not match the request"));
     }
+}
+
+#[tokio::test]
+async fn phase233_launch_must_match_and_does_not_complete_the_choice() {
+    for case in [
+        "wrong",
+        "duplicate",
+        "early",
+        "correct",
+        "wrong app",
+        "wait",
+        "recover",
+        "stop",
+        "impostor",
+        "launch protected",
+        "unconfirmed",
+        "repeat",
+        "wrong after wait",
+        "alias",
+        "wrong second app",
+        "nonclick after launch",
+    ] {
+        let mut moves = vec![launch()];
+        match case {
+            "wrong app" | "wrong second app" => {
+                moves[0] = AgentMove::OpenApp {
+                    app: "Calendar".into(),
+                    reason: String::new(),
+                }
+            }
+            "wait" | "wrong after wait" => {
+                moves.push(wait(150));
+            }
+            "early" | "recover" => moves.push(done()),
+            "repeat" => moves.push(launch()),
+            "nonclick after launch" => moves.push(hotkey("tab")),
+            _ => (),
+        }
+        if case != "early" {
+            moves.push(click("Refresh Metrics"));
+        }
+        moves.extend([done(), done(), done()]);
+        let lab = Scenario::new(
+            Device {
+                window: TestWindow {
+                    duplicate: case == "duplicate",
+                    ..Default::default()
+                },
+                app_reads: Mutex::new(if case == "impostor" {
+                    ["Calendar"].into()
+                } else {
+                    VecDeque::new()
+                }),
+                mac_launch: true,
+                no_foreground: case == "unconfirmed",
+                choice_case: Mutex::new(case),
+                ..Default::default()
+            },
+            moves,
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let goal = if case == "alias" {
+            "Open Apple Notes, and then choose Refresh Metrics, please?"
+        } else if case == "wrong second app" {
+            "Open Notes then choose Calendar and report the result"
+        } else if matches!(case, "wrong" | "wrong after wait") {
+            "Open Notes then choose Garnet and report the result"
+        } else {
+            "Open Notes then choose Refresh Metrics and report the result"
+        };
+        let result = if case == "stop" {
+            lab.plan.pause_turn.store(2, SeqCst);
+            let task = lab.start(goal, Origin::Local);
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while lab.plan.histories.lock().unwrap().len() < 2 {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            lab.rt.stop();
+            lab.plan.resume.notify_one();
+            task.await.unwrap()
+        } else {
+            lab.run(goal).await
+        };
+        let success = matches!(case, "correct" | "wait" | "recover" | "alias");
+        let destinations = lab.d.destinations.lock().unwrap();
+        let trace = lab.d.window.dispatches.lock().unwrap();
+        let launches = if matches!(case, "wrong app" | "wrong second app") {
+            vec![]
+        } else {
+            vec![("Notes".to_string(), None)]
+        };
+        let expected = if success {
+            vec![("Notes".to_string(), "Refresh Metrics".to_string())]
+        } else {
+            vec![]
+        };
+        assert_eq!(*destinations, launches, "{case}");
+        assert_eq!(*trace, expected, "{case}");
+        if success {
+            let reply = result.unwrap();
+            assert_eq!(reply["verified"], true, "{case}");
+            assert_eq!(reply["steps"], 2, "{case}");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(!error.contains("Unexpected planner turn"), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase233_unrelated_first_actions_never_dispatch() {
+    for (case, mv) in [
+        ("key", hotkey("tab")),
+        (
+            "type",
+            AgentMove::Type {
+                goal: "Type sample".into(),
+                target: Some("el_001".into()),
+                text: "sample".into(),
+                submit: false,
+                reason: String::new(),
+            },
+        ),
+        (
+            "scroll",
+            AgentMove::Scroll {
+                direction: "down".into(),
+                amount: None,
+                reason: String::new(),
+            },
+        ),
+        (
+            "drag",
+            AgentMove::Drag {
+                goal: "Drag".into(),
+                target: Some("el_001".into()),
+                drag_to: "el_002".into(),
+            },
+        ),
+        (
+            "url",
+            AgentMove::OpenUrl {
+                url: "https://example.org/".into(),
+                reason: String::new(),
+            },
+        ),
+    ] {
+        let lab = Scenario::new(
+            Device {
+                window: TestWindow {
+                    duplicate: case == "drag",
+                    ..Default::default()
+                },
+                choice_case: Mutex::new(if case == "type" { "editable" } else { "" }),
+                ..Default::default()
+            },
+            vec![mv, done(), done()],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab
+            .run("Open Dapple then choose Garnet and report the result")
+            .await;
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0), "{case}");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Only the requested clicks"),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn phase233_correction_after_launch_requires_fresh_review() {
+    let lab = Scenario::new(
+        Device {
+            mac_launch: true,
+            ..Default::default()
+        },
+        vec![
+            launch(),
+            click("Refresh Metrics"),
+            click("Refresh Metrics"),
+            done(),
+        ],
+        Prefs {
+            local_only: true,
+            vessel: Vessel::Local,
+            voice: Speech::Text,
+            ..screen()
+        },
+    );
+    lab.plan.pause_turn.store(2, SeqCst);
+    let task = lab.start(
+        "Open Notes then choose Refresh Metrics and report the result",
+        Origin::Local,
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lab.plan.histories.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let slot = lab.d.checkpoints.lock().unwrap().last().unwrap().clone();
+    lab.rt.lock.event(false);
+    lab.rt
+        .correct_agent(
+            "test",
+            slot["nonce"].as_str().unwrap(),
+            "Actually, Refresh Metrics",
+        )
+        .unwrap();
+    lab.plan.resume.notify_one();
+    assert!(lab.rt.resume());
+    let card = lab.review().await;
+    assert_eq!((lab.launches(), lab.clicks()), (1, 0));
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let reply = task.await.unwrap().unwrap();
+    assert_eq!(reply["verified"], true);
+    assert_eq!((lab.launches(), lab.clicks()), (1, 1));
 }

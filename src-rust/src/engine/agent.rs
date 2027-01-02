@@ -417,8 +417,8 @@ fn requested_clicks(goal: &str) -> Option<Vec<Step>> {
     Some(steps)
 }
 
-// An open/choose request can also begin with a real app launch. These
-// constraints apply only if the incremental planner proposes a click first.
+// Keep the two requested labels independent of the planner's choice of
+// a first click or an app launch.
 fn open_choice(goal: &str) -> Option<Vec<Step>> {
     if goal.contains(['\n', '\r']) {
         return None;
@@ -2443,8 +2443,25 @@ impl Run<'_> {
                     "Check the window before requesting another action."
                 );
             }
-            if count == 0 && remaining.is_none() && matches!(mv, AgentMove::Click { .. }) {
-                remaining = choice_steps.as_deref();
+            if count == 0 && remaining.is_none() {
+                if let Some(pair) = choice_steps.as_deref() {
+                    match &mv {
+                        AgentMove::OpenApp { app, .. } => {
+                            let name = pair[0]
+                                .goal
+                                .strip_prefix("click ")
+                                .context("Missing app name")?;
+                            let name = name.strip_suffix(" app").unwrap_or(name);
+                            let expected = navigation::application(name).unwrap_or(name);
+                            ensure!(navigation::same_app(expected, app),
+                                "The proposed destination did not match the requested app. No destination opened.");
+                        }
+                        AgentMove::Wait { .. }
+                        | AgentMove::Clarify { .. }
+                        | AgentMove::Done { .. } => (),
+                        _ => remaining = Some(pair),
+                    }
+                }
             }
             if let Some(steps) = remaining {
                 ensure!(matches!(mv, AgentMove::Done { .. } | AgentMove::Clarify { .. } | AgentMove::Wait { .. })
@@ -2701,6 +2718,13 @@ impl Run<'_> {
                     expected_app = None; // Explicit navigation starts a new window binding.
                     launched_app = matches!(nav.destination, navigation::Destination::App(_));
                     last_verified = receipt.value["verified"] == true;
+                    if let Some(pair) = choice_steps.as_deref() {
+                        ensure!(
+                            launched_app && last_verified,
+                            "App launch unconfirmed. No follow-up input sent."
+                        );
+                        remaining = Some(&pair[1..]);
+                    }
                     count += 1;
                     history.push(format!(
                         "Launch requested once for {}. {} Do not reopen or switch browsers.",
