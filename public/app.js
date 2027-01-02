@@ -2163,7 +2163,11 @@ function displayReview(card) {
   else if (snapshot) score.textContent = 'Screen read'
   else if (question) score.textContent = 'External request'
   else if (card.details?.startsWith('Create item · ')) score.textContent = 'Saved item'
-  else score.textContent = Math.round(card.probability * 100) + '% risk'
+  else {
+    const p = card.probability
+    const percent = Number.isFinite(p) && p >= 0 && p <= 1 ? Math.round(p * 100) : 0
+    score.textContent = percent ? percent + '% risk' : 'Risk unknown'
+  }
   score.hidden = manual
   const active = () => card.nonce === reviewId && !confirmed && Date.now() < reviewExpires
   let destination = ''

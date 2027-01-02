@@ -687,3 +687,51 @@ test('Back discards a manual change without resuming or extending the card', asy
   assert.equal(target.value, 'Help')
   assert.equal(sent.length, 1)
 })
+
+test('Unverified disclosure reviews show unknown risk without changing navigation controls', () => {
+  const ui = reviewUI()
+  const { $ } = ui
+  const card = {
+    label: 'Show Review', context: 'Safari · Workspace', details: 'Click Show Review\nSafari · Workspace',
+    reason: 'Extra navigation step. The next control is missing. Review the target and effect',
+    expires: Date.now() + 45000, probability: 0,
+  }
+  const score = $('#risk-score')
+  const change = $('[data-action="change-target"]')
+  const takeover = $('[data-action="take-over"]')
+  const find = $('[data-action="redirect"]')
+  ui.displayReview({ ...card, nonce: 'typed', steerable: true, takeover: true })
+  assert.equal(score.textContent, 'Risk unknown')
+  assert.equal($('#reason').textContent, card.reason)
+  assert.equal(takeover.hidden, false)
+  assert.equal(change.hidden, false)
+  change.onclick(trusted)
+  assert.equal(find.hidden, false)
+  assert.equal(find.textContent, 'Find instead')
+  assert.equal(score.hidden, true)
+
+  ui.displayReview({ ...card, nonce: 'standard' })
+  assert.equal(score.hidden, false)
+  assert.equal(score.textContent, 'Risk unknown')
+  assert.equal(takeover.hidden, true)
+  assert.equal(change.hidden, true)
+  change.onclick(trusted)
+  assert.equal(find.hidden, true)
+
+  ui.displayReview({ ...card, nonce: 'manual', manual: true })
+  assert.equal(score.hidden, true)
+  assert.equal(score.textContent, '')
+  for (const [probability, badge] of [
+    [0.005, '1% risk'], [0.00499, 'Risk unknown'], [0.156, '16% risk'], [1, '100% risk'],
+    [1.001, 'Risk unknown'], [-0.2, 'Risk unknown'], [NaN, 'Risk unknown'], [Infinity, 'Risk unknown'],
+    [undefined, 'Risk unknown'], [null, 'Risk unknown'], ['0.5', 'Risk unknown'], [true, 'Risk unknown'],
+  ]) {
+    ui.displayReview({ ...card, nonce: String(probability), probability })
+    assert.equal(score.hidden, false)
+    assert.equal(score.textContent, badge, String(probability))
+  }
+  ui.displayReview({ ...card, nonce: 'saved', details: 'Create item · Reminder' })
+  assert.equal(score.textContent, 'Saved item')
+  ui.displayReview({ ...card, nonce: 'question', label: 'Ask Claude', context: 'Text only · One question', rect: { w: 0, h: 0 } })
+  assert.equal(score.textContent, 'External request')
+})
