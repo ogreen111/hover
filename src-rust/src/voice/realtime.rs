@@ -10,8 +10,8 @@ const WORKFLOW_SAVED: &str = "Workflow saved.";
 // How long a tool call may wait for the caller's transcript.
 const TRANSCRIPT_WAIT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u8 = 3;
-const MANUAL_ACTION: &str =
-    "That request came during a manual step. Ask again after resuming or cancelling.";
+pub(super) const MANUAL_ACTION: &str =
+    "A manual step interrupted that request. Ask again after resuming or cancelling.";
 const UNBOUND_ACTION: &str = "Hover couldn’t match this action to your request after an interruption. End this call, start a new voice call, and ask again.";
 
 // The spoken clip did not arrive. The model already holds the tool result, so
@@ -422,7 +422,10 @@ struct Captions {
     stopped_response: bool,
     rejected_choice: bool,
     // A local resume can retire the card before ASR or the provider replies.
-    manual_utterance: Option<String>,
+    utterance: Option<String>,
+    generation: Option<u64>,
+    seen_speech: std::collections::HashSet<String>,
+    unbound_speech: bool,
     interruption: Option<Value>,
     response_id: Option<String>,
     retired: std::collections::HashSet<String>,
@@ -458,6 +461,15 @@ fn speech_packet(frame: &Value) -> Result<&str> {
         .context("Invalid speech packet")
 }
 impl Captions {
+    fn speech_refusal(&self, rt: &Runtime) -> Option<&'static str> {
+        self.utterance.as_ref()?;
+        if self.unbound_speech {
+            return Some(UNBOUND_ACTION);
+        }
+        (self.generation.is_none() || self.generation != rt.voice_generation())
+            .then_some(MANUAL_ACTION)
+    }
+
     fn captioned(&self) -> bool {
         self.interruption.is_none()
             && !self.receipt_sent
@@ -526,7 +538,7 @@ impl Captions {
                     id,
                     &calls,
                     Some(interrupt::CHOICE_REFUSAL),
-                    Some(&self.steering),
+                    Some((&self.steering, self.generation)),
                 );
             }
         }
@@ -538,7 +550,13 @@ impl Captions {
             if !owned
                 && calls.iter().any(|call| Interruption::from_call(call) == Some(Interruption::Stop))
             {
-                owner.schedule_batch(rt.clone(), id, &calls, Some(CANCELLED_ACTION), Some(&self.steering))?;
+                owner.schedule_batch(
+                    rt.clone(),
+                    id,
+                    &calls,
+                    Some(CANCELLED_ACTION),
+                    Some((&self.steering, self.generation)),
+                )?;
                 self.stopped_response = true;
                 self.interruption = Some(json!({"stopped":true}));
                 return Ok(());
@@ -605,8 +623,9 @@ impl Captions {
             self.held_desktop_calls.extend(calls);
             return Ok(());
         }
-        let manual = self.manual_utterance.is_some()
-            && calls.iter().any(|call| call["name"] == "run_desktop_task");
+        let refusal = self
+            .speech_refusal(rt)
+            .filter(|_| calls.iter().any(|call| call["name"] == "run_desktop_task"));
         self.apply_spoken_image_ratio(&mut calls);
         owner.schedule_batch(
             rt.clone(),
@@ -614,8 +633,8 @@ impl Captions {
             &calls,
             self.stopped_response
                 .then_some(CANCELLED_ACTION)
-                .or(manual.then_some(MANUAL_ACTION)),
-            Some(&self.steering),
+                .or(refusal),
+            Some((&self.steering, self.generation)),
         )?;
         self.stopped_response |= calls
             .iter()
@@ -640,7 +659,13 @@ impl Captions {
         if !calls.is_empty() {
             // schedule_batch always executes Stop first. Answer all other
             // outstanding IDs as cancelled without dispatching their actions.
-            owner.schedule_batch(rt.clone(), id, &calls, Some(CANCELLED_ACTION), Some(&self.steering))?;
+            owner.schedule_batch(
+                rt.clone(),
+                id,
+                &calls,
+                Some(CANCELLED_ACTION),
+                Some((&self.steering, self.generation)),
+            )?;
         }
         Ok(())
     }
@@ -747,7 +772,13 @@ impl Captions {
                     } else {
                         CANCELLED_ACTION
                     };
-                    owner.schedule_batch(rt.clone(), id, &calls, Some(reason), Some(&self.steering))?;
+                    owner.schedule_batch(
+                        rt.clone(),
+                        id,
+                        &calls,
+                        Some(reason),
+                        Some((&self.steering, self.generation)),
+                    )?;
                 }
                 return Ok(false);
             }
@@ -774,19 +805,20 @@ impl Captions {
             "input_audio_buffer.speech_started" => {
                 // Only a distinct utterance can release the refusal. A response
                 // boundary (including a follow-up tool) is not new speech.
-                if rt.manual_navigation_pending() {
-                    self.manual_utterance = Some(item.to_owned());
-                } else if (1..=180).contains(&item.len())
-                    && self.manual_utterance.as_deref() != Some(item)
-                {
-                    self.manual_utterance = None;
-                }
-                // Repeated starts must flush speculative tools without binding
-                // an old utterance to a newly opened review.
-                if self.manual_utterance.is_some() {
-                    self.steering = Steering::None;
-                } else if self.transcribing.as_deref() != Some(item) {
-                    self.steering = owner.steering(rt, id);
+                if self.utterance.as_deref() != Some(item) {
+                    self.utterance = Some(item.to_owned());
+                    self.unbound_speech = !(1..=180).contains(&item.len())
+                        || !self.seen_speech.insert(item.to_owned());
+                    self.generation = if self.unbound_speech {
+                        None
+                    } else {
+                        rt.voice_generation()
+                    };
+                    self.steering = if self.generation.is_some() {
+                        owner.steering(rt, id)
+                    } else {
+                        Steering::None
+                    };
                 }
                 // A normal completed turn is safe for legacy ID-less tools. Once
                 // speech cuts off a reply, late items can cross multiple turns
@@ -824,8 +856,19 @@ impl Captions {
                 // the first answer. Reserve the speaker's place in the log.
                 caption("user", "…", false);
                 if !item.is_empty() && item.len() <= 180 {
-                    if rt.manual_navigation_pending() {
-                        self.manual_utterance = Some(item.to_owned());
+                    // A delayed end frame must not give an older transcript
+                    // the generation, steering or held calls of newer speech.
+                    let manual = rt.voice_generation().is_none();
+                    if self.utterance.as_deref() != Some(item) {
+                        let unseen = self.seen_speech.insert(item.to_owned());
+                        if !manual || !unseen {
+                            return Ok(false);
+                        }
+                    }
+                    if manual {
+                        self.unbound_speech = false;
+                        self.utterance = Some(item.to_owned());
+                        self.generation = None;
                         self.steering = Steering::None;
                     }
                     self.transcribing = Some(item.to_owned());
@@ -839,7 +882,15 @@ impl Captions {
             | "conversation.item.input_audio_transcription.completed" => {
                 let text = frame["transcript"].as_str().unwrap_or("");
                 let failed = kind.ends_with(".failed");
-                if self.transcribing.as_deref() == Some(item) {
+                if !failed
+                    && self.utterance.as_deref() != Some(item)
+                    && self.seen_speech.contains(item)
+                    && Interruption::parse_for(text, false) == Some(Interruption::Stop)
+                {
+                    owner.transcribed_control(rt, id, Interruption::Stop, &Steering::None)?;
+                    self.stopped_response = true;
+                    cancel_filler = true;
+                } else if self.transcribing.as_deref() == Some(item) {
                     self.transcribing = None;
                     self.spoken_image_ratio = (!failed && !text.trim().is_empty())
                         .then(|| crate::controls::image_ratio(text));
@@ -850,6 +901,9 @@ impl Captions {
                     if !failed && !item.is_empty() && item.len() <= 180 {
                         // A review that opened mid-sentence can block a stray correction,
                         // but only the original snapshot can authorize a redirect.
+                        if self.speech_refusal(rt).is_some() {
+                            self.steering = Steering::None;
+                        }
                         let active = self.steering.active() || owner.steering(rt, id).active();
                         if let Some(control) = Interruption::parse_for(text, active) {
                             self.rejected_choice = control == Interruption::UnsupportedChoice;
@@ -866,15 +920,17 @@ impl Captions {
                     }
                     if !failed && self.voice_change.is_none() && self.interruption.is_none() {
                         if let Some(task) = TranscribedTask::recognized(text) {
-                            if self.manual_utterance.is_some()
-                                && matches!(task, TranscribedTask::BrowserLinks(_))
+                            if let Some(reason) = self
+                                .speech_refusal(rt)
+                                .filter(|_| matches!(task, TranscribedTask::BrowserLinks(_)))
                             {
-                                rt.event("notice", json!({"message":MANUAL_ACTION}));
+                                rt.event("notice", json!({"message":reason}));
                             } else {
                                 self.local_task = Some(owner.start_transcribed_task(
                                     rt.clone(),
                                     id,
                                     task,
+                                    self.generation,
                                     self.workflow_turn.clone(),
                                 )?);
                             }
@@ -1030,6 +1086,7 @@ impl Voice {
         rt: Arc<Runtime>,
         session: &str,
         task: TranscribedTask<'_>,
+        generation: Option<u64>,
         turn: CancellationToken,
     ) -> Result<String> {
         let sender = self
@@ -1068,7 +1125,7 @@ impl Voice {
                         rt.event("voice",json!({"id":session,"type":"tool_cancelled","callId":request,"name":name}));
                         return;
                     },
-                    result = owner.tool(&rt, &session, &request, name, args) => result,
+                    result = owner.tool_at(&rt, &session, &request, name, args, generation) => result,
                 };
                 match result {
                     Ok(value) => {
@@ -1086,6 +1143,9 @@ impl Voice {
                             note_local_result(&sender, context);
                         }
                         text.to_owned()
+                    }
+                    Err(error) if tool_error(name, &error)["error"] == MANUAL_ACTION => {
+                        MANUAL_ACTION.to_owned()
                     }
                     Err(_) => failure.to_owned(),
                 }
@@ -1881,6 +1941,456 @@ mod tests {
         let reply = &batch["toolResponse"]["functionResponses"][0];
         assert_eq!(reply["id"], "find", "{reply}");
         reply["response"].clone()
+    }
+
+    #[cfg(feature = "desktop")]
+    mod phase245 {
+        use super::*;
+        const ROUTE: &str = "Navigate in this window to Preferences via More";
+        const FIND: &str = "Find Help in this window";
+        const NAV: &str = "Navigate in this window to Help via More";
+        const TASK: &str = "run_desktop_task";
+
+        fn fixture(voice: Speech) -> Lab {
+            let tabs = navigation_targets([
+                ("More", "AXButton"),
+                ("Preview", "AXButton"),
+                ("Help", "AXButton"),
+            ])
+            .tabs
+            .unwrap();
+            let mut lab = lab_for_voice(tabs.clone(), true, voice);
+            lab.tabs = Some(tabs);
+            *lab.rt.mode.lock().unwrap() = crate::model::Mode::Drive;
+            lab
+        }
+        async fn card(lab: &Lab) -> String {
+            timeout(Duration::from_secs(4), async {
+                loop {
+                    if let Some(card) = lab.rt.card() {
+                        assert_eq!(card.label, "More");
+                        return card.nonce;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+        fn take(lab: &Lab, old: &str) -> String {
+            let generation = lab.rt.voice_generation().unwrap();
+            assert!(lab.rt.take_over_navigation("invalid").is_err());
+            assert_eq!(lab.rt.voice_generation(), Some(generation));
+            lab.rt.take_over_navigation(old).unwrap();
+            assert_eq!(lab.rt.voice_generation(), None);
+            lab.rt.card().unwrap().nonce
+        }
+        fn check_route(r: &Value) {
+            assert_eq!(r["verified"], true, "{r}");
+            assert_eq!(r["redirected"], true);
+            assert_eq!(r["manualSteps"], 1);
+            assert_eq!(r["hops"], 0);
+            assert_eq!(r["area"], "top right");
+        }
+        async fn replies(lab: &mut Lab) -> Vec<Value> {
+            let batch = timeout(Duration::from_secs(4), lab.replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            batch["toolResponse"]["functionResponses"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+        fn silent(lab: &Lab) {
+            assert!(lab.rt.card().is_none());
+            assert_eq!(
+                lab.tabs
+                    .as_ref()
+                    .unwrap()
+                    .inputs
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+        }
+        fn utter(lab: &Lab, state: &mut Captions, id: &str, text: Option<&str>) {
+            for kind in [
+                "input_audio_buffer.speech_started",
+                "input_audio_buffer.speech_stopped",
+            ] {
+                lab.feed(state, json!({"type":kind,"item_id":id})).unwrap();
+            }
+            if let Some(text) = text {
+                transcript(lab, state, id, text);
+            }
+        }
+        fn transcript(lab: &Lab, state: &mut Captions, id: &str, text: &str) {
+            lab.feed(state,json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":text})).unwrap();
+        }
+        fn call(id: &str, goal: &str) -> Value {
+            json!({"type":"function_call","status":"completed","call_id":id,"name":TASK,"arguments":json!({"goal":goal}).to_string()})
+        }
+        fn done(lab: &Lab, state: &mut Captions, id: &str, output: Vec<Value>) {
+            lab.feed(state,json!({"type":"response.done","response":{"id":id,"status":"completed","output":output}})).unwrap();
+        }
+
+        #[tokio::test]
+        async fn realtime_review_speech_cannot_outlive_takeover() {
+            for case in [
+                "stop", "fresh", "first", "queued", "links", "repeat", "cancel",
+            ] {
+                let mut lab = fixture(Speech::FishRealtime);
+                let mut state = Captions::default();
+                utter(&lab, &mut state, "original", Some(ROUTE));
+                let mut calls = vec![call("route", ROUTE)];
+                if case == "queued" {
+                    calls.push(call("queued", NAV));
+                }
+                done(&lab, &mut state, "r0", calls);
+                let old = card(&lab).await;
+                if case != "queued" {
+                    utter(
+                        &lab,
+                        &mut state,
+                        "before",
+                        (case != "links").then_some(FIND),
+                    );
+                    assert_eq!(lab.rt.card().unwrap().nonce, old);
+                    lab.feed(
+                        &mut state,
+                        json!({"type":"response.created","response":{"id":"r1"}}),
+                    )
+                    .unwrap();
+                }
+                let manual = take(&lab, &old);
+                if case == "stop" {
+                    done(
+                        &lab,
+                        &mut state,
+                        "r1",
+                        vec![call("stop", "Stop the desktop task")],
+                    );
+                    let mut stopped = false;
+                    for _ in 0..2 {
+                        for r in replies(&mut lab).await {
+                            stopped |= r["id"] == "stop" && r["response"]["stopped"] == true;
+                            assert_ne!(r["response"]["verified"], true);
+                        }
+                    }
+                    assert!(stopped && lab.rt.resume_and_find(&manual, "Preview").is_err());
+                    silent(&lab);
+                    continue;
+                }
+                if case == "cancel" {
+                    lab.rt.respond(&manual, false).unwrap();
+                } else {
+                    lab.rt.resume_and_find(&manual, "Preview").unwrap();
+                }
+                let result = replies(&mut lab).await;
+                assert_eq!(result[0]["id"], "route");
+                if case == "cancel" {
+                    assert_ne!(result[0]["response"]["verified"], true);
+                } else {
+                    check_route(&result[0]["response"]);
+                }
+                let late = match case {
+                    "queued" => result[1]["response"].clone(),
+                    "links" => {
+                        transcript(
+                            &lab,
+                            &mut state,
+                            "before",
+                            "Open every link on this page in a new tab.",
+                        );
+                        assert!(state.local_task.is_none());
+                        assert!(lab.events.try_iter().any(|e| e["message"] == MANUAL_ACTION));
+                        silent(&lab);
+                        continue;
+                    }
+                    _ => {
+                        let source = if matches!(case, "fresh" | "repeat") {
+                            let id = if case == "fresh" { "fresh" } else { "before" };
+                            utter(&lab, &mut state, id, Some(FIND));
+                            lab.feed(
+                                &mut state,
+                                json!({"type":"response.created","response":{"id":"r2"}}),
+                            )
+                            .unwrap();
+                            "r2"
+                        } else {
+                            "r1"
+                        };
+                        done(&lab, &mut state, source, vec![call("late", FIND)]);
+                        let batch = replies(&mut lab).await;
+                        assert_eq!(batch[0]["id"], "late");
+                        batch[0]["response"].clone()
+                    }
+                };
+                silent(&lab);
+                if case == "fresh" {
+                    assert_eq!(late["verified"], true);
+                    assert_eq!(late["area"], "middle left");
+                } else {
+                    assert_eq!(late, json!({"error":MANUAL_ACTION}), "{case}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn delayed_stop_frame_cannot_lend_fresh_speech_to_old_links() {
+            let mut lab = fixture(Speech::FishRealtime);
+            let mut state = Captions::default();
+            utter(&lab, &mut state, "route", Some(ROUTE));
+            done(&lab, &mut state, "r0", vec![call("route", ROUTE)]);
+            let old = card(&lab).await;
+            utter(&lab, &mut state, "a", None);
+            let manual = take(&lab, &old);
+            lab.rt.resume_and_find(&manual, "Preview").unwrap();
+            check_route(&replies(&mut lab).await[0]["response"]);
+            utter(&lab, &mut state, "b", None);
+            let delayed = json!({"type":"input_audio_buffer.speech_stopped","item_id":"a"});
+            lab.feed(&mut state, delayed.clone()).unwrap();
+            transcript(
+                &lab,
+                &mut state,
+                "a",
+                "Open every link on this page in a new tab.",
+            );
+            assert!(state.local_task.is_none());
+            assert_eq!(state.transcribing.as_deref(), Some("b"));
+            transcript(&lab, &mut state, "b", ROUTE);
+            done(&lab, &mut state, "r2", vec![call("fresh", ROUTE)]);
+            let _ = card(&lab).await;
+            lab.feed(&mut state, delayed).unwrap();
+            transcript(&lab, &mut state, "a", "Stop the desktop task");
+            assert_ne!(replies(&mut lab).await[0]["response"]["verified"], true);
+            silent(&lab);
+        }
+
+        #[tokio::test]
+        async fn malformed_speech_does_not_claim_manual_takeover() {
+            let mut lab = fixture(Speech::FishRealtime);
+            let mut state = Captions::default();
+            utter(&lab, &mut state, "", Some(FIND));
+            done(&lab, &mut state, "r0", vec![call("invalid", FIND)]);
+            assert_eq!(
+                replies(&mut lab).await[0]["response"]["error"],
+                UNBOUND_ACTION
+            );
+            silent(&lab);
+        }
+
+        async fn forwarded(lab: &Lab, key: &str, goal: &str) -> Value {
+            lab.owner
+                .tool_reply(&lab.rt, &lab.id, key, TASK, json!({"goal":goal}))
+                .await
+        }
+
+        #[tokio::test]
+        async fn forwarded_stop_cancels_during_and_after_manual() {
+            for voice in [Speech::Fish, Speech::Duplex] {
+                for after in [false, true] {
+                    let lab = fixture(voice);
+                    let route = forwarded(&lab, "route", ROUTE);
+                    let control = async {
+                        let manual = take(&lab, &card(&lab).await);
+                        if after {
+                            lab.rt.resume_and_find(&manual, "Preview").unwrap();
+                        } else {
+                            let stop = forwarded(&lab, "stop", "Stop the desktop task").await;
+                            assert_eq!(stop, json!({"stopped":true}));
+                            assert!(lab.rt.resume_navigation(&manual).is_err());
+                        }
+                    };
+                    let (result, ()) = tokio::join!(route, control);
+                    if after {
+                        check_route(&result);
+                        // Start another synthetic review independently. The old call
+                        // may stop it but cannot redirect it to a different control.
+                        let other = Voice::default();
+                        let mut opening = other.reserve(&lab.rt, voice, Uuid::new_v4()).unwrap();
+                        let id = opening.id.clone();
+                        other.call.lock().unwrap().as_mut().unwrap().send =
+                            Some(mpsc::channel(1).0);
+                        other.set_link(&id, true).unwrap();
+                        opening.connected = true;
+                        drop(opening);
+                        let next =
+                            other.tool_reply(&lab.rt, &id, "next", TASK, json!({"goal":ROUTE}));
+                        let control = async {
+                            let nonce = card(&lab).await;
+                            let redirect =
+                                forwarded(&lab, "edit", "Change the target to Help").await;
+                            assert_eq!(redirect, json!({"error":NEW_CALL}));
+                            assert_eq!(lab.rt.card().unwrap().nonce, nonce);
+                            let stop = forwarded(&lab, "stop", "Stop the desktop task").await;
+                            assert_eq!(stop, json!({"stopped":true}));
+                            assert!(lab.rt.respond(&nonce, true).is_err());
+                        };
+                        let (result, ()) = tokio::join!(next, control);
+                        assert!(result["error"].is_string(), "{result}");
+                    } else {
+                        assert!(result["error"].is_string(), "{result}");
+                    }
+                    silent(&lab);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn forwarded_playback_and_clarification_survive_takeover() {
+            async fn controls(lab: &Lab, phase: &str) {
+                let before = lab.rt.card().map(|c| c.nonce);
+                let silence = forwarded(lab, &format!("quiet-{phase}"), "stop speaking").await;
+                let unclear = forwarded(
+                    lab,
+                    &format!("unclear-{phase}"),
+                    "stop doing your thing over there",
+                )
+                .await;
+                assert_eq!(
+                    silence,
+                    json!({"answer":"Speech interrupted. Keep listening without replying."}),
+                    "{phase}"
+                );
+                assert_eq!(
+                    unclear,
+                    json!({"error":crate::engine::UNCLEAR_STOP}),
+                    "{phase}"
+                );
+                assert_eq!(
+                    lab.events
+                        .try_iter()
+                        .filter(|e| e["type"] == "interrupt" && e["playbackOnly"] == true)
+                        .count(),
+                    1
+                );
+                assert_eq!(lab.rt.card().map(|c| c.nonce), before);
+            }
+            for voice in [Speech::Fish, Speech::Duplex] {
+                let lab = fixture(voice);
+                let route = forwarded(&lab, "route", ROUTE);
+                let control = async {
+                    let old = card(&lab).await;
+                    controls(&lab, "before").await;
+                    let manual = take(&lab, &old);
+                    controls(&lab, "during").await;
+                    lab.rt.resume_and_find(&manual, "Preview").unwrap();
+                };
+                let (result, ()) = tokio::join!(route, control);
+                check_route(&result);
+                controls(&lab, "after").await;
+                silent(&lab);
+            }
+        }
+
+        fn gemini(lab: &Lab, frame: Value) {
+            lab.owner
+                .gemini_frame(&lab.rt, &lab.id, &frame, &Keys::default())
+                .unwrap();
+        }
+        async fn lookup(lab: &mut Lab, voice: Speech, id: &str) -> Value {
+            if matches!(voice, Speech::Gemini | Speech::Gemini4) {
+                gemini(
+                    lab,
+                    json!({"toolCall":{"functionCalls":[{"id":id,"name":TASK,"args":{"goal":FIND}}]}}),
+                );
+                let batch = replies(lab).await;
+                assert_eq!(batch[0]["id"], id);
+                batch[0]["response"].clone()
+            } else {
+                lab.owner
+                    .tool_reply(&lab.rt, &lab.id, id, TASK, json!({"goal":FIND}))
+                    .await
+            }
+        }
+        #[tokio::test]
+        async fn same_call_delivery_after_manual_navigation() {
+            for voice in [
+                Speech::Gemini,
+                Speech::Gemini4,
+                Speech::Fish,
+                Speech::Duplex,
+            ] {
+                let mut lab = fixture(voice);
+                let run = lab
+                    .owner
+                    .tool(&lab.rt, &lab.id, "route", TASK, json!({"goal":ROUTE}));
+                let during = Voice::default();
+                let local = async {
+                    let old = card(&lab).await;
+                    let manual = take(&lab, &old);
+                    let mut opening = during.reserve(&lab.rt, voice, Uuid::new_v4()).unwrap();
+                    let id = opening.id.clone();
+                    during.call.lock().unwrap().as_mut().unwrap().send = Some(mpsc::channel(1).0);
+                    during.set_link(&id, true).unwrap();
+                    opening.connected = true;
+                    drop(opening);
+                    for (owner, session) in [(&lab.owner, &lab.id), (&during, &id)] {
+                        let reply = owner
+                            .tool_reply(&lab.rt, session, "pending", TASK, json!({"goal":FIND}))
+                            .await;
+                        assert_eq!(reply, json!({"error":NEW_CALL}), "{voice:?}");
+                        assert_eq!(lab.rt.card().unwrap().nonce, manual);
+                    }
+                    if matches!(voice, Speech::Gemini | Speech::Gemini4) {
+                        gemini(
+                            &lab,
+                            json!({"serverContent":{"inputTranscription":{"text":FIND}}}),
+                        );
+                    }
+                    lab.rt.resume_and_find(&manual, "Preview").unwrap();
+                    id
+                };
+                let (result, id) = tokio::join!(run, local);
+                check_route(&result.unwrap());
+                let refused = during
+                    .tool_reply(&lab.rt, &id, "during", TASK, json!({"goal":FIND}))
+                    .await;
+                assert_eq!(refused, json!({"error":NEW_CALL}));
+                assert!(during.close_id(&id));
+                for case in ["delayed", "turn", "reconnect"] {
+                    if case == "turn" {
+                        if !matches!(voice, Speech::Gemini | Speech::Gemini4) {
+                            continue;
+                        }
+                        gemini(&lab, json!({"serverContent":{"turnComplete":true}}));
+                    }
+                    if case == "reconnect" {
+                        if voice != Speech::Gemini {
+                            continue;
+                        }
+                        let mut checkpoint = super::super::Continuation::default();
+                        checkpoint.observe(&json!({"goAway":{},"sessionResumptionUpdate":{"resumable":true,"newHandle":"fixture"}}));
+                        assert!(checkpoint.take().is_some());
+                        lab.owner.set_link(&lab.id, false).unwrap();
+                        lab.owner.set_link(&lab.id, true).unwrap();
+                    }
+                    let r = lookup(&mut lab, voice, case).await;
+                    assert_eq!(r, json!({"error":NEW_CALL}), "{voice:?} {case}");
+                    silent(&lab);
+                }
+                let old = lab.id.clone();
+                assert!(lab.owner.close_id(&old));
+                let mut opening = lab.owner.reserve(&lab.rt, voice, Uuid::new_v4()).unwrap();
+                lab.id = opening.id.clone();
+                let (tx, rx) = mpsc::channel(4);
+                lab.replies = rx;
+                lab.owner.call.lock().unwrap().as_mut().unwrap().send = Some(tx);
+                lab.owner.set_link(&lab.id, true).unwrap();
+                opening.connected = true;
+                drop(opening);
+                assert!(lab
+                    .owner
+                    .tool(&lab.rt, &old, "retired", TASK, json!({"goal":FIND}))
+                    .await
+                    .is_err());
+                let fresh = lookup(&mut lab, voice, "fresh").await;
+                assert_eq!(fresh["verified"], true, "{voice:?} {fresh}");
+                assert_eq!(fresh["area"], "middle left");
+                silent(&lab);
+            }
+        }
     }
 
     #[cfg(feature = "desktop")]

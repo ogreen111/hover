@@ -2039,6 +2039,7 @@ pub struct Runtime {
     pub sink: Sink,
     checkpoint: Mutex<Option<PlannerCheckpoint>>,
     pending: Mutex<Option<Pending>>,
+    takeovers: std::sync::atomic::AtomicU64,
     markers: Mutex<Option<tasks::markers::Map>>,
     pending_watch: Mutex<Option<watch::PendingWatch>>,
     pending_area: Mutex<Option<watch::AreaOffer>>,
@@ -2090,6 +2091,7 @@ impl Runtime {
             sink,
             checkpoint: Mutex::new(None),
             pending: Mutex::new(None),
+            takeovers: std::sync::atomic::AtomicU64::new(0),
             markers: Mutex::new(None),
             pending_watch: Mutex::new(None),
             pending_area: Mutex::new(None),
@@ -2294,12 +2296,17 @@ impl Runtime {
         self.changed.notify_waiters();
         ok
     }
-    pub(crate) fn manual_navigation_pending(&self) -> bool {
-        self.pending
-            .lock()
-            .unwrap()
+    // Read both under the pending lock so a manual step cannot start and
+    // finish between checking the card and binding a voice request.
+    pub(crate) fn voice_generation(&self) -> Option<u64> {
+        let pending = self.pending.lock().unwrap();
+        if pending
             .as_ref()
             .is_some_and(|p| p.kind == ReviewKind::Manual)
+        {
+            return None;
+        }
+        Some(self.takeovers.load(std::sync::atomic::Ordering::Relaxed))
     }
     pub fn card(&self) -> Option<Review> {
         self.pending
@@ -2339,6 +2346,8 @@ impl Runtime {
                 "This navigation step is no longer available."
             );
             item.begin_manual_wait(now)?;
+            self.takeovers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The review may be 45 seconds old. Never redraw its outline as a live target.
             item.card.reason = match item.kind {
                 ReviewKind::Navigation(Some(area)) => format!(

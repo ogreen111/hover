@@ -108,6 +108,8 @@ const STOP_REASONS: &[StopReason] = &[
         "Finish or cancel the manual step on the Mac first.",
         &["Manual navigation pending"],
     ),
+    ("navigation_manual", realtime::MANUAL_ACTION, &["Stale voice utterance"]),
+    ("navigation_manual", NEW_CALL, &["Stale voice call"]),
     (
         "navigation_focus",
         "Navigation stopped because the original window lost focus. Return to it before trying again.",
@@ -477,6 +479,8 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
     }
 }
 
+const NEW_CALL: &str = "After resuming or cancelling the manual step, start a new call for desktop requests. Stop is still available.";
+
 fn tool_error(name: &str, error: &anyhow::Error) -> Value {
     let reason = access_error(name, error).map_or("Tool stopped or unavailable", |issue| issue.1);
     json!({"error":reason})
@@ -645,6 +649,7 @@ fn own_reason(error: &anyhow::Error) -> Option<&'static str> {
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 mod direct;
 struct Call {
+    desktop_generation: Option<u64>,
     #[cfg(all(target_os = "macos", feature = "desktop"))]
     direct: Option<direct::Input>,
     _connection: tokio::sync::OwnedRwLockReadGuard<()>,
@@ -685,6 +690,7 @@ const GEMINI_CHOICE_REFUSAL: &str = "I can’t change that choice by voice. Chec
 const CANCELLED_ACTION: &str = "The user cancelled this action.";
 const STOP: &str = "pause_or_stop_agent";
 struct Permit {
+    desktop_generation: Option<u64>,
     call_id: String,
     native: bool,
     cancel: CancellationToken,
@@ -1026,6 +1032,7 @@ impl Voice {
                 token.cancel();
             }
             return Ok(Permit {
+                desktop_generation: call.desktop_generation,
                 call_id: call_id.to_owned(),
                 native,
                 cancel: call.life.child_token(),
@@ -1043,6 +1050,7 @@ impl Voice {
         let cancel = call.life.child_token();
         call.seen.insert(call_id.to_string(), cancel.clone());
         Ok(Permit {
+            desktop_generation: call.desktop_generation,
             call_id: call_id.to_owned(),
             native,
             cancel,
@@ -1132,6 +1140,17 @@ impl Voice {
         name: &str,
         args: Value,
     ) -> Result<Value> {
+        self.tool_at(rt, id, call_id, name, args, None).await
+    }
+    async fn tool_at(
+        &self,
+        rt: &Runtime,
+        id: &str,
+        call_id: &str,
+        name: &str,
+        args: Value,
+        speech: Option<u64>,
+    ) -> Result<Value> {
         if Self::choice_edit(name, &args) {
             self.gemini_choice(rt, id, true);
         }
@@ -1140,7 +1159,8 @@ impl Voice {
         } else {
             name
         };
-        let permit = self.permit(id, call_id, name)?;
+        let mut permit = self.permit(id, call_id, name)?;
+        permit.desktop_generation = speech.or(permit.desktop_generation);
         let steering = Steering::capture(rt, &permit.chat);
         self.invoke(rt, id, permit, name, args, &steering).await
     }
@@ -1168,6 +1188,30 @@ impl Voice {
         args: Value,
         steering: &Steering,
     ) -> Result<Value> {
+        // A queued sibling can wait through an entire manual step. Check
+        // before steering and again when the desktop future actually runs.
+        let check_desktop = || -> Result<()> {
+            if name == "run_desktop_task" {
+                let current = rt.voice_generation();
+                if current.is_none() || permit.desktop_generation != current {
+                    ensure!(
+                        rt.preferences().voice == Speech::FishRealtime,
+                        "Stale voice call"
+                    );
+                    ensure!(current.is_some(), "Manual navigation pending");
+                    bail!("Stale voice utterance");
+                }
+            }
+            Ok(())
+        };
+        let control = Interruption::tool_for(name, &args, steering);
+        // Playback-only interruption and clarification cannot steer or start work.
+        if !matches!(
+            control,
+            Some(Interruption::Silence | Interruption::UnclearStop)
+        ) {
+            check_desktop()?;
+        }
         if name != "run_desktop_task"
             || !args["goal"]
                 .as_str()
@@ -1209,7 +1253,7 @@ impl Voice {
             // Keep this turn out of the desktop interlock while ASR selects the voice.
             return Ok(json!({"message":"Hover handles its own voice setting on this call."}));
         }
-        if let Some(control) = Interruption::tool_for(name, &args, steering) {
+        if let Some(control) = control {
             ensure!(
                 self.current(id) && !permit.cancel.is_cancelled(),
                 "Inactive session"
@@ -1223,10 +1267,7 @@ impl Voice {
             json!({"id":id,"type":"tool_started","callId":permit.call_id,"name":name,"summary":summary}),
         );
         let task = async {
-            ensure!(
-                name != "run_desktop_task" || !rt.manual_navigation_pending(),
-                "Manual navigation pending"
-            );
+            check_desktop()?;
             if native_tools && name == "generate_image" {
                 let prompt = args["prompt"].as_str().context("Missing image prompt")?;
                 let ratio = args["ratio"]
@@ -1298,7 +1339,7 @@ impl Voice {
         id: &str,
         calls: &[Value],
         blocked: Option<&'static str>,
-        at_start: Option<&Steering>,
+        at_start: Option<(&Steering, Option<u64>)>,
     ) -> Result<()> {
         let (sender, chat) = self
             .call
@@ -1311,7 +1352,10 @@ impl Voice {
         let stops = calls
             .iter()
             .any(|call| Interruption::from_call(call) == Some(Interruption::Stop));
-        let steering = at_start.cloned().unwrap_or_else(|| self.steering(&rt, id));
+        let steering = at_start
+            .map(|(steering, _)| steering.clone())
+            .unwrap_or_else(|| self.steering(&rt, id));
+        let speech = at_start.and_then(|(_, generation)| generation);
         // A correction never authorizes a sibling action in the same response.
         let mut corrections = calls.iter().enumerate().filter(|(_, call)| {
             Interruption::tool_for(
@@ -1394,7 +1438,8 @@ impl Voice {
                 }
                 let response = match permit {
                     Some(permit) if answer_cancelled && permit.cancel.is_cancelled() => cancelled(),
-                    Some(permit) => {
+                    Some(mut permit) => {
+                        permit.desktop_generation = speech.or(permit.desktop_generation);
                         if permit.cancel.is_cancelled() {
                             continue;
                         }
@@ -1440,6 +1485,8 @@ impl Voice {
         Ok(())
     }
     fn reserve(&self, rt: &Runtime, which: Speech, id: Uuid) -> Result<Opening<'_>> {
+        // Providers without trusted speech boundaries stay pinned across reconnects.
+        let desktop_generation = rt.voice_generation();
         let mut state = self.call.lock().unwrap();
         ensure!(state.is_none(), "A call is already active");
         let connection = rt.session()?;
@@ -1453,6 +1500,7 @@ impl Voice {
         let id = id.to_string();
         let life = CancellationToken::new();
         *state = Some(Call {
+            desktop_generation,
             #[cfg(all(target_os = "macos", feature = "desktop"))]
             direct: None,
             _connection: connection,
@@ -2746,6 +2794,7 @@ mod tests {
     async fn closing_a_call_cancels_pending_local_controls() {
         let voice = Voice::default();
         *voice.call.lock().unwrap() = Some(Call {
+            desktop_generation: Some(0),
             #[cfg(all(target_os = "macos", feature = "desktop"))]
             direct: None,
             _connection: Arc::new(tokio::sync::RwLock::new(()))
