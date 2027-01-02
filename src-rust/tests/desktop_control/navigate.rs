@@ -8252,3 +8252,143 @@ async fn phase254_dense_disclosure_annotation() {
         }
     }
 }
+
+#[tokio::test]
+async fn phase256_inferred_disclosures_check_nearby_state_changes() {
+    const WARNING: &str = "Changes the selected view";
+    for (button_label, x, sx, y, text, allowed) in [
+        ("More", 600., 600., 365., "Display options", true),
+        ("More", 600., 600., 365., WARNING, false),
+        ("Show sidebar", 600., 600., 435., WARNING, false),
+        ("Show Review", 335., 495., 435., WARNING, false),
+        ("More", 335., 495., 435., WARNING, false),
+        ("Show Review", 495., 335., 435., WARNING, true),
+        ("More", 495., 335., 435., WARNING, true),
+    ] {
+        let mut f = safari(&[button_label]);
+        f.document = Some(Rect {
+            x: 400.,
+            y: 100.,
+            w: 770.,
+            h: 650.,
+        });
+        f.targets[0] = button("", button_label, x - 45., 382.);
+        f.spans.push(Span {
+            text: text.into(),
+            rect: Rect {
+                x: sx - 90.,
+                y: y - 9.,
+                w: 180.,
+                h: 18.,
+            },
+        });
+        reflexdesk::platform::annotate(&mut f);
+        f.index().unwrap();
+        assert_eq!(f.targets[0].context, if y < 420. { text } else { "" });
+        let d = ControlledDriver::new("macos", f);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+            assert_eq!(a.target.label, button_label);
+            f.targets[0] = button("el_001", "Review queue", 650., 500.);
+            f.spans.clear();
+        }));
+        let result = navigate(d.clone(), "Help me find Review queue in this window", true).await;
+        assert_eq!(
+            d.actions().len(),
+            usize::from(allowed),
+            "{button_label} {x} {sx} {y}"
+        );
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn phase256_adaptive_fallback_is_not_a_named_waypoint() {
+    for (via, text, allowed) in [
+        ("Tools", "Changes the selected view", false),
+        ("Tools", "Display options", true),
+        ("More", "Changes the selected view", true),
+        ("More", "Delete account", false),
+    ] {
+        let mut f = safari(&["More"]);
+        f.spans.push(Span {
+            text: text.into(),
+            rect: Rect {
+                x: 60.,
+                y: 20.,
+                w: 90.,
+                h: 18.,
+            },
+        });
+        reflexdesk::platform::annotate(&mut f);
+        assert_eq!(f.targets[0].context, text);
+        let d = ControlledDriver::new("macos", f);
+        queue_notes(&d);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(|a, f| {
+            assert_eq!(a.target.label, "More");
+            *f = safari(&["Review queue"]);
+        }));
+        let goal=format!("Navigate adaptively across apps: find Search in Notes then find Review queue in Safari via {via}");
+        let result = run_route(d.clone(), &goal, true, &["Notes", "Safari"]).await;
+        assert_eq!(d.actions().len(), usize::from(allowed), "{via} {text}");
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        if allowed {
+            assert_eq!(result.unwrap()["replans"], usize::from(via == "Tools"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase256_interleaved_sidebar_warning() {
+    for (label, case, allowed) in [
+        ("Show Review", "outside", false),
+        ("Show Review", "interleaved", false),
+        ("Show sidebar", "ordinary", true),
+        ("Show sidebar", "overflow", false),
+    ] {
+        let mut f = safari(&[label]);
+        f.targets[0] = button("", label, 290., 382.);
+        f.document = Some(Rect {
+            x: 400.,
+            y: 100.,
+            w: 770.,
+            h: 650.,
+        });
+        let mut add = |text: &str, x, y| {
+            f.spans.push(Span {
+                text: text.into(),
+                rect: Rect {
+                    x: x - 30.,
+                    y: y - 7.,
+                    w: 60.,
+                    h: 14.,
+                },
+            })
+        };
+        if case == "overflow" {
+            for i in 0..33 {
+                add(
+                    &format!("Row {i}"),
+                    if i % 2 == 0 { 260. } else { 435. },
+                    200. + (i / 2) as f64 * 15.,
+                );
+            }
+        } else {
+            add(if allowed { "Display" } else { "Changes" }, 260., 330.);
+            if case != "outside" {
+                add("Items", 410., 345.);
+            }
+            add("the selected view", 260., 364.);
+        }
+        reflexdesk::platform::annotate(&mut f);
+        f.index().unwrap();
+        assert!(!f.targets[0].context.contains("Changes the selected view"));
+        let d = ControlledDriver::new("macos", f);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| {
+            f.targets[0] = button("el_001", "Review queue", 650., 500.);
+            f.spans.clear();
+        }));
+        let result = navigate(d.clone(), "Help me find Review queue in this window", true).await;
+        assert_eq!(d.actions().len(), usize::from(allowed), "{label} {case}");
+        assert_eq!(result.is_ok(), allowed, "{case} {result:?}");
+    }
+}

@@ -319,6 +319,8 @@ pub(crate) fn risky_disclosure(f: &Frame, t: &Target) -> bool {
         return true;
     }
     let (x, y) = t.rect.center();
+    // As in annotate, only targets inside the document exclude outside spans.
+    let inside = f.document.filter(|doc| doc.contains((x, y)));
     let mut local = Vec::new();
     let mut bytes = 0;
     for span in &f.spans {
@@ -327,8 +329,7 @@ pub(crate) fn risky_disclosure(f: &Frame, t: &Target) -> bool {
             || (cx - x).abs() >= 220.
             || cy < y - 210.
             || cy >= y + 80.
-            || f.document
-                .is_some_and(|doc| doc.contains((x, y)) != doc.contains((cx, cy)))
+            || inside.is_some_and(|doc| !doc.contains((cx, cy)))
         {
             continue;
         }
@@ -344,6 +345,22 @@ pub(crate) fn risky_disclosure(f: &Frame, t: &Target) -> bool {
         }
     }
 
+    // Keep the original sidebar-only order too. Interleaved document text
+    // must not separate warning fragments that previously vetoed the click.
+    if let Some(doc) = f.document.filter(|_| inside.is_none()) {
+        let mut outside: Vec<_> = local
+            .iter()
+            .copied()
+            .filter(|s| !doc.contains(s.rect.center()))
+            .collect();
+        if !outside.is_empty() && outside.len() < local.len() && risky_spans(&mut outside, x, y) {
+            return true;
+        }
+    }
+    risky_spans(&mut local, x, y)
+}
+
+fn risky_spans(local: &mut [&Span], x: f64, y: f64) -> bool {
     // Read top-to-bottom and left-to-right, then by proximity as in annotate.
     // Only join fragments on the same line or closely aligned adjacent rows.
     let risky = |spans: &[&Span]| {
@@ -363,7 +380,7 @@ pub(crate) fn risky_disclosure(f: &Frame, t: &Target) -> bool {
         danger(&text) || changes_state(&text)
     };
     local.sort_by(|a, b| a.rect.center().1.total_cmp(&b.rect.center().1));
-    let mut rows = local.as_mut_slice();
+    let mut rows = &mut *local;
     while let Some(first) = rows.first() {
         let top = first.rect.center().1;
         let count = rows.partition_point(|s| s.rect.center().1 <= top + 8.);
@@ -371,14 +388,14 @@ pub(crate) fn risky_disclosure(f: &Frame, t: &Target) -> bool {
         line.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
         rows = rest;
     }
-    if risky(&local) {
+    if risky(local) {
         return true;
     }
     local.sort_by_key(|s| {
         let (cx, cy) = s.rect.center();
         ((cx - x).abs() * 0.7 + (cy - y).abs()) as u32
     });
-    risky(&local)
+    risky(local)
 }
 
 fn changes_state(context: &str) -> bool {

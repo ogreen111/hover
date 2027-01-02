@@ -3475,6 +3475,7 @@ impl Run<'_> {
             let prefer_topic = (route.verb == Verb::Discover
                 || (across && route.verb == Verb::Find && route.via.is_empty()))
                 && f.targets.iter().any(targeted);
+            let named = wanted.filter(|_| !replan && !prefer_topic);
             // Nearby spans can rule out a disclosure, never prove one. Keep an
             // unsafe topic candidate selected so More cannot replace it.
             let mut candidates = f.targets.iter().filter(|t| {
@@ -3482,7 +3483,7 @@ impl Run<'_> {
                     return targeted(t);
                 }
                 let n = name(t);
-                match wanted.filter(|_| !replan) {
+                match named {
                     Some(w) => *w == n,
                     None => matches!(
                         n.as_str(),
@@ -3517,9 +3518,8 @@ impl Run<'_> {
             ensure!(!prior_labels.contains(&label), "The previous click did not reveal this button. Check the window before continuing.");
             ensure!(
                 candidates.next().is_none()
-                    && (!prefer_topic
-                        || (!topic.is_some_and(guard::calendar_topic)
-                            && !guard::risky_disclosure(&f, t)))
+                    && (!prefer_topic || !topic.is_some_and(guard::calendar_topic))
+                    && (named.is_some() || !guard::risky_disclosure(&f, t))
                     && !used.contains(&label)
                     && !t.editable
                     && visible(&f, t)
