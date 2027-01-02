@@ -1726,6 +1726,7 @@ fn match_hint(
 
 pub(in crate::engine) const STALE_ROUTE: &str = "That route is no longer available. Start a new route.";
 
+const UNSAFE_STEP: &str = "The next navigation button is ambiguous, repeated or unsafe.";
 const NO_STEP: &str = "No clear next step. Specify a visible navigation button using “via”.";
 
 #[derive(Debug, PartialEq)]
@@ -1810,13 +1811,14 @@ const CHANGING: &str = "The window is still changing or loading. No further clic
 
 enum Stall {
     Missing(String),
+    Blocked(String),
     Loading,
 }
 
 impl Stall {
     fn find_identity(&self) -> Result<&str> {
         match self {
-            Self::Missing(identity) => Ok(identity),
+            Self::Missing(identity) | Self::Blocked(identity) => Ok(identity),
             Self::Loading => bail!(SKIP_ONLY),
         }
     }
@@ -2042,9 +2044,17 @@ impl Run<'_> {
             let win = window.clone();
             tokio::task::spawn_blocking(move || dev.check_dialog(&win)).await??;
             ensure!(saved.current(self), STALE_ROUTE);
-            let Some((label, identity)) = &target else { break };
+            let identity = match (&target, &saved.stall) {
+                (Some((_, identity)), _) => *identity,
+                (None, Stall::Blocked(identity)) => identity.as_str(),
+                _ => break,
+            };
             let f = self.agent_observation(false, Some((window.pid, window.id))).await?;
-            ensure!(f.window == *window && recovery_identity(&f)? == *identity, STALE_ROUTE);
+            ensure!(
+                f.window == *window && recovery_identity(&f)? == identity,
+                STALE_ROUTE
+            );
+            let Some((label, _)) = &target else { continue };
             let mut matches = f.targets.iter().filter(|t| name(t) == *label);
             let t = matches.next().context("The new target is not visible. No click sent.")?;
             ensure!(matches.next().is_none() && visible(&f,t) && !t.protected
@@ -2066,7 +2076,17 @@ impl Run<'_> {
             self.skipped_app = Some(saved.app);
         }
         let mut result = if saved.remaining.is_empty() {
-            recovered_result(&saved.progress, total)
+            let mut receipt = recovered_result(&saved.progress, total);
+            if matches!(saved.stall, Stall::Blocked(_)) {
+                receipt["originalLocated"] = json!(false);
+                if let Some(rect) = found {
+                    receipt["answer"] = json!(format!(
+                        "Located the replacement control in {} at {}. The original destination was not located. No click sent.",
+                        saved.app, explicit::position(window.bounds, rect)
+                    ));
+                }
+            }
+            receipt
         } else {
             self.resume_source = Some(window.clone());
             let handoff = Handoff::Next {
@@ -2650,7 +2670,11 @@ impl Run<'_> {
                         "appsCompleted":i,"appsTotal":total,"failedApp":app,"hops":hops,"answer":answer}));
                 }
                 Outcome::Stalled(window, stall) => {
-                    let failure = if matches!(stall, Stall::Loading) { CHANGING } else { NO_STEP };
+                    let failure = match stall {
+                        Stall::Loading => CHANGING,
+                        Stall::Missing(_) => NO_STEP,
+                        Stall::Blocked(_) => UNSAFE_STEP,
+                    };
                     let app = current_app.context("Missing application.")?;
                     let e = self.engine;
                     let sequence = self.start_sequence.wrapping_add(2 * hops as u64);
@@ -2661,6 +2685,7 @@ impl Run<'_> {
                         .collect::<Vec<_>>().join(", ");
                     let answer = match stall {
                         Stall::Loading => format!("Located {i} of {total} destinations in {locations}. Safari is still loading. No click sent there. Within 45 seconds type “Skip Safari”."),
+                        Stall::Blocked(_) => format!("Located {i} of {total} destinations in {locations}. I blocked a navigation step in {app}. No click sent there. Within 45 seconds type “Skip {app}” or name a different visible control, for example “Look for History instead”."),
                         Stall::Missing(_) => format!("Located {i} of {total} destinations in {locations}. I couldn’t find the target in {app}. No click sent there. Within 45 seconds type “Skip {app}” or name another control, for example “Look for History instead”."),
                     };
                     let result = json!({"verified":false,"located":false,"appsCompleted":i,
@@ -3519,14 +3544,13 @@ impl Run<'_> {
             ensure!(
                 candidates.next().is_none()
                     && (!prefer_topic || !topic.is_some_and(guard::calendar_topic))
-                    && (named.is_some() || !guard::risky_disclosure(&f, t))
                     && !used.contains(&label)
                     && !t.editable
                     && visible(&f, t)
                     && matches!(t.role.as_str(), "AXButton" | "button")
                     && !guard::danger(&t.label)
                     && !guard::danger(&t.context),
-                "The next navigation button is ambiguous, repeated or unsafe."
+                UNSAFE_STEP
             );
             let step = Step::new(format!("Click {}", t.label));
             let pick = agent::window_pick(&t.id);
@@ -3535,6 +3559,14 @@ impl Run<'_> {
                 matches!(action.gesture, Gesture::Click) && action.target == *t,
                 "Navigation target changed."
             );
+            if named.is_none() && guard::risky_disclosure(&f, t) {
+                if can_offer && self.progress.is_some_and(|(done, total)| done + 1 == total) {
+                    if let Ok(identity) = recovery_identity(&f) {
+                        return Ok(Outcome::Stalled(f.window, Stall::Blocked(identity)));
+                    }
+                }
+                bail!(UNSAFE_STEP);
+            }
             self.step = prior + used.len() + 1;
             let detail = if replan {
                 "Review a route change to reveal the missing control"
