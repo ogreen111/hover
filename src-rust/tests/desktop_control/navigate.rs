@@ -8688,3 +8688,100 @@ async fn phase268_discovery_review_can_end_with_a_read_only_find() {
         }
     }
 }
+
+#[tokio::test]
+async fn phase270_plain_find_stops_before_competing_disclosures() {
+    for (goal, labels, target) in [
+        (
+            "Find Atlas ledger in this window",
+            ["Show Atlas", "More"],
+            "Atlas ledger",
+        ),
+        (
+            "Find Atlas ledger in this window",
+            ["More", "Show Atlas"],
+            "Atlas ledger",
+        ),
+        (
+            "Find Review queue in this window",
+            ["Expand Review", "More options"],
+            "Review queue",
+        ),
+    ] {
+        let d = ControlledDriver::new("macos", view(&labels));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        let result = tokio::select! {
+            r = rt.run("find".into(), goal.into(), Origin::Local) => r,
+            _ = pending_review(&rt) => panic!("unexpected disclosure review"),
+        };
+        let reason = result.unwrap_err().to_string();
+        assert!(
+            reason.contains("Multiple possible buttons")
+                && reason.contains("via")
+                && reason.contains("manually"),
+            "{reason}"
+        );
+        assert!(!reason.contains(target) && !labels.iter().any(|label| reason.contains(label)));
+        assert!(rt.card().is_none());
+        *d.steady_frame.lock().unwrap() = view(&[labels[0], labels[1], target]);
+        let location = format!("Where is {target} in this window?");
+        let result = rt
+            .run("locate".into(), location, Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(result["located"], true);
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn phase270_find_respects_explicit_paths_and_visibility() {
+    const FIND: &str = "Find Atlas ledger in this window";
+    for case in [
+        "Show Atlas",
+        "More",
+        "hidden topic",
+        "hidden generic",
+        "unsafe generic",
+        "visible",
+        "unrelated",
+        "overlap",
+    ] {
+        let mut f = view(&["Show Atlas", "More"]);
+        match case {
+            "hidden topic" => f.targets[0].rect.x = -100.,
+            "hidden generic" => f.targets[1].rect.x = -100.,
+            "unsafe generic" => f.targets[1].context = "Delete account".into(),
+            "visible" => f = view(&["Show Atlas", "More", "Atlas ledger"]),
+            "unrelated" => f = view(&["Show Review", "More"]),
+            "overlap" => f = view(&["Show sidebar"]),
+            _ => {}
+        }
+        let d = ControlledDriver::new("macos", f);
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+            assert_eq!(
+                a.target.label,
+                match case {
+                    "Show Atlas" => "Show Atlas",
+                    "overlap" => "Show sidebar",
+                    _ => "More",
+                }
+            );
+            *f = view(&["Atlas ledger", "Sidebar settings"]);
+        }));
+        let goal = match case {
+            "Show Atlas" | "More" => format!("{FIND} via {case}"),
+            "overlap" => "Find Sidebar settings in this window".into(),
+            _ => FIND.into(),
+        };
+        let result = navigate(d.clone(), &goal, true).await;
+        if matches!(case, "hidden generic" | "unsafe generic") {
+            assert!(result.is_err() && d.actions().is_empty());
+        } else {
+            assert_eq!(result.unwrap()["located"], true, "{case}");
+            assert_eq!(d.actions().len(), usize::from(case != "visible"), "{case}");
+        }
+    }
+}

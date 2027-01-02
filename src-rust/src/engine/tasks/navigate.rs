@@ -3567,6 +3567,17 @@ impl Run<'_> {
                 }
                 bail!(UNSAFE_STEP);
             }
+            if route.verb == Verb::Find
+                && !across
+                && route.app.is_none()
+                && !route.adaptive
+                && route.via.is_empty()
+                && f.targets
+                    .iter()
+                    .any(|other| other.id != t.id && targeted(other) && visible(&f, other))
+            {
+                bail!("Multiple possible buttons. Add “via” followed by one button name after “in this window”, or reveal the control manually and try again.");
+            }
             self.step = prior + used.len() + 1;
             let detail = if replan {
                 "Review a route change to reveal the missing control"
