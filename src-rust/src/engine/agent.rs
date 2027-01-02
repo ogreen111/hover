@@ -275,17 +275,48 @@ impl Destination {
 pub(super) fn transfer_source(goal: &str) -> Option<(&'static str, Destination)> {
     let lower = crate::utterance::tail(goal).to_ascii_lowercase();
     let command = lower.strip_prefix("please ").unwrap_or(&lower);
-    let rest = command
-        .strip_prefix("copy the selected text from ")
-        .or_else(|| command.strip_prefix("copy selected text from "))?;
-    Some(match rest {
-        "notes to a new textedit document" => ("Notes", Destination::TextEdit),
-        "preview to a new textedit document" => ("Preview", Destination::TextEdit),
-        "preview to a new apple note" | "preview to a new note" => ("Preview", Destination::Note),
-        "textedit to a new apple note" | "textedit to a new note" => ("TextEdit", Destination::Note),
-        "textedit to a new reminder" => ("TextEdit", Destination::Reminder),
-        "notes to a new reminder" => ("Notes", Destination::Reminder),
-        "preview to a new reminder" => ("Preview", Destination::Reminder),
+    let object = command.strip_prefix("copy ")?;
+    let object = object
+        .strip_prefix("the ")
+        .or_else(|| object.strip_prefix("my "))
+        .unwrap_or(object);
+    let rest = object
+        .strip_prefix("selected text ")
+        .or_else(|| object.strip_prefix("selection "))?;
+    let Some(route) = rest.strip_prefix("from ") else {
+        // Require an explicit source only for our supported new destinations.
+        let target = rest
+            .strip_prefix("to a new ")
+            .or_else(|| rest.strip_prefix("into a new "))?;
+        return matches!(
+            target,
+            "textedit document" | "apple note" | "note" | "reminder"
+        )
+        .then_some(("", Destination::Unsupported));
+    };
+    // Keep the original selected-text commands strict. New aliases must leave
+    // transfers to unrelated destinations available to saved workflows.
+    let legacy = command.starts_with("copy selected text from ")
+        || command.starts_with("copy the selected text from ");
+    if !legacy {
+        let mut words = route.split(|c: char| !c.is_alphanumeric());
+        if !words.any(|w| matches!(w, "to" | "into"))
+            || !words.any(|w| matches!(w, "textedit" | "note" | "notes" | "reminder" | "reminders"))
+        {
+            return None;
+        }
+    }
+    let pair = route
+        .split_once(" to a new ")
+        .or_else(|| route.split_once(" into a new "));
+    Some(match pair {
+        Some(("notes", "textedit document")) => ("Notes", Destination::TextEdit),
+        Some(("preview", "textedit document")) => ("Preview", Destination::TextEdit),
+        Some(("preview", "apple note" | "note")) => ("Preview", Destination::Note),
+        Some(("textedit", "apple note" | "note")) => ("TextEdit", Destination::Note),
+        Some(("textedit", "reminder")) => ("TextEdit", Destination::Reminder),
+        Some(("notes", "reminder")) => ("Notes", Destination::Reminder),
+        Some(("preview", "reminder")) => ("Preview", Destination::Reminder),
         _ => ("", Destination::Unsupported),
     })
 }

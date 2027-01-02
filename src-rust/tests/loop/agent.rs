@@ -97,6 +97,7 @@ struct Device {
     grok: bool,
     textedit: bool,
     typed: AtomicBool,
+    transfers: Mutex<Vec<(String, String, bool)>>,
     text_result: Option<&'static str>,
     pending_post_frames: AtomicUsize,
     leave_after_first: bool,
@@ -232,6 +233,12 @@ impl DesktopDriver for Device {
             assert_eq!(self.window.writes.load(SeqCst), 0);
         }
         if self.textedit {
+            if let Gesture::Type { text, submit } = &action.gesture {
+                self.transfers
+                    .lock()
+                    .unwrap()
+                    .push((w.app.clone(), text.clone(), *submit));
+            }
             self.typed.store(
                 matches!(&action.gesture,
                 Gesture::Type { text, submit: false } if text == "hello from Hover" || self.text_result == Some(text.as_str())),
@@ -1310,6 +1317,7 @@ impl DesktopDriver for Device {
     }
 }
 struct Script {
+    understood: AtomicUsize,
     pause_turn: AtomicUsize,
     resume: tokio::sync::Notify,
     histories: Mutex<Vec<Vec<String>>>,
@@ -1327,6 +1335,7 @@ struct Script {
 #[async_trait]
 impl Brain for Script {
     async fn understand(&self, _: &Session<'_>, goal: &str, _: &PlanningContext) -> Option<Understood> {
+        self.understood.fetch_add(1, SeqCst);
         if matches!(goal, "Dismiss the sample popup" | "Discuss the sample popup") {
             self.resume.notify_one();
             std::future::pending::<()>().await;
@@ -1474,6 +1483,7 @@ impl Scenario {
         let dir = tempfile::tempdir().unwrap();
         let d = Arc::new(d);
         let plan = Arc::new(Script {
+            understood: Default::default(),
             pause_turn: Default::default(),
             resume: Default::default(),
             histories: Default::default(),
@@ -6579,6 +6589,205 @@ async fn phase31_transfer_restricts_origin_mode_and_selection() {
             assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
         }
         assert!(lab.d.items.lock().unwrap().is_empty());
+        assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase230_natural_copy_uses_only_the_reviewed_transfer() {
+    for (source, target, kind) in [
+        ("Preview", "TextEdit document", "textedit"),
+        ("Notes", "TextEdit document", "textedit"),
+        ("Preview", "note", "note"),
+        ("TextEdit", "Apple note", "note"),
+        ("Notes", "reminder", "reminder"),
+        ("Preview", "reminder", "reminder"),
+        ("TextEdit", "reminder", "reminder"),
+    ] {
+        let goal = format!("Copy my selection from {source} into a new {target}");
+        let lab = Scenario::new(
+            Device {
+                mac_launch: true,
+                textedit: true,
+                text_result: Some("Indigo tiles, batch 47."),
+                selection: Some("Indigo tiles, batch 47."),
+                selection_app: Some(source),
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        assert_eq!(
+            preview::preview(&goal, Default::default()).route,
+            format!("transfer.{kind}")
+        );
+        let task = lab.start(&goal, Origin::Local);
+        let card = lab.review().await;
+        assert!(card.details.contains("Indigo tiles, batch 47."));
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 2);
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        assert_eq!(lab.clicks(), 0);
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result["verified"], true);
+        assert!(!result.to_string().contains("Indigo tiles, batch 47."));
+        assert_eq!(lab.plan.understood.load(SeqCst), 0);
+        assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+        if kind == "textedit" {
+            assert_eq!(lab.d.selection_reads.load(SeqCst), 2);
+            assert_eq!((lab.launches(), lab.clicks()), (1, 1));
+            assert_eq!(
+                *lab.d.transfers.lock().unwrap(),
+                [("TextEdit".into(), "Indigo tiles, batch 47.".into(), false)]
+            );
+            assert!(lab.d.items.lock().unwrap().is_empty());
+        } else {
+            let item = if kind == "note" { "Note" } else { "Reminder" };
+            assert_eq!(lab.d.selection_reads.load(SeqCst), 4);
+            assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+            assert_eq!(
+                *lab.d.items.lock().unwrap(),
+                [format!(r#"{item}("Indigo tiles, batch 47.")"#)]
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase230_unrelated_copy_keeps_planner_and_saved_workflow() {
+    use reflexdesk::workflow::{Workflow, WorkflowStep};
+    for goal in [
+        "Copy my selection to the clipboard",
+        "Copy selected text into Word",
+        "Copy the selection to Slack",
+        "Copy my selection into a new Word document",
+        "Copy selection to a new notebook",
+        "Copy my selection from Word into Slack",
+        "Copy the selection from Slack to the clipboard",
+        "Copy selection from Safari to Word",
+        "Copy my selected text from Safari into a new Word document",
+        "Copy my selection from Preview into Word",
+        "Copy my selection from Slack",
+        "Copy the selection from Safari and paste it in Word",
+        "Copy selection from Word onto the clipboard",
+    ] {
+        assert_eq!(
+            preview::preview(goal, Default::default()).route,
+            "lane.model",
+            "{goal}"
+        );
+        let lab = Scenario::steps(TestWindow::default(), vec![]);
+        lab.rt
+            .store
+            .save_workflow(&Workflow {
+                name: "Selection helper".into(),
+                request: goal.into(),
+                steps: vec![WorkflowStep::new("click", "Choose Copy", "Check the menu")],
+                follow_up: vec![],
+            })
+            .unwrap();
+        assert!(
+            lab.run(goal)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Unexpected planner turn"),
+            "{goal}"
+        );
+        assert_eq!(
+            lab.plan.prior.lock().unwrap()[0]
+                .1
+                .saved_workflow
+                .as_ref()
+                .unwrap()
+                .name,
+            "Selection helper"
+        );
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase230_unsupported_copy_never_falls_back() {
+    for goal in [
+        "Copy my selection from Preview into a new TextEdit document and save it",
+        "Copy the selection from Notes to a new reminder and send it",
+        "Copy selection from Preview or Notes into a new TextEdit document",
+        "Copy my selected text from Notes into a new reminder or a new note",
+        "Copy my selection from Preview to the current TextEdit document",
+        "Copy my selection from Safari into a new note",
+        "Copy my selection into a new TextEdit document",
+        "Copy selection to a new reminder",
+        "Copy selected text into a new Apple note",
+        "Copy the selection to a new note",
+        "Copy my selection from Notes to a new note",
+        "Copy selected text from Word into Slack",
+        "Copy selected text from Slack",
+        "Copy the selected text from Safari and paste it in Word",
+        "Copy the selected text from Safari to a new Word document",
+        "Copy the selection from Notes into an existing reminder",
+        "Copy my selection from Preview into a new TextEdit document and send to Slack",
+    ] {
+        let lab = launch_edit(Device::default());
+        assert_eq!(
+            preview::preview(goal, Default::default()).route,
+            "transfer.unsupported",
+            "{goal}"
+        );
+        assert!(lab.run(goal).await.is_err());
+        assert_eq!(lab.plan.understood.load(SeqCst), 0);
+        assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 0);
+        assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+        assert!(lab.d.items.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase230_copy_still_checks_the_selection_and_review() {
+    for (goal, change, sensitive) in [
+        (
+            "Copy the selection from Preview to a new TextEdit document",
+            true,
+            false,
+        ),
+        (
+            "Copy my selected text from Preview into a new TextEdit document",
+            false,
+            true,
+        ),
+        (
+            "Please copy selected text from Preview into a new TextEdit document.",
+            false,
+            false,
+        ),
+    ] {
+        let lab = launch_edit(Device {
+            selection: Some(if sensitive {
+                "password is 123"
+            } else {
+                "hello from Hover"
+            }),
+            selection_app: Some("Preview"),
+            change_selection: change,
+            ..Default::default()
+        });
+        let task = lab.start(goal, Origin::Local);
+        let decline = !change && !sensitive;
+        if decline {
+            let card = lab.review().await;
+            lab.rt.respond(&card.nonce, false).unwrap();
+        }
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(lab.d.selection_reads.load(SeqCst), 2);
+        assert_eq!((lab.launches(), lab.clicks()), (usize::from(decline), 0));
+        assert!(lab.d.items.lock().unwrap().is_empty());
+        assert_eq!(lab.plan.understood.load(SeqCst), 0);
         assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
     }
 }
