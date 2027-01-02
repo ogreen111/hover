@@ -324,7 +324,8 @@ pub(super) fn transfer_source(goal: &str) -> Option<(&'static str, Destination)>
 fn untitled_document(frame: &Frame) -> Option<&Target> {
     static UNTITLED: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^Untitled(?: [0-9]+)?$").unwrap());
-    if !frame.blank_textedit
+    if !complete_scan(frame)
+        || !frame.blank_textedit
         || !UNTITLED.is_match(&frame.window.title)
         || !frame.field_digest.is_empty()
         || !frame.field_values.is_empty()
@@ -339,17 +340,19 @@ fn untitled_document(frame: &Frame) -> Option<&Target> {
 fn textedit_new_document_button(frame: &Frame) -> Option<&Target> {
     if frame.window.app != "TextEdit"
         || !frame.source.starts_with("Accessibility")
-        || frame.source.contains("(partial)")
+        || !complete_scan(frame)
         || frame.restricted
         || textedit_area(frame).is_some()
     {
         return None;
     }
-    let mut matches = frame.targets.iter().filter(|t| {
-        t.is_button_or_link() && !t.protected && t.label.trim().eq_ignore_ascii_case("New Document")
-    });
+    let mut matches = frame
+        .targets
+        .iter()
+        .filter(|t| t.label.trim().eq_ignore_ascii_case("New Document"));
     let btn = matches.next()?;
-    matches.next().is_none().then_some(btn)
+    (matches.next().is_none() && btn.role == "AXButton" && !btn.editable && !btn.protected)
+        .then_some(btn)
 }
 
 // Limit local binding to short literal words. Leave destinations, conditions,
@@ -3581,11 +3584,23 @@ impl Run<'_> {
                 direct_gesture,
                 |latest| {
                     ensure!(latest.window.app == f.window.app, "{APP_CHANGED}");
-                    if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some()
+                    if matches!(action.gesture, Gesture::Click)
+                        && textedit_new_document_button(f) == Some(&action.target)
                     {
                         ensure!(
-                            textedit_area(latest).is_some()
-                                && (transfer.is_none() || untitled_document(latest).is_some()),
+                            textedit_new_document_button(latest) == Some(&action.target),
+                            "Could no longer verify the New Document button. No click sent."
+                        );
+                    }
+                    if matches!(action.gesture, Gesture::Type { .. }) && textedit_area(f).is_some()
+                    {
+                        let area = if transfer.is_some() || untitled_document(f).is_some() {
+                            untitled_document(latest)
+                        } else {
+                            textedit_area(latest)
+                        };
+                        ensure!(
+                            area.is_some(),
                             "I could no longer verify the TextEdit document. No text sent."
                         );
                     }
@@ -4135,7 +4150,8 @@ impl Run<'_> {
             if (cut_off && !opened)
                 || identity == original
                 || expected.as_ref().is_some_and(|digest| {
-                    &after.field_digest != digest
+                    !complete_scan(&after)
+                        || &after.field_digest != digest
                         || textedit_area(&after).is_none_or(|area| area.rect != action.target.rect)
                 })
             {

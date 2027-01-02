@@ -51,6 +51,7 @@ struct Device {
 
     selection: Option<&'static str>,
     selection_reads: AtomicUsize,
+    cold_panel: Mutex<Option<&'static str>>,
     selection_app: Option<&'static str>,
     changed_after_review: bool,
     change_selection: bool,
@@ -478,6 +479,13 @@ impl DesktopDriver for Device {
     }
 
     fn observe_click_feedback(&self, pin: &WindowInfo, read: FeedbackRead) -> Result<Frame> {
+        if self.cold_panel.lock().unwrap().is_some() {
+            let f = self.observe(false)?;
+            if f.window.id != pin.id {
+                return Err(FeedbackError::WindowTransition(f.window).into());
+            }
+            return Ok(f);
+        }
         if self.feedback_script.is_empty() {
             return self.observe_confirmed(false, (pin.pid, pin.id));
         }
@@ -742,6 +750,73 @@ impl DesktopDriver for Device {
             if self.typed.load(SeqCst) {
                 if let Some(value) = self.text_result {
                     f.field_values.push(value.into());
+                }
+            }
+        }
+        if let Some(case) = *self.cold_panel.lock().unwrap() {
+            f.source = "Accessibility".into();
+            if self.window.writes.load(SeqCst) == 0 {
+                f.window.title = "Open".into();
+                f.blank_textedit = false;
+                f.targets = vec![Target {
+                    role: "AXButton".into(),
+                    label: "New Document".into(),
+                    rect: Rect {
+                        x: 50.,
+                        y: 100.,
+                        w: 125.,
+                        h: 32.,
+                    },
+                    ..Default::default()
+                }];
+                match case {
+                    "duplicate" | "initial mixed" => {
+                        let mut other = f.targets[0].clone();
+                        if case == "initial mixed" {
+                            other.role = "AXLink".into();
+                        }
+                        other.rect.x += 225.;
+                        f.targets.push(other);
+                    }
+                    "link" | "initial link" => f.targets[0].role = "AXLink".into(),
+                    "role" => f.targets[0].role = "AXMenuItem".into(),
+                    "missing" => f.targets.clear(),
+                    "initial protected" => f.targets[0].protected = true,
+                    "initial editable" => f.targets[0].editable = true,
+                    "partial" | "initial partial" => f.source.push_str(" (partial)"),
+                    "capped" | "initial capped" => f.controls_capped = true,
+                    "native cap" => {
+                        f.controls_capped = true;
+                        f.source.push_str(" (partial) (many controls)");
+                    }
+                    "app" => f.window.app = "Notes".into(),
+                    "moved" => f.targets[0].rect.x += 150.,
+                    _ => (),
+                }
+            } else if self.typed.load(SeqCst) {
+                match case {
+                    "mismatch" => f.field_values = vec!["hello from hover".into()],
+                    "read partial" => f.source.push_str(" (partial)"),
+                    "read capped" => f.controls_capped = true,
+                    "read non-AX" => f.source = "Vision".into(),
+                    _ => (),
+                }
+            } else {
+                match case {
+                    "doc occupied" | "after occupied" => {
+                        f.blank_textedit = false;
+                        f.field_values = vec!["existing draft".into()];
+                    }
+                    "doc capped" | "after capped" => f.controls_capped = true,
+                    "doc native" => {
+                        f.controls_capped = true;
+                        f.source.push_str(" (partial) (many controls)");
+                    }
+                    "doc unknown" => f.blank_textedit = false,
+                    "doc app" | "after app" => f.window.app = "Notes".into(),
+                    "doc window" => f.window.id += 1,
+                    "doc moved" => f.targets[0].rect.x += 20.,
+                    _ => (),
                 }
             }
         }
@@ -1226,7 +1301,7 @@ impl DesktopDriver for Device {
         !self.existing_editor
     }
     fn displays(&self, _: bool) -> Result<Vec<Display>> {
-        if !self.feedback_script.is_empty() {
+        if self.cold_panel.lock().unwrap().is_some() || !self.feedback_script.is_empty() {
             return Ok(vec![Display {
                 windows: [6, 8].map(|id| WindowInfo { id, pid: 17, ..Default::default() }).to_vec(),
                 ..Default::default()
@@ -13026,4 +13101,133 @@ async fn phase234_edit_cannot_replace_first_click() {
         "{error}"
     );
     assert_eq!((lab.launches(), lab.clicks()), (0, 0));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn phase237_cold_textedit_rechecks_panel_document_and_readback() {
+    for source in ["Preview", "Notes", "quoted"] {
+        for case in [
+            "stable",
+            "partial",
+            "native cap",
+            "capped",
+            "duplicate",
+            "link",
+            "role",
+            "missing",
+            "app",
+            "moved",
+            "stop panel",
+            "initial link",
+            "initial mixed",
+            "initial protected",
+            "initial editable",
+            "initial partial",
+            "initial capped",
+            "after occupied",
+            "after app",
+            "after capped",
+            "doc occupied",
+            "doc unknown",
+            "doc capped",
+            "doc native",
+            "doc app",
+            "doc window",
+            "doc moved",
+            "doc stop",
+            "mismatch",
+            "read capped",
+            "read partial",
+            "read non-AX",
+        ] {
+            let quoted = source == "quoted";
+            let lab = launch_edit(Device {
+                window: TestWindow {
+                    opens_window: true,
+                    ..Default::default()
+                },
+                cold_panel: Mutex::new(Some(if case.starts_with("initial") {
+                    case
+                } else {
+                    "stable"
+                })),
+                selection: (!quoted).then_some("hello from Hover"),
+                selection_app: (!quoted).then_some(source),
+                ..Default::default()
+            });
+            *lab.rt.mode.lock().unwrap() = Mode::Drive;
+            let goal = if quoted {
+                OPEN_TEXTEDIT.to_string()
+            } else {
+                format!("Copy my selected text from {source} into a new TextEdit document.")
+            };
+            let mut task = lab.start(&goal, Origin::Local);
+            let mut cards = Vec::new();
+            let mut previous = None;
+            let result = tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    tokio::select! {
+                        result = &mut task => break result.unwrap(),
+                        _ = sleep(Duration::from_millis(5)) => {}
+                    }
+                    if let Some(card) = lab.rt.card() {
+                        let panel = lab.clicks() == 0;
+                        assert!(cards.len() < 2);
+                        assert_ne!(
+                            previous.replace(card.nonce.clone()),
+                            Some(card.nonce.clone())
+                        );
+                        cards.push(card.label);
+                        if !panel || !case.starts_with("doc ") {
+                            *lab.d.cold_panel.lock().unwrap() = Some(case);
+                        }
+                        if (panel && case == "stop panel") || (!panel && case == "doc stop") {
+                            lab.rt.stop();
+                            assert!(lab.rt.respond(&card.nonce, true).is_err());
+                        } else {
+                            lab.rt.respond(&card.nonce, true).unwrap();
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let wrote = matches!(case, "stable" | "mismatch") || case.starts_with("read ");
+            let reviewed_doc = wrote || case.starts_with("doc ");
+            let clicked = reviewed_doc || case.starts_with("after ");
+            let expected_cards = if reviewed_doc {
+                2
+            } else {
+                usize::from(!case.starts_with("initial"))
+            };
+            assert_eq!(
+                cards,
+                ["New Document", "Type in Text field"][..expected_cards],
+                "{source} {case}"
+            );
+            let dispatched = [
+                ("TextEdit".to_string(), "New Document".to_string()),
+                ("TextEdit".to_string(), "Text field".to_string()),
+            ];
+            assert_eq!(
+                *lab.d.window.dispatches.lock().unwrap(),
+                dispatched[..usize::from(clicked) + usize::from(wrote)],
+                "{source} {case}"
+            );
+            assert_eq!(
+                *lab.d.transfers.lock().unwrap(),
+                [("TextEdit".into(), "hello from Hover".into(), false)][..usize::from(wrote)],
+                "{source} {case}"
+            );
+            if case == "stable" {
+                assert_eq!(result.unwrap()["verified"], true);
+            } else {
+                assert!(
+                    !result.is_ok_and(|v| v["verified"] == true),
+                    "{source} {case}"
+                );
+            }
+        }
+    }
 }
