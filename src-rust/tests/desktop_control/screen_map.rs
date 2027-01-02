@@ -8403,3 +8403,155 @@ async fn window_monitor_phase202_focus_withholds_multi_area_stale_and_sensitive(
 async fn window_monitor_phase202_stop_during_focus_keeps_the_original_ticket() {
     location_question("stop updating", true).await;
 }
+
+#[tokio::test]
+async fn window_monitor_phase231_pending_restore_counts_down_without_an_offer() {
+    for case in ["expiry", "recovery", "localized", "stop", "revoked"] {
+        let mut frame = scene("Fixture", &[("AXButton", "PrivateDraft", 0., 0.)]);
+        frame.targets[0].rect.h = 80.;
+        let d = marker_driver(frame);
+        queue_button_change(&d);
+        let brain = ScriptedBrain::new(vec![]);
+        let start = std::time::Instant::now();
+        let (rt, events, _dir) =
+            runtime_with_observer(d.clone(), brain.clone(), Mode::Drive, true, move |v| {
+                if v["visual"] == true {
+                    eprintln!(
+                        "{case} {:?} remaining={} pending={} offered={} region={}",
+                        start.elapsed(),
+                        v["remainingSeconds"],
+                        v["restorePending"],
+                        v["areaRevision"].is_string(),
+                        v["visualRegion"]
+                    );
+                }
+            });
+        watch_voice_settings(&rt);
+        rt.prefs.write().unwrap().pixels = true;
+        let settings = reflexdesk::model::signature(rt.preferences());
+        let mut cut = 0;
+        let mut interrupted = None;
+        let steer = async {
+            let initial = monitor_offer(&events, "").await;
+            let rev = initial["areaRevision"].as_str().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, v)| v["focusable"] == true)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            rt.watch_focus_latest("watch", rev, &settings, 1)
+                .await
+                .unwrap();
+            let focused = monitor_offer(&events, rev).await;
+            let old = focused["areaRevision"].as_str().unwrap();
+            assert_eq!(focused["canRestoreWindow"], true);
+            cut = events.lock().unwrap().len();
+            rt.watch_restore_window("watch", old, &settings).unwrap();
+            *d.visual_samples.lock().unwrap() = (0..160)
+                .map(|i| {
+                    let mut sample = vec![0; 96 * 96 * 3];
+                    if i % 2 == 1 {
+                        let end = if case == "localized" {
+                            48 * 3
+                        } else {
+                            sample.len()
+                        };
+                        sample[..end].fill(200);
+                    }
+                    sample
+                })
+                .collect();
+            if case != "localized" {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while d.visual_samples.lock().unwrap().len() > 154 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(rt.steer_visual_area("watch", old, "center").is_err());
+                assert!(rt.watch_restore_window("watch", old, &settings).is_err());
+                assert!(rt
+                    .local_voice_watch("watch", old, &settings, "What are you watching?")
+                    .is_err());
+                assert!(!events.lock().unwrap()[cut..]
+                    .iter()
+                    .any(|(_, v)| v["areaRevision"].is_string()));
+            }
+            if matches!(case, "stop" | "revoked") {
+                interrupted = Some(events.lock().unwrap().len());
+            }
+            match case {
+                "expiry" => (),
+                "revoked" => d.capture_revoked.store(true, SeqCst),
+                "stop" => rt.stop(),
+                _ => {
+                    if case == "recovery" {
+                        for sample in d.visual_samples.lock().unwrap().iter_mut() {
+                            sample.fill(0);
+                        }
+                    }
+                    let whole = monitor_offer(&events, old).await;
+                    assert!(whole["visualRegion"].is_null());
+                    assert!(whole["restorePending"].is_null());
+                    assert_eq!(whole["recentChanges"], "No verified changes yet.");
+                    rt.stop();
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(
+            rt.run("watch".into(), VISUAL_WATCH.into(), Origin::Local),
+            steer
+        );
+        if case == "expiry" {
+            assert!(start.elapsed().as_secs() >= 60);
+            let reply = result.unwrap();
+            assert_eq!(reply["verified"], false);
+            assert_eq!(reply["executed"], false);
+            assert!(reply["changes"].is_null());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_marker_privacy(&d, &brain, &events);
+        let trace = events.lock().unwrap();
+        if let Some(index) = interrupted {
+            assert!(!trace[index..].iter().any(|(_, v)| v["visual"] == true));
+        }
+        let mut ticks = vec![];
+        for (_, v) in trace[cut..].iter().filter(|(_, v)| v["visual"] == true) {
+            if v["areaRevision"].is_string() {
+                assert!(matches!(case, "recovery" | "localized"));
+                break;
+            }
+            assert_eq!(v["restorePending"], true);
+            for field in [
+                "visualRegion",
+                "overview",
+                "lastChange",
+                "recentChanges",
+                "canRestoreWindow",
+                "focusable",
+                "canLocateChange",
+            ] {
+                assert!(v[field].is_null());
+            }
+            ticks.push(v["remainingSeconds"].as_u64().unwrap());
+        }
+        assert!(
+            ticks.len() >= if case == "localized" { 1 } else { 2 },
+            "{case}: {ticks:?}"
+        );
+        assert!(ticks.windows(2).all(|w| w[0] > w[1]));
+        if case == "expiry" {
+            assert!(ticks.len() > 50);
+            assert_eq!(ticks.last(), Some(&1));
+        }
+    }
+}

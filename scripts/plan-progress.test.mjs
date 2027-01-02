@@ -2710,6 +2710,22 @@ test('phase205 whole-window return stays bound to the focused visual revision', 
   assert.equal(ui.calls.length, 1)
 })
 
+test('phase231 pending restore keeps the countdown without announcing a scope or enabling steering', t => {
+  const ui = areaComposer(t)
+  ui.updatePlan('plan_progress', { ...visual, visualRegion: 'top left', areaRevision: 'focused' })
+  for (const remainingSeconds of [58, 57, 56, 55]) {
+    ui.updatePlan('plan_progress', { ...event, status: 'watching', monitor: true, visual: true,
+      restorePending: true, remainingSeconds, detail: 'Waiting for a stable view.' })
+    assert.equal(ui.timer.textContent, `Updating watch area · ${remainingSeconds}s left`)
+    assert.equal(ui.plan.watchScope(), null)
+    assert.ok(ui.areas.every(button => button.disabled))
+    t.mock.timers.tick(1000)
+  }
+  ui.updatePlan('plan_progress', { ...visual, areaRevision: 'restored', remainingSeconds: 54 })
+  assert.match(ui.plan.watchScope(), /whole window/)
+  assert.ok(ui.areas.some(button => !button.disabled))
+})
+
 test('phase205 ordinary requests and control drafts outside a monitor keep their route', async t => {
   const ui = areaComposer(t)
   ui.plan.finish('a')

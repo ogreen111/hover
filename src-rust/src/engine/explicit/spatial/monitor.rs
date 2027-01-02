@@ -328,6 +328,7 @@ impl Run<'_> {
                         ensure!(original_whole && !region.is_empty() && restore.is_some(),
                             "No focused area to restore.");
                         region = "";
+                        last_tick = None;
                     }
                     MonitorChange::Area(area) => {
                         restore = None;
@@ -746,6 +747,23 @@ impl Run<'_> {
                     last_tick = Some(remaining);
                     published = false;
                 }
+            }
+            // Keep the countdown alive without advertising a provisional scope or revision.
+            if region.is_empty() && restore.is_some() && tick {
+                visual_access()?;
+                ensure!(self.engine.lock.live(self.ticket), "Stopped");
+                if Instant::now() >= deadline {
+                    break;
+                }
+                self.engine.event(
+                    "plan_progress",
+                    json!({
+                        "req_id":self.id,"completed":1,"total":2,"status":"watching",
+                        "monitor":true,"visual":true,"restorePending":true,
+                        "remainingSeconds":remaining,"detail":"Waiting for a stable view."
+                    }),
+                );
+                last_tick = Some(remaining);
             }
             if visual {
                 let check = visual_access.clone();

@@ -55,6 +55,7 @@ export function planProgress(box, onExpiry) {
       return progress.layoutRegion ? `${title} · ${progress.layoutRegion}` : title
     }
     if (monitor()?.visual === true) {
+      if (progress.restorePending === true) return 'Updating watch area'
       return progress.visualRegion ? `Local visual watch · ${progress.visualRegion}` : 'Local visual watch'
     }
     if (monitor()?.following === true) return `Following · Window ${progress.windowNumber}`
@@ -125,6 +126,7 @@ export function planProgress(box, onExpiry) {
     if (guidePaused()) return 'Guide paused · timer still running'
     if (pendingRegion) return null
     const current = monitor()
+    if (current?.restorePending === true) return null
     if (current?.following === true) return `Following window ${current.windowNumber}`
     let kind, area
     if (current?.visual || current?.layout) {
