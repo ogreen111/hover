@@ -9160,3 +9160,85 @@ async fn phase278_spoken_actually_corrects_a_reused_label_once() {
         assert!(points.next().is_none());
     }
 }
+
+#[tokio::test]
+async fn phase283_spoken_stop_cancels_during_route_verification() {
+    use std::time::Duration;
+    for stop in ["Stop!!", " Stop?! ", "Stop watching", "STOP THE WATCH..."] {
+        let d = ControlledDriver::new("macos", view(&["Collections"]));
+        *d.front.lock().unwrap() = Some((50, 500));
+        *d.on_dispatch.lock().unwrap() = Some(Box::new(|_, f| *f = view(&["Meadow index"])));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        device_only_route(&rt);
+        let goal = "Navigate in this window to Orchard board via Collections";
+        let steer = async {
+            let card = pending_review(&rt).await;
+            rt.approve_and_pause(&card.nonce).unwrap();
+            loop {
+                let ready = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k == "route_ready")
+                    .cloned();
+                if let Some((_, p)) = ready {
+                    let rev = p["revision"].as_str().unwrap();
+                    let settings = p["settings"].as_str().unwrap();
+                    assert!(rt.claim_route_console(rev, false));
+                    assert!(rt.steer_route("path", "old", settings, stop, true).is_err());
+                    for invalid in [
+                        "Stop now",
+                        "Stop watching and Save",
+                        "Stop the watches",
+                        "Stop !",
+                        "Actually, Stop",
+                    ] {
+                        assert!(rt
+                            .steer_route("path", rev, settings, invalid, true)
+                            .is_err());
+                    }
+                    let queued = rt
+                        .steer_route("path", rev, settings, "Find Meadow index instead.", true)
+                        .unwrap();
+                    assert_eq!(queued["queued"], true);
+                    assert!(rt.steer_route("path", rev, settings, stop, false).is_err());
+                    let weak = Arc::downgrade(&rt);
+                    let mut reads = 0;
+                    *d.on_read.lock().unwrap() = Some(Box::new(move || {
+                        reads += 1;
+                        if reads == 2 {
+                            let result = weak
+                                .upgrade()
+                                .unwrap()
+                                .steer_route(
+                                    "path",
+                                    p["revision"].as_str().unwrap(),
+                                    p["settings"].as_str().unwrap(),
+                                    stop,
+                                    true,
+                                )
+                                .unwrap();
+                            assert!(result["answer"].as_str().unwrap().contains("Route stopped"));
+                        }
+                    }));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            r = rt.run("path".into(), goal.into(), Origin::Local) => assert_eq!(r.unwrap_err().to_string(), "Stopped"),
+            _ = steer => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("stalled {stop}"),
+        }
+        assert_eq!(d.actions().len(), 1);
+        assert_eq!(brain.call_count(), 0);
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v["phase"] == "point"));
+    }
+}

@@ -1430,8 +1430,13 @@ impl Runtime {
         );
         ensure!(goal.len() <= 128 && !goal.contains(char::is_control), "Use a short control name.");
         let command = goal.trim().to_ascii_lowercase();
+        let spoken_stop = spoken
+            && matches!(
+                command.trim_end_matches(['.', '?', '!']),
+                "stop" | "stop watching" | "stop the watch"
+            );
         let command = command.strip_suffix(['.', '?', '!']).unwrap_or(&command);
-        if command == "stop" {
+        if spoken_stop || command == "stop" {
             ensure!(self.lock.belongs(offer.ticket), "Route stopped.");
             self.lock.finish(offer.ticket);
             return Ok(json!({"answer":"Route stopped. The approved click was already sent."}));
