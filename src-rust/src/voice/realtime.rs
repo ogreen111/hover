@@ -10,6 +10,8 @@ const WORKFLOW_SAVED: &str = "Workflow saved.";
 // How long a tool call may wait for the caller's transcript.
 const TRANSCRIPT_WAIT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u8 = 3;
+const MANUAL_ACTION: &str =
+    "That request came during a manual step. Ask again after resuming or cancelling.";
 const UNBOUND_ACTION: &str = "Hover couldn’t match this action to your request after an interruption. End this call, start a new voice call, and ask again.";
 
 // The spoken clip did not arrive. The model already holds the tool result, so
@@ -419,6 +421,8 @@ struct Captions {
     dispatched: bool,
     stopped_response: bool,
     rejected_choice: bool,
+    // A local resume can retire the card before ASR or the provider replies.
+    manual_utterance: Option<String>,
     interruption: Option<Value>,
     response_id: Option<String>,
     retired: std::collections::HashSet<String>,
@@ -601,12 +605,16 @@ impl Captions {
             self.held_desktop_calls.extend(calls);
             return Ok(());
         }
+        let manual = self.manual_utterance.is_some()
+            && calls.iter().any(|call| call["name"] == "run_desktop_task");
         self.apply_spoken_image_ratio(&mut calls);
         owner.schedule_batch(
             rt.clone(),
             id,
             &calls,
-            self.stopped_response.then_some(CANCELLED_ACTION),
+            self.stopped_response
+                .then_some(CANCELLED_ACTION)
+                .or(manual.then_some(MANUAL_ACTION)),
             Some(&self.steering),
         )?;
         self.stopped_response |= calls
@@ -764,9 +772,20 @@ impl Captions {
         };
         match kind {
             "input_audio_buffer.speech_started" => {
+                // Only a distinct utterance can release the refusal. A response
+                // boundary (including a follow-up tool) is not new speech.
+                if rt.manual_navigation_pending() {
+                    self.manual_utterance = Some(item.to_owned());
+                } else if (1..=180).contains(&item.len())
+                    && self.manual_utterance.as_deref() != Some(item)
+                {
+                    self.manual_utterance = None;
+                }
                 // Repeated starts must flush speculative tools without binding
                 // an old utterance to a newly opened review.
-                if self.transcribing.as_deref() != Some(item) {
+                if self.manual_utterance.is_some() {
+                    self.steering = Steering::None;
+                } else if self.transcribing.as_deref() != Some(item) {
                     self.steering = owner.steering(rt, id);
                 }
                 // A normal completed turn is safe for legacy ID-less tools. Once
@@ -805,6 +824,10 @@ impl Captions {
                 // the first answer. Reserve the speaker's place in the log.
                 caption("user", "…", false);
                 if !item.is_empty() && item.len() <= 180 {
+                    if rt.manual_navigation_pending() {
+                        self.manual_utterance = Some(item.to_owned());
+                        self.steering = Steering::None;
+                    }
                     self.transcribing = Some(item.to_owned());
                     self.workflow_input = owner
                         .workflow_for_turn(id)
@@ -843,12 +866,18 @@ impl Captions {
                     }
                     if !failed && self.voice_change.is_none() && self.interruption.is_none() {
                         if let Some(task) = TranscribedTask::recognized(text) {
-                            self.local_task = Some(owner.start_transcribed_task(
-                                rt.clone(),
-                                id,
-                                task,
-                                self.workflow_turn.clone(),
-                            )?);
+                            if self.manual_utterance.is_some()
+                                && matches!(task, TranscribedTask::BrowserLinks(_))
+                            {
+                                rt.event("notice", json!({"message":MANUAL_ACTION}));
+                            } else {
+                                self.local_task = Some(owner.start_transcribed_task(
+                                    rt.clone(),
+                                    id,
+                                    task,
+                                    self.workflow_turn.clone(),
+                                )?);
+                            }
                         }
                     }
                     if let Some((_, request)) = self
@@ -1852,6 +1881,258 @@ mod tests {
         let reply = &batch["toolResponse"]["functionResponses"][0];
         assert_eq!(reply["id"], "find", "{reply}");
         reply["response"].clone()
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn phase244_manual_voice_turn_does_not_outlive_local_retarget() {
+        const ROUTE: &str = "Navigate in this window to Preferences via More";
+        const FIND: &str = "Find Help in this window";
+        fn speech(lab: &Lab, state: &mut Captions, id: &str, text: &str) {
+            for kind in [
+                "input_audio_buffer.speech_started",
+                "input_audio_buffer.speech_stopped",
+            ] {
+                lab.feed(state, json!({"type":kind,"item_id":id})).unwrap();
+            }
+            lab.feed(
+                state,
+                json!({"type":"conversation.item.input_audio_transcription.completed",
+                "item_id":id,"transcript":text}),
+            )
+            .unwrap();
+        }
+        fn created(lab: &Lab, state: &mut Captions, id: &str) {
+            lab.feed(
+                state,
+                json!({"type":"response.created","response":{"id":id}}),
+            )
+            .unwrap();
+        }
+        fn tool(id: &str, goal: &str) -> Value {
+            json!({"type":"function_call","status":"completed","call_id":id,"name":"run_desktop_task",
+                "arguments":json!({"goal":goal}).to_string()})
+        }
+        fn item(lab: &Lab, state: &mut Captions, source: &str, call: Value) {
+            lab.feed(
+                state,
+                json!({"type":"response.output_item.done","response_id":source,"item":call}),
+            )
+            .unwrap();
+        }
+        fn done(lab: &Lab, state: &mut Captions, source: &str, calls: Vec<Value>) {
+            lab.feed(state, json!({"type":"response.done","response":{"id":source,"status":"completed","output":calls}})).unwrap();
+        }
+        async fn reply(lab: &mut Lab, id: &str) -> Value {
+            let batch = timeout(Duration::from_secs(4), lab.replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let responses = batch["toolResponse"]["functionResponses"]
+                .as_array()
+                .unwrap();
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0]["id"], id);
+            responses[0]["response"].clone()
+        }
+        async fn review(rt: &Runtime) -> crate::model::Review {
+            loop {
+                if let Some(card) = rt.card() {
+                    return card;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        let mut failures = Vec::new();
+        for case in [
+            "stop",
+            "provider-stop",
+            "stop-only",
+            "repeat",
+            "held",
+            "timeout",
+            "links",
+            "fresh",
+            "retired",
+            "retry",
+            "first",
+            "item",
+            "done",
+            "followup",
+            "replay",
+        ] {
+            let mut lab = navigation_targets([
+                ("More", "AXButton"),
+                ("Preview", "AXButton"),
+                ("Help", "AXButton"),
+            ]);
+            let mut state = Captions::default();
+            speech(&lab, &mut state, "initial", ROUTE);
+            created(&lab, &mut state, "r0");
+            done(&lab, &mut state, "r0", vec![tool("route", ROUTE)]);
+            let card = timeout(Duration::from_secs(4), review(&lab.rt))
+                .await
+                .unwrap();
+            assert_eq!(card.label, "More");
+            lab.rt.take_over_navigation(&card.nonce).unwrap();
+            let manual = lab.rt.card().unwrap();
+            if case == "stop" {
+                speech(&lab, &mut state, "halt", "Stop the desktop task");
+                assert!(state.interruption.as_ref().unwrap()["stopped"] == true);
+                assert_ne!(reply(&mut lab, "route").await["verified"], true);
+                assert!(lab.rt.resume_and_find(&manual.nonce, "Preview").is_err());
+                assert!(lab.rt.card().is_none());
+                assert!(no_input(lab.tabs.as_ref().unwrap(), case));
+                continue;
+            }
+            let delayed = matches!(case, "held" | "timeout" | "links");
+            if case == "stop-only" {
+                lab.feed(
+                    &mut state,
+                    json!({"type":"input_audio_buffer.speech_stopped","item_id":"manual"}),
+                )
+                .unwrap();
+            } else if delayed {
+                lab.feed(
+                    &mut state,
+                    json!({"type":"input_audio_buffer.speech_started","item_id":"manual"}),
+                )
+                .unwrap();
+            } else {
+                speech(&lab, &mut state, "manual", "Change the target to Help");
+            }
+            created(&lab, &mut state, "r1");
+            let early = tool("early", FIND);
+            if case == "provider-stop" {
+                done(
+                    &lab,
+                    &mut state,
+                    "r1",
+                    vec![tool("halt", "Stop the desktop task"), tool("sibling", FIND)],
+                );
+                let mut ids = Vec::new();
+                for _ in 0..2 {
+                    let batch = timeout(Duration::from_secs(4), lab.replies.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    for response in batch["toolResponse"]["functionResponses"]
+                        .as_array()
+                        .unwrap()
+                    {
+                        assert_ne!(response["response"]["verified"], true);
+                        ids.push(response["id"].as_str().unwrap().to_owned());
+                        if response["id"] == "sibling" {
+                            assert_eq!(response["response"]["error"], MANUAL_ACTION);
+                        }
+                        if response["id"] == "halt" {
+                            assert_eq!(response["response"]["stopped"], true);
+                        }
+                    }
+                }
+                ids.sort();
+                assert_eq!(ids, ["halt", "route", "sibling"]);
+                assert!(lab.rt.card().is_none() && no_input(lab.tabs.as_ref().unwrap(), case));
+                continue;
+            }
+            if delayed {
+                item(&lab, &mut state, "r1", tool("late", FIND));
+                assert!(lab.replies.try_recv().is_err());
+            } else if !matches!(case, "first" | "stop-only") {
+                item(&lab, &mut state, "r1", early.clone());
+                let ignored = reply(&mut lab, "early").await;
+                assert_eq!(ignored["error"], MANUAL_ACTION);
+            }
+            assert_eq!(lab.rt.card().unwrap().nonce, manual.nonce);
+            lab.rt.resume_and_find(&manual.nonce, "Preview").unwrap();
+            let result = reply(&mut lab, "route").await;
+            assert_eq!(result["verified"], true, "{result}");
+            assert_eq!(result["located"], true);
+            assert_eq!(result["redirected"], true);
+            assert_eq!(result["manualSteps"], 1);
+            assert_eq!(result["area"], "top right");
+            assert_eq!(result["hops"], 0);
+            assert!(lab.rt.card().is_none());
+
+            if case == "repeat" {
+                speech(&lab, &mut state, "manual", "Change the target to Help");
+                created(&lab, &mut state, "repeat");
+            }
+            let goal = match case {
+                "retry" => "Try again",
+                "replay" => ROUTE,
+                _ => FIND,
+            };
+            let late = tool("late", goal);
+            match case {
+                "fresh" | "retired" | "followup" => {
+                    done(&lab, &mut state, "r1", vec![early]);
+                    if case != "followup" {
+                        speech(&lab, &mut state, "fresh", FIND);
+                    }
+                    created(&lab, &mut state, "r2");
+                    let source = if case == "retired" { "r1" } else { "r2" };
+                    done(&lab, &mut state, source, vec![late]);
+                }
+                "repeat" => done(&lab, &mut state, "repeat", vec![late]),
+                "stop-only" => {
+                    lab.feed(
+                        &mut state,
+                        json!({"type":"conversation.item.input_audio_transcription.completed",
+                        "item_id":"manual","transcript":FIND}),
+                    )
+                    .unwrap();
+                    done(&lab, &mut state, "r1", vec![late]);
+                }
+                "timeout" => state.release_held(&lab.owner, &lab.rt, &lab.id).unwrap(),
+                "held" | "links" => {
+                    let text = if case == "links" {
+                        "Open every link on this page in a new tab."
+                    } else {
+                        FIND
+                    };
+                    lab.feed(
+                        &mut state,
+                        json!({"type":"conversation.item.input_audio_transcription.completed",
+                        "item_id":"manual","transcript":text}),
+                    )
+                    .unwrap();
+                    assert!(state.local_task.is_none(), "late ASR started a local task");
+                }
+                "first" => done(&lab, &mut state, "r1", vec![late]),
+                "done" => done(&lab, &mut state, "r1", vec![early, late]),
+                _ => {
+                    item(&lab, &mut state, "r1", late.clone());
+                    done(&lab, &mut state, "r1", vec![early, late]);
+                }
+            }
+            let rt = lab.rt.clone();
+            let mut reviewed = false;
+            let response = tokio::select! {
+                result = reply(&mut lab, "late") => result,
+                card = review(&rt) => {
+                    println!("{case} review={}", card.label);
+                    reviewed = true;
+                    rt.respond(&card.nonce, false).unwrap();
+                    reply(&mut lab, "late").await
+                }
+            };
+            println!("{case} reviewed={reviewed} reply={response}");
+            assert!(no_input(lab.tabs.as_ref().unwrap(), case));
+            assert!(lab.rt.card().is_none() && lab.replies.try_recv().is_err());
+            if case == "fresh" {
+                assert_eq!(response["area"], "middle left");
+                assert!(!reviewed && response["verified"] == true && response["located"] == true);
+            } else if reviewed || response["verified"] == true || response["located"] == true {
+                failures.push(case);
+            } else if case == "retired" {
+                assert_eq!(response["error"], CANCELLED_ACTION);
+            } else {
+                assert_eq!(response["error"], MANUAL_ACTION);
+            }
+        }
+        assert!(failures.is_empty(), "late tools ran: {failures:?}");
     }
 
     #[cfg(feature = "desktop")]
