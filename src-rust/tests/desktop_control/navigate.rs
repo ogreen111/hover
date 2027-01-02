@@ -8693,17 +8693,17 @@ async fn phase268_discovery_review_can_end_with_a_read_only_find() {
 async fn phase270_plain_find_stops_before_competing_disclosures() {
     for (goal, labels, target) in [
         (
-            "Find Atlas ledger in this window",
+            "Find Atlas ledger in the top left in this window",
             ["Show Atlas", "More"],
             "Atlas ledger",
         ),
         (
-            "Find Atlas ledger in this window",
+            "Find Atlas ledger in the top left in this window",
             ["More", "Show Atlas"],
             "Atlas ledger",
         ),
         (
-            "Find Review queue in this window",
+            "Where is Review queue in this window?",
             ["Expand Review", "More options"],
             "Review queue",
         ),
@@ -8783,5 +8783,130 @@ async fn phase270_find_respects_explicit_paths_and_visibility() {
             assert_eq!(result.unwrap()["located"], true, "{case}");
             assert_eq!(d.actions().len(), usize::from(case != "visible"), "{case}");
         }
+    }
+}
+
+#[tokio::test]
+async fn phase272_ambiguous_find_only_offers_manual_location() {
+    for case in [
+        "resume",
+        "catalog",
+        "hidden",
+        "unchanged",
+        "hidden redirect",
+        "changed",
+        "cancel",
+        "prefs",
+        "expire",
+    ] {
+        let labels = if case == "catalog" {
+            ["More", "Show Atlas", "Catalog"]
+        } else {
+            ["Show Atlas", "More", "Catalog"]
+        };
+        let d = ControlledDriver::new("macos", view(&labels));
+        *d.front.lock().unwrap() = Some((50, 500));
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+        if case == "resume" {
+            device_only_route(&rt);
+        }
+        let run = rt.run(
+            "find".into(),
+            "Find Atlas ledger in this window".into(),
+            Origin::Local,
+        );
+        tokio::pin!(run);
+        let card = tokio::select! {
+            r = &mut run => panic!("missing manual card: {r:?}"),
+            c = pending_review(&rt) => c,
+        };
+        let payload = rt.card_payload().unwrap();
+        assert_eq!(payload["manual"], true);
+        assert_eq!(card.rect, Rect::default());
+        assert!(card.details.is_empty());
+        for key in ["steerable", "takeover", "pauseRoute", "windows"] {
+            assert!(payload.get(key).is_none());
+        }
+        for word in ["more", "atlas", "catalog", "fixture", "workspace", "click"] {
+            assert!(!payload.to_string().to_lowercase().contains(word));
+        }
+        let nonce = &card.nonce;
+        assert!(rt.respond(nonce, true).is_err());
+        assert!(rt.approve_and_pause(nonce).is_err());
+        assert!(rt.take_over_navigation(nonce).is_err());
+        assert!(rt.redirect_navigation(nonce, "Catalog").is_err());
+        assert!(rt.resume_and_find(nonce, "Delete").is_err());
+        assert!(rt.resume_navigation("stale").is_err());
+        *d.front.lock().unwrap() = Some((50, 501));
+        assert!(rt.resume_navigation(nonce).is_err());
+        assert!(rt.resume_and_find(nonce, "Catalog").is_err());
+        assert_eq!(rt.card_payload().unwrap(), payload);
+        *d.front.lock().unwrap() = Some((50, 500));
+        match case {
+            "expire" => {
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(46)).await;
+            }
+            "cancel" => rt.respond(nonce, false).unwrap(),
+            "unchanged" => rt.resume_navigation(nonce).unwrap(),
+            "hidden redirect" => rt.resume_and_find(nonce, "Atlas ledger").unwrap(),
+            "catalog" => rt.resume_and_find(nonce, "Catalog").unwrap(),
+            _ => {
+                let mut f = if case == "hidden" {
+                    view(&["Show sidebar"])
+                } else {
+                    view(&["Atlas ledger"])
+                };
+                if case == "changed" {
+                    f.window.id += 1;
+                }
+                if case == "prefs" {
+                    rt.prefs.write().unwrap().screen = false;
+                }
+                *d.steady_frame.lock().unwrap() = f;
+                rt.resume_navigation(nonce).unwrap();
+            }
+        }
+        let r = tokio::time::timeout(std::time::Duration::from_secs(3), &mut run)
+            .await
+            .unwrap();
+        if case == "expire" {
+            tokio::time::resume();
+            assert!(r
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("Manual step timed out"));
+        }
+        assert!(rt.card().is_none() && rt.resume_navigation(nonce).is_err());
+        if matches!(case, "resume" | "catalog") {
+            let v = r.unwrap();
+            assert_eq!(v["located"], true);
+            assert_eq!(v["hops"], 0);
+            assert_eq!(v["manualSteps"], 1);
+            assert_eq!(v["redirected"], case == "catalog");
+            let retry = rt
+                .run("retry".into(), "try again".into(), Origin::Local)
+                .await
+                .unwrap_err();
+            assert!(retry
+                .to_string()
+                .contains("sequence may have already sent input"));
+        } else {
+            assert!(r.is_err(), "{case}");
+        }
+        let log = events.lock().unwrap();
+        assert_eq!(log.iter().filter(|(k, _)| k == "review").count(), 1);
+        assert!(log
+            .iter()
+            .any(|(k, v)| k == "plan_progress" && v["status"] == "paused" && v["completed"] == 0));
+        assert_eq!(
+            log.iter()
+                .any(|(k, v)| k == "plan_progress" && v["status"] == "complete"),
+            case == "resume"
+        );
+        assert_eq!(brain.call_count(), 0);
+        assert!(d.actions().is_empty() && d.launches().is_empty());
     }
 }

@@ -589,6 +589,7 @@ struct Run<'a> {
     finish: Option<explicit::spatial::Condition>,
     typed_local: bool,
     typed_console: bool,
+    literal_find: bool,
     local_total: bool,
     local_route: Option<tasks::navigate::LocalRoute>,
     suppress_route_replay: bool,
@@ -3332,6 +3333,7 @@ impl Runtime {
             finish: None,
             typed_local: false,
             typed_console: false,
+            literal_find: false,
             local_total: false,
             local_route: None,
             suppress_route_replay: false,
@@ -4242,6 +4244,11 @@ impl Runtime {
             && direct.is_none()
             && selected_workflow.is_none()
             && origin != Origin::Mcp;
+        job.literal_find = !resolved_reply
+            && typed
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("find"));
         job.typed_console = console && !reviewed && typed == goal
             && resumed.is_none() && selected_workflow.is_none();
         if job.typed_console && !resolved_reply && job.mode == Mode::Drive
@@ -5515,7 +5522,19 @@ impl Run<'_> {
                 }
             }
         }
-        self.update_progress("paused", "Waiting for approval");
+        let manual = kind == ReviewKind::Manual;
+        if manual {
+            ensure!(
+                self.engine.lock.sequence() == self.start_sequence.wrapping_add(1),
+                "Navigation interrupted. Repeat the task."
+            );
+            self.engine
+                .takeovers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.update_progress("paused", "Your turn. Resume navigation when ready.");
+        } else {
+            self.update_progress("paused", "Waiting for approval");
+        }
         let now = Instant::now();
         let deadline = review_deadline(now, until)?;
         let (tx, rx) = oneshot::channel();
@@ -5547,7 +5566,22 @@ impl Run<'_> {
         self.engine.event("review", payload);
         let reply = tokio::time::timeout_at(deadline.into(), rx)
             .await
-            .context("Approval timed out")??;
+            .context(if manual {
+                "Manual step timed out"
+            } else {
+                "Approval timed out"
+            })??;
+        let resume = |until, reply| {
+            let target = match reply {
+                ReviewReply::ResumeNavigation => None,
+                ReviewReply::ResumeAndFind(target) => Some(target),
+                _ => bail!("Action cancelled"),
+            };
+            Err(tasks::navigate::ManualResume(tasks::navigate::ManualStep(until), target).into())
+        };
+        if manual {
+            return resume(deadline, reply);
+        }
         match reply {
             ReviewReply::Correct(_, correction) => return Err(correction.into()),
             ReviewReply::Cancel => bail!("Action cancelled"),
@@ -5556,16 +5590,7 @@ impl Run<'_> {
                 let reply = tokio::time::timeout_at(until.into(), manual)
                     .await
                     .context("Manual step timed out")??;
-                let target = match reply {
-                    ReviewReply::ResumeNavigation => None,
-                    ReviewReply::ResumeAndFind(target) => Some(target),
-                    _ => bail!("Action cancelled"),
-                };
-                return Err(tasks::navigate::ManualResume(
-                    tasks::navigate::ManualStep(until),
-                    target,
-                )
-                .into());
+                return resume(until, reply);
             }
             ReviewReply::ResumeNavigation | ReviewReply::ResumeAndFind(_) => {
                 bail!("No manual step is waiting.")

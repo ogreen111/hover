@@ -3089,6 +3089,15 @@ impl Run<'_> {
                 self.engine.prefs.read().unwrap().screen,
                 "Screen access disabled."
             );
+            // A direct manual card has no associated disclosure or approved button.
+            let manual_only = verifying.is_some() && used.is_empty();
+            if manual_only {
+                ensure!(
+                    self.engine.preferences() == *c.p
+                        && self.engine.lock.sequence() == self.start_sequence.wrapping_add(2),
+                    "Navigation interrupted. Repeat the task."
+                );
+            }
             let original_document = pin.document;
             let sequence = if verifying.is_some() {
                 during_verification(verifying, self.ready()).await??;
@@ -3392,6 +3401,10 @@ impl Run<'_> {
                         "Navigation interrupted. Repeat the task."
                     );
                 }
+                ensure!(
+                    !manual_only || self.engine.preferences() == *c.p,
+                    "Route settings changed."
+                );
                 let area = explicit::position(pin.window.bounds, target.rect);
                 self.log(
                     "point",
@@ -3401,7 +3414,7 @@ impl Run<'_> {
                     None,
                     Some(target.rect),
                 )?;
-                if !across && !self.suppress_route_replay {
+                if !across && (!self.suppress_route_replay || (manual_only && !redirected)) {
                     self.report(
                         used.len() + 1,
                         used.len() + 1,
@@ -3414,7 +3427,7 @@ impl Run<'_> {
                     redirected,
                     proof: (route.recheck && !redirected && checkable(&f)
                         && self.safe_finish_frame(&f).is_ok()).then(|| LegProof::new(&f, target)),
-                    steps: used.len(),
+                    steps: used.len() + usize::from(manual_only),
                     manual,
                     manual_note,
                     skipped_first: false,
@@ -3438,6 +3451,10 @@ impl Run<'_> {
                 "Destination not visible. Resumed routes never click.");
             ensure!(!self.pause_after_click,
                 "The new target is not visible after the approved click. No further clicks.");
+            ensure!(
+                !manual_only || redirected,
+                "The control is not visible here. No input was sent."
+            );
             ensure!(
                 !self.suppress_route_replay,
                 "The new target is not visible here. No further input was sent."
@@ -3576,7 +3593,55 @@ impl Run<'_> {
                     .iter()
                     .any(|other| other.id != t.id && targeted(other) && visible(&f, other))
             {
-                bail!("Multiple possible buttons. Add “via” followed by one button name after “in this window”, or reveal the control manually and try again.");
+                ensure!(
+                    self.typed_console
+                        && self.literal_find
+                        && self.origin == Origin::Local
+                        && self.mode == Mode::Drive
+                        && c.p.screen
+                        && self.engine.device.supports().platform == "macos"
+                        && self.resume_source.is_none()
+                        && route.role.is_none()
+                        && route.region.is_none()
+                        && route.follow_up.is_none()
+                        && !redirected
+                        && prior == 0
+                        && used.is_empty()
+                        && self.engine.lock.sequence() == self.start_sequence
+                        && self.engine.preferences() == *c.p,
+                    "Multiple possible buttons. Add “via” followed by one button name after “in this window”, or reveal the control manually and try again."
+                );
+                self.suppress_route_replay = true;
+                self.progress = Some((0, 1));
+                let card = Review {
+                    nonce: Uuid::new_v4().to_string(),
+                    req_id: self.id.clone(),
+                    label: "Your turn".into(),
+                    context: "This window only".into(),
+                    reason: "Multiple possible buttons. Reveal the control manually, then resume, or change the target. I’ll only look.".into(),
+                    details: String::new(),
+                    probability: 0.,
+                    rect: Rect::default(),
+                    expires: 0,
+                };
+                let window = Some((pin.window.pid, pin.window.id));
+                let Err(error) = self
+                    .review_card(card, window, ReviewKind::Manual, None, Vec::new())
+                    .await
+                else {
+                    bail!("Expected a manual step.");
+                };
+                let ManualResume(step, target) = error.downcast::<ManualResume>()?;
+                if let Some(target) = target {
+                    route = target.0;
+                    redirected = true;
+                }
+                verifying = Some(step);
+                manual = 1;
+                manual_before = manual_observation(&f);
+                prior_labels = f.targets.iter().map(name).collect();
+                self.update_progress("running", "Checking the visible control only");
+                continue;
             }
             self.step = prior + used.len() + 1;
             let detail = if replan {
