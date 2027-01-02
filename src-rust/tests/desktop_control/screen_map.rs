@@ -8630,3 +8630,142 @@ async fn phase292_show_me_requires_two_matching_native_controls() {
         }
     }
 }
+
+#[tokio::test]
+async fn phase296_point_again_uses_fresh_evidence_or_asks_for_a_name() {
+    for voice in [false, true] {
+        for case in [
+            "moved",
+            "duplicate",
+            "changed",
+            "stop",
+            "clear",
+            "cross",
+            "late",
+            "missing",
+            "page",
+            "intervening",
+            "second",
+            "window",
+            "failed",
+            "title",
+            "role",
+            "race",
+        ] {
+            let mut f = phase13_window();
+            f.targets = vec![button("", "Amber", 120., 254.)];
+            f.index().unwrap();
+            let driver = ControlledDriver::new("macos", f.clone());
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, events, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+            watch_voice_settings(&rt);
+            let run = |id: &'static str, goal: &'static str, spoken| {
+                let rt = &rt;
+                async move {
+                    if spoken {
+                        rt.run_local_voice(id.into(), goal.into()).await
+                    } else {
+                        rt.run(id.into(), goal.into(), Origin::Local).await
+                    }
+                }
+            };
+            if case == "late" {
+                let engine = rt.clone();
+                *driver.on_read.lock().unwrap() = Some(Box::new(move || engine.clear_chat()));
+            }
+            if case == "failed" {
+                driver.steady_frame.lock().unwrap().targets.clear();
+            }
+            let first = run("initial", "Show me the Amber button", voice).await;
+            if !matches!(case, "late" | "failed") {
+                assert_eq!(first.unwrap()["verified"], true);
+            }
+            let reads = Arc::new(AtomicUsize::new(0));
+            let n = reads.clone();
+            let weak = Arc::downgrade(&rt);
+            *driver.on_read.lock().unwrap() = Some(Box::new(move || {
+                if n.fetch_add(1, SeqCst) == 1 && case == "race" {
+                    weak.upgrade().unwrap().clear_chat();
+                }
+            }));
+            events.lock().unwrap().clear();
+            f.targets[0].rect.x = 380.;
+            let expected = f.targets[0].rect;
+            match case {
+                "duplicate" => f.targets.push(button("", "Amber", 120., 254.)),
+                "changed" => f.window.app = "Other".into(),
+                "missing" => f.targets.clear(),
+                "page" => f.page_digest = "different".into(),
+                "second" => {
+                    driver
+                        .observe_queue
+                        .lock()
+                        .unwrap()
+                        .push_back(Ok(f.clone()));
+                    f.window.title = "Different".into();
+                }
+                "window" => f.window.id += 1,
+                "title" => f.window.title = "New".into(),
+                "role" => f.targets[0].role = "AXLink".into(),
+                "intervening" => assert!(run("empty", "", voice).await.is_err()),
+                "stop" => rt.stop(),
+                "clear" => rt.clear_chat(),
+                _ => {}
+            }
+            *driver.steady_frame.lock().unwrap() = f;
+            let result = run("again", "WHERE IS IT NOW?", voice ^ (case == "cross")).await;
+            assert_eq!(brain.call_count(), 0, "{case} {voice} {result:?}");
+            let points: Vec<_> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, v)| k == "step" && v["phase"] == "point")
+                .map(|(_, v)| v["rect"].clone())
+                .collect();
+            if case == "moved" {
+                let reply = result.unwrap();
+                assert_eq!(reply["verified"], true);
+                assert_eq!(reply["route"], "desktop.task");
+                assert!(events.lock().unwrap().iter().any(|(kind, v)| {
+                    kind == "trace" && v["req_id"] == "again" && v["route"] == "desktop.task"
+                }));
+                assert_eq!(points, [serde_json::json!(expected)]);
+                assert_eq!(reads.load(SeqCst), 2);
+            } else {
+                assert!(points.is_empty() && result.is_err(), "{case}");
+                if matches!(
+                    case,
+                    "stop" | "clear" | "cross" | "late" | "intervening" | "failed"
+                ) {
+                    assert_eq!(reads.load(SeqCst), 0);
+                }
+            }
+            let before = reads.load(SeqCst);
+            let stale = run("stale", "Where is it?", voice).await.unwrap_err();
+            assert_eq!(stale.to_string(), "Please name the button or link again.");
+            assert_eq!(reads.load(SeqCst), before);
+            assert_eq!(brain.call_count(), 0);
+            assert!(driver.actions().is_empty() && driver.launches().is_empty());
+            assert_eq!(driver.pixel_reads.load(SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase296_without_a_recent_point_keeps_the_original_route() {
+    for voice in [false, true] {
+        let driver = ControlledDriver::new("macos", phase13_window());
+        let brain = ScriptedBrain::new(vec![]);
+        let (rt, _, _dir) = runtime_with(driver.clone(), brain.clone(), Mode::Drive, true);
+        watch_voice_settings(&rt);
+        let goal = "Where is it now?".to_owned();
+        let reply = if voice {
+            rt.run_local_voice("voice".into(), goal).await
+        } else {
+            rt.run("typed".into(), goal, Origin::Local).await
+        };
+        assert_eq!(reply.unwrap_err().to_string(), "Unexpected planner turn");
+        assert!(brain.call_count() > 0);
+        assert!(driver.actions().is_empty() && driver.launches().is_empty());
+    }
+}

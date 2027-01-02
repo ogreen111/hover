@@ -668,6 +668,71 @@ fn simple_guide(query: Query, label: Option<String>) -> Task {
     })
 }
 
+const NAME_CONTROL: &str = "Please name the button or link again.";
+
+pub(in crate::engine) fn again(text: &str) -> bool {
+    if text.contains(char::is_control) {
+        return false;
+    }
+    let q = text.trim().trim_end_matches(['?', '.', '!']);
+    q.eq_ignore_ascii_case("where is it") || q.eq_ignore_ascii_case("where is it now")
+}
+
+pub(in crate::engine) struct Point {
+    generation: u64,
+    voice: bool,
+    until: std::time::Instant,
+    pin: (u32, u64),
+    context: String,
+    label: String,
+}
+
+impl Point {
+    fn verified(
+        generation: u64,
+        voice: bool,
+        before: &Frame,
+        frame: &Frame,
+        label: &str,
+    ) -> Option<Box<Self>> {
+        let context = point_context(frame)?;
+        if point_context(before)? != context {
+            return None;
+        }
+        Some(Box::new(Self {
+            generation,
+            voice,
+            until: std::time::Instant::now() + Duration::from_secs(30),
+            pin: (frame.window.pid, frame.window.id),
+            context,
+            label: label.to_owned(),
+        }))
+    }
+
+    pub(in crate::engine) fn valid(&self, generation: u64, voice: bool) -> bool {
+        self.generation.wrapping_add(1) == generation
+            && self.voice == voice
+            && std::time::Instant::now() < self.until
+    }
+}
+
+fn point_context(f: &Frame) -> Option<String> {
+    (f.source == "Accessibility"
+        && !f.window.app.trim().is_empty()
+        && !f.window.title.trim().is_empty()
+        && verify_web_area(f).is_ok()
+        && f.document.is_none_or(|rect| rect.valid())
+        && !scene::Scene::read(f, "").dialog())
+    .then(|| crate::model::signature((&f.window, f.document, &f.page_digest, &f.x_page.url)))
+}
+
+pub(in crate::engine) fn repeat_task(point: Option<&Point>) -> Task {
+    match point {
+        Some(p) => simple_guide(Query::All, Some(p.label.clone())),
+        None => Task::Invalid(NAME_CONTROL),
+    }
+}
+
 // Keep this separate from scoped navigation and the OCR-capable point grammar.
 pub(in crate::engine) fn plain_show(text: &str) -> Option<Task> {
     let request = crate::utterance::core(text).to_ascii_lowercase();
@@ -1064,6 +1129,13 @@ impl Run<'_> {
             self.bind_confirmed_window();
         }
         let mut expected = self.confirmed_window.as_ref().map(|pin| (pin.pid, pin.id));
+        let repeat = self.point.take();
+        if let Some(point) = &repeat {
+            ensure!(
+                expected.is_none_or(|pin| pin == point.pin),
+                "{NAME_CONTROL}"
+            );
+        }
         if let Some(app) = guide.app {
             ensure!(
                 std::env::var_os("REFLEXDESK_TARGET_PID").is_none(),
@@ -1179,7 +1251,27 @@ impl Run<'_> {
                     "Enable Include window images for a text watch."
                 );
             }
-            let f = if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
+            let f = if let Some(point) = &repeat {
+                self.ready().await?;
+                let pin = point.pin;
+                let generation = self.engine.remaining_route.lock().unwrap().generation;
+                ensure!(
+                    point.valid(generation, self.chat.is_none())
+                        && self.engine.prefs.read().unwrap().screen
+                        && self.engine.device.supports().platform == "macos",
+                    "{NAME_CONTROL}"
+                );
+                // The Mac monitor checks the front pin under the scan lock, without OCR.
+                let frame = self
+                    .engine
+                    .observe_with(move |device| device.observe_monitor(pin))
+                    .await?;
+                ensure!(
+                    point_context(&frame).as_ref() == Some(&point.context),
+                    "{NAME_CONTROL}"
+                );
+                self.check_agent_frame(frame)?
+            } else if let Some(pin) = previous.as_ref().filter(|_| guide.visual) {
                 self.ready().await?;
                 let scan = self.point_scan(pin.window.clone()).await?;
                 self.check_agent_frame(scan)?
@@ -1541,6 +1633,24 @@ impl Run<'_> {
                             && before.window.bounds == f.window.bounds
                             && locate(before, label, &guide.region)? == Some(b)
                         {
+                            if let Some(point) = &repeat {
+                                let generation =
+                                    self.engine.remaining_route.lock().unwrap().generation;
+                                ensure!(
+                                    point.valid(generation, self.chat.is_none()),
+                                    "{NAME_CONTROL}"
+                                );
+                            } else if let Some(generation) = self.point_generation {
+                                if self.engine.device.supports().platform == "macos" {
+                                    self.point = Point::verified(
+                                        generation,
+                                        self.chat.is_none(),
+                                        before,
+                                        &f,
+                                        label,
+                                    );
+                                }
+                            }
                             let area = super::position(f.window.bounds, b.rect);
                             self.step = highlights + skipped + 1;
                             self.log(
@@ -1790,6 +1900,9 @@ impl Run<'_> {
                 .await;
                 continue;
             }
+            if repeat.is_some() && attempt == 1 {
+                anyhow::bail!("{NAME_CONTROL}");
+            }
             if attempt == 2 || (icons && attempt == 1) {
                 break;
             }
@@ -1826,6 +1939,34 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use crate::model::Rect;
+
+    #[test]
+    fn phase296_exact_reference_and_expiration() {
+        assert!(again("Where is it?"));
+        assert!(again("WHERE IS IT NOW."));
+        for q in [
+            "Please, where is it now?",
+            "Where is it now? Then click",
+            "Where is it now and open it",
+            "Where is it now?\n",
+            "Where is it in Notes?",
+        ] {
+            assert!(!again(q));
+        }
+        let mut point = Point {
+            generation: 4,
+            voice: false,
+            until: std::time::Instant::now() + Duration::from_secs(30),
+            pin: (1, 2),
+            context: String::new(),
+            label: "Amber button".into(),
+        };
+        assert!(point.valid(5, false));
+        assert!(!point.valid(6, false));
+        assert!(!point.valid(5, true));
+        point.until = std::time::Instant::now();
+        assert!(!point.valid(5, false));
+    }
 
     #[test]
     fn phase292_only_plain_control_requests_use_the_local_guide() {

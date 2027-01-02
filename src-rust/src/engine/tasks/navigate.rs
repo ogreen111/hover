@@ -1889,10 +1889,13 @@ pub(in crate::engine) fn resume_request(goal: &str) -> bool {
 pub(in crate::engine) struct RouteSlot {
     pub(in crate::engine) generation: u64,
     offer: Option<RemainingRoute>,
+    pub(in crate::engine) point: Option<Box<crate::engine::explicit::spatial::Point>>,
+    pub(in crate::engine) recent_point: bool,
 }
 
 impl RouteSlot {
     pub(in crate::engine) fn take(&mut self) -> (u64, Option<RemainingRoute>) {
+        self.point = None;
         self.generation = self.generation.wrapping_add(1);
         (self.generation, self.offer.take().filter(|r| Instant::now() < r.until))
     }
@@ -4450,6 +4453,8 @@ fn phase167_rechecks_append_to_the_existing_receipt() {
 fn phase190_expired_offer_and_reserved_resume_grammar() {
     let mut slot = RouteSlot {
         generation: 7,
+        point: None,
+        recent_point: false,
         offer: Some(RemainingRoute {
             until: Instant::now(), sequence: 5, settings: String::new(),
             app: "Notes", window: WindowInfo::default(), hops: LIMIT, legs: Vec::new(),

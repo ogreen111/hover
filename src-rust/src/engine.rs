@@ -583,6 +583,8 @@ struct Run<'a> {
     confirmed_window: Option<ConfirmedWindow>,
     /// Windows that existed just before the last input.
     known_windows: Vec<u64>,
+    point: Option<Box<explicit::spatial::Point>>,
+    point_generation: Option<u64>,
     prior_finish: Option<FinishReceipt>,
     finish_turn: FinishTurn,
     peer: Option<agent::Peer>,
@@ -3327,6 +3329,8 @@ impl Runtime {
             literal_shortcut: false,
             confirmed_window: None,
             known_windows: Vec::new(),
+            point: None,
+            point_generation: None,
             prior_finish: None,
             finish_turn: FinishTurn::default(),
             peer: None,
@@ -3485,7 +3489,19 @@ impl Runtime {
     ) -> Result<Value> {
         // Take before validation so rejected, unrelated and overlapping requests
         // cannot leave an earlier route available for a later turn.
-        let (generation, remaining) = self.remaining_route.lock().unwrap().take();
+        let local_point = origin == Origin::Local
+            && call_chat.is_none()
+            && matches!(entry, Entry::Standard | Entry::LocalVoice)
+            && direct.is_none();
+        let (generation, remaining, repeat, point) = {
+            let mut slot = self.remaining_route.lock().unwrap();
+            let repeat = local_point && slot.recent_point && explicit::spatial::again(&goal);
+            let point = slot.point.take();
+            // Keep only a non-identifying refusal marker after consumption or interruption.
+            slot.recent_point = point.is_some();
+            let (generation, remaining) = slot.take();
+            (generation, remaining, repeat, point)
+        };
         let widget = entry == Entry::Widget;
         let local_voice = matches!(entry, Entry::LocalVoice | Entry::ReviewedFinish(_));
         ensure!(
@@ -3885,16 +3901,23 @@ impl Runtime {
             });
         let resolved_reply = find_reply.is_some() || reply_task.is_some();
         let task = find_reply.or(reply_task).or_else(|| tasks::parse(typed));
-        let show = if task.is_none()
-            && origin == Origin::Local
-            && matches!(entry, Entry::Standard | Entry::LocalVoice)
-            && direct.is_none()
-        {
-            explicit::spatial::plain_show(typed)
+        let mut prior = None;
+        let show = if task.is_none() && local_point {
+            if repeat && explicit::spatial::again(typed) {
+                prior = point.filter(|p| p.valid(generation, local_voice));
+                Some(explicit::spatial::repeat_task(prior.as_deref()))
+            } else {
+                explicit::spatial::plain_show(typed)
+            }
         } else {
             None
         };
         let plain_show = show.is_some();
+        if plain_show {
+            let mut slot = self.remaining_route.lock().unwrap();
+            ensure!(slot.generation == generation, "Stopped");
+            slot.recent_point = true;
+        }
         let task = task.or(show);
         let filling_fields = matches!(&task, Some(tasks::Task::Fill(_)));
         let direct = if task.is_some() {
@@ -4209,6 +4232,8 @@ impl Runtime {
         {
             job.local_total = typed_total == Some(true);
         }
+        job.point = prior;
+        job.point_generation = plain_show.then_some(generation);
         job.typed_local = origin == Origin::Local
             && !local_voice
             && call_chat.is_none()
@@ -4564,6 +4589,12 @@ impl Runtime {
         if plain_show {
             if let Ok(reply) = &mut output {
                 reply["route"] = json!(seen.route);
+                if !repeat && reply["located"] == true && reply["verified"] == true {
+                    let mut slot = self.remaining_route.lock().unwrap();
+                    if slot.generation == generation && self.lock.live(ticket) {
+                        slot.point = job.point.take();
+                    }
+                }
             }
         }
         if origin != Origin::Mcp {
