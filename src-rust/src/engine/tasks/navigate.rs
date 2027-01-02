@@ -2774,9 +2774,9 @@ impl Run<'_> {
                     });
                 } else if !discover && replans > 0 {
                     answer.push_str(if replans == 1 {
-                        " I used one extra step."
+                        " I adjusted the route once."
                     } else {
-                        " I used two extra steps."
+                        " I adjusted the route twice."
                     });
                 }
             }
@@ -3485,6 +3485,7 @@ impl Run<'_> {
                         "more"
                             | "more options"
                             | "show sidebar"
+                            | "show navigation"
                             | "show more"
                             | "open menu"
                             | "show menu"
@@ -3529,7 +3530,7 @@ impl Run<'_> {
             );
             self.step = prior + used.len() + 1;
             let detail = if replan {
-                "Review an extra step to reveal the missing control"
+                "Review a route change to reveal the missing control"
             } else {
                 "Review the next navigation button"
             };

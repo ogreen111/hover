@@ -1001,6 +1001,10 @@ async fn phase47_retries_missing_name_then_discovers_after_path_ends() {
     assert_eq!(r["located"], true);
     assert_eq!(r["hops"], 4);
     assert_eq!(r["replans"], 2);
+    assert!(r["answer"]
+        .as_str()
+        .unwrap()
+        .contains("I adjusted the route twice."));
 }
 
 #[tokio::test]
@@ -7289,4 +7293,268 @@ async fn phase242_manual_find_retires_remaining_apps() -> Result<()> {
     assert!(d.actions().is_empty());
     assert_eq!(brain.call_count(), 0);
     Ok(())
+}
+
+#[tokio::test]
+async fn phase247_changed_cross_app_disclosures() {
+    for prefix in ["Navigate adaptively across apps", "Navigate across apps"] {
+        let adaptive = prefix.contains("adaptively");
+        let path = if adaptive {
+            " via Tools then Options"
+        } else {
+            ""
+        };
+
+        for case in [
+            "stable",
+            "arrival",
+            "visible",
+            "changed",
+            "delayed",
+            "ambiguous",
+            "disabled",
+            "dangerous",
+            "focus",
+            "cancel",
+            "unfamiliar",
+            "competing",
+            "unsafe context",
+            "near miss",
+            "deny navigation",
+            "lose focus",
+            "strict",
+            "named",
+            "quiet",
+        ] {
+            if adaptive && case == "strict" {
+                continue;
+            }
+            let path = if case == "strict" {
+                " via More then Options"
+            } else if case == "named" {
+                if adaptive {
+                    " via Tools then Show navigation"
+                } else {
+                    " via More then Show navigation"
+                }
+            } else {
+                path
+            };
+            let goal = format!("{prefix}: find Today in Calendar then find Zoom in Preview{path}");
+            let start = std::time::Instant::now();
+            let second = move |labels: &[&str]| {
+                let mut f = app_view("Preview", labels);
+                f.window = sample_window("Preview", "Fixture B", 60, 600);
+                for t in &mut f.targets {
+                    if t.label == "Zoom" {
+                        t.rect.x = if case == "arrival" { 60. } else { 980. };
+                        t.rect.y = 690.;
+                    }
+                }
+                f
+            };
+            let first = if adaptive { "Tools" } else { "More" };
+            let deny = matches!(case, "cancel" | "deny navigation");
+            let lose_focus = matches!(case, "focus" | "lose focus");
+            let next = if case == "near miss" {
+                "Show navigation settings"
+            } else if matches!(
+                case,
+                "unfamiliar"
+                    | "named"
+                    | "competing"
+                    | "unsafe context"
+                    | "deny navigation"
+                    | "lose focus"
+                    | "strict"
+            ) {
+                "Show navigation"
+            } else if case == "stable" {
+                if adaptive {
+                    "Options"
+                } else {
+                    "Show menu"
+                }
+            } else {
+                "Show sidebar"
+            };
+            let initial = if case == "arrival" {
+                second(&["Zoom", first])
+            } else {
+                second(&[first])
+            };
+            let d = ControlledDriver::new("macos", initial);
+            queue_visit(&d, app_view("Calendar", &["Today"]));
+            // Record what the driver actually serves, independently of the route receipt.
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let history = seen.clone();
+            let observer = Arc::downgrade(&d);
+            *d.on_read.lock().unwrap() = Some(Box::new(move || {
+                let d = observer.upgrade().unwrap();
+                let queued = d
+                    .observe_queue
+                    .lock()
+                    .unwrap()
+                    .front()
+                    .map(|r| r.as_ref().unwrap().clone());
+                let f = queued.unwrap_or_else(|| d.steady_frame.lock().unwrap().clone());
+                assert_eq!(d.launches().last(), Some(&f.window.app));
+                history
+                    .lock()
+                    .unwrap()
+                    .push((f.window.app, f.targets[0].label.clone()));
+            }));
+            let driver = Arc::downgrade(&d);
+            *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+                assert_eq!(a.gesture, Gesture::Click);
+                assert_eq!(f.window.app, "Preview");
+                assert_eq!(a.target, f.targets[0]);
+                *f = match a.target.label.as_str() {
+                    label if label == first => match case {
+                        "visible" => second(&["Zoom", next]),
+                        "ambiguous" | "competing" => second(&[next, "Open menu"]),
+                        // AXEnabled=false is omitted by the native target collector.
+                        "disabled" => second(&["Workspace"]),
+                        "dangerous" | "unsafe context" => {
+                            let mut dangerous = second(&[next]);
+                            dangerous.targets[0].context = "Delete account".into();
+                            dangerous
+                        }
+                        "delayed" | "quiet" => {
+                            let mut loading = second(if case == "quiet" {
+                                &["Workspace"]
+                            } else {
+                                &["Loading…", "Open menu"]
+                            });
+                            loading.targets[0].role = "AXStaticText".into();
+                            driver
+                                .upgrade()
+                                .unwrap()
+                                .observe_queue
+                                .lock()
+                                .unwrap()
+                                .extend([Ok(loading.clone()), Ok(loading)]);
+                            second(&[next])
+                        }
+                        _ => second(&[next]),
+                    },
+                    label if label == next => second(&["Zoom"]),
+                    _ => panic!("unexpected dispatch {case}"),
+                };
+            }));
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, events, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+            let mut reviews = vec![];
+            let result = tokio::select! {
+                r = rt.run("fixture".into(), goal.clone(), Origin::Local) => r,
+                _ = async {
+                    loop {
+                        if let Some(card) = rt.card() {
+                            assert_eq!(d.launches(), ["Calendar", "Preview"]);
+                            assert_eq!(d.actions().len(), reviews.len());
+                            assert_eq!(card.label, if reviews.is_empty() { first } else { next });
+                            reviews.push(card.label.clone());
+                            if reviews.len() == 2 && lose_focus {
+                                d.steady_frame.lock().unwrap().window.id += 1;
+                            }
+                            rt.respond(&card.nonce, !(reviews.len() == 2 && deny)).unwrap();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => unreachable!(),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => panic!("stalled {case}"),
+            };
+            let actions: Vec<_> = d.actions().into_iter().map(|a| a.target.label).collect();
+            assert_eq!(brain.call_count(), 0);
+            assert!(rt.card().is_none());
+            assert_eq!(d.launches(), ["Calendar", "Preview"]);
+            let complete = matches!(
+                case,
+                "stable"
+                    | "arrival"
+                    | "visible"
+                    | "changed"
+                    | "delayed"
+                    | "quiet"
+                    | "named"
+                    | "unfamiliar"
+            );
+            let clicks = match case {
+                "arrival" => 0,
+                "visible" => 1,
+                _ if complete => 2,
+                _ => 1,
+            };
+            let path = [first, next];
+            assert_eq!(actions, path[..clicks], "{goal} {case}");
+            assert_eq!(reviews, path[..clicks + usize::from(lose_focus || deny)]);
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[0], ("Calendar".into(), "Today".into()));
+            if matches!(case, "quiet" | "delayed") {
+                let pending = if case == "quiet" {
+                    "Workspace"
+                } else {
+                    "Loading…"
+                };
+                assert_eq!(seen.iter().filter(|(_, label)| label == pending).count(), 2);
+            }
+            let end = d.steady_frame.lock().unwrap();
+            assert_eq!(end.window.app, "Preview");
+            assert_eq!(end.targets.iter().any(|t| t.label == "Zoom"), complete);
+            assert_eq!(seen.last().unwrap().1 == "Zoom", complete);
+            let mut progress: Vec<_> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k == "plan_progress")
+                .map(|(_, v)| {
+                    assert_eq!(v["total"], 2);
+                    v["completed"].as_u64().unwrap()
+                })
+                .collect();
+            progress.dedup();
+            if complete {
+                assert_eq!(progress, [0, 1, 2]);
+                let r = result.unwrap();
+                assert_eq!(r["appsCompleted"], 2);
+                assert_eq!(r["hops"], actions.len());
+                let area = if case == "arrival" {
+                    "bottom left"
+                } else {
+                    "bottom right"
+                };
+                assert_eq!(r["areas"], serde_json::json!(["top left", area]));
+                assert_eq!(r["verified"], true);
+                assert_eq!(r["located"], true);
+                let adjusted =
+                    adaptive && matches!(case, "changed" | "delayed" | "quiet" | "unfamiliar");
+                if adaptive {
+                    assert_eq!(r["replans"], usize::from(adjusted));
+                }
+                let answer = r["answer"].as_str().unwrap();
+                assert_eq!(answer.contains("I adjusted the route once."), adjusted);
+                assert!(!answer.contains("extra step"));
+            } else {
+                assert_eq!(progress, [0, 1]);
+                let reason = result.unwrap_err().to_string();
+                if deny {
+                    assert_eq!(reason, "Stopped");
+                } else {
+                    assert!(reason.contains("Located 1 of 2 destinations"), "{reason}");
+                    let why = match case {
+                        "focus" | "lose focus" => "Focus changed",
+                        "ambiguous" | "dangerous" | "competing" | "unsafe context" => {
+                            "ambiguous, repeated or unsafe"
+                        }
+                        _ => "No clear next step",
+                    };
+                    assert!(reason.contains(why), "{reason}");
+                }
+            }
+            println!(
+                "{prefix} {case} {:?} {reviews:?} {actions:?} {progress:?}",
+                start.elapsed()
+            );
+        }
+    }
 }
