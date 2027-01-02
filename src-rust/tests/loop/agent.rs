@@ -89,6 +89,7 @@ struct Device {
     missing_reads: usize,
     saved_document: bool,
     existing_editor: bool,
+    selection_after_quit: std::sync::OnceLock<&'static str>,
     unknown_value: bool,
     switch_on_launch: bool,
     changed_focus: Option<LaunchInfo>,
@@ -1293,12 +1294,16 @@ impl DesktopDriver for Device {
         Ok(if changed {
             "different"
         } else {
-            self.selection.unwrap()
+            self.selection_after_quit
+                .get()
+                .copied()
+                .or(self.selection)
+                .unwrap()
         }
         .into())
     }
     fn textedit_stopped(&self) -> bool {
-        !self.existing_editor
+        !self.existing_editor || self.selection_after_quit.get().is_some()
     }
     fn displays(&self, _: bool) -> Result<Vec<Display>> {
         if self.cold_panel.lock().unwrap().is_some() || !self.feedback_script.is_empty() {
@@ -7455,6 +7460,193 @@ mod prepared_briefs {
     const DELIVER: &str = "Put that brief in TextEdit";
     const SEARCH: &str = "Prepare a research brief about electric vehicles";
     const RAIN: &str = "Rain eased across the valley.";
+
+    #[tokio::test]
+    async fn phase238_combine_retries_with_fresh_selection() {
+        let commands = [
+            ("Notes", "Combine that brief with selected text from Notes in TextEdit"),
+            ("Preview", "Combine that brief with selected text from Preview in TextEdit"),
+            ("Preview", "Combine the brief with my selection from Preview in a new TextEdit document"),
+            ("Notes", "Combine that brief with the selected text from Notes in TextEdit"),
+            ("Notes", "Could you combine the brief with my selected text from Notes in a new TextEdit document, please?"),
+            ("Preview", "Combine the brief with selected text from Preview in TextEdit"),
+        ];
+        for (source, goal) in commands {
+            let expected = if source == "Notes" {
+                "Notes: Fresh valley update | example.com: Rain eased across the valley."
+            } else {
+                "Preview: Fresh valley update | example.com: Rain eased across the valley."
+            };
+            for accept in [true, false] {
+                let lab = brief_device(
+                    Origin::Local,
+                    RAIN,
+                    Device {
+                        existing_editor: true,
+                        window: TestWindow {
+                            opens_window: true,
+                            ..Default::default()
+                        },
+                        cold_panel: Mutex::new(Some("stable")),
+                        selection: Some("Old valley update"),
+                        selection_app: Some(source),
+                        text_result: Some(expected),
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    lab.rt
+                        .run("prepare".into(), PREPARE.into(), Origin::Local)
+                        .await
+                        .unwrap()["prepared"],
+                    true
+                );
+                let busy = lab.rt.run("busy".into(), goal.into(), Origin::Local).await;
+                assert_eq!(
+                    (
+                        lab.launches(),
+                        lab.clicks(),
+                        lab.d.selection_reads.load(SeqCst)
+                    ),
+                    (0, 0, 0)
+                );
+                assert!(
+                    lab.rt.card().is_none()
+                        && lab.plan.routing.lock().unwrap().is_empty()
+                        && lab.screens().is_empty()
+                );
+                let busy = busy.unwrap_or_else(|err| panic!("{goal}: {err}"));
+                assert_eq!(busy["prepared"], true);
+                assert_eq!(busy["verified"], false);
+                lab.d
+                    .selection_after_quit
+                    .set("Fresh valley update")
+                    .unwrap();
+                let job = lab.start(goal, Origin::Local);
+                let panel = lab.review().await;
+                assert_eq!(panel.label, "New Document");
+                lab.rt.respond(&panel.nonce, true).unwrap();
+                let card = lab.review().await;
+                assert_ne!(card.nonce, panel.nonce);
+                assert!(
+                    card.details.contains(expected) && !card.details.contains("Old valley update")
+                );
+                assert_eq!(lab.clicks(), 1);
+                lab.rt.respond(&card.nonce, accept).unwrap();
+                let result = job.await.unwrap();
+                assert!(lab.rt.respond(&card.nonce, true).is_err());
+                if accept {
+                    assert_eq!(result.unwrap()["verified"], true);
+                } else {
+                    assert!(result.is_err());
+                }
+                assert!(lab
+                    .rt
+                    .run("again".into(), goal.into(), Origin::Local)
+                    .await
+                    .is_err());
+                assert_eq!(
+                    (
+                        lab.launches(),
+                        lab.clicks(),
+                        lab.d.selection_reads.load(SeqCst)
+                    ),
+                    (1, 1 + usize::from(accept), 2)
+                );
+                assert_eq!(
+                    *lab.d.transfers.lock().unwrap(),
+                    [("TextEdit".into(), expected.into(), false)][..usize::from(accept)]
+                );
+                assert!(!serde_json::to_string(&lab.rt.store.history().unwrap())
+                    .unwrap()
+                    .contains("valley update"));
+                assert!(lab.plan.routing.lock().unwrap().is_empty() && lab.screens().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phase238_combine_fails_closed() {
+        let combine = "Combine the brief with my selection from Preview in a new TextEdit document";
+        let cases = [
+            "missing",
+            "discard",
+            "cleared result",
+            "wrong app",
+            "mcp",
+            "voice",
+            "Combine the brief with my selection in TextEdit",
+            "Combine that brief with selected text from Preview or Notes in TextEdit",
+            "Combine the brief with my selection from Preview in a new TextEdit document and save it",
+            "Combine that brief with the selected text from Preview in TextEdit then email it",
+            "Combine that brief with selected text from Preview in TextEdit and send it",
+            "Combine the brief with my selection from Preview in the current TextEdit document",
+        ];
+        for case in cases {
+            let lab = brief_device(
+                Origin::Local,
+                RAIN,
+                Device {
+                    selection: Some("Fresh valley update"),
+                    selection_app: Some(if case == "wrong app" {
+                        "Notes"
+                    } else {
+                        "Preview"
+                    }),
+                    ..Default::default()
+                },
+            );
+            if case != "missing" {
+                lab.rt
+                    .run("prepare".into(), PREPARE.into(), Origin::Local)
+                    .await
+                    .unwrap();
+            }
+            match case {
+                "discard" => {
+                    lab.rt
+                        .run("discard".into(), "Discard that brief".into(), Origin::Local)
+                        .await
+                        .unwrap();
+                }
+                "cleared result" => {
+                    lab.rt.results.lock().unwrap().clear();
+                }
+                _ => (),
+            }
+            let goal = if case.starts_with("Combine") {
+                case
+            } else {
+                combine
+            };
+            let origin = match case {
+                "mcp" => Origin::Mcp,
+                "voice" => Origin::Voice,
+                _ => Origin::Local,
+            };
+            assert!(
+                lab.rt
+                    .run("combine".into(), goal.into(), origin)
+                    .await
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                (
+                    lab.launches(),
+                    lab.clicks(),
+                    lab.d.selection_reads.load(SeqCst)
+                ),
+                (0, 0, 0),
+                "{case}"
+            );
+            assert!(
+                lab.rt.card().is_none()
+                    && lab.plan.routing.lock().unwrap().is_empty()
+                    && lab.screens().is_empty()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn brief_delivery_pins_original_search_and_consumes_review_once() {

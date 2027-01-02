@@ -52,6 +52,14 @@ pub(super) fn parse(text: &str) -> Option<Goal<'_>> {
         Regex::new(r"(?i)^(?:prepare|create) a research brief (?:about|on) (.+)$").unwrap()
     });
 
+    static COMBINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^combine (?:that|the) brief with (?:selected text|the selected text|my selected text|my selection) ",
+            r"from (notes|preview) in (?:textedit|a new textedit document)$"
+        ))
+        .unwrap()
+    });
+
     let command = utterance::core(text);
     let lower = command.to_ascii_lowercase();
     PREFIX.find(&lower)?;
@@ -59,13 +67,17 @@ pub(super) fn parse(text: &str) -> Option<Goal<'_>> {
         return Some(Goal::Invalid);
     }
 
+    if let Some(caps) = COMBINE.captures(&lower) {
+        return Some(Goal::Combine(if &caps[1] == "notes" {
+            "Notes"
+        } else {
+            "Preview"
+        }));
+    }
+
     Some(match lower.as_str() {
         "prepare a brief from the latest research" => Goal::Latest,
         "put that brief in textedit" | "continue the brief in textedit" => Goal::Deliver,
-        "combine that brief with selected text from notes in textedit" => Goal::Combine("Notes"),
-        "combine that brief with selected text from preview in textedit" => {
-            Goal::Combine("Preview")
-        }
         "discard that brief" => Goal::Discard,
         _ => SEARCH
             .captures(command)
@@ -79,6 +91,45 @@ pub(super) fn parse(text: &str) -> Option<Goal<'_>> {
 #[cfg(test)]
 mod tests {
     use super::{parse, Goal::*};
+
+    #[test]
+    fn phase238_combine_routes_only_explicit_selections() {
+        use crate::engine::preview::preview;
+        for brief in ["that", "the"] {
+            for selection in [
+                "selected text",
+                "the selected text",
+                "my selected text",
+                "my selection",
+            ] {
+                for app in ["Notes", "Preview"] {
+                    for destination in ["TextEdit", "a new TextEdit document"] {
+                        let core = format!(
+                            "Combine {brief} brief with {selection} from {app} in {destination}"
+                        );
+                        for command in [format!("Could you {core}, please?"), core] {
+                            assert_eq!(parse(&command), Some(Combine(app)), "{command}");
+                            let route = preview(&command, Default::default());
+                            assert_eq!(route.route, "research.brief", "{command}");
+                            assert!(route.deterministic && route.reads_screen, "{command}");
+                        }
+                    }
+                }
+            }
+        }
+        for command in [
+            "Combine that brief with my selection from Mail in TextEdit",
+            "Combine the brief with my selection from Preview in TextEdit and publish",
+            "Combine that brief with selected text from Notes\nin TextEdit",
+            "Combine the brief with my selection from Preview and Notes in TextEdit",
+            "Combine the brief with my selection from Preview in an existing TextEdit document",
+        ] {
+            assert_eq!(parse(command), Some(Invalid), "{command}");
+            let route = preview(command, Default::default());
+            assert_eq!(route.route, "research.brief");
+            assert!(route.deterministic && !route.reads_screen, "{command}");
+        }
+    }
 
     #[test]
     fn accepts_wrapped_commands_and_preserves_topic() {
