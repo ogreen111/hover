@@ -3519,7 +3519,7 @@ impl Run<'_> {
                 candidates.next().is_none()
                     && (!prefer_topic
                         || (!topic.is_some_and(guard::calendar_topic)
-                            && !guard::changes_state(&t.context)))
+                            && !guard::risky_disclosure(&f, t)))
                     && !used.contains(&label)
                     && !t.editable
                     && visible(&f, t)

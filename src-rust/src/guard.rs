@@ -313,7 +313,75 @@ pub(crate) fn calendar_topic(topic: &str) -> bool {
     DATE.is_match(&normalized(topic))
 }
 
-pub(crate) fn changes_state(context: &str) -> bool {
+// Local veto only. Do not expand the context used for review or frame identity.
+pub(crate) fn risky_disclosure(f: &Frame, t: &Target) -> bool {
+    if f.spans.len() > 4096 || changes_state(&t.context) {
+        return true;
+    }
+    let (x, y) = t.rect.center();
+    let mut local = Vec::new();
+    let mut bytes = 0;
+    for span in &f.spans {
+        let (cx, cy) = span.rect.center();
+        if !span.rect.valid()
+            || (cx - x).abs() >= 220.
+            || cy < y - 210.
+            || cy >= y + 80.
+            || f.document
+                .is_some_and(|doc| doc.contains((x, y)) != doc.contains((cx, cy)))
+        {
+            continue;
+        }
+        bytes += span.text.len();
+        if bytes > 8192 {
+            return true;
+        }
+        if !span.text.trim().is_empty() && span.text != t.label {
+            if local.len() == 32 {
+                return true;
+            }
+            local.push(span);
+        }
+    }
+
+    // Read top-to-bottom and left-to-right, then by proximity as in annotate.
+    // Only join fragments on the same line or closely aligned adjacent rows.
+    let risky = |spans: &[&Span]| {
+        let mut text = String::new();
+        for (i, span) in spans.iter().enumerate() {
+            if i > 0 {
+                let a = spans[i - 1].rect;
+                let b = span.rect;
+                let dx = (a.center().0 - b.center().0).abs();
+                let dy = (a.center().1 - b.center().1).abs();
+                let adjacent = (dy <= 8. && dx <= (a.w + b.w) / 2. + 24.)
+                    || (dy <= 36. && (dx <= 48. || (a.x - b.x).abs() <= 24.));
+                text.push_str(if adjacent { " " } else { " | " });
+            }
+            text.push_str(&span.text);
+        }
+        danger(&text) || changes_state(&text)
+    };
+    local.sort_by(|a, b| a.rect.center().1.total_cmp(&b.rect.center().1));
+    let mut rows = local.as_mut_slice();
+    while let Some(first) = rows.first() {
+        let top = first.rect.center().1;
+        let count = rows.partition_point(|s| s.rect.center().1 <= top + 8.);
+        let (line, rest) = rows.split_at_mut(count);
+        line.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+        rows = rest;
+    }
+    if risky(&local) {
+        return true;
+    }
+    local.sort_by_key(|s| {
+        let (cx, cy) = s.rect.center();
+        ((cx - x).abs() * 0.7 + (cy - y).abs()) as u32
+    });
+    risky(&local)
+}
+
+fn changes_state(context: &str) -> bool {
     static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)\b(?:(?:changes?|sets?|updates?) (?:(?:the|your) )?(?:selected |current )?(?:date|time|view|layout|selection|mode|filters?|value)|",

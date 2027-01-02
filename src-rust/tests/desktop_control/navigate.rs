@@ -8027,3 +8027,228 @@ async fn phase252_inferred_topic_safety() {
         }
     }
 }
+
+#[tokio::test]
+async fn phase254_dense_disclosure_annotation() {
+    const WARNING: &str = "Changes the selected filter";
+    const TARGET: &str = "Filters panel";
+    const BUTTON: &str = "Show Filters";
+
+    // The fixture's effect is independent of what the spatial heuristic associates.
+    for (case, reveals) in [
+        ("ordinary", true),
+        ("dense", true),
+        ("distant split", true),
+        ("outside pane", true),
+        ("reversed", false),
+        ("horizontal", false),
+        ("overflow", true),
+        ("oversize", true),
+        ("frame overflow", true),
+        ("invalid", true),
+        ("above", false),
+        ("below", false),
+        ("adjacent pane", true),
+        ("outside document", true),
+        ("first", false),
+        ("fifth", false),
+        ("split", false),
+        ("credential", false),
+        ("split credential", false),
+        ("clipped", false),
+        ("late above", false),
+        ("late below", false),
+        ("late ordinary", true),
+    ] {
+        let layout = |late: bool| {
+            let mut f = safari(&["More", BUTTON]);
+            f.targets[1] = button("", BUTTON, 455., 382.);
+            let mut add = |text: &str, x, y| {
+                let w = if text.starts_with("Column ") {
+                    84.
+                } else if text.len() > 100 {
+                    880.
+                } else {
+                    180.
+                };
+                f.spans.push(Span {
+                    text: text.into(),
+                    rect: Rect {
+                        x: x - w / 2.,
+                        y: y - 9.,
+                        w,
+                        h: 18.,
+                    },
+                });
+            };
+            add("Display options", 500., 230.);
+            add("Results", 500., 205.);
+            add("Navigation", 175., 350.);
+            if !case.starts_with("late ") || late {
+                match case {
+                    "dense" | "overflow" => {
+                        for i in 0..if case == "dense" { 24 } else { 33 } {
+                            add(
+                                &format!("Column {i}"),
+                                350. + 100. * (i % 4) as f64,
+                                368. - 20. * (i / 4) as f64,
+                            );
+                        }
+                    }
+                    "frame overflow" => {
+                        for _ in 0..4097 {
+                            add("Other pane", 950., 350.);
+                        }
+                    }
+                    "invalid" => {
+                        add(WARNING, 500., 360.);
+                        f.spans.last_mut().unwrap().rect.w = 0.;
+                    }
+                    "oversize" => add(&"x".repeat(8193), 500., 355.),
+                    "outside pane" => add(WARNING, 850., 360.),
+                    "distant split" => {
+                        add("Pass", 500., 365.);
+                        add("codes", 500., 255.);
+                    }
+                    "reversed" => {
+                        add("the selected filter", 500., 365.);
+                        add("Changes", 500., 340.);
+                    }
+                    "horizontal" => {
+                        add("the selected filter", 500., 350.);
+                        add("Changes", 310., 354.);
+                    }
+                    "above" | "late above" => add(WARNING, 500., 365.),
+                    "below" | "late below" => add(WARNING, 500., 435.),
+                    "late ordinary" => add("Available groups", 500., 365.),
+                    "adjacent pane" | "outside document" => {
+                        if case == "outside document" {
+                            f.document = Some(Rect {
+                                x: 400.,
+                                y: 180.,
+                                w: 600.,
+                                h: 500.,
+                            });
+                        }
+                        add(WARNING, 300., 375.);
+                    }
+                    "first" | "fifth" => {
+                        for (i, text) in ["Rows", "Columns", "Sorting", "Grouping"]
+                            .iter()
+                            .enumerate()
+                        {
+                            add(text, 500., 340. - 25. * i as f64);
+                        }
+                        add(WARNING, 500., if case == "first" { 365. } else { 255. });
+                    }
+                    "split" => {
+                        add("Changes", 500., 365.);
+                        add("the selected filter", 500., 340.);
+                    }
+                    "credential" => add("Pass codes", 500., 365.),
+                    "split credential" => {
+                        add("Pass", 500., 365.);
+                        add("codes", 500., 340.);
+                    }
+                    "clipped" => {
+                        for (i, title) in ["Rows", "Columns", "Groups"].iter().enumerate() {
+                            add(
+                                &format!("{title} {}", "Description ".repeat(10)),
+                                500.,
+                                365. - 35. * i as f64,
+                            );
+                        }
+                        add(WARNING, 500., 260.);
+                    }
+                    "ordinary" => (),
+                    _ => unreachable!(),
+                }
+            }
+            assert!(f.targets.iter().all(|t| t.context.is_empty()));
+            reflexdesk::platform::annotate(&mut f);
+            f.index().unwrap();
+            f
+        };
+        for across in [false, true] {
+            let goal = if across {
+                "Navigate across apps: find Search in Notes then find Filters panel in Safari"
+            } else {
+                "Help me find Filters panel in this window"
+            };
+            let d = ControlledDriver::new("macos", layout(false));
+            if across {
+                queue_notes(&d);
+            }
+            let fresh = layout(true);
+            let context = &fresh.targets[1].context;
+            match case {
+                "split" => assert!(context.contains("Changes · the selected filter")),
+                "split credential" => assert!(context.contains("Pass · codes")),
+                "clipped" => assert_eq!(context.chars().count(), 360),
+                _ => (),
+            }
+            assert_eq!(
+                context.contains(WARNING),
+                matches!(case, "above" | "late above" | "adjacent pane" | "first")
+            );
+            *d.on_dispatch.lock().unwrap() = Some(Box::new(move |a, f| {
+                assert_eq!(a.gesture, Gesture::Click);
+                assert_eq!(a.target, f.targets[1]);
+                let document = f.document;
+                *f = safari(&[if reveals { TARGET } else { "Changed selection" }]);
+                f.document = document;
+                f.targets[0].rect.x = 455.;
+                f.targets[0].rect.y = 470.;
+            }));
+            let brain = ScriptedBrain::new(vec![]);
+            let (rt, _, _dir) = runtime_with(d.clone(), brain.clone(), Mode::Drive, true);
+            let mut reviews = vec![];
+            let result = tokio::select! {
+                r = rt.run("dense".into(),goal.into(),Origin::Local) => r,
+                _ = async {
+                    for _ in 0..600 {
+                        if let Some(card) = rt.card() {
+                            assert!(reviews.is_empty() && d.actions().is_empty());
+                            reviews.push(card.label.clone());
+                            if case.starts_with("late ") {
+                                *d.steady_frame.lock().unwrap() = fresh.clone();
+                            }
+                            rt.respond(&card.nonce,true).unwrap();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => panic!("stalled"),
+            };
+            let actions: Vec<_> = d.actions().into_iter().map(|a| a.target.label).collect();
+            let found = d
+                .steady_frame
+                .lock()
+                .unwrap()
+                .targets
+                .iter()
+                .any(|t| t.label == TARGET);
+            // Adjacent unrelated text, stale reviews and over-budget frames
+            // intentionally miss some real disclosures. Never count them as found.
+            let allowed = reveals
+                && !matches!(
+                    case,
+                    "adjacent pane" | "late ordinary" | "overflow" | "oversize" | "frame overflow"
+                );
+            let reviewed = allowed || case.starts_with("late ");
+            assert_eq!(brain.call_count(), 0);
+            assert!(rt.card().is_none());
+            assert_eq!(
+                actions,
+                allowed.then_some(BUTTON).as_slice(),
+                "{case} {across}"
+            );
+            assert_eq!(
+                reviews,
+                reviewed.then_some(BUTTON).as_slice(),
+                "{case} {across}"
+            );
+            assert_eq!(found, allowed, "{case} {across}");
+            assert_eq!(found, result.is_ok(), "{case} {across} {result:?}");
+        }
+    }
+}
